@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust FFI (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build all FFI crates
+        run: cargo build --release --locked --workspace --target x86_64-pc-windows-msvc
+      - name: Check the plug-in DLLs exist
+        shell: pwsh
+        run: |
+          $dlls = Get-ChildItem target/x86_64-pc-windows-msvc/release/*.dll
+          Write-Host "$($dlls.Count) DLLs built"
+          if ($dlls.Count -lt 44) { throw "expected at least 44 FFI DLLs, got $($dlls.Count)" }
+
+  dotnet:
+    name: .NET plug-ins (YMM4)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache YMM4 Lite
+        id: ymm4-cache
+        uses: actions/cache@v4
+        with:
+          path: ymm4
+          key: ymm4-lite-v4.57
+      - name: Download YMM4 Lite
+        if: steps.ymm4-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip -OutFile ymm4.zip
+          Expand-Archive -Path ymm4.zip -DestinationPath ymm4
+          Remove-Item ymm4.zip
+      - name: Build all plug-ins
+        shell: pwsh
+        run: |
+          $plugin = Get-ChildItem -Path ymm4 -Recurse -Filter YukkuriMovieMaker.Plugin.dll | Select-Object -First 1
+          if (-not $plugin) { throw "YukkuriMovieMaker.Plugin.dll not found in the YMM4 Lite archive" }
+          $ymm4Dir = $plugin.Directory.FullName + '\'
+          Write-Host "YMM4DirPath=$ymm4Dir"
+          $projects = Get-ChildItem -Path tracks -Recurse -Filter *.csproj
+          Write-Host "$($projects.Count) projects"
+          $failed = @()
+          foreach ($p in $projects) {
+            Write-Host "== $($p.Name)"
+            dotnet build $p.FullName -c Release --nologo -v q "-p:YMM4DirPath=$ymm4Dir" -p:SkipYmm4Copy=true
+            if ($LASTEXITCODE -ne 0) { $failed += $p.Name }
+          }
+          if ($failed.Count -gt 0) { throw "failed: $($failed -join ', ')" }
+          Write-Host "all $($projects.Count) plug-ins built"
