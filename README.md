@@ -20,13 +20,15 @@
 
 ビルド済みパッケージは
 [Releases](https://github.com/sabiasagimp4-ai/ae-cloud-dev-ymm4/releases)
-からダウンロードできます（`YMM4_effects_v1.2.1.zip`）。
-zip 内の各 `.ymme` を YMM4 のプラグインフォルダへ入れてください。
+からダウンロードできます（`YMM4_effects_v1.2.2.zip`）。
+zip を展開し、YMM4 を閉じてから、使いたい `.ymme` をダブルクリックして
+画面の案内に従ってください。YMM4 を開くと、映像エフェクトの「加工」に出ます。
+（`.ymme` をフォルダへ置くだけでは入りません。）
 
 ## 対応環境
 
-- YukkuriMovieMaker4（YMM4）v4.57 系で動作確認しています
-  （プラグインは `net10.0-windows10.0.19041.0` 対象）。
+- v1.2.2 は .NET 11 で動く YMM4（v4.58 以降）用です。それより古い YMM4 では
+  読み込めません。YMM4 の画面での動作はまだ確認していません。
 - Windows x64。
 
 ## プラグイン一覧

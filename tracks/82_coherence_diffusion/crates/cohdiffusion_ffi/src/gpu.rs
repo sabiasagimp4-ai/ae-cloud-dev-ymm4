@@ -250,6 +250,11 @@ impl GpuEngine {
     /// Create the engine, or None when no adapter or
     /// device can be obtained. Never panics.
     pub fn new() -> Option<GpuEngine> {
+        // `Instance::new` panics when this build has no backend for the
+        // target: the wgpu build is Vulkan-only, which macOS lacks.
+        if wgpu::Instance::enabled_backend_features().is_empty() {
+            return None;
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             flags: wgpu::InstanceFlags::default(),

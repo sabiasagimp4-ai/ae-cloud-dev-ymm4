@@ -38,7 +38,7 @@ tests の検証観点を正とする。パリティ基準はプロジェクト�
 
 | # | 名前 | 型・範囲 | 既定 |
 |---|---|---|---|
-| 1 | Mode | popup（15種、下表） | Alpha |
+| 1 | Mode | popup（15種、下表） | Luminance（原作は Alpha。下の「原作との差」） |
 | 2 | Threshold | float slider 0–100 %（精度 1/100、内部で /100） | 50 |
 | 3 | Target Color | color（Distance from Color 用。他モードでは不使用だが常時表示） | 白 (255, 255, 255) |
 | 4 | Invert | checkbox | off |
@@ -82,6 +82,11 @@ tests の検証観点を正とする。パリティ基準はプロジェクト�
 
 ## 原作との差
 
+- **Mode の既定値（2026-12-24 変更）**: 原作の Alpha から Luminance に
+  変えた。Alpha のままだと、不透明な絵にかけた直後は必ず真っ白になる。
+  新しくかけたときだけに効き、保存済みのプロジェクトは保存した値を保つ
+  （AE の規約は docs/parameter-compatibility.ja.md）。ポップアップの番号と
+  意味は変えていない。範囲外の番号も既定の Luminance になる。
 - **32bpc 対応**: 原作は SmartFX が必要になるため 8/16bpc のみで
   32bpc float は意図的に対象外。本移植はリポジトリのアルファ契約
   （docs/alpha-contract.md）に従い straight RGBA で全深度を扱う。

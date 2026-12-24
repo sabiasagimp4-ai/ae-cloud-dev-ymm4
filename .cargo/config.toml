@@ -1,0 +1,4 @@
+# Link the VC++ runtime into the DLLs. Without this they need VCRUNTIME140.dll,
+# and on a PC that lacks it the effects pass their input through (v1.2.1).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
