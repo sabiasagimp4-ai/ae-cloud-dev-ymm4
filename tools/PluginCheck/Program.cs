@@ -43,15 +43,25 @@ var thread = new Thread(() =>
 thread.SetApartmentState(ApartmentState.STA);
 thread.Start();
 thread.Join();
-// TEMP: how does YMM4 save an effect?
-foreach (var dll in Directory.GetFiles(ymm4, "YukkuriMovieMaker*.dll"))
+// A project saved with another Mode must keep it: YMM4's own save format
+// writes the value even when it is the default, and reads it back.
 {
-    Type[] types;
-    try { types = AssemblyLoadContext.Default.LoadFromAssemblyPath(dll).GetTypes(); }
-    catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t is not null).ToArray()!; }
-    catch { continue; }
-    foreach (var t in types.Where(t => t.Name.Contains("Json") && !t.Name.Contains('<')))
-        Console.WriteLine($"{Path.GetFileName(dll)} {t.FullName}: " + string.Join(" | ", t.GetMethods(Any | BindingFlags.DeclaredOnly).Select(m => m.ToString())));
+    var json = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(ymm4, "YukkuriMovieMaker.Plugin.dll"))
+        .GetType("YukkuriMovieMaker.Json.Json", true)!;
+    var type = AssemblyLoadContext.Default.Assemblies.Single(a => a.GetName().Name == "SikiitiYmm4").GetTypes()
+        .Single(t => t.BaseType?.Name == "VideoEffectBase");
+    var mode = type.GetProperty("Mode")!;
+    foreach (var value in new[] { "Alpha", "Luminance", "Hue" })
+    {
+        var effect = Activator.CreateInstance(type)!;
+        mode.SetValue(effect, Enum.Parse(mode.PropertyType, value));
+        var text = (string)json.GetMethod("GetJsonText", Any)!.MakeGenericMethod(type).Invoke(null, [effect, null])!;
+        var back = json.GetMethod("LoadFromText", Any)!.MakeGenericMethod(type).Invoke(null, [text]);
+        var line = text.Split('\n').FirstOrDefault(l => l.Contains("\"Mode\""))?.Trim();
+        var kept = line is not null && $"{mode.GetValue(back)}" == value;
+        Console.WriteLine($"{(kept ? "ok  " : "FAIL")} Sikiiti saved as {value}: {line ?? "Mode is not written"}, read back as {mode.GetValue(back)}");
+        if (!kept) bad++;
+    }
 }
 Console.WriteLine($"{good} loaded, {bad} failed");
 return bad == 0 && good == 44 ? 0 : 1;
