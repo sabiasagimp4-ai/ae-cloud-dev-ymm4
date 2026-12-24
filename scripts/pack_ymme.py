@@ -17,6 +17,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Not in the release: these are developed in ae-cloud-dev only.
+EXCLUDED = {'DiffusionCurvesYmm4', 'PhysarumYmm4', 'SaOidnYmm4', 'SeamCarvingYmm4', 'SlicSuperpixelsYmm4'}
+
 
 def projects(root=ROOT):
     """{plug-in name: native DLL name}, read from the project files."""
@@ -24,6 +27,8 @@ def projects(root=ROOT):
     for path in sorted(root.glob('tracks/*/ymm4/*.csproj')):
         text = path.read_text(encoding='utf-8')
         name = re.search(r'<AssemblyName>(\w+)</AssemblyName>', text)[1]
+        if name in EXCLUDED:
+            continue
         native = set(re.findall(r'\w+_ffi\.dll', text))
         if len(native) != 1:
             raise ValueError(f'{path}: expected one *_ffi.dll, found {sorted(native)}')
