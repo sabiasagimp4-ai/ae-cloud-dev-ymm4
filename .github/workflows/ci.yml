@@ -60,12 +60,16 @@ jobs:
           if (-not $plugin) { throw "YukkuriMovieMaker.Plugin.dll not found in the YMM4 Lite archive" }
           $ymm4Dir = $plugin.Directory.FullName + '\'
           Write-Host "YMM4DirPath=$ymm4Dir"
+          # The current YMM4 Lite targets .NET 11; retarget in CI only.
+          Get-ChildItem -Path tracks -Recurse -Filter Directory.Build.props | ForEach-Object {
+            (Get-Content $_.FullName -Raw) -replace 'net10\.0-windows', 'net11.0-windows' | Set-Content $_.FullName
+          }
           $projects = Get-ChildItem -Path tracks -Recurse -Filter *.csproj
           Write-Host "$($projects.Count) projects"
           $failed = @()
           foreach ($p in $projects) {
             Write-Host "== $($p.Name)"
-            dotnet build $p.FullName -c Release --nologo -v q "-p:YMM4DirPath=$ymm4Dir" -p:SkipYmm4Copy=true "-p:TargetFramework=net11.0-windows10.0.19041.0"
+            dotnet build $p.FullName -c Release --nologo -v q "-p:YMM4DirPath=$ymm4Dir" -p:SkipYmm4Copy=true
             if ($LASTEXITCODE -ne 0) { $failed += $p.Name }
           }
           if ($failed.Count -gt 0) { throw "failed: $($failed -join ', ')" }
