@@ -432,6 +432,11 @@ fn pool_fits(have: u64, need: u64) -> bool {
 
 impl Gpu {
     fn new() -> Option<Gpu> {
+        // `Instance::new` panics when this build has no backend for the
+        // target: the wgpu build is Vulkan-only, which macOS lacks.
+        if wgpu::Instance::enabled_backend_features().is_empty() {
+            return None;
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             flags: wgpu::InstanceFlags::default(),

@@ -48,7 +48,8 @@ public sealed class SikiitiEffect : VideoEffectBase
     [Display(GroupName = Group, Name = "Mode", Description = "二値化の判定基準", Order = 0)]
     [EnumComboBox]
     public SikiitiMode Mode { get => mode; set => Set(ref mode, value); }
-    SikiitiMode mode = SikiitiMode.Alpha;
+    // Alpha だと不透明な絵が真っ白になるので、最初は明るさで分ける
+    SikiitiMode mode = SikiitiMode.Luminance;
 
     [Display(GroupName = Group, Name = "Threshold", Description = "しきい値。量がこれ以上なら白、未満なら透明な黒（境界は含む）", Order = 1)]
     [AnimationSlider("F2", "%", 0, 100)]

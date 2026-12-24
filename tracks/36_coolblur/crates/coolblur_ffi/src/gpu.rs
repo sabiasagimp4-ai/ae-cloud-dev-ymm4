@@ -764,6 +764,11 @@ impl GpuEngine {
     /// Cargo.toml — so `Backends::PRIMARY` resolves to
     /// Vulkan on every target.)
     pub fn new() -> Option<GpuEngine> {
+        // `Instance::new` panics when this build has no backend for the
+        // target: the wgpu build is Vulkan-only, which macOS lacks.
+        if wgpu::Instance::enabled_backend_features().is_empty() {
+            return None;
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             flags: wgpu::InstanceFlags::default(),

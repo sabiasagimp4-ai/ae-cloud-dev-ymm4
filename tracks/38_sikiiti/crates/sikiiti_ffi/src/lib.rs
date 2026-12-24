@@ -273,8 +273,8 @@ mod tests {
     use std::path::PathBuf;
 
     /// The default parameter array (AE order, colour expanded):
-    /// Mode Alpha, Threshold 50 %, Target Color white, Invert off.
-    const DEFAULTS: [f64; PARAM_COUNT] = [1.0, 50.0, 1.0, 1.0, 1.0, 0.0];
+    /// Mode Luminance, Threshold 50 %, Target Color white, Invert off.
+    const DEFAULTS: [f64; PARAM_COUNT] = [2.0, 50.0, 1.0, 1.0, 1.0, 0.0];
 
     fn settings_of(slots: &[f64; PARAM_COUNT]) -> Settings {
         Settings {
@@ -332,7 +332,7 @@ mod tests {
     /// The ABI output must equal the core's own `effect::render`
     /// bit-for-bit on the parity fixtures (same images and parameter
     /// sets as scripts/cloud/parity/sikiiti.toml), through both a
-    /// tight and a padded stride. A ninth case exercises the Target
+    /// tight and a padded stride. A tenth case exercises the Target
     /// Color slots with a non-default colour in Distance mode (the
     /// parity TOML cannot spell colours, so it lives only here).
     #[test]
@@ -350,8 +350,9 @@ mod tests {
         distance_red[2] = 1.0; // Target Color = red
         distance_red[3] = 0.0;
         distance_red[4] = 0.0;
-        let cases: [(&str, [f64; PARAM_COUNT]); 9] = [
+        let cases: [(&str, [f64; PARAM_COUNT]); 10] = [
             ("default", DEFAULTS),
+            ("alpha", with(1.0, 50.0, 0.0)),
             ("luminance40", with(2.0, 40.0, 0.0)),
             ("hue60", with(10.0, 60.0, 0.0)),
             ("saturation_invert", with(9.0, 50.0, 1.0)),
@@ -427,7 +428,9 @@ mod tests {
                 bytes.extend_from_slice(&[255, 255, 255, 255]); // opaque white
             }
         }
-        let (code, out) = run_bgra8(&bytes, w, h, &DEFAULTS);
+        let mut params = DEFAULTS;
+        params[0] = 1.0; // Alpha
+        let (code, out) = run_bgra8(&bytes, w, h, &params);
         assert_eq!(code, ONMK_OK);
         assert_eq!(out, bytes);
     }
@@ -545,11 +548,11 @@ mod tests {
         assert_eq!(out_null, out_full);
         // A short array fills only the leading slots; the rest default.
         let mut lead = DEFAULTS;
-        lead[0] = 2.0; // Mode = Luminance only, rest default
+        lead[0] = 1.0; // Mode = Alpha only, rest default
         let out_short = run(lead.as_ptr(), 1);
         let out_lead = run(lead.as_ptr(), PARAM_COUNT);
         assert_eq!(out_short, out_lead);
-        assert_ne!(out_short, out_full, "Mode Luminance must change the output");
+        assert_ne!(out_short, out_full, "Mode Alpha must change the output");
         // Extra values are ignored.
         let mut extra = DEFAULTS.to_vec();
         extra.extend_from_slice(&[123.0, -45.0]);

@@ -113,12 +113,15 @@ impl Mode {
         "Distance from Color",
     ];
 
-    /// The default popup value (the original's `CTMode_ALPHA`).
-    pub const DEFAULT: Self = Mode::Alpha;
+    /// The default popup value. The original starts at Alpha
+    /// (`CTMode_ALPHA`), which turns every opaque image solid
+    /// white; Luminance shows a black-and-white picture at once.
+    pub const DEFAULT: Self = Mode::Luminance;
 
     /// From a 1-based AE popup value; anything else is the default.
     pub fn from_popup(value: i32) -> Self {
         match value {
+            1 => Mode::Alpha,
             2 => Mode::Luminance,
             3 => Mode::Red,
             4 => Mode::Green,
@@ -133,7 +136,7 @@ impl Mode {
             13 => Mode::LightnessLab,
             14 => Mode::Chroma,
             15 => Mode::DistanceFromColor,
-            _ => Mode::Alpha,
+            _ => Mode::DEFAULT,
         }
     }
 }
@@ -152,11 +155,12 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// The original's parameter defaults (Mode Alpha, Threshold
-    /// 50 %, Target Color white, Invert off).
+    /// The original's parameter defaults (Threshold 50 %, Target
+    /// Color white, Invert off), but for the Mode: see
+    /// [`Mode::DEFAULT`].
     fn default() -> Self {
         Self {
-            mode: Mode::Alpha,
+            mode: Mode::DEFAULT,
             threshold: 0.5,
             target: [1.0, 1.0, 1.0],
             invert: false,
@@ -551,9 +555,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_the_originals() {
+    fn defaults_are_the_originals_except_the_mode() {
         let d = Settings::default();
-        assert_eq!(d.mode, Mode::Alpha);
+        // The original starts at Alpha, which turns every opaque image
+        // solid white.
+        assert_eq!(d.mode, Mode::Luminance);
         assert_eq!(d.threshold, 0.5);
         assert_eq!(d.target, [1.0, 1.0, 1.0]);
         assert!(!d.invert);
@@ -577,6 +583,10 @@ mod tests {
                 "Distance from Color"
             ]
         );
+        for value in 1..=15 {
+            // Saved projects store this number: the meaning is fixed.
+            assert_eq!(Mode::from_popup(value) as i32, value);
+        }
         assert_eq!(Mode::from_popup(1), Mode::Alpha);
         assert_eq!(Mode::from_popup(13), Mode::LightnessLab);
         assert_eq!(Mode::from_popup(15), Mode::DistanceFromColor);
@@ -751,10 +761,34 @@ mod tests {
     }
 
     #[test]
+    fn the_default_splits_an_opaque_image() {
+        let img = image(256, 1, |x, _| {
+            let v = x as f32 / 255.0;
+            [v, v, v, 1.0]
+        });
+        let white = |s| {
+            let out = render(s, &img);
+            out.pixels.iter().filter(|p| p[3] == 1.0).count()
+        };
+        // 128/255 is the first gray at or above 50 %.
+        assert_eq!(white(Settings::default()), 128);
+        assert_eq!(
+            white(Settings {
+                mode: Mode::Alpha,
+                ..Settings::default()
+            }),
+            256
+        );
+    }
+
+    #[test]
     fn alpha_mode_reads_alpha_only() {
         // Same alpha ramp, different colours: the outputs agree.
         let ramp = |rgb: [f32; 3]| image(9, 1, |x, _| [rgb[0], rgb[1], rgb[2], x as f32 / 8.0]);
-        let s = Settings::default();
+        let s = Settings {
+            mode: Mode::Alpha,
+            ..Settings::default()
+        };
         assert_eq!(
             render(s, &ramp([1.0, 0.0, 0.0])),
             render(s, &ramp([0.0, 0.3, 0.9]))
@@ -835,7 +869,13 @@ mod tests {
             &img,
         );
         assert_eq!(out.pixels[2], [1.0; 4]);
-        let out = render(Settings::default(), &img);
+        let out = render(
+            Settings {
+                mode: Mode::Alpha,
+                ..Settings::default()
+            },
+            &img,
+        );
         assert_eq!(out.pixels[3], [0.0; 4]);
     }
 

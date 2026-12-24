@@ -36,7 +36,7 @@ f64 スロットは 6 個）：
 
 | スロット | 名前 | 範囲 | 既定値 |
 |---|---|---|---|
-| 0 | Mode | 1〜15（ポップアップ値、そのまま） | 1（Alpha） |
+| 0 | Mode | 1〜15（ポップアップ値、そのまま） | 2（Luminance） |
 | 1 | Threshold | 0〜100（%） | 50 |
 | 2〜4 | Target Color (R, G, B) | 各 0〜1 | (1, 1, 1) |
 | 5 | Invert | 0 / 1 | 0 |
@@ -45,7 +45,7 @@ f64 スロットは 6 個）：
   1 Alpha / 2 Luminance / 3 Red / 4 Green / 5 Blue / 6 RGB Average /
   7 RGB Max / 8 RGB Min / 9 Saturation / 10 Hue / 11 Value (HSV) /
   12 Lightness (HSL) / 13 Lightness (Lab) / 14 Chroma /
-  15 Distance from Color。範囲外の値は既定の Alpha になる
+  15 Distance from Color。範囲外の値は既定の Luminance になる
   （コアの `Mode::from_popup` と同じ規則）。
 - `params == NULL`、または `params_len` がスロット数未満の場合、不足分は既定値になる。
   多く渡した分は無視する。
@@ -107,9 +107,9 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --xwin-arch x86_64 -p
 ```
 
 テストはパリティフィクスチャ（testdata/test01・test02、パリティ TOML と同じ
-8 ケース＝default / luminance40 / hue60 / saturation_invert / lab55 /
+9 ケース＝default / alpha / luminance40 / hue60 / saturation_invert / lab55 /
 distance30 / threshold_zero / threshold_hundred に、色を TOML で書けないため
-ここだけの Target Color 指定ケースを加えた 9 ケース）で ABI 出力がコアの
+ここだけの Target Color 指定ケースを加えた 10 ケース）で ABI 出力がコアの
 `effect::render` とビット単位で一致すること、BGRA8 の往復（固定点画像での
 バイト一致・float 経路との一致）、α=1/2 での premultiplied 往復（Sikiiti は
 出力 α を判定で決めるため、比較対象はコア出力の premultiplied 化）、
