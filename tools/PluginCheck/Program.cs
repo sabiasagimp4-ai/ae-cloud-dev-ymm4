@@ -2,6 +2,7 @@
 //   PluginCheck <YMM4 folder> <folder that holds one folder per plug-in>
 // For each: create the effect, load its native DLL through the plug-in's own
 // resolver and compare the ABI version. Nothing is drawn.
+using System.IO;
 using System.Reflection;
 using System.Runtime.Loader;
 
