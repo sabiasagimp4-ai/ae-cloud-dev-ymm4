@@ -1,0 +1,31 @@
+[package]
+name = "coolblur_ffi"
+description = "CoolBlur for non-AE hosts: a small stable C ABI (cdylib) around coolblur_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/36_coolblur/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_detmath.workspace = true
+ae_l0.workspace = true
+ae_plugin_kit.workspace = true
+# GPU mode (src/gpu.rs): the wgpu compute port of the same
+# pipeline. Version 30 matches the validated prototype
+# (~/workspace/gpu_proto_cohdiffusion) and Track 82's GPU
+# mode; the workspace's wgpu 26 belongs to the lab tracks
+# 01/03 and is a different API.
+# Vulkan backend only, deliberately: wgpu-hal 30's DX12
+# backend does not compile in this workspace's dependency
+# graph (two semver lines of the `windows` crate meet in
+# gpu-allocator's d3d12 types), and every target GPU
+# (RTX-class creator PCs) ships a Vulkan driver. Revisit
+# the DX12 backend when the graph's windows versions unify.
+bytemuck.workspace = true
+pollster = "1"
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
+
+[dev-dependencies]
+ae_preview.workspace = true

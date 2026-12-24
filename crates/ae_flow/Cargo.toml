@@ -1,0 +1,9 @@
+[package]
+name = "ae_flow"
+description = "Flow along an image's edges: the tangent field (minor eigenvector of the smoothed structure tensor) and streamlines traced through it, for line integral convolution and other flow-guided filters. Deterministic, no libm, no After Effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_kuwahara.workspace = true

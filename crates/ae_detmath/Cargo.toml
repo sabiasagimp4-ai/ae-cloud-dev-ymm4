@@ -1,0 +1,8 @@
+[package]
+name = "ae_detmath"
+description = "Deterministic math for effects: SplitMix64 hashing, uniform numbers, smooth value noise (1-D and 3-D, with gradient), sin/cos, atan2, ln, exp and pow without libm, so a seed gives the same bits on every platform and thread count. No dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

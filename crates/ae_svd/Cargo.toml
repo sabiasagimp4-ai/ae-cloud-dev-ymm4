@@ -1,0 +1,9 @@
+[package]
+name = "ae_svd"
+description = "Deterministic truncated SVD of image-sized f64 matrices (Gram matrix, Householder tridiagonalization, implicit QL, inverse iteration): bit-identical for every worker count and with or without AVX2. No After Effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_plugin_kit.workspace = true

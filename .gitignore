@@ -1,0 +1,17 @@
+/target/
+/dist/
+*.pdb
+*.exp
+*.lib
+*.dll
+*.aex
+*.log
+.DS_Store
+Thumbs.db
+/local/
+__pycache__/
+# Added by code-review-graph
+.code-review-graph/
+# YMM4 C# plug-in build outputs (per-track, e.g. tracks/16_spectral/ymm4/)
+tracks/*/ymm4/bin/
+tracks/*/ymm4/obj/

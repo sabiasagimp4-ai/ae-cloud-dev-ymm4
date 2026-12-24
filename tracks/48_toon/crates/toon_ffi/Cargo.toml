@@ -1,0 +1,19 @@
+[package]
+name = "toon_ffi"
+description = "Sa_toon 2 for non-AE hosts: a small stable C ABI (cdylib) around toon_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/48_toon/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# effect.rs depends only on ae_plugin_kit (the Sobel magnitude's sqrt
+# is IEEE-exact, so no ae_detmath routing — same as the toon track
+# itself and the kit's shared sobel module).
+[dependencies]
+ae_gpu.workspace = true
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

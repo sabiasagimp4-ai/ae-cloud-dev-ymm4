@@ -1,0 +1,12 @@
+[package]
+name = "grain_ffi"
+description = "Sa_grain: film grain for YMM4 as a small stable C ABI (cdylib). Consumed by tracks/90_grain/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_plugin_kit.workspace = true

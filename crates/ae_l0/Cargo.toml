@@ -1,0 +1,10 @@
+[package]
+name = "ae_l0"
+description = "Image smoothing via L0 gradient minimization (Xu et al. 2011): half-quadratic splitting with a periodic FFT solver, on a deterministic mixed-radix / Bluestein FFT (no libm). No After Effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_detmath.workspace = true
+ae_plugin_kit.workspace = true

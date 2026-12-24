@@ -1,0 +1,15 @@
+[package]
+name = "anaflare_ffi"
+description = "Anaflare for non-AE hosts: a small stable C ABI (cdylib) around anaflare_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/87_anaflare/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

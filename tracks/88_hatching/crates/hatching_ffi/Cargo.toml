@@ -1,0 +1,16 @@
+[package]
+name = "hatching_ffi"
+description = "Sa_hatching for non-AE hosts: a stable C ABI around hatching_plugin's effect.rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_plugin_kit.workspace = true
+ae_detmath.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

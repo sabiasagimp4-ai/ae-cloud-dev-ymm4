@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>SaHatchingYmm4</AssemblyName>
+    <RootNamespace>SaHatchingYmm4</RootNamespace>
+    <Version>0.1.0</Version>
+    <Deterministic>true</Deterministic>
+    <RustOutDir Condition="'$(RustOutDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\target\x86_64-pc-windows-msvc\release\</RustOutDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="YukkuriMovieMaker.Plugin"><HintPath>$(YMM4DirPath)YukkuriMovieMaker.Plugin.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="YukkuriMovieMaker.Controls"><HintPath>$(YMM4DirPath)YukkuriMovieMaker.Controls.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpGen.Runtime"><HintPath>$(YMM4DirPath)SharpGen.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpGen.Runtime.COM"><HintPath>$(YMM4DirPath)SharpGen.Runtime.COM.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.Direct2D1"><HintPath>$(YMM4DirPath)Vortice.Direct2D1.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.DXGI"><HintPath>$(YMM4DirPath)Vortice.DXGI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.DirectX"><HintPath>$(YMM4DirPath)Vortice.DirectX.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.Mathematics"><HintPath>$(YMM4DirPath)Vortice.Mathematics.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(RustOutDir)hatching_ffi.dll" Link="hatching_ffi.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(RustOutDir)hatching_ffi.dll')" />
+  </ItemGroup>
+  <Target Name="CheckRust" BeforeTargets="Build">
+    <Warning Condition="!Exists('$(RustOutDir)hatching_ffi.dll')" Text="hatching_ffi.dll がありません。先に cargo xwin build --release -p hatching_ffi を実行してください。" />
+  </Target>
+
+  <Target Name="CopyToYmm4" AfterTargets="Build" Condition="'$(SkipYmm4Copy)' != 'true' And Exists('$(YMM4DirPath)user\plugin')">
+    <ItemGroup><_Ymm4Files Include="$(TargetPath);$(OutDir)hatching_ffi.dll" /></ItemGroup>
+    <Copy SourceFiles="@(_Ymm4Files)" DestinationFolder="$(YMM4DirPath)user\plugin\SaHatchingYmm4\" Condition="Exists('%(FullPath)')" ContinueOnError="WarnAndContinue" />
+  </Target>
+</Project>

@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <!-- YMM4 本体と一致させる（公式「プラグインを作成する」ページ） -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Windows 以外の OS でも参照パックを取得してビルドできるようにする -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- YMM4 のインストール先。dotnet build -p:YMM4DirPath=... で上書きできる（末尾の \ を忘れない） -->
+    <YMM4DirPath Condition="'$(YMM4DirPath)' == ''">D:\YukkuriMovieMaker_v4_Lite\</YMM4DirPath>
+  </PropertyGroup>
+</Project>

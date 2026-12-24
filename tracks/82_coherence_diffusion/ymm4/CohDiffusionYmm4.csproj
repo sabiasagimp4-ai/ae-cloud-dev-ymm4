@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>CohDiffusionYmm4</AssemblyName>
+    <RootNamespace>CohDiffusionYmm4</RootNamespace>
+    <Version>0.1.0</Version>
+    <Deterministic>true</Deterministic>
+    <!-- Rust 側の成果物（cargo xwin build -p cohdiffusion_ffi の出力先） -->
+    <RustOutDir Condition="'$(RustOutDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\target\x86_64-pc-windows-msvc\release\</RustOutDir>
+  </PropertyGroup>
+
+  <!-- YMM4 本体の DLL は参照のみ（配布物には含めない・本体は改変しない） -->
+  <ItemGroup>
+    <Reference Include="YukkuriMovieMaker.Plugin"><HintPath>$(YMM4DirPath)YukkuriMovieMaker.Plugin.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="YukkuriMovieMaker.Controls"><HintPath>$(YMM4DirPath)YukkuriMovieMaker.Controls.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpGen.Runtime"><HintPath>$(YMM4DirPath)SharpGen.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpGen.Runtime.COM"><HintPath>$(YMM4DirPath)SharpGen.Runtime.COM.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.Direct2D1"><HintPath>$(YMM4DirPath)Vortice.Direct2D1.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.DXGI"><HintPath>$(YMM4DirPath)Vortice.DXGI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.DirectX"><HintPath>$(YMM4DirPath)Vortice.DirectX.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Vortice.Mathematics"><HintPath>$(YMM4DirPath)Vortice.Mathematics.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <!-- ネイティブ DLL（cohdiffusion_ffi.dll）をプラグイン DLL の隣に置く -->
+  <ItemGroup>
+    <None Include="$(RustOutDir)cohdiffusion_ffi.dll" Link="cohdiffusion_ffi.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(RustOutDir)cohdiffusion_ffi.dll')" />
+  </ItemGroup>
+  <Target Name="CheckRust" BeforeTargets="Build">
+    <Warning Condition="!Exists('$(RustOutDir)cohdiffusion_ffi.dll')" Text="cohdiffusion_ffi.dll がありません。先にリポジトリ直下で cargo xwin build --release -p cohdiffusion_ffi を実行してください。" />
+  </Target>
+
+  <Target Name="CopyToYmm4" AfterTargets="Build" Condition="'$(SkipYmm4Copy)' != 'true' And Exists('$(YMM4DirPath)user\plugin')">
+    <ItemGroup><_Ymm4Files Include="$(TargetPath);$(OutDir)cohdiffusion_ffi.dll" /></ItemGroup>
+    <Copy SourceFiles="@(_Ymm4Files)" DestinationFolder="$(YMM4DirPath)user\plugin\CohDiffusionYmm4\" Condition="Exists('%(FullPath)')" ContinueOnError="WarnAndContinue" />
+  </Target>
+</Project>

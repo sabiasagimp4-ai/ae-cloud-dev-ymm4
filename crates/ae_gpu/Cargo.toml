@@ -1,0 +1,11 @@
+[package]
+name = "ae_gpu"
+description = "Shared wgpu compute engine for the effects' GPU mode: one lazily created device per process (Vulkan, wgpu 30, as cohdiffusion_ffi), serialised access, poison-on-error with CPU fallback, an environment kill switch, and buffer / dispatch / readback helpers. The CPU code in each effect.rs stays the reference."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
+pollster = "1"
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }

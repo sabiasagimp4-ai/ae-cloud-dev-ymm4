@@ -1,0 +1,12 @@
+[package]
+name = "ae_preview"
+description = "Native preview helpers for AE effects: PNG in/out as straight RGBA f32, contact sheets, name=value parameter parsing and the shared command line. No After Effects, no SDK."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_plugin_kit.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+png = "0.17"

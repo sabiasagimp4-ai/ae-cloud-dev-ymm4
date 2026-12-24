@@ -1,0 +1,17 @@
+[package]
+name = "spectral_ffi"
+description = "Spectral for non-AE hosts: a small stable C ABI (cdylib) around spectral_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/16_spectral/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_gpu.workspace = true
+ae_detmath.workspace = true
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "weave_ffi"
+description = "Sa_weave for non-AE hosts: a small stable C ABI (cdylib) around weave_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/44_weave/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

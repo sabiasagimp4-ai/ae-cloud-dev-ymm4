@@ -1,0 +1,76 @@
+[workspace]
+members = [
+    "crates/ae_color",
+    "crates/ae_detmath",
+    "crates/ae_flow",
+    "crates/ae_gpu",
+    "crates/ae_kuwahara",
+    "crates/ae_l0",
+    "crates/ae_plugin_kit",
+    "crates/ae_preview",
+    "crates/ae_svd",
+    "tracks/04_color_kuwahara/crates/color_kuwahara_ffi",
+    "tracks/05_channel_kuwahara/crates/channel_kuwahara_ffi",
+    "tracks/06_vector_warp/crates/vector_warp_ffi",
+    "tracks/07_sa_svdrank/crates/sa_svdrank_ffi",
+    "tracks/08_sa_inshou/crates/sa_inshou_ffi",
+    "tracks/09_sa_saido/crates/sa_saido_ffi",
+    "tracks/12_lic/crates/lic_ffi",
+    "tracks/13_l0_gradient/crates/l0_gradient_ffi",
+    "tracks/15_anamorphic/crates/anamorphic_ffi",
+    "tracks/16_spectral/crates/spectral_ffi",
+    "tracks/17_astigmatism/crates/astigmatism_ffi",
+    "tracks/19_petzval/crates/petzval_ffi",
+    "tracks/26_stringart/crates/stringart_ffi",
+    "tracks/27_abstraction/crates/abstraction_ffi",
+    "tracks/28_powerblur/crates/powerblur_ffi",
+    "tracks/29_stippling/crates/stippling_ffi",
+    "tracks/30_sketchlines/crates/sketchlines_ffi",
+    "tracks/31_centroidblur/crates/centroidblur_ffi",
+    "tracks/32_aohue/crates/aohue_ffi",
+    "tracks/33_crosschroma/crates/crosschroma_ffi",
+    "tracks/34_displaceedge/crates/displaceedge_ffi",
+    "tracks/35_voronize/crates/voronize_ffi",
+    "tracks/36_coolblur/crates/coolblur_ffi",
+    "tracks/37_stepprint/crates/stepprint_ffi",
+    "tracks/38_sikiiti/crates/sikiiti_ffi",
+    "tracks/40_dither/crates/dither_ffi",
+    "tracks/41_halftone/crates/halftone_ffi",
+    "tracks/43_stitch/crates/stitch_ffi",
+    "tracks/44_weave/crates/weave_ffi",
+    "tracks/45_hexpixel/crates/hexpixel_ffi",
+    "tracks/48_toon/crates/toon_ffi",
+    "tracks/49_xdog/crates/xdog_ffi",
+    "tracks/65_repeat/crates/repeat_ffi",
+    "tracks/66_subdiv/crates/subdiv_ffi",
+    "tracks/67_attractor/crates/attractor_ffi",
+    "tracks/75_trimesh/crates/trimesh_ffi",
+    "tracks/76_fieldline/crates/fieldline_ffi",
+    "tracks/82_coherence_diffusion/crates/cohdiffusion_ffi",
+    "tracks/84_paint/crates/paint_ffi",
+    "tracks/85_csinvert/crates/csinvert_ffi",
+    "tracks/86_fastsharp/crates/fastsharp_ffi",
+    "tracks/87_anaflare/crates/anaflare_ffi",
+    "tracks/88_hatching/crates/hatching_ffi",
+    "tracks/90_grain/crates/grain_ffi",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+ae_plugin_kit = { path = "crates/ae_plugin_kit" }
+ae_preview = { path = "crates/ae_preview" }
+ae_color = { path = "crates/ae_color" }
+ae_detmath = { path = "crates/ae_detmath" }
+ae_flow = { path = "crates/ae_flow" }
+ae_l0 = { path = "crates/ae_l0" }
+ae_kuwahara = { path = "crates/ae_kuwahara" }
+ae_svd = { path = "crates/ae_svd" }
+ae_gpu = { path = "crates/ae_gpu" }

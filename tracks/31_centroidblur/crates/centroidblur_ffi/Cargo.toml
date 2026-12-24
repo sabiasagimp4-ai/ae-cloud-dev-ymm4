@@ -1,0 +1,16 @@
+[package]
+name = "centroidblur_ffi"
+description = "CentroidBlur for non-AE hosts: a small stable C ABI (cdylib) around centroidblur_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/31_centroidblur/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ae_gpu.workspace = true
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

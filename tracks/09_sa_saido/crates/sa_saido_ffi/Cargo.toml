@@ -1,0 +1,19 @@
+[package]
+name = "sa_saido_ffi"
+description = "Sa_saido for non-AE hosts: a small stable C ABI (cdylib) around sa_saido_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/09_sa_saido/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# effect.rs depends on ae_color (the 25 colour spaces and the transfer
+# curves) and ae_plugin_kit (Image / Region / parallel rows). No
+# ae_detmath: ae_color routes its own transcendentals.
+[dependencies]
+ae_color.workspace = true
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

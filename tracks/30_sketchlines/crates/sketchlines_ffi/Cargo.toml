@@ -1,0 +1,19 @@
+[package]
+name = "sketchlines_ffi"
+description = "SketchLines for non-AE hosts: a small stable C ABI (cdylib) around sketchlines_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/30_sketchlines/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# effect.rs depends on ae_detmath (exp / sin_cos / atan2) and
+# ae_plugin_kit (image / geometry) — the same set the plug-in crate
+# lists, minus the AE glue.
+[dependencies]
+ae_detmath.workspace = true
+ae_plugin_kit.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true

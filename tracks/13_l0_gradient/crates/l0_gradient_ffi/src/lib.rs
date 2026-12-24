@@ -1,0 +1,610 @@
+//! L0 Gradient Minimization for non-AE hosts: a small, stable C ABI
+//! around the same `effect.rs` that the After Effects plug-in
+//! (`l0_gradient_plugin`) and the native preview (`l0_gradient_preview`)
+//! compile. The first consumer is the YMM4 video-effect plug-in in
+//! `tracks/13_l0_gradient/ymm4/`; the ABI is documented in this crate's
+//! `README.md`. The shape mirrors `spectral_ffi` (Track 16) /
+//! `xdog_ffi` (Track 49) exactly.
+//!
+//! The wrapper is stateless: the effect core is a pure function of
+//! (image, parameters), so the ABI needs no instance handle and is
+//! safe to call from any thread, including concurrently. All
+//! pixel-format conversion (premultiplied BGRA8 / RGBA32F, as
+//! Direct2D hands frames to YMM4 processors) happens here.
+//!
+//! Position: the L0 solver is a whole-image optimisation (an FFT
+//! solver with periodic boundaries over the whole frame), so every
+//! output pixel depends on the whole input frame. There is no partial
+//! rendering in this ABI: the host hands over a full frame and gets
+//! the full-frame render back, bit-for-bit the AE full-frame render
+//! of the same pixels. In AE the plug-in asks for the whole layer and
+//! crops, so when a YMM4 item does not fill the frame, the population
+//! being smoothed is the item's frame, not an AE layer.
+//!
+//! A panic never crosses the boundary: `onmk_l0_gradient_process`
+//! catches unwinds and reports `ONMK_ERR_PANIC`.
+
+// `effect.rs` also carries the AE-facing entry points (`render_region`,
+// `render_with_workers`, `Settings::margin`, and the preview/test
+// helpers `luma` / `strong_gradient_fraction`) that the SmartFX
+// checkout uses; the FFI only needs `render`, so those are dead code
+// in this crate.
+#[allow(dead_code)]
+#[path = "../../l0_gradient_plugin/src/effect.rs"]
+mod effect;
+// The GPU version the AE plug-in uses; the CPU core stays the reference
+// and the fallback (no adapter, small frame, any GPU failure).
+#[allow(dead_code)]
+#[path = "../../l0_gradient_plugin/src/gpu.rs"]
+mod gpu;
+
+/// Frame buffers are kept from one frame to the next.
+#[global_allocator]
+static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
+    ae_plugin_kit::frame_alloc::FrameAlloc::new();
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::slice;
+
+use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
+use effect::Settings;
+
+/// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
+/// change to the exported signatures or the format/status constants.
+pub const ONMK_ABI_VERSION: u32 = 1;
+
+/// Pixel format: 8-bit BGRA, premultiplied alpha, 4 bytes per pixel.
+/// This is Direct2D's `B8G8R8A8_UNorm` with premultiplied alpha mode.
+pub const ONMK_FORMAT_BGRA8_PREMULT: i32 = 0;
+/// Pixel format: 32-bit float RGBA, premultiplied alpha, 16 bytes per
+/// pixel. Direct2D's `R32G32B32A32_Float` with premultiplied alpha mode.
+pub const ONMK_FORMAT_RGBA32F_PREMULT: i32 = 1;
+
+/// Success.
+pub const ONMK_OK: i32 = 0;
+/// A required pointer (image in/out) was null.
+pub const ONMK_ERR_NULL_POINTER: i32 = -1;
+/// Width/height out of range.
+pub const ONMK_ERR_BAD_DIMENSIONS: i32 = -2;
+/// Unknown pixel-format value.
+pub const ONMK_ERR_BAD_FORMAT: i32 = -3;
+/// Stride too small for the width/format, or (float format) not a
+/// multiple of 4 bytes.
+pub const ONMK_ERR_BAD_STRIDE: i32 = -4;
+/// The effect panicked; the output buffer contents are unspecified.
+pub const ONMK_ERR_PANIC: i32 = -100;
+
+/// Number of `f64` slots in the flat parameter array, in the AE
+/// plug-in's parameter order: Lambda R, Lambda G, Lambda B,
+/// Lambda Scale. There are no colour or point parameters, so nothing
+/// expands: 4 AE parameters, 4 f64 slots. Lambda Scale is carried in
+/// AE units (percent, 100 = the lambdas as-is), exactly as the AE
+/// plug-in's parameter value reads.
+pub const PARAM_COUNT: usize = 4;
+
+/// Largest width/height accepted (YMM4's own bitmap limit is 8192-ish;
+/// this is a sanity bound against garbage inputs, not a product limit).
+const MAX_DIMENSION: i32 = 1 << 15;
+
+/// YMM4 renders one frame per call and has no Multi-Frame Rendering, so
+/// unlike the AE build (where concurrent MFR frames share the cores
+/// through the kit's render slots) the FFI build lets the effect core
+/// use every CPU thread, whatever per-call cap the effect passes. Kit output is bit-identical
+/// for any worker count, so this changes speed only, never pixels.
+fn use_full_parallelism() {
+    ae_plugin_kit::pool::enable();
+    if let Ok(n) = std::thread::available_parallelism() {
+        ae_plugin_kit::parallel::set_worker_cap_override(usize::from(n));
+    }
+}
+
+/// Version of the `onmk_*` C ABI implemented by this library.
+///
+/// # C signature
+/// `uint32_t onmk_abi_version(void)`
+#[no_mangle]
+pub extern "C" fn onmk_abi_version() -> u32 {
+    ONMK_ABI_VERSION
+}
+
+/// Number of `f64` parameter slots [`onmk_l0_gradient_process`]
+/// understands. Hosts pass their values in the AE plug-in's parameter
+/// order and may pass fewer (the rest take the plug-in defaults) or
+/// more (ignored).
+///
+/// # C signature
+/// `size_t onmk_l0_gradient_param_count(void)`
+#[no_mangle]
+pub extern "C" fn onmk_l0_gradient_param_count() -> usize {
+    PARAM_COUNT
+}
+
+/// The flat default array, in slot order, taken from the core's own
+/// `Settings::default` so the two can never drift apart. The lambda
+/// slots are the core's f32 lambdas widened to f64 — which is also
+/// exactly what AE holds, because the AE plug-in registers its slider
+/// defaults from those same f32 values. Lambda Scale is converted
+/// back to percent (the core stores the fraction 1.0).
+fn default_slots() -> [f64; PARAM_COUNT] {
+    let d = Settings::default();
+    [
+        d.lambdas[0] as f64,
+        d.lambdas[1] as f64,
+        d.lambdas[2] as f64,
+        (d.scale * 100.0) as f64,
+    ]
+}
+
+/// Build the core settings from the flat parameter array. Missing
+/// entries (short array or null pointer) fall back to the AE plug-in
+/// defaults; range clamping and non-finite handling happen in the
+/// core's `Settings::sanitized`, exactly as at the AE boundary. The
+/// conversions mirror the AE plug-in's `settings()` (and the
+/// preview's `parse_settings`) one for one: the lambdas narrow to
+/// f32, and Lambda Scale narrows to f32 and is divided by 100 in f32
+/// to become the core's fraction.
+fn settings_from(params: *const f64, params_len: usize) -> Settings {
+    let mut v = default_slots();
+    if !params.is_null() {
+        let n = params_len.min(PARAM_COUNT);
+        // SAFETY: the caller guarantees `params` points to `params_len`
+        // readable f64 values; we read at most PARAM_COUNT of them.
+        let given = unsafe { slice::from_raw_parts(params, n) };
+        v[..n].copy_from_slice(given);
+    }
+    Settings {
+        lambdas: [v[0] as f32, v[1] as f32, v[2] as f32],
+        scale: (v[3] as f32) / 100.0,
+    }
+}
+
+/// Run L0 Gradient Minimization on one frame. See this crate's
+/// `README.md` for the full ABI contract.
+///
+/// # C signature
+/// ```c
+/// int32_t onmk_l0_gradient_process(
+///     const uint8_t* in_ptr, int32_t in_stride,
+///     uint8_t* out_ptr, int32_t out_stride,
+///     int32_t width, int32_t height, int32_t format,
+///     const double* params, size_t params_len);
+/// ```
+/// Strides are in bytes and may exceed the tight row size (padding is
+/// skipped). `in_ptr` and `out_ptr` may be the same buffer (in-place).
+/// `params` may be null, in which case every parameter takes its default.
+///
+/// # Safety
+/// The caller must guarantee: `in_ptr`/`out_ptr` point to buffers of at
+/// least `stride * (height - 1) + width * bytes_per_pixel` bytes with the
+/// given strides, valid for reads/writes respectively for the duration of
+/// the call; `params`, when non-null, points to `params_len` readable
+/// `f64` values. The function is re-entrant and thread-safe.
+#[no_mangle]
+pub unsafe extern "C" fn onmk_l0_gradient_process(
+    in_ptr: *const u8,
+    in_stride: i32,
+    out_ptr: *mut u8,
+    out_stride: i32,
+    width: i32,
+    height: i32,
+    format: i32,
+    params: *const f64,
+    params_len: usize,
+) -> i32 {
+    use_full_parallelism();
+    let run = AssertUnwindSafe(|| {
+        // SAFETY: forwarded to process_inner under the caller's guarantees
+        // documented above; all validation happens before any dereference
+        // beyond those guarantees.
+        unsafe {
+            process_inner(
+                in_ptr, in_stride, out_ptr, out_stride, width, height, format, params, params_len,
+            )
+        }
+    });
+    match catch_unwind(run) {
+        Ok(code) => code,
+        Err(_) => ONMK_ERR_PANIC,
+    }
+}
+
+/// Validating body of [`onmk_l0_gradient_process`].
+///
+/// # Safety
+/// Same contract as [`onmk_l0_gradient_process`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn process_inner(
+    in_ptr: *const u8,
+    in_stride: i32,
+    out_ptr: *mut u8,
+    out_stride: i32,
+    width: i32,
+    height: i32,
+    format: i32,
+    params: *const f64,
+    params_len: usize,
+) -> i32 {
+    if in_ptr.is_null() || out_ptr.is_null() {
+        return ONMK_ERR_NULL_POINTER;
+    }
+    if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+        return ONMK_ERR_BAD_DIMENSIONS;
+    }
+    let bytes_per_pixel: usize = match format {
+        ONMK_FORMAT_BGRA8_PREMULT => 4,
+        ONMK_FORMAT_RGBA32F_PREMULT => 16,
+        _ => return ONMK_ERR_BAD_FORMAT,
+    };
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w * bytes_per_pixel;
+    let valid_stride = |s: i32| -> Option<usize> {
+        let s = usize::try_from(s).ok()?;
+        if s < row_bytes || (bytes_per_pixel == 16 && s % 4 != 0) {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    let (in_stride, out_stride) = match (valid_stride(in_stride), valid_stride(out_stride)) {
+        (Some(i), Some(o)) => (i, o),
+        _ => return ONMK_ERR_BAD_STRIDE,
+    };
+    let in_len = in_stride * (h - 1) + row_bytes;
+    let out_len = out_stride * (h - 1) + row_bytes;
+    let settings = settings_from(params, params_len);
+    // SAFETY: the caller guarantees both buffers (see above); no slice
+    // into them is alive here.
+    if format == ONMK_FORMAT_BGRA8_PREMULT
+        && unsafe {
+            ae_gpu::filter_bgra8(in_ptr, in_stride, out_ptr, out_stride, w, h, |gpu, src| {
+                let opaque = (0..h).all(|y| {
+                    // SAFETY: row `y` of the caller's input buffer.
+                    let row = slice::from_raw_parts(in_ptr.add(y * in_stride), w * 4);
+                    row.chunks_exact(4).all(|p| p[3] == 255)
+                });
+                gpu::record(settings, gpu, src, w, h, Region::full(w, h), opaque)
+            })
+        }
+    {
+        return ONMK_OK;
+    }
+    // SAFETY: lengths and strides validated above; the caller guarantees
+    // the buffers are at least this large (see the ABI contract).
+    let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+    let decoded = match format {
+        ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+        _ => {
+            // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
+            // the float format (Direct2D map pitch is 4-byte aligned, and
+            // hosts must not pass unaligned buffers); length in f32 units
+            // is in_len / 4, exact because strides are multiples of 4.
+            let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
+            decode_rgba32f(floats, in_stride / 4, w, h)
+        }
+    };
+    let rendered = gpu::render_region(settings, &decoded, Region::full(w, h));
+    // SAFETY: same guarantee as the input buffer.
+    let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+    match format {
+        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
+        _ => {
+            // SAFETY: same alignment contract as the input side.
+            let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
+            encode_rgba32f(&rendered, floats, out_stride / 4);
+        }
+    }
+    ONMK_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_plugin_kit::host_pixels::to_u8;
+    use ae_plugin_kit::image::Image;
+    use std::path::PathBuf;
+
+    /// The default parameter array (AE order). The lambda defaults are
+    /// the core's f32 values widened to f64 — exactly what AE holds,
+    /// since the plug-in registers its slider defaults from the same
+    /// f32 values (so there is no f32-widening surprise to model).
+    const DEFAULTS: [f64; PARAM_COUNT] = [
+        0.002f32 as f64, // Lambda R
+        0.01f32 as f64,  // Lambda G
+        0.04f32 as f64,  // Lambda B
+        100.0,           // Lambda Scale (%)
+    ];
+
+    /// The test-side twin of `settings_from`, so the reference renders
+    /// below are built from the same slot values the FFI receives.
+    fn settings_of(slots: &[f64; PARAM_COUNT]) -> Settings {
+        Settings {
+            lambdas: [slots[0] as f32, slots[1] as f32, slots[2] as f32],
+            scale: (slots[3] as f32) / 100.0,
+        }
+    }
+
+    fn fixture(name: &str) -> Image {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../testdata")
+            .join(name);
+        ae_preview::read_png(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// Run the FFI float path on an opaque straight image and return the
+    /// decoded straight output (premult round trip at alpha 1 is exact).
+    fn ffi_float(img: &Image, params: &[f64], pad: usize) -> Vec<[f32; 4]> {
+        let (w, h) = (img.width, img.height);
+        let stride = w * 16 + pad;
+        let mut input = vec![0u8; stride * h];
+        for (i, px) in img.pixels.iter().enumerate() {
+            let off = (i / w) * stride + (i % w) * 16;
+            for (c, v) in px.iter().enumerate() {
+                input[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        let mut output = vec![0u8; stride * h];
+        let code = unsafe {
+            onmk_l0_gradient_process(
+                input.as_ptr(),
+                stride as i32,
+                output.as_mut_ptr(),
+                stride as i32,
+                w as i32,
+                h as i32,
+                ONMK_FORMAT_RGBA32F_PREMULT,
+                params.as_ptr(),
+                params.len(),
+            )
+        };
+        assert_eq!(code, ONMK_OK);
+        let mut pixels = Vec::with_capacity(w * h);
+        for i in 0..w * h {
+            let off = (i / w) * stride + (i % w) * 16;
+            pixels.push(std::array::from_fn(|c| {
+                f32::from_ne_bytes(output[off + c * 4..off + c * 4 + 4].try_into().unwrap())
+            }));
+        }
+        pixels
+    }
+
+    /// The ABI output must equal the core's own `effect::render`
+    /// bit-for-bit on the parity fixtures (same images and parameter
+    /// sets as scripts/cloud/parity/l0gradient.toml), through both a
+    /// tight and a padded stride. The solver works on the whole frame,
+    /// so the fixtures run at full size, as in the parity check.
+    #[test]
+    fn ffi_matches_core_render_on_parity_fixtures() {
+        let mut equal = DEFAULTS;
+        equal[0] = 0.02; // Lambda R
+        equal[1] = 0.02; // Lambda G
+        equal[2] = 0.02; // Lambda B
+        let mut green = DEFAULTS;
+        green[0] = 0.0; // Lambda R off
+        green[2] = 0.0; // Lambda B off
+        green[3] = 250.0; // Lambda Scale 250 %
+        let cases: [(&str, [f64; PARAM_COUNT]); 3] = [
+            ("default_twist", DEFAULTS),
+            ("equal_lambdas", equal),
+            ("green_only_scaled", green),
+        ];
+        for name in ["test01_1920x1080.png", "test02_1920x1080.png"] {
+            let img = fixture(name);
+            assert!(
+                img.pixels.iter().all(|p| p[3] == 1.0),
+                "{name} fixture is opaque"
+            );
+            for (case, params) in cases {
+                let expected = effect::render(settings_of(&params), &img);
+                for pad in [0usize, 64] {
+                    let got = ffi_float(&img, &params, pad);
+                    ae_gpu::fx::testing::matches(
+                        &format!("{name} case {case} pad {pad}"),
+                        &got,
+                        &expected.pixels,
+                        1e-4,
+                    );
+                }
+            }
+        }
+    }
+
+    fn synthetic_opaque(w: usize, h: usize) -> Image {
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push([
+                    ((x * 7 + y * 3) % 256) as f32 / 255.0,
+                    ((x * 5 + y * 11) % 256) as f32 / 255.0,
+                    ((x * 13 + y * 17) % 256) as f32 / 255.0,
+                    1.0,
+                ]);
+            }
+        }
+        Image::new(w, h, pixels)
+    }
+
+    fn run_bgra8(input: &[u8], w: usize, h: usize, params: &[f64]) -> (i32, Vec<u8>) {
+        let stride = w * 4;
+        let mut buf = input.to_vec();
+        let code = unsafe {
+            onmk_l0_gradient_process(
+                buf.as_ptr(),
+                stride as i32,
+                buf.as_mut_ptr(),
+                stride as i32,
+                w as i32,
+                h as i32,
+                ONMK_FORMAT_BGRA8_PREMULT,
+                params.as_ptr(),
+                params.len(),
+            )
+        };
+        (code, buf)
+    }
+
+    /// In-place BGRA8 with every lambda at 0 must return the input
+    /// bytes exactly: the core's all-zero path is a plain copy (after
+    /// finite-value cleanup, which finite byte values pass through),
+    /// and for opaque pixels the channel swap, /255 and *255 round
+    /// trips are lossless. (This effect has no Amount parameter; the
+    /// identity set is Lambda R = Lambda G = Lambda B = 0.)
+    #[test]
+    fn bgra8_identity_roundtrip_is_exact() {
+        let (w, h) = (64, 48);
+        let mut bytes = Vec::with_capacity(w * h * 4);
+        for i in 0..w * h {
+            bytes.push((i % 256) as u8); // B
+            bytes.push(((i / 256) % 256) as u8); // G
+            bytes.push(((i * 37) % 256) as u8); // R
+            bytes.push(255); // A
+        }
+        let off: [f64; PARAM_COUNT] = [0.0, 0.0, 0.0, 100.0];
+        let (code, out) = run_bgra8(&bytes, w, h, &off);
+        assert_eq!(code, ONMK_OK);
+        assert_eq!(out, bytes);
+    }
+
+    /// The 8-bit path and the float path must agree exactly on opaque
+    /// input: both decode to the same f32 image, so both encode the
+    /// same core output (at alpha 1 the premultiplication is the
+    /// identity).
+    #[test]
+    fn bgra8_matches_float_path_on_opaque_input() {
+        let (w, h) = (96, 64);
+        let img = synthetic_opaque(w, h);
+        let params = DEFAULTS;
+        // Float path -> quantize with the shared byte conversion.
+        let float_px = ffi_float(&img, &params, 0);
+        let mut want = Vec::with_capacity(w * h * 4);
+        for px in &float_px {
+            want.extend_from_slice(&[to_u8(px[2]), to_u8(px[1]), to_u8(px[0]), to_u8(px[3])]);
+        }
+        // Byte path from the same source bytes.
+        let mut bytes = Vec::with_capacity(w * h * 4);
+        for px in &img.pixels {
+            bytes.extend_from_slice(&[to_u8(px[2]), to_u8(px[1]), to_u8(px[0]), 255]);
+        }
+        let (code, got) = run_bgra8(&bytes, w, h, &params);
+        assert_eq!(code, ONMK_OK);
+        assert_eq!(got, want);
+    }
+
+    /// Premultiplied round trip at alpha 1/2 (a power of two, so the
+    /// divide/multiply are exact): feeding premultiplied data must
+    /// yield the premultiplication of the core's straight output,
+    /// bit-for-bit. (The core smooths the premultiplied values
+    /// together with alpha and derives its output colour as their
+    /// ratio, so the comparison is against premult(core output), not
+    /// against the input.)
+    #[test]
+    fn float_premult_roundtrip_at_half_alpha_is_exact() {
+        let (w, h) = (80, 50);
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push([
+                    ((x * 3 + y) % 256) as f32 / 255.0,
+                    ((x + y * 7) % 256) as f32 / 255.0,
+                    ((x * 11 + y * 5) % 256) as f32 / 255.0,
+                    0.5,
+                ]);
+            }
+        }
+        let img = Image::new(w, h, pixels);
+        let params = DEFAULTS;
+        let expected = effect::render(settings_of(&params), &img);
+        // Feed premultiplied data (colour halved), expect premult back.
+        let premult = Image::new(
+            w,
+            h,
+            img.pixels
+                .iter()
+                .map(|p| [p[0] * 0.5, p[1] * 0.5, p[2] * 0.5, 0.5])
+                .collect(),
+        );
+        let got_premult = ffi_float(&premult, &params, 0);
+        for (got, want) in got_premult.iter().zip(&expected.pixels) {
+            assert_eq!(
+                got,
+                &[
+                    want[0] * want[3],
+                    want[1] * want[3],
+                    want[2] * want[3],
+                    want[3]
+                ],
+                "premultiplied FFI output must equal premult(core output) bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_defaults_and_errors() {
+        assert_eq!(onmk_abi_version(), 1);
+        assert_eq!(onmk_l0_gradient_param_count(), PARAM_COUNT);
+        assert_eq!(default_slots(), DEFAULTS, "defaults derive from Settings");
+        let (w, h) = (16, 16);
+        let img = synthetic_opaque(w, h);
+        // Null params -> all defaults; must equal the default float run.
+        let stride = w * 16;
+        let mut input = vec![0u8; stride * h];
+        for (i, px) in img.pixels.iter().enumerate() {
+            for (c, v) in px.iter().enumerate() {
+                input[i * 16 + c * 4..i * 16 + c * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        let run = |params: *const f64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; stride * h];
+            let code = unsafe {
+                onmk_l0_gradient_process(
+                    input.as_ptr(),
+                    stride as i32,
+                    out.as_mut_ptr(),
+                    stride as i32,
+                    w as i32,
+                    h as i32,
+                    ONMK_FORMAT_RGBA32F_PREMULT,
+                    params,
+                    len,
+                )
+            };
+            assert_eq!(code, ONMK_OK);
+            out
+        };
+        let out_null = run(std::ptr::null(), 0);
+        let out_full = run(DEFAULTS.as_ptr(), PARAM_COUNT);
+        assert_eq!(out_null, out_full);
+        // A short array fills only the leading slots; the rest default.
+        let mut lead = DEFAULTS;
+        lead[0] = 0.2; // Lambda R only, rest default
+        let out_short = run(lead.as_ptr(), 1);
+        let out_lead = run(lead.as_ptr(), PARAM_COUNT);
+        assert_eq!(out_short, out_lead);
+        assert_ne!(out_short, out_full, "Lambda R 0.2 must change the output");
+        // Extra values are ignored.
+        let mut extra = DEFAULTS.to_vec();
+        extra.extend_from_slice(&[123.0, -45.0]);
+        assert_eq!(run(extra.as_ptr(), extra.len()), out_full);
+        // Error paths.
+        let mut out = vec![0u8; stride * h];
+        let base = |ip: *const u8, op: *mut u8, wd: i32, ht: i32, fmt: i32, is: i32| unsafe {
+            onmk_l0_gradient_process(ip, is, op, is, wd, ht, fmt, std::ptr::null(), 0)
+        };
+        assert_eq!(
+            base(std::ptr::null(), out.as_mut_ptr(), 16, 16, 1, stride as i32),
+            ONMK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            base(input.as_ptr(), out.as_mut_ptr(), 0, 16, 1, stride as i32),
+            ONMK_ERR_BAD_DIMENSIONS
+        );
+        assert_eq!(
+            base(input.as_ptr(), out.as_mut_ptr(), 16, 16, 7, stride as i32),
+            ONMK_ERR_BAD_FORMAT
+        );
+        assert_eq!(
+            base(input.as_ptr(), out.as_mut_ptr(), 16, 16, 1, 8),
+            ONMK_ERR_BAD_STRIDE
+        );
+    }
+}

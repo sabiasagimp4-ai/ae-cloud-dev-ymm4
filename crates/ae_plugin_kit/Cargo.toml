@@ -1,0 +1,9 @@
+[package]
+name = "ae_plugin_kit"
+description = "Host-independent helpers for AE effect plug-ins: checked world access, render cleanup, straight-alpha pixel codecs, bounded row and work-sharing parallelism and SIMD kernels."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_detmath = { workspace = true }

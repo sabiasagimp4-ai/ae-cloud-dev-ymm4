@@ -1,0 +1,14 @@
+[package]
+name = "ae_kuwahara"
+description = "Kuwahara-type filters with a per-pixel size: summed-area tables and square quadrants, round and edge-following (anisotropic) eight-sector windows, and the structure tensor. Deterministic, no libm, no After Effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae_plugin_kit.workspace = true
+ae_gpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+
+[features]
+gpu = ["dep:ae_gpu", "dep:bytemuck"]

@@ -1,0 +1,18 @@
+[package]
+name = "sa_svdrank_ffi"
+description = "Sa_svdrank for non-AE hosts: a small stable C ABI (cdylib) around sa_svdrank_plugin's effect.rs. Consumed by the YMM4 plug-in in tracks/07_sa_svdrank/ymm4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck.workspace = true
+ae_gpu.workspace = true
+ae_plugin_kit.workspace = true
+ae_svd.workspace = true
+
+[dev-dependencies]
+ae_preview.workspace = true
