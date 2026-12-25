@@ -1,0 +1,303 @@
+diff --git a/crates/ae_svd/src/lib.rs b/crates/ae_svd/src/lib.rs
+index c47d403..51eb899 100644
+--- a/crates/ae_svd/src/lib.rs
++++ b/crates/ae_svd/src/lib.rs
+@@ -39,6 +39,58 @@ use ae_plugin_kit::parallel::for_each_row_chunk;
+ use ae_plugin_kit::simd::with_avx2;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++/// Kernels in blood/effects/07_sa_svdrank/svdrank.blood; slices are pointer
++/// and length.
++#[allow(clippy::too_many_arguments)]
++mod blood {
++    #[link(name = "blood_sa_svdrank")]
++    extern "C" {
++        pub fn fx_project_rows(
++            a: *const f64,
++            a_len: usize,
++            vs: *const f64,
++            vs_len: usize,
++            pack: *const f64,
++            pack_len: usize,
++            cols: u64,
++            c: *mut f64,
++            c_len: usize,
++            out: *mut f64,
++            out_len: usize,
++        ) -> i32;
++        pub fn fx_pack(
++            vs: *const f64,
++            vs_len: usize,
++            cols: u64,
++            out: *mut f64,
++            out_len: usize,
++        ) -> i32;
++        pub fn fx_combine(
++            d: *const f64,
++            d_len: usize,
++            u: *const f64,
++            u_len: usize,
++            y: *mut f64,
++            y_len: usize,
++        ) -> i32;
++        pub fn fx_update_dot(
++            rows: *mut f64,
++            rows_len: usize,
++            v: *const f64,
++            v_len: usize,
++            w: *const f64,
++            w_len: usize,
++            next: *const f64,
++            next_len: usize,
++            r0: u64,
++            n1: u64,
++            beta: f64,
++            p: *mut f64,
++            p_len: usize,
++        ) -> i32;
++    }
++}
++
+ /// A dense row-major f64 matrix.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Mat {
+@@ -457,17 +509,31 @@ pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
+         let len = m - n - 1;
+         let vn = std::slice::from_raw_parts(a.get().add(n * m + n + 1), len);
+         let bn = *bp.get().add(n);
++        if let Some(k) = k {
++            let (r0, count) = (rows.start, rows.len());
++            if count > 0 {
++                let code = blood::fx_update_dot(
++                    a.get().add(r0 * m),
++                    count * m,
++                    a.get().add(k * m),
++                    m,
++                    wp.get(),
++                    m,
++                    a.get().add(n * m),
++                    m,
++                    r0 as u64,
++                    (n + 1) as u64,
++                    bn,
++                    pp.get().add(r0),
++                    count,
++                );
++                assert_eq!(code, 0);
++            }
++            return;
++        }
+         with_avx2(|| {
+             for r in rows {
+-                let row = std::slice::from_raw_parts_mut(a.get().add(r * m), m);
+-                if let Some(k) = k {
+-                    let vk = std::slice::from_raw_parts(a.get().add(k * m), m);
+-                    let wv = std::slice::from_raw_parts(wp.get(), m);
+-                    let (vr, wr) = (vk[r], wv[r]);
+-                    for j in k + 1..m {
+-                        row[j] -= vr * wv[j] + wr * vk[j];
+-                    }
+-                }
++                let row = std::slice::from_raw_parts(a.get().add(r * m), m);
+                 *pp.get().add(r) = bn * dot(&row[n + 1..], vn);
+             }
+         })
+@@ -1062,9 +1128,18 @@ fn reduced_right_vectors(d: &Mat, vecs: &[Vec<f64>], lam: &[f64], workers: usize
+         for_each_row_chunk(&mut vs, c, workers.clamp(1, vecs.len()), |j0, chunk| {
+             for (dj, v) in chunk.chunks_exact_mut(c).enumerate() {
+                 let u = &vecs[j0 + dj];
+-                for r in 0..d.rows {
+-                    axpy(v, u[r], d.row(r));
+-                }
++                // SAFETY: the lengths belong to the pointers.
++                let code = unsafe {
++                    blood::fx_combine(
++                        d.data.as_ptr(),
++                        d.data.len(),
++                        u.as_ptr(),
++                        d.rows,
++                        v.as_mut_ptr(),
++                        c,
++                    )
++                };
++                assert_eq!(code, 0);
+                 let s = lam[j0 + dj].sqrt();
+                 let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+                 v.iter_mut().for_each(|x| *x *= inv);
+@@ -1082,16 +1157,31 @@ pub fn project_right(a: &Mat, vs: &[f64], k: usize, workers: usize) -> Mat {
+     if k == 0 || r == 0 || c == 0 {
+         return out;
+     }
++    let mut pack = vec![0.0f64; c / 12 * 12 * k];
++    // SAFETY: the lengths belong to the pointers.
++    let code =
++        unsafe { blood::fx_pack(vs.as_ptr(), k * c, c as u64, pack.as_mut_ptr(), pack.len()) };
++    assert_eq!(code, 0);
+     for_each_row_chunk(&mut out.data, c, workers.clamp(1, r), |r0, chunk| {
+-        with_avx2(|| {
+-            for (dr, orow) in chunk.chunks_exact_mut(c).enumerate() {
+-                let arow = a.row(r0 + dr);
+-                for j in 0..k {
+-                    let v = &vs[j * c..(j + 1) * c];
+-                    axpy(orow, dot(arow, v), v);
+-                }
+-            }
+-        })
++        let mut dots = vec![0.0f64; 20 * k];
++        let rows = &a.data[r0 * c..][..chunk.len()];
++        // SAFETY: the lengths belong to the pointers.
++        let code = unsafe {
++            blood::fx_project_rows(
++                rows.as_ptr(),
++                rows.len(),
++                vs.as_ptr(),
++                k * c,
++                pack.as_ptr(),
++                pack.len(),
++                c as u64,
++                dots.as_mut_ptr(),
++                dots.len(),
++                chunk.as_mut_ptr(),
++                chunk.len(),
++            )
++        };
++        assert_eq!(code, 0);
+     });
+     out
+ }
+diff --git a/tracks/07_sa_svdrank/crates/sa_svdrank_plugin/src/effect.rs b/tracks/07_sa_svdrank/crates/sa_svdrank_plugin/src/effect.rs
+index 35e3aad..fe3979e 100644
+--- a/tracks/07_sa_svdrank/crates/sa_svdrank_plugin/src/effect.rs
++++ b/tracks/07_sa_svdrank/crates/sa_svdrank_plugin/src/effect.rs
+@@ -39,6 +39,42 @@ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+ use ae_plugin_kit::parallel::for_each_row_chunk;
+ use ae_svd::{workers_for, Mat, Svd};
+ 
++/// Kernels in blood/effects/07_sa_svdrank/svdrank.blood; slices are pointer
++/// and length.
++#[allow(clippy::too_many_arguments)]
++mod blood {
++    #[link(name = "blood_sa_svdrank")]
++    extern "C" {
++        pub fn fx_premul(
++            src: *const f32,
++            src_len: usize,
++            c: u64,
++            out: *mut f64,
++            out_len: usize,
++        ) -> i32;
++        pub fn fx_result_row(
++            src: *const f32,
++            src_len: usize,
++            k0: *const f64,
++            k0_len: usize,
++            k1: *const f64,
++            k1_len: usize,
++            k2: *const f64,
++            k2_len: usize,
++            m0: *const f64,
++            m0_len: usize,
++            m1: *const f64,
++            m1_len: usize,
++            m2: *const f64,
++            m2_len: usize,
++            par: *const f64,
++            par_len: usize,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++    }
++}
++
+ pub const MAX_RANK: i32 = 4096;
+ pub const DEFAULT_RANK: i32 = 20;
+ pub const DEFAULT_ENERGY: f32 = 90.0;
+@@ -380,9 +416,18 @@ pub(crate) fn build_matrix(layout: &[Source], input: &Image, workers: usize) ->
+                 let out = &mut row[b * w..(b + 1) * w];
+                 match *source {
+                     Source::Channel(c) => {
+-                        for (o, p) in out.iter_mut().zip(src) {
+-                            *o = premul(p, c);
+-                        }
++                        let src = src.as_flattened();
++                        // SAFETY: the lengths belong to the pointers.
++                        let code = unsafe {
++                            blood::fx_premul(
++                                src.as_ptr(),
++                                src.len(),
++                                c as u64,
++                                out.as_mut_ptr(),
++                                out.len(),
++                            )
++                        };
++                        assert_eq!(code, 0);
+                     }
+                     Source::Luma => {
+                         for (o, p) in out.iter_mut().zip(src) {
+@@ -497,7 +542,65 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
+         for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
+             let y = y0 + dy;
+-            for (x, o) in row.iter_mut().enumerate() {
++            let blocks = s.channels != Channels::Luma && s.view == View::Result && !decompose_alpha;
++            let x0 = if blocks {
++                // The whole groups of four pixels.
++                let n = w / 4 * 4;
++                let src = px[y * w..][..n].as_flattened();
++                // The rows of the three approximations and their means.
++                let k: [(&[f64], &[f64]); 3] = std::array::from_fn(|c| {
++                    let (d, at) = if s.channels == Channels::Separate {
++                        (&dec[c], 0)
++                    } else {
++                        (&dec[0], c * w)
++                    };
++                    let row = d.approx.as_ref().map_or(&[][..], |m| &m.row(y)[at..][..n]);
++                    (row, &d.means[at..][..n])
++                });
++                if k.iter().all(|k| k.0.len() == n) {
++                    let par = [
++                        lo[0],
++                        lo[1],
++                        lo[2],
++                        hi[0],
++                        hi[1],
++                        hi[2],
++                        s.mix as f64,
++                        TRANSPARENT_EPSILON as f64,
++                    ];
++                    let out = row[..n].as_flattened_mut();
++                    // SAFETY: the lengths belong to the pointers.
++                    let code = unsafe {
++                        blood::fx_result_row(
++                            src.as_ptr(),
++                            src.len(),
++                            k[0].0.as_ptr(),
++                            n,
++                            k[1].0.as_ptr(),
++                            n,
++                            k[2].0.as_ptr(),
++                            n,
++                            k[0].1.as_ptr(),
++                            n,
++                            k[1].1.as_ptr(),
++                            n,
++                            k[2].1.as_ptr(),
++                            n,
++                            par.as_ptr(),
++                            par.len(),
++                            out.as_mut_ptr(),
++                            out.len(),
++                        )
++                    };
++                    assert_eq!(code, 0);
++                    n
++                } else {
++                    0
++                }
++            } else {
++                0
++            };
++            for (x, o) in row.iter_mut().enumerate().skip(x0) {
+                 let i = y * w + x;
+                 let src = &px[i];
+                 *o = match s.view {
