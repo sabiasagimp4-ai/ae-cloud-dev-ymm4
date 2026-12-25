@@ -54,7 +54,9 @@ mod layer_fft;
 #[path = "pointwise.rs"]
 mod pointwise;
 use gather::{gather_row, Field, Shape, TapCache, ZeroSat};
-use layer_fft::{par_for, Buffer, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, ROWS};
+use layer_fft::{
+    par_for, Buffer, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, CHUNK, ROWS,
+};
 use pointwise::{Decoder, Encoder, SharpTable, Tap};
 
 use ae_plugin_kit::geometry::Region;
@@ -1171,23 +1173,30 @@ fn fft_layered_impl<T: Sample>(
         tap_ids[c].iter().map(|&j| (taps[j], weight(j))).collect()
     });
 
-    // The bins carrying a non-zero hat weight in each row, per tap and per
-    // channel.
-    let tap_rows: Vec<[u64; 3]> = {
+    // The bins carrying a non-zero hat weight in each chunk of each row, per
+    // tap and per channel, and in each row per channel.
+    let chunks = w.div_ceil(CHUNK);
+    let tap_chunks: Vec<[u64; 3]> = {
         let used: [bool; 3] = std::array::from_fn(|j| tap_ids.iter().any(|t| t.contains(&j)));
-        let mut rows = vec![[0; 3]; h];
-        par_rows(&mut rows, 1, ROWS_PER_ITEM, workers, |first, rows| {
-            for (i, row) in rows.iter_mut().enumerate() {
-                for j in (0..3).filter(|&j| used[j]) {
-                    row[j] = pointwise::used_bins(amount_row(first + i), taps[j], &bins);
+        let mut all = vec![[0; 3]; h * chunks];
+        par_rows(&mut all, chunks, ROWS_PER_ITEM, workers, |first, rows| {
+            for (i, row) in rows.chunks_exact_mut(chunks).enumerate() {
+                for (masks, amount) in row.iter_mut().zip(amount_row(first + i).chunks(CHUNK)) {
+                    for j in (0..3).filter(|&j| used[j]) {
+                        masks[j] = pointwise::used_bins(amount, taps[j], &bins);
+                    }
                 }
             }
         });
-        rows
+        all
     };
+    let chan_chunks: [Vec<u64>; 4] = std::array::from_fn(|c| {
+        let used = |masks: &[u64; 3]| tap_ids[c].iter().fold(0, |m, &j| m | masks[j]);
+        tap_chunks.iter().map(used).collect()
+    });
     let chan_rows: [Vec<u64>; 4] = std::array::from_fn(|c| {
-        let used = |row: &[u64; 3]| tap_ids[c].iter().fold(0, |m, &j| m | row[j]);
-        tap_rows.iter().map(used).collect()
+        let row = |row: &[u64]| row.iter().fold(0, |m, &v| m | v);
+        chan_chunks[c].chunks_exact(chunks).map(row).collect()
     });
     let chan_bins: [u64; 4] = std::array::from_fn(|c| chan_rows[c].iter().fold(0, |m, &v| m | v));
     let chan_needs = |c: usize, k: usize| !tap_ids[c].is_empty() && has_bin(chan_bins[c], k);
@@ -1360,9 +1369,19 @@ fn fft_layered_impl<T: Sample>(
                 let rows = &wanted[j].rows;
                 // SAFETY: written by the column pass.
                 let cols = unsafe { jobs[j].out.slice(0, fft.columns_len(rows.len())) };
-                fft.inverse_rows(cols, rows.len(), item, (pad_x, w), s, |p, x, layer| {
-                    add(channels[j], rows[p] - pad_y, x, layer);
-                });
+                let c = channels[j];
+                fft.inverse_rows(
+                    cols,
+                    rows.len(),
+                    item,
+                    (pad_x, w),
+                    s,
+                    |p, i| {
+                        // A weight of 0 does show where the layer overflowed.
+                        !facts.small || has_bin(chan_chunks[c][(rows[p] - pad_y) * chunks + i], k)
+                    },
+                    |p, x, layer| add(c, rows[p] - pad_y, x, layer),
+                );
             },
         );
     }

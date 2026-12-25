@@ -702,7 +702,8 @@ unsafe fn any_pass<V: Vector, const L: usize>(
 }
 
 /// Forward transform of `L` sequences from `first` to `last`, through the
-/// buffers `b`, `a`, `b`, ... Only the results that `keep` covers are right.
+/// buffers `b`, `a`, `b`, ... Only the results that `keep`, and `end` for the
+/// last pass, cover are right.
 ///
 /// # Safety
 /// All of them hold `n` elements. The input may be in `a`; the output may be
@@ -710,7 +711,7 @@ unsafe fn any_pass<V: Vector, const L: usize>(
 #[inline(always)]
 unsafe fn transform<V: Vector, const L: usize>(
     plan: &Plan<V::T>,
-    keep: &Keep,
+    (keep, end): (&Keep, &[u32]),
     first: impl Read<V>,
     last: impl Write<V>,
     a: *mut V::T,
@@ -719,7 +720,7 @@ unsafe fn transform<V: Vector, const L: usize>(
     let (n, unit) = (plan.n, plan.unit);
     let count = plan.passes.len();
     if count == 1 {
-        return any_pass::<V, L>(&plan.passes[0], n, &keep[0], unit, first, last);
+        return any_pass::<V, L>(&plan.passes[0], n, end, unit, first, last);
     }
     let (a, b) = (Mem::new(a, L), Mem::new(b, L));
     any_pass::<V, L>(&plan.passes[0], n, &keep[0], unit, first, b);
@@ -729,10 +730,15 @@ unsafe fn transform<V: Vector, const L: usize>(
         (src, dst) = (dst, src);
     }
     let i = count - 1;
-    any_pass::<V, L>(&plan.passes[i], n, &keep[i], unit, src, last);
+    any_pass::<V, L>(&plan.passes[i], n, end, unit, src, last);
 }
 
 impl<T> Plan<T> {
+    /// All results, for [`transform`].
+    fn whole(&self) -> (&Keep, &[u32]) {
+        (&self.all, &self.all[self.all.len() - 1])
+    }
+
     /// Of the buffers of [`transform`], the one the last pass does not read.
     fn end(&self, a: *mut T, b: *mut T) -> *mut T {
         if self.passes.len().is_multiple_of(2) {
@@ -754,7 +760,7 @@ pub const ROWS: usize = 2 * LANES;
 /// Columns per strip.
 const COLS: usize = 16;
 /// Pixels handed out at a time by [`Rfft2::inverse_rows`].
-const CHUNK: usize = 128;
+pub const CHUNK: usize = 128;
 
 /// Samples that start at a cache line: vectors that straddle two lines make
 /// the transforms a third slower.
@@ -804,6 +810,11 @@ pub struct Spectrum<T>(Buffer<T>);
 pub struct Scratch<T> {
     buf: [Buffer<T>; 3],
     rows: Vec<f32>,
+    /// Per chunk of a row batch: does a row want it.
+    chunks: Vec<bool>,
+    /// The `k` of the last row pass, marked and as a list.
+    marks: Vec<bool>,
+    end: Vec<u32>,
 }
 
 /// A [`Scratch`] on loan; goes back when dropped, for the next pass.
@@ -939,6 +950,9 @@ impl<T: Sample> Rfft2<T> {
             Scratch {
                 buf: std::array::from_fn(|_| Buffer::zeroed(n)),
                 rows: vec![0.0; ROWS * self.row_len().max(CHUNK)],
+                chunks: Vec::new(),
+                marks: Vec::new(),
+                end: Vec::new(),
             }
         });
         Lease { home, s: Some(s) }
@@ -1020,10 +1034,38 @@ impl<T: Sample> Rfft2<T> {
         dispatch!(T: filter_cols(self, quad, item, jobs, s))
     }
 
+    /// Notes what `wants` asks of a row batch.
+    fn marks(
+        &self,
+        s: &mut Scratch<T>,
+        (rows, item): (usize, usize),
+        (pad_x, w): (usize, usize),
+        wants: impl Fn(usize, usize) -> bool,
+    ) {
+        let batch = item * ROWS..((item + 1) * ROWS).min(rows);
+        s.chunks.clear();
+        s.chunks
+            .extend((0..w.div_ceil(CHUNK)).map(|i| batch.clone().any(|p| wants(p, i))));
+        // The butterflies that a wanted pixel comes from.
+        let ns = self.row.passes[self.row.passes.len() - 1].ns;
+        s.marks.clear();
+        s.marks.resize(ns, false);
+        for i in (0..s.chunks.len()).filter(|&i| s.chunks[i]) {
+            let from = pad_x + i * CHUNK;
+            for x in from..(from + CHUNK.min(ns)).min(pad_x + w) {
+                s.marks[x % ns] = true;
+            }
+        }
+        s.end.clear();
+        s.end
+            .extend((0..ns as u32).filter(|&k| s.marks[k as usize]));
+    }
+
     /// The real rows `ROWS * item ..` of the `rows` rows that
     /// [`Self::filter_cols`] left in `cols`: calls `sink(p, x, values)` for
-    /// pieces of row `p`, starting `x` pixels right of the padding `pad_x`,
-    /// that cover `w` pixels (the last piece may be longer).
+    /// the pieces of row `p` that `wants(p, x / CHUNK)`, starting `x` pixels
+    /// right of the padding `pad_x`; all of them cover `w` pixels (the last
+    /// piece may be longer).
     pub fn inverse_rows(
         &self,
         cols: &[T],
@@ -1031,10 +1073,31 @@ impl<T: Sample> Rfft2<T> {
         item: usize,
         (pad_x, w): (usize, usize),
         s: &mut Scratch<T>,
+        wants: impl Fn(usize, usize) -> bool,
         sink: impl FnMut(usize, usize, &[f32]),
     ) {
         assert!(cols.len() >= self.columns_len(rows) && pad_x + w <= self.px);
+        self.marks(s, (rows, item), (pad_x, w), &wants);
+        let sink = Sink { wants, sink };
         dispatch!(T: inverse_rows<_>(self, cols, rows, item, (pad_x, w), s, sink))
+    }
+}
+
+/// Takes the pieces of the rows that somebody wants.
+trait Take {
+    fn take(&mut self, p: usize, x: usize, values: &[f32]);
+}
+
+struct Sink<F, G> {
+    wants: F,
+    sink: G,
+}
+
+impl<F: Fn(usize, usize) -> bool, G: FnMut(usize, usize, &[f32])> Take for Sink<F, G> {
+    fn take(&mut self, p: usize, x: usize, values: &[f32]) {
+        if (self.wants)(p, x / CHUNK) {
+            (self.sink)(p, x, values);
+        }
     }
 }
 
@@ -1066,7 +1129,7 @@ unsafe fn forward_rows<V: Vector>(
     }
     let end = f.row.end(a, b);
     let (first, last) = (Mem::new(a, LANES), Mem::new(end, LANES));
-    transform::<V, LANES>(&f.row, &f.row.all, first, last, a, b);
+    transform::<V, LANES>(&f.row, f.row.whole(), first, last, a, b);
     // Z = A + i B for two real rows a, b: A = (Z(k) + Z*(-k)) / 2 and
     // B = (Z(k) - Z*(-k)) / 2i.
     let half = V::splat(V::T::from_f64(0.5));
@@ -1127,7 +1190,7 @@ unsafe fn forward_cols<V: Vector>(
         first = a;
     }
     let (first, last) = (Mem::new(first, COLS), Mem::new(p, COLS));
-    transform::<V, COLS>(&f.col, &f.col.all, first, last, a, b);
+    transform::<V, COLS>(&f.col, f.col.whole(), first, last, a, b);
 }
 
 #[inline(always)]
@@ -1186,7 +1249,7 @@ unsafe fn filter_cols<V: Vector>(
     }
     let end = f.col.end(a, b);
     let (first, last) = (Mem::new(a, COLS), Mem::new(end, COLS));
-    transform::<V, COLS>(&f.col, &f.col.all, first, last, a, b);
+    transform::<V, COLS>(&f.col, f.col.whole(), first, last, a, b);
     let free = if end == a { b } else { a };
     for half in 0..2 {
         let strip = 2 * item + half;
@@ -1204,13 +1267,15 @@ unsafe fn filter_cols<V: Vector>(
                 z: Mem::new(t, COLS).swapped(),
                 place: job.wanted.place.as_ptr(),
             };
-            transform::<V, COLS>(&f.col, &job.wanted.keep, first, last, free, c);
+            let keep = &job.wanted.keep;
+            let end = &keep[keep.len() - 1];
+            transform::<V, COLS>(&f.col, (keep, end), first, last, free, c);
         }
     }
 }
 
 #[inline(always)]
-unsafe fn inverse_rows<V: Vector, X: FnMut(usize, usize, &[f32])>(
+unsafe fn inverse_rows<V: Vector, X: Take>(
     f: &Rfft2<V::T>,
     cols: &[V::T],
     rows: usize,
@@ -1272,9 +1337,10 @@ unsafe fn inverse_rows<V: Vector, X: FnMut(usize, usize, &[f32])>(
     }
     let end = f.row.end(a, b);
     let last = Mem::new(end, LANES);
-    transform::<V, LANES>(&f.row, &f.row.all, Mem::new(a, LANES), last, a, b);
+    let keep = (&f.row.all, &s.end[..]);
+    transform::<V, LANES>(&f.row, keep, Mem::new(a, LANES), last, a, b);
     let norm = V::splat(V::T::from_f64(1.0 / (px as f64 * f.py as f64)));
-    for x0 in (0..w).step_by(CHUNK) {
+    for x0 in (0..w).step_by(CHUNK).filter(|x| s.chunks[x / CHUNK]) {
         let len = CHUNK.min(w - x0).next_multiple_of(V::N);
         for x in (0..len).step_by(V::N) {
             for l in (0..LANES).step_by(V::N) {
@@ -1294,7 +1360,7 @@ unsafe fn inverse_rows<V: Vector, X: FnMut(usize, usize, &[f32])>(
             }
         }
         for i in 0..ROWS.min(rows - p0) {
-            sink(p0 + i, x0, &s.rows[i * CHUNK..i * CHUNK + len]);
+            sink.take(p0 + i, x0, &s.rows[i * CHUNK..i * CHUNK + len]);
         }
     }
 }
@@ -1335,7 +1401,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn inverse_rows<T: Sample, X: FnMut(usize, usize, &[f32])>(
+    pub unsafe fn inverse_rows<T: Sample, X: Take>(
         f: &Rfft2<T>,
         cols: &[T],
         rows: usize,
@@ -1399,10 +1465,15 @@ mod tests {
             }
             for item in 0..rows.len().div_ceil(ROWS) {
                 let window = (src.pad_x, src.w);
-                inverse_rows::<V, _>(f, &cols, rows.len(), item, window, &mut s, |p, x, v| {
+                // Every other chunk is not asked for.
+                let wants = |p: usize, chunk: usize| (p / ROWS + chunk) % 2 == 0;
+                let sink = |p: usize, x: usize, v: &[f32]| {
                     let n = v.len().min(src.w - x);
                     out[p * src.w + x..][..n].copy_from_slice(&v[..n]);
-                });
+                };
+                f.marks(&mut s, (rows.len(), item), window, wants);
+                let sink = Sink { wants, sink };
+                inverse_rows::<V, _>(f, &cols, rows.len(), item, window, &mut s, sink);
             }
         }
         out
@@ -1416,6 +1487,7 @@ mod tests {
             (12, 25),
             (7 + 1, 5),
             (100, 36),
+            (300, 40),
             (5, 60),
         ] {
             let (irx, iry) = (3usize.min((px - 1) / 2), 2usize);
@@ -1470,7 +1542,7 @@ mod tests {
                 // Signs of zeros aside.
                 assert!(results.iter().all(|r| *r == results[0]), "{px}x{py}");
                 for (p, &y) in rows.iter().enumerate() {
-                    for x in 0..w {
+                    for x in (0..w).filter(|x| (p / ROWS + x / CHUNK) % 2 == 0) {
                         let mut acc = 0.0f64;
                         for dy in -(iry as i32)..=iry as i32 {
                             for dx in -(irx as i32)..=irx as i32 {
