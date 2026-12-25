@@ -1,0 +1,131 @@
+diff --git a/tracks/67_attractor/crates/attractor_plugin/src/effect.rs b/tracks/67_attractor/crates/attractor_plugin/src/effect.rs
+index 9dd165c..c575aee 100644
+--- a/tracks/67_attractor/crates/attractor_plugin/src/effect.rs
++++ b/tracks/67_attractor/crates/attractor_plugin/src/effect.rs
+@@ -780,6 +780,33 @@ pub fn render_rect(
+     )
+ }
+ 
++#[link(name = "blood_attractor")]
++extern "C" {
++    fn fx_attractor_row(
++        src: *const f32,
++        src_len: usize,
++        premul: *const f64,
++        premul_len: usize,
++        gains: *const f64,
++        gains_len: usize,
++        p: *const f64,
++        p_len: usize,
++        m: *const i64,
++        m_len: usize,
++        out: *mut f32,
++        out_len: usize,
++    ) -> i32;
++}
++
++/// Whether every argument of the map's sines stays within +-1e6 on every
++/// walk, so that the fast kernel needs no range check.
++fn tame(s: &Settings, cx: f64, cy: f64, origin: (i32, i32), w: usize, h: usize) -> bool {
++    let far = (origin.0 as f64).abs() + (origin.1 as f64).abs() + (w + h) as f64;
++    let far = far + cx.abs() + cy.abs() + reach(s.step_size, s.steps) + 1.0;
++    let most = s.a.abs().max(s.b.abs()).max(s.c.abs()).max(s.d.abs());
++    most < 1e6 && far / s.scale < 1e6 && far / s.scale * most < 1e6
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn render_rect_inner(
+     settings: Settings,
+@@ -799,7 +826,15 @@ fn render_rect_inner(
+     /* Decode the whole checkout (the halo included — a
+     walk can end anywhere within the reach of the output
+     rect, which the checkout covers). */
+-    let premul: Vec<[f64; 4]> = input.pixels.iter().map(|p| decode_premul(*p)).collect();
++    let opaque = input
++        .pixels
++        .iter()
++        .all(|p| p[3] == 1.0 && p.iter().all(|v| v.is_finite()));
++    let premul: Vec<[f64; 4]> = if opaque {
++        Vec::new()
++    } else {
++        input.pixels.iter().map(|p| decode_premul(*p)).collect()
++    };
+ 
+     /* The centre: the plug-in's point parameter, already
+     rebased to layer coordinates, or the centre of the
+@@ -822,6 +857,75 @@ fn render_rect_inner(
+     let (iox, ioy) = (input_origin.0 as f64, input_origin.1 as f64);
+ 
+     let mut out = vec![[0.0f32; 4]; out_w * out_h];
++    if tame(&s, cx, cy, output_origin, out_w, out_h) {
++        for_each_row_chunk(&mut out, out_w, workers, |y0, chunk| {
++            let mut gains = vec![1.0f64; out_w];
++            for (dy, row) in chunk.chunks_mut(out_w).enumerate() {
++                let y = y0 + dy;
++                let by = output_origin.1 + y as i32 - input_origin.1;
++                if warps && s.modulate != Modulate::None {
++                    for (x, g) in gains.iter_mut().enumerate() {
++                        let bx = output_origin.0 + x as i32 - input_origin.0;
++                        let mut straight = if bx >= 0 && by >= 0 && bx < iw && by < ih {
++                            decode_premul(input.pixels[by as usize * iw as usize + bx as usize])
++                        } else {
++                            [0.0; 4]
++                        };
++                        unpremul(&mut straight);
++                        *g = gain(straight, s.modulate, s.modulation);
++                    }
++                }
++                let real = [
++                    p.a,
++                    p.b,
++                    p.c,
++                    p.d,
++                    p.cx,
++                    p.cy,
++                    p.inv_scale,
++                    p.rot_cs,
++                    p.rot_sn,
++                    p.step,
++                    output_origin.0 as f64,
++                    output_origin.1 as f64 + y as f64 + 0.5,
++                    iox,
++                    ioy,
++                    amount,
++                    rch,
++                ];
++                let whole = [
++                    s.kind.popup() as i64,
++                    s.output.popup() as i64,
++                    steps as i64,
++                    stride as i64,
++                    iw as i64,
++                    ih as i64,
++                    (output_origin.0 - input_origin.0) as i64,
++                    by as i64,
++                ];
++                // SAFETY: pointers and lengths of live slices; the row
++                // overlaps nothing.
++                unsafe {
++                    fx_attractor_row(
++                        input.pixels.as_ptr().cast(),
++                        input.pixels.len() * 4,
++                        premul.as_ptr().cast(),
++                        premul.len() * 4,
++                        gains.as_ptr(),
++                        gains.len(),
++                        real.as_ptr(),
++                        real.len(),
++                        whole.as_ptr(),
++                        whole.len(),
++                        row.as_mut_ptr().cast(),
++                        row.len() * 4,
++                    );
++                }
++            }
++        });
++        return Image::new(out_w, out_h, out);
++    }
++    let premul: Vec<[f64; 4]> = input.pixels.iter().map(|p| decode_premul(*p)).collect();
+     for_each_row_chunk(&mut out, out_w, workers, |y0, chunk| {
+         for (dy, row) in chunk.chunks_mut(out_w).enumerate() {
+             let y = y0 + dy;
