@@ -1,7 +1,11 @@
 use super::effect::{Settings, BOKEH_SIGMA_Y, KNEE, STREAK_SHORT_RATIO, STREAK_SHORT_WEIGHT, TINT};
+use super::streak::Streak;
 use ae_plugin_kit::{
     host_pixels::{from_bgra8, to_u8},
-    imaging::{gaussian_kernel, linear_to_srgb_slice, luma709, smoothstep32, srgb_to_linear},
+    imaging::{
+        gaussian_kernel, linear_to_srgb_slice, luma709, smoothstep32, srgb_to_linear,
+        weigh::weigh_lines,
+    },
     parallel::{par_rows, workers_for, DEFAULT_MIN_ELEMENTS},
 };
 use std::sync::OnceLock;
@@ -155,7 +159,9 @@ struct Line<'a> {
     start: usize,
     end: usize,
     lin: Planes<'a>,
+    /// The streak, or the bright pass it is made of if `later`.
     add: Planes<'a>,
+    later: bool,
 }
 pub(super) fn render(
     s: Settings,
@@ -177,6 +183,15 @@ pub(super) fn render(
     } else {
         0.
     });
+    let fast = Streak::new(
+        [
+            s.streak_length as f64,
+            s.streak_length as f64 * STREAK_SHORT_RATIO,
+        ],
+        &long.taps,
+        &short.taps,
+        STREAK_SHORT_WEIGHT,
+    );
     let bx = Blur::new(if glow {
         BOKEH_SIGMA_Y * s.bokeh_aspect as f64
     } else {
@@ -199,6 +214,8 @@ pub(super) fn render(
         let depth = ky.len().min(h);
         // The center row waits for r future rows. Only glow needs the past r rows.
         let mut work = vec![0.; 3 * w * (delay * (1 + usize::from(streak)) + depth + 2)];
+        #[cfg(target_arch = "x86_64")]
+        let mut marks = Vec::new();
         let mut chunks = work.chunks_exact_mut(w);
         let mut planes = || std::array::from_fn(|_| chunks.next().unwrap());
         let mut lines: Vec<_> = (0..delay)
@@ -212,6 +229,7 @@ pub(super) fn render(
                 } else {
                     std::array::from_fn(|_| &mut [][..])
                 },
+                later: false,
             })
             .collect();
         let mut ring: Vec<_> = (0..depth)
@@ -222,7 +240,8 @@ pub(super) fn render(
                 end: 0,
             })
             .collect();
-        let mut pad = vec![0.; w + long.taps.len().max(bx.taps.len())];
+        let room = fast.as_ref().map_or(0, |f| f.room(w));
+        let mut pad = vec![0.; room.max(w + long.taps.len().max(bx.taps.len()))];
         #[cfg(not(target_arch = "x86_64"))]
         let bp = planes();
         #[cfg(target_arch = "x86_64")]
@@ -269,7 +288,14 @@ pub(super) fn render(
                     let radius = long.taps.len() / 2;
                     line.start = active.first().map_or(w, |x| x.saturating_sub(radius));
                     line.end = active.last().map_or(0, |x| (x + radius + 1).min(w));
-                    if !active.is_empty() {
+                    line.later = cfg!(target_arch = "x86_64")
+                        && line.opaque
+                        && fast.as_ref().is_some_and(|f| f.pays(active.len(), w));
+                    if line.later {
+                        for (add, bp) in line.add.iter_mut().zip(&bp) {
+                            add.copy_from_slice(bp);
+                        }
+                    } else if !active.is_empty() {
                         long.apply(&bp, &active, &mut line.add, &mut pad);
                         short.apply(&bp, &active, &mut tmp, &mut pad);
                         for c in 0..3 {
@@ -302,6 +328,7 @@ pub(super) fn render(
             if lo == hi {
                 continue;
             }
+            let light = line.start < line.end;
             // For dense rows keep one destination plane hot across all taps.
             let dense_glow = glow
                 && ring[y % ring.len()]
@@ -321,19 +348,39 @@ pub(super) fn render(
                     }
                 }
             }
+            // Rows without highlights keep what an earlier row left there.
+            let near = || {
+                let rows = ky.iter().enumerate();
+                let rows = rows.map(|(i, k)| {
+                    let g = &ring[(y + i).saturating_sub(r).min(h - 1) % ring.len()];
+                    (g, *k)
+                });
+                rows.filter(|(g, _)| !g.spans.is_empty())
+            };
+            let weights: Vec<f32> = if dense_glow {
+                near().map(|(_, k)| k).collect()
+            } else {
+                Vec::new()
+            };
             for c in 0..3 {
+                if dense_glow {
+                    let rows: Vec<&[f32]> = near().map(|(g, _)| &*g.rgb[c]).collect();
+                    weigh_lines(&rows, &weights, tmp[c]);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if let (true, Some(fast)) = (light && line.later, &fast) {
+                    let gains = [s.streak_intensity * TINT[c], s.bokeh_intensity];
+                    let glow = glow.then_some(&*tmp[c]);
+                    let add = &mut *line.add[c];
+                    // SAFETY: the whole row was decoded with AVX2.
+                    unsafe {
+                        fast.approach(gains[0], &mut pad, add);
+                        fast.settle(table(), line.lin[c], glow, gains, &pad, &mut marks, add);
+                    }
+                }
                 let chan = &mut line.lin[c];
                 if glow {
-                    if dense_glow {
-                        tmp[c][lo..hi].fill(0.);
-                        for (i, &k) in ky.iter().enumerate() {
-                            let g = &ring[(y + i).saturating_sub(r).min(h - 1) % ring.len()];
-                            for span in g.spans.iter().cloned() {
-                                accum(&mut tmp[c][span.clone()], &g.rgb[c][span], k);
-                            }
-                        }
-                    }
-                    if line.start >= line.end {
+                    if !light {
                         for (v, g) in chan[lo..hi].iter_mut().zip(&tmp[c][lo..hi]) {
                             *v += s.bokeh_intensity * g;
                         }
@@ -457,7 +504,7 @@ fn bright(
 // 2^-16 and 1 are already in the constant 0 and 255 regions.
 const FIRST: i32 = 111 << 8;
 const LAST: i32 = 127 << 8;
-struct Quantizer([i32; (LAST - FIRST + 1) as usize]);
+pub(super) struct Quantizer([i32; (LAST - FIRST + 1) as usize]);
 fn table() -> &'static Quantizer {
     use ae_plugin_kit::imaging::linear_to_srgb;
     static DATA: OnceLock<Quantizer> = OnceLock::new();
@@ -482,6 +529,29 @@ fn table() -> &'static Quantizer {
     })
 }
 impl Quantizer {
+    /// [`Self::byte`] of eight values.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn bytes(&self, v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        let bits = _mm256_castps_si256(v);
+        let f = _mm256_set1_epi32;
+        let idx = _mm256_sub_epi32(
+            _mm256_max_epi32(
+                f(FIRST),
+                _mm256_min_epi32(f(LAST), _mm256_srli_epi32::<15>(bits)),
+            ),
+            f(FIRST),
+        );
+        // SAFETY: the index is within the table.
+        let e = unsafe { _mm256_i32gather_epi32::<4>(self.0.as_ptr(), idx) };
+        let before = _mm256_cmpgt_epi32(
+            _mm256_and_si256(e, f(65535)),
+            _mm256_and_si256(bits, f(32767)),
+        );
+        _mm256_add_epi32(_mm256_srli_epi32::<16>(e), _mm256_add_epi32(f(1), before))
+    }
     fn byte(&self, v: f32) -> u8 {
         let bits = v.to_bits() as i32;
         let e = self.0[((bits >> 15).clamp(FIRST, LAST) - FIRST) as usize];
@@ -493,25 +563,8 @@ impl Quantizer {
 fn encode_opaque(rgb: &Planes, dst: &mut [u8], mut x: usize, end: usize) -> usize {
     use std::arch::x86_64::*;
     let q = table();
-    let byte = |v| unsafe {
-        let bits = _mm256_castps_si256(v);
-        let f = _mm256_set1_epi32;
-        let idx = _mm256_sub_epi32(
-            _mm256_max_epi32(
-                f(FIRST),
-                _mm256_min_epi32(f(LAST), _mm256_srli_epi32::<15>(bits)),
-            ),
-            f(FIRST),
-        );
-        let e = _mm256_i32gather_epi32::<4>(q.0.as_ptr(), idx);
-        let before = _mm256_cmpgt_epi32(
-            _mm256_and_si256(e, f(65535)),
-            _mm256_and_si256(bits, f(32767)),
-        );
-        _mm256_add_epi32(_mm256_srli_epi32::<16>(e), _mm256_add_epi32(f(1), before))
-    };
     while x + 8 <= end {
-        let load = |c: usize| unsafe { byte(_mm256_loadu_ps(rgb[c][x..][..8].as_ptr())) };
+        let load = |c: usize| unsafe { q.bytes(_mm256_loadu_ps(rgb[c][x..][..8].as_ptr())) };
         let px = _mm256_or_si256(
             _mm256_or_si256(
                 _mm256_slli_epi32::<16>(load(0)),

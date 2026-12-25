@@ -27,6 +27,7 @@
 #[path = "../../anamorphic_plugin/src/effect.rs"]
 mod effect;
 mod rows;
+mod streak;
 // The GPU version of the effect; the CPU core stays the reference and
 // the fallback (no adapter, small frame, any GPU failure).
 mod gpu;
