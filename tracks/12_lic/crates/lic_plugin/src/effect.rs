@@ -182,8 +182,17 @@ impl Settings {
 /// Noise value in [0, 1) of the layer pixel `(x, y)` (rendered pixels), for
 /// cells of `cell` rendered pixels.
 pub(crate) fn noise(seed: i32, x: i64, y: i64, cell: (f64, f64)) -> f32 {
-    let cx = (x as f64 / cell.0).floor() as i64;
-    let cy = (y as f64 / cell.1).floor() as i64;
+    cell_noise(seed, cell_of(x, cell.0), cell_of(y, cell.1))
+}
+
+/// The noise cell of size `cell` that layer row or column `v` is in.
+fn cell_of(v: i64, cell: f64) -> i64 {
+    (v as f64 / cell).floor() as i64
+}
+
+/// Noise value of a cell.
+#[inline]
+fn cell_noise(seed: i32, cx: i64, cy: i64) -> f32 {
     (0.5 + 0.5 * ae_detmath::hash3(seed as u64, cx, cy, 0, 0)) as f32
 }
 
@@ -470,17 +479,16 @@ pub fn render_with_workers(
     // The texture under each input pixel (see `ConvCtx`).
     let (mut image, mut noise_plane) = (Vec::new(), Vec::new());
     if s.texture.uses_noise() {
-        noise_plane = bordered(w, h, workers, |i| {
-            noise(
-                s.seed,
-                (i % w) as i64 + origin.0 as i64,
-                (i / w) as i64 + origin.1 as i64,
-                cell,
-            )
-        });
+        let cells = |n: usize, origin: i32, cell: f64| -> Vec<i64> {
+            (0..n as i64)
+                .map(|v| cell_of(v + origin as i64, cell))
+                .collect()
+        };
+        let (cx, cy) = (cells(w, origin.0, cell.0), cells(h, origin.1, cell.1));
+        noise_plane = bordered(w, h, workers, |x, y| cell_noise(s.seed, cx[x], cy[y]));
     } else {
-        image = bordered(w, h, workers, |i| {
-            let p = input.pixels[i];
+        image = bordered(w, h, workers, |x, y| {
+            let p = input.pixels[y * w + x];
             let a = finite_or_zero(p[3]).max(0.0);
             [
                 finite_or_zero(p[0]) * a,
@@ -517,16 +525,35 @@ pub fn render_with_workers(
         contrast,
         mix,
     };
-    let ctx = &ctx;
+    Image::new(
+        rw,
+        rh,
+        convolve(&ctx, field, input, region, reach, ds, workers, true),
+    )
+}
 
+/// The output pixels of `region`. Without `simd`, or without AVX2, one pixel
+/// after the other: the same bits.
+#[allow(clippy::too_many_arguments)]
+fn convolve(
+    ctx: &ConvCtx,
+    field: Option<&TangentField>,
+    input: &Image,
+    region: Region,
+    reach: f64,
+    ds: (f64, f64),
+    workers: usize,
+    simd: bool,
+) -> Vec<[f32; 4]> {
+    let (w, rw, rh) = (ctx.w, region.width, region.height);
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
+    if simd && std::is_x86_feature_detected!("avx2") {
         // Interior pixels need steps of 0.5 within a few ulp.
-        let weights = (ds == (1.0, 1.0) && field.is_none_or(|f| f.is_unit(workers)))
+        let weights = (ds == (1.0, 1.0) && field.is_none_or(|f| f.is_unit()))
             .then(|| walk::Weights::new(ctx, reach))
             .flatten();
         // SAFETY: `render` writes every pixel of its row.
-        let out = unsafe {
+        return unsafe {
             new_rows(rw * rh, rw, 4, workers, |first_row, rows| {
                 for (r, out) in rows.chunks_exact_mut(rw).enumerate() {
                     let y = region.y + first_row + r;
@@ -543,12 +570,11 @@ pub fn render_with_workers(
                 }
             })
         };
-        return Image::new(rw, rh, out);
     }
+    let _ = simd;
 
-    // One pixel after the other: the same bits.
     // SAFETY: every pixel is written.
-    let out = unsafe {
+    unsafe {
         new_rows(rw * rh, rw, 4, workers, |first_row, rows| {
             for (r, out) in rows.chunks_exact_mut(rw).enumerate() {
                 let y = region.y + first_row + r;
@@ -567,8 +593,7 @@ pub fn render_with_workers(
                 }
             }
         })
-    };
-    Image::new(rw, rh, out)
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +636,56 @@ mod tests {
             })
             .collect();
         Image::new(w, h, pixels)
+    }
+
+    #[test]
+    fn vectors_give_the_bits_of_single_pixels() {
+        let bits = |v: Vec<[f32; 4]>| -> Vec<[u32; 4]> {
+            v.into_iter().map(|p| p.map(f32::to_bits)).collect()
+        };
+        for (w, h) in [(1, 1), (7, 5), (3, 60), (90, 71)] {
+            let input = picture(w, h);
+            let region = Region::full(w, h);
+            let value = |i: usize| -> [f64; 3] {
+                let p = input.pixels[i];
+                std::array::from_fn(|c| p[c] as f64 * p[3] as f64)
+            };
+            let field = TangentField::from_image(w, h, 1, 1, value);
+            let image: Vec<[f32; 4]> = bordered(w, h, 1, |x, y| {
+                let p = input.pixels[y * w + x];
+                [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
+            });
+            let grain = bordered(w, h, 1, |x, y| hash(y * w + x, 9));
+            for texture in [Texture::Noise, Texture::Image, Texture::NoiseOnImage] {
+                // A channel without samples, one that ends exactly on a
+                // sample, and a fraction.
+                for lengths in [[0.4, 7.0, 12.5], [20.0, 3.0, 0.0], [0.5, 1.0, 1e-3]] {
+                    for ds in [(1.0, 1.0), (0.5, 0.25)] {
+                        for mix in [1.0, 0.3] {
+                            let noise = texture.uses_noise();
+                            let ctx = ConvCtx {
+                                image: if noise { &[] } else { &image },
+                                noise: if noise { &grain } else { &[] },
+                                w,
+                                h,
+                                lengths,
+                                inv_lengths: lengths.map(|l| if l > 0.0 { 1.0 / l } else { 0.0 }),
+                                texture,
+                                cell_max: 1.5,
+                                contrast: 1.2,
+                                mix,
+                            };
+                            let reach = lengths.iter().fold(0.0, |a: f64, l| a.max(*l));
+                            let run = |simd| {
+                                let f = Some(&field);
+                                bits(convolve(&ctx, f, &input, region, reach, ds, 2, simd))
+                            };
+                            assert!(run(true) == run(false), "{w}x{h} {texture:?} {lengths:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The image varies only with y: horizontal tangents everywhere.

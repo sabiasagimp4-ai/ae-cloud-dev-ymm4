@@ -2,6 +2,9 @@
 //! and [`crate::bilinear`], bit for bit, on four positions. Designed in
 //! blood/effects/12_lic/lic.blood.
 
+// Clippy takes `target_feature` for `unsafe`: AVX2 is all they ask for.
+#![allow(clippy::missing_safety_doc)]
+
 use crate::TangentField;
 use std::arch::x86_64::*;
 use std::marker::PhantomData;
@@ -14,6 +17,20 @@ pub struct Walk {
     pub y: __m256d,
     pub dx: __m256d,
     pub dy: __m256d,
+}
+
+impl Walk {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn inside(&self) -> Inside {
+        let half = _mm256_set1_pd(0.5);
+        Inside {
+            x: self.x,
+            y: self.y,
+            hx: _mm256_mul_pd(half, self.dx),
+            hy: _mm256_mul_pd(half, self.dy),
+        }
+    }
 }
 
 /// The four pixels around a position.
@@ -35,7 +52,7 @@ pub struct Grid {
 
 /// Below this the squares of a mix may underflow and its direction may not
 /// have length 1 within a few ulp.
-const TINY: f64 = 3.872591914849318e-121; // 2^-400
+const TINY: f64 = super::TINY;
 
 /// Each lane's pixel in a table of `T`s with the size and border of a
 /// [`Grid`].
@@ -44,6 +61,21 @@ pub struct Pixels<T> {
     /// Byte offsets, with the exponent of the number they were read from.
     at: [u64; 4],
     of: PhantomData<T>,
+}
+
+/// The lanes of `v`, by way of memory. Volatile keeps them away from the
+/// ports the arithmetic needs: four extractions cost seven operations there,
+/// a store and four loads none.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn lanes(v: __m256i) -> [u64; 4] {
+    let mut stored = MaybeUninit::<__m256i>::uninit();
+    // SAFETY: `stored` has room for the register.
+    unsafe {
+        stored.as_mut_ptr().write_volatile(v);
+        let p: *const u64 = stored.as_ptr().cast();
+        std::array::from_fn(|k| p.add(k).read_volatile())
+    }
 }
 
 impl<T> Pixels<T> {
@@ -56,17 +88,8 @@ impl<T> Pixels<T> {
     #[target_feature(enable = "avx2")]
     fn new(index: __m256d, ahead: f64) -> Self {
         let bits = _mm256_add_pd(index, _mm256_set1_pd(Self::MAGIC + ahead));
-        let mut stored = MaybeUninit::<__m256d>::uninit();
-        // SAFETY: `stored` has room for the register. Volatile keeps the
-        // lanes away from the ports the arithmetic needs: four extractions
-        // cost seven operations there, a store and four loads none.
-        let at = unsafe {
-            stored.as_mut_ptr().write_volatile(bits);
-            let p: *const u64 = stored.as_ptr().cast();
-            std::array::from_fn(|k| p.add(k).read_volatile())
-        };
         Pixels {
-            at,
+            at: lanes(_mm256_castpd_si256(bits)),
             of: PhantomData,
         }
     }
@@ -238,6 +261,200 @@ unsafe fn vanished(
     w.dx = pick(u, t.0);
     w.dy = pick(v, t.1);
     _mm256_movemask_pd(sure) == _mm256_movemask_pd(some)
+}
+
+/// Four streamlines that stay at least 1 pixel away from the edges of a
+/// field that [`TangentField::is_unit`]. The same positions and directions as
+/// with [`Walk`], from fewer operations.
+#[derive(Clone, Copy)]
+pub struct Inside {
+    pub x: __m256d,
+    pub y: __m256d,
+    /// Half the direction, i.e. the next step (halving is exact here: the
+    /// directions of such a field have no tiny parts).
+    pub hx: __m256d,
+    pub hy: __m256d,
+}
+
+/// The four pixels around each position of an [`Inside`].
+#[derive(Clone, Copy)]
+pub struct Corners {
+    /// `WHOLE`'s bits plus the index of the upper left one in a bordered
+    /// table.
+    first: __m256i,
+    /// Position relative to the middle of the four, within -0.5 ..= 0.5.
+    rx: __m256d,
+    ry: __m256d,
+}
+
+/// Adding this rounds a number to a whole one and puts it into the low bits.
+const WHOLE: f64 = (3u64 << 51) as f64;
+
+impl Inside {
+    /// One [`crate::STEP`] along the direction.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn advance(&mut self) {
+        self.x = _mm256_add_pd(self.x, self.hx);
+        self.y = _mm256_add_pd(self.y, self.hy);
+    }
+
+    /// The other way.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn reversed(&self) -> Self {
+        let sign = _mm256_set1_pd(-0.0);
+        Self {
+            hx: _mm256_xor_pd(self.hx, sign),
+            hy: _mm256_xor_pd(self.hy, sign),
+            ..*self
+        }
+    }
+
+    /// The pixels around the positions in the tables of a field `width`
+    /// pixels wide. On a pixel's centre, which has the weight 1, either
+    /// neighbour (weight 0) may be the other one: that changes no sum.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn corners(&self, width: usize) -> Corners {
+        let whole = _mm256_set1_pd(WHOLE);
+        let (nx, ny) = (_mm256_add_pd(self.x, whole), _mm256_add_pd(self.y, whole));
+        // 32 bits of the row are enough: the upper halves are multiplied
+        // away. The border moves the index by one row and one pixel.
+        let row = _mm256_mul_epu32(
+            _mm256_castpd_si256(ny),
+            _mm256_set1_epi64x((width + 2) as i64),
+        );
+        Corners {
+            first: _mm256_add_epi64(row, _mm256_castpd_si256(nx)),
+            rx: _mm256_sub_pd(self.x, _mm256_sub_pd(nx, whole)),
+            ry: _mm256_sub_pd(self.y, _mm256_sub_pd(ny, whole)),
+        }
+    }
+
+    /// Mixes the tangents around each position with `k`, the weights of its
+    /// corners, and turns the direction there: [`TangentField::direction`].
+    /// Returns the length of the mix; if it is not above [`TINY`], neither
+    /// the direction nor its length can be relied on.
+    ///
+    /// # Safety
+    /// `at` must be the [`Corners::first`] in `field` of positions inside its
+    /// image.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn turn(&mut self, field: &TangentField, at: &First, k: &[__m256d; 4]) -> __m256d {
+        let base = field.t.as_ptr();
+        let stride = 2 * (field.width + 2);
+        let corner = |skip: usize| {
+            let p = |k: usize| _mm_loadu_pd(at.get(base, k).cast::<f64>().wrapping_add(skip));
+            let a = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(p(0)), p(2));
+            let b = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(p(1)), p(3));
+            (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b))
+        };
+        let t = [corner(0), corner(2), corner(stride), corner(stride + 2)];
+        let turned = |i: usize| {
+            let dot = _mm256_add_pd(
+                _mm256_mul_pd(t[i].0, self.hx),
+                _mm256_mul_pd(t[i].1, self.hy),
+            );
+            // Its sign, unless it is -0. (Not a comparison of floats, which
+            // needs one of the two ports all the sums and products need.)
+            let bits = _mm256_castpd_si256(dot);
+            let some = _mm256_cmpgt_epi64(bits, _mm256_set1_epi64x(i64::MIN));
+            let sign = _mm256_and_si256(_mm256_and_si256(bits, some), _mm256_set1_epi64x(i64::MIN));
+            _mm256_xor_pd(k[i], _mm256_castsi256_pd(sign))
+        };
+        let k = [turned(0), turned(1), turned(2), turned(3)];
+        let mix = |p: [__m256d; 4]| {
+            let a = _mm256_add_pd(_mm256_mul_pd(k[0], p[0]), _mm256_mul_pd(k[1], p[1]));
+            let a = _mm256_add_pd(a, _mm256_mul_pd(k[2], p[2]));
+            _mm256_add_pd(a, _mm256_mul_pd(k[3], p[3]))
+        };
+        let u = mix([t[0].0, t[1].0, t[2].0, t[3].0]);
+        let v = mix([t[0].1, t[1].1, t[2].1, t[3].1]);
+        let len = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(u, u), _mm256_mul_pd(v, v)));
+        let twice = _mm256_add_pd(len, len);
+        self.hx = _mm256_div_pd(u, twice);
+        self.hy = _mm256_div_pd(v, twice);
+        len
+    }
+}
+
+/// Which of the lengths [`Inside::turn`] returned for some walks are fine:
+/// one bit per lane, all set if every one is.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub fn sure<const N: usize>(len: &[__m256d; N]) -> bool {
+    // Lengths are positive, so their bits compare like the numbers.
+    let tiny = _mm256_set1_epi64x(TINY.to_bits() as i64);
+    let ok = len.iter().fold(_mm256_set1_epi64x(-1), |ok, l| {
+        _mm256_and_si256(ok, _mm256_cmpgt_epi64(_mm256_castpd_si256(*l), tiny))
+    });
+    _mm256_movemask_pd(_mm256_castsi256_pd(ok)) == 15
+}
+
+impl Corners {
+    /// The weights of the pixels in the order of [`crate::bilinear`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn weights(&self) -> [__m256d; 4] {
+        // All exact: positions beyond 1 are multiples of 2^-52.
+        let half = _mm256_set1_pd(0.5);
+        let (ax, ay) = (_mm256_add_pd(half, self.rx), _mm256_add_pd(half, self.ry));
+        let (bx, by) = (_mm256_sub_pd(half, self.rx), _mm256_sub_pd(half, self.ry));
+        [
+            _mm256_mul_pd(bx, by),
+            _mm256_mul_pd(ax, by),
+            _mm256_mul_pd(bx, ay),
+            _mm256_mul_pd(ax, ay),
+        ]
+    }
+
+    /// The upper left pixels.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn first(&self) -> First {
+        First(lanes(_mm256_add_epi64(self.first, self.first)))
+    }
+
+    /// The pixels the positions are in, in a table like that. `width` is that
+    /// of the field.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn nearest<T>(&self, base: *const T, width: usize) -> [*const T; 4] {
+        // Down and right unless the position is above or left of the middle.
+        let zero = _mm256_setzero_si256();
+        let left = _mm256_cmpgt_epi64(zero, _mm256_castpd_si256(self.rx));
+        let above = _mm256_cmpgt_epi64(zero, _mm256_castpd_si256(self.ry));
+        let stride = _mm256_set1_epi64x((width + 2) as i64);
+        let up = _mm256_and_si256(above, stride);
+        let i = _mm256_sub_epi64(_mm256_add_epi64(self.first, left), up);
+        lanes(i).map(|i| at(base, i).wrapping_add(width + 3))
+    }
+}
+
+/// Upper left pixels of [`Corners`]: twice their numbers in a bordered table
+/// (an address has no factor beyond 8).
+#[derive(Clone, Copy)]
+pub struct First([u64; 4]);
+
+impl First {
+    /// That of lane `k` in the table of 16-byte pixels that starts at `base`.
+    #[inline(always)]
+    pub fn get<T>(&self, base: *const T, k: usize) -> *const T {
+        const { assert!(size_of::<T>() == 16) }
+        let half = base.cast::<[u8; 8]>();
+        half.wrapping_sub((WHOLE.to_bits() as usize).wrapping_mul(2))
+            .wrapping_add(self.0[k] as usize)
+            .cast()
+    }
+}
+
+/// Element `i - WHOLE.to_bits()` of the table at `base`.
+#[inline(always)]
+fn at<T>(base: *const T, i: u64) -> *const T {
+    base.wrapping_sub(WHOLE.to_bits() as usize)
+        .wrapping_add(i as usize)
 }
 
 #[cfg(test)]

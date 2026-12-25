@@ -10,7 +10,7 @@
 //! - `anywhere`: the general walk. Lanes that ended are frozen.
 
 use super::{ConvCtx, Texture};
-use ae_flow::x4::{turn, Grid, Pixels, Walk};
+use ae_flow::x4::{sure, turn, Grid, Inside, Walk};
 use ae_flow::{TangentField, STEP};
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 use std::arch::x86_64::*;
@@ -30,6 +30,9 @@ pub(super) struct Weights {
     /// A bound of the (tiny) weight of the sample behind them, if only the
     /// ulps of the arc length decide whether it counts; else 0.
     bound: [f32; 3],
+    /// Per sample: the weights of R, G and B (0 behind a channel's last one)
+    /// and a 0, twice.
+    rgb: Vec<[f32; 8]>,
     /// Sums of the weights and of their squares over the whole streamline.
     wsum: [f32; 3],
     w2sum: [f32; 3],
@@ -48,6 +51,7 @@ impl Weights {
             samples: 0,
             k: Default::default(),
             bound: [0.0; 3],
+            rgb: Vec::new(),
             wsum: [1.0; 3],
             w2sum: [1.0; 3],
             margin: if reach > 0.0 {
@@ -77,6 +81,9 @@ impl Weights {
                     }
                 }
             }
+            let at = |c: usize| all.k.get(c).and_then(|k| k.get(all.samples));
+            all.rgb
+                .push(std::array::from_fn(|i| *at(i % 4).unwrap_or(&0.0)));
             all.samples += 1;
             lo += short;
             hi += long;
@@ -88,6 +95,19 @@ impl Weights {
             }
         }
         Some(all)
+    }
+
+    /// The `bound`s of sample `i` like an entry of `rgb`, if it has any.
+    #[inline(always)]
+    fn bound_at(&self, i: usize) -> Option<[f32; 8]> {
+        let of = |c: usize| {
+            if c < 3 && self.k[c].len() == i {
+                self.bound[c]
+            } else {
+                0.0
+            }
+        };
+        (of(0) + of(1) + of(2) > 0.0).then(|| std::array::from_fn(|j| of(j % 4)))
     }
 }
 
@@ -113,6 +133,26 @@ struct Sums {
     acc_a: [__m128; 3],
     wsum: [__m128; 3],
     w2sum: [__m128; 3],
+}
+
+/// Two interior pixels' weighted sums, the pixels one after the other: the
+/// colour, and the alpha with each channel's weights.
+#[derive(Clone, Copy)]
+struct Smear {
+    acc: __m256,
+    acc_a: __m256,
+}
+
+impl Smear {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn plus(&self, k: __m256, t: __m256) -> Self {
+        let a = _mm256_permute_ps::<0xFF>(t);
+        Self {
+            acc: _mm256_add_ps(self.acc, _mm256_mul_ps(k, t)),
+            acc_a: _mm256_add_ps(self.acc_a, _mm256_mul_ps(k, a)),
+        }
+    }
 }
 
 /// Four streamlines that may end anywhere.
@@ -240,25 +280,36 @@ impl Row<'_> {
         }
         let xs: [[usize; 4]; GROUPS] =
             std::array::from_fn(|g| std::array::from_fn(|k| x0 + 4 * g + k));
-        let start = [0, 1, 2, 3].map(|g| self.start(xs[g]));
         let mut sums = [0, 1, 2, 3].map(|g| self.centre::<IMAGE>(xs[g]));
         // Whether the shared weights are certain to be exact.
         let mut exact = [true; GROUPS];
         if let Some(field) = self.field {
-            let grid = Grid::new(field);
-            let sign = _mm256_set1_pd(-0.0);
-            for back in [false, true] {
-                let mut walks = start;
-                if back {
-                    for w in &mut walks {
-                        w.dx = _mm256_xor_pd(w.dx, sign);
-                        w.dy = _mm256_xor_pd(w.dy, sign);
+            let ahead = [0, 1, 2, 3].map(|g| self.start(xs[g]).inside());
+            let both = [ahead, ahead.map(|w| w.reversed())];
+            if IMAGE {
+                let texels = &self.ctx.image[(self.y + 1) * (self.ctx.w + 2) + 1 + x0..][..PIXELS];
+                let mut smears: [[Smear; 2]; GROUPS] = std::array::from_fn(|g| {
+                    std::array::from_fn(|i| {
+                        let acc = _mm256_loadu_ps(texels[4 * g + 2 * i..][..2].as_ptr().cast());
+                        let acc_a = _mm256_permute_ps::<0xFF>(acc);
+                        Smear { acc, acc_a }
+                    })
+                });
+                for walks in both {
+                    self.smear(weights, field, walks, &mut smears, &mut exact);
+                }
+                for (s, [a, b]) in sums.iter_mut().zip(smears) {
+                    let (acc, acc_a) = (planes([a.acc, b.acc]), planes([a.acc_a, b.acc_a]));
+                    for c in 0..3 {
+                        // Without samples a -0 has become 0.
+                        if !weights.k[c].is_empty() {
+                            (s.acc[c], s.acc_a[c]) = (acc[c], acc_a[c]);
+                        }
                     }
                 }
-                if IMAGE {
-                    self.smear(weights, field, &grid, &mut walks, &mut sums, &mut exact);
-                } else {
-                    self.gather(field, &grid, &mut walks, &mut exact, texels);
+            } else {
+                for walks in both {
+                    self.gather(field, walks, &mut exact, texels);
                     average(weights, texels, &mut sums, &mut exact);
                 }
             }
@@ -283,28 +334,28 @@ impl Row<'_> {
     unsafe fn gather(
         &self,
         field: &TangentField,
-        grid: &Grid,
-        walks: &mut [Walk; GROUPS],
+        start: [Inside; GROUPS],
         exact: &mut [bool; GROUPS],
         texels: &mut [[f32; PIXELS]],
     ) {
         let noise = self.ctx.noise.as_ptr();
-        let start = *walks;
+        let width = self.ctx.w;
+        let mut walks = start;
         let last = texels.len().wrapping_sub(1);
         for (i, t) in texels.iter_mut().enumerate() {
+            let mut len = [_mm256_setzero_pd(); GROUPS];
             for g in 0..GROUPS {
                 let w = &mut walks[g];
-                advance(w);
-                let cell = grid.cell(w.x, w.y);
-                let near: Pixels<f32> = grid.nearest(&cell);
+                w.advance();
+                let c = w.corners(width);
+                let near = c.nearest(noise, width);
                 for k in 0..4 {
-                    t[4 * g + k] = *near.get(noise, k);
+                    t[4 * g + k] = *near[k];
                 }
-                if i < last && !turn(field, w, &grid.first(&cell), &cell.weights()) {
-                    // Back to the start: it must not leave the image.
-                    exact[g] = false;
-                    *w = start[g];
-                }
+                len[g] = w.turn(field, &c.first(), &c.weights());
+            }
+            if !sure(&len) && i < last {
+                back_to_start(&start, &len, &mut walks, exact);
             }
         }
     }
@@ -316,66 +367,62 @@ impl Row<'_> {
         &self,
         weights: &Weights,
         field: &TangentField,
-        grid: &Grid,
-        walks: &mut [Walk; GROUPS],
-        sums: &mut [Sums; GROUPS],
+        start: [Inside; GROUPS],
+        sums: &mut [[Smear; 2]; GROUPS],
         exact: &mut [bool; GROUPS],
     ) {
-        let start = *walks;
-        for i in 0..weights.samples {
+        let mut walks = start;
+        let last = weights.samples.wrapping_sub(1);
+        for (i, sample) in weights.rgb.iter().enumerate() {
+            let rgb = _mm256_loadu_ps(sample.as_ptr());
+            let bound = weights.bound_at(i);
+            let mut len = [_mm256_setzero_pd(); GROUPS];
             for g in 0..GROUPS {
                 let w = &mut walks[g];
-                advance(w);
-                let cell = grid.cell(w.x, w.y);
-                let k = cell.weights();
-                let t = self.texel(&grid.first(&cell), &k);
-                let s = &mut sums[g];
-                for c in 0..3 {
-                    let add = |k: f32, to: __m128, t: __m128| {
-                        _mm_add_ps(to, _mm_mul_ps(_mm_set1_ps(k), t))
-                    };
-                    if let Some(&k) = weights.k[c].get(i) {
-                        s.acc[c] = add(k, s.acc[c], t[c]);
-                        s.acc_a[c] = add(k, s.acc_a[c], t[3]);
-                    } else if i == weights.k[c].len() && weights.bound[c] > 0.0 {
-                        let k = weights.bound[c];
-                        exact[g] &= same(s.acc[c], add(k, s.acc[c], t[c]))
-                            && same(s.acc_a[c], add(k, s.acc_a[c], t[3]));
+                w.advance();
+                let corners = w.corners(self.ctx.w);
+                let (first, k) = (corners.first(), corners.weights());
+                let texels = self.texels(|k| first.get(self.ctx.image.as_ptr(), k), &k);
+                for (s, t) in sums[g].iter_mut().zip(texels) {
+                    let next = s.plus(rgb, t);
+                    if let Some(bound) = &bound {
+                        let with = s.plus(_mm256_loadu_ps(bound.as_ptr()), t);
+                        exact[g] &= same(s.acc, with.acc) && same(s.acc_a, with.acc_a);
                     }
+                    *s = next;
                 }
-                if i + 1 < weights.samples && !turn(field, w, &grid.first(&cell), &k) {
-                    exact[g] = false;
-                    *w = start[g];
-                }
+                len[g] = w.turn(field, &first, &k);
+            }
+            if !sure(&len) && i < last {
+                back_to_start(&start, &len, &mut walks, exact);
             }
         }
     }
 
-    /// The bilinear samples of the image: four lanes of each channel.
+    /// The bilinear samples of the image at four positions, two per register;
+    /// `first` gives their upper left pixels and `k` the weights.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn texel(&self, first: &Pixels<[f32; 4]>, k: &[__m256d; 4]) -> [__m128; 4] {
-        let base = self.ctx.image.as_ptr();
+    unsafe fn texels(
+        &self,
+        first: impl Fn(usize) -> *const [f32; 4],
+        k: &[__m256d; 4],
+    ) -> [__m256; 2] {
         let stride = self.ctx.w + 2;
-        // Two lanes per register.
+        let k = [0, 1, 2, 3].map(|i| _mm256_castps128_ps256(_mm256_cvtpd_ps(k[i])));
         let pair = |a: usize, spread: __m256i| {
             let mut t = _mm256_setzero_ps();
-            for (i, skip) in [0, 1, stride, stride + 1].into_iter().enumerate() {
-                let p = |k: usize| _mm_loadu_ps(first.get(base, k).wrapping_add(skip).cast());
+            for (k, skip) in k.into_iter().zip([0, 1, stride, stride + 1]) {
+                let p = |k: usize| _mm_loadu_ps(first(k).wrapping_add(skip).cast());
                 let q = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(p(a)), p(a + 1));
-                let k = _mm256_castps128_ps256(_mm256_cvtpd_ps(k[i]));
                 t = _mm256_add_ps(t, _mm256_mul_ps(_mm256_permutevar8x32_ps(k, spread), q));
             }
             t
         };
-        let a = pair(0, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
-        let b = pair(2, _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3));
-        transpose([
-            _mm256_castps256_ps128(a),
-            _mm256_extractf128_ps::<1>(a),
-            _mm256_castps256_ps128(b),
-            _mm256_extractf128_ps::<1>(b),
-        ])
+        [
+            pair(0, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1)),
+            pair(2, _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3)),
+        ]
     }
 
     /// Pixels `x0 ..`, wherever they are and however many.
@@ -485,7 +532,8 @@ impl Row<'_> {
         let cell = grid.cell(l.walk.x, l.walk.y);
         let k = cell.weights();
         let t = if IMAGE {
-            self.texel(&grid.first(&cell), &k)
+            let first = grid.first(&cell);
+            planes(self.texels(|k| first.get(self.ctx.image.as_ptr(), k), &k))
         } else {
             let near = grid.nearest(&cell);
             let t: [f32; 4] = std::array::from_fn(|k| *near.get(self.ctx.noise.as_ptr(), k));
@@ -584,6 +632,24 @@ fn advance(w: &mut Walk) {
     w.y = _mm256_add_pd(w.y, _mm256_mul_pd(half, w.dy));
 }
 
+/// Lets the walks that lost their direction start again, so that they do not
+/// leave the image, and has their pixels computed another way.
+#[cold]
+#[target_feature(enable = "avx2")]
+fn back_to_start(
+    start: &[Inside; GROUPS],
+    len: &[__m256d; GROUPS],
+    walks: &mut [Inside; GROUPS],
+    exact: &mut [bool; GROUPS],
+) {
+    for g in 0..GROUPS {
+        if !sure(&[len[g]]) {
+            exact[g] = false;
+            walks[g] = start[g];
+        }
+    }
+}
+
 /// Adds one direction's noise with the shared weights.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -600,17 +666,17 @@ unsafe fn average(
             for (k, t) in weights.k[c].iter().zip(texels) {
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(*k), load(t)));
             }
-            let (a, b) = (_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
             if weights.bound[c] > 0.0 {
                 // The sample that may or may not count changes nothing,
                 // except where nearly everything so far was 0.
                 let t = load(&texels[weights.k[c].len()]);
                 let with = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(weights.bound[c]), t));
-                exact[2 * h] &= same(a, _mm256_castps256_ps128(with));
-                exact[2 * h + 1] &= same(b, _mm256_extractf128_ps::<1>(with));
+                if !same(acc, with) {
+                    exact[2 * h..2 * h + 2].fill(false);
+                }
             }
-            sums[2 * h].acc[c] = a;
-            sums[2 * h + 1].acc[c] = b;
+            sums[2 * h].acc[c] = _mm256_castps256_ps128(acc);
+            sums[2 * h + 1].acc[c] = _mm256_extractf128_ps::<1>(acc);
         }
     }
 }
@@ -641,9 +707,21 @@ fn finite(v: __m128) -> __m128 {
 /// Whether two registers hold the same bits.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn same(a: __m128, b: __m128) -> bool {
-    let d = _mm_xor_si128(_mm_castps_si128(a), _mm_castps_si128(b));
-    _mm_testz_si128(d, d) == 1
+fn same(a: __m256, b: __m256) -> bool {
+    let d = _mm256_xor_si256(_mm256_castps_si256(a), _mm256_castps_si256(b));
+    _mm256_testz_si256(d, d) == 1
+}
+
+/// Four pixels, two per register, by channel.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn planes([a, b]: [__m256; 2]) -> [__m128; 4] {
+    transpose([
+        _mm256_castps256_ps128(a),
+        _mm256_extractf128_ps::<1>(a),
+        _mm256_castps256_ps128(b),
+        _mm256_extractf128_ps::<1>(b),
+    ])
 }
 
 #[inline]

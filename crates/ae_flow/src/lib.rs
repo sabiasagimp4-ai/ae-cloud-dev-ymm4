@@ -2,9 +2,9 @@
 //!
 //! - [`TangentField`]: one unit vector per pixel, the minor eigenvector of the
 //!   smoothed structure tensor (the direction in which the image changes
-//!   least, i.e. along its edges and brush strokes). The tensor is
-//!   [`ae_kuwahara::sector::orientations`] (Sobel gradients, box-smoothed
-//!   twice), shared with the anisotropic Kuwahara windows.
+//!   least, i.e. along its edges and brush strokes). The tensor is that of
+//!   the anisotropic Kuwahara windows (`ae_kuwahara::sector`: Sobel
+//!   gradients, box-smoothed twice).
 //! - [`trace`]: follows a streamline of the field from a point (Euler steps of
 //!   [`STEP`] rendered pixels, the tangent interpolated bilinearly), keeping
 //!   the direction consistent although eigenvectors have no sign, and reports
@@ -25,9 +25,9 @@
 // `!(x < y)` is deliberate (NaN goes to the safe branch).
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use ae_kuwahara::sector::orientations;
-use ae_plugin_kit::parallel::{for_each_row_range, new_rows};
-use std::sync::atomic::{AtomicBool, Ordering};
+use ae_plugin_kit::parallel::new_rows;
+
+mod tensor;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x4;
@@ -38,13 +38,23 @@ pub const STEP: f64 = 0.5;
 /// How far the squared length of a unit vector may be from 1.
 const UNIT_ERROR: f64 = 1.0 / (1u64 << 49) as f64;
 
-/// `at(i)` for every pixel `i` of a `width x height` image, surrounded by a
+/// Tangents of a unit field have no smaller parts, except 0.
+const TINY: f64 = 3.872591914849318e-121; // 2^-400
+
+/// See [`TangentField::is_unit`].
+#[inline(always)]
+fn is_unit(t: &[f64; 2]) -> bool {
+    let part = |v: f64| v == 0.0 || v.abs() >= TINY;
+    (t[0] * t[0] + t[1] * t[1] - 1.0).abs() <= UNIT_ERROR && part(t[0]) && part(t[1])
+}
+
+/// `at(x, y)` for every pixel of a `width x height` image, surrounded by a
 /// border of one repeated pixel: `(width + 2) * (height + 2)` values.
 pub fn bordered<T: Copy + Send + Pod>(
     width: usize,
     height: usize,
     workers: usize,
-    at: impl Fn(usize) -> T + Sync,
+    at: impl Fn(usize, usize) -> T + Sync,
 ) -> Vec<T> {
     let stride = width + 2;
     if width == 0 || height == 0 {
@@ -54,9 +64,9 @@ pub fn bordered<T: Copy + Send + Pod>(
     unsafe {
         new_rows(stride * (height + 2), stride, 16, workers, |y0, rows| {
             for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
-                let y = ((y0 + dy).clamp(1, height) - 1) * width;
+                let y = (y0 + dy).clamp(1, height) - 1;
                 for (x, v) in row[1..=width].iter_mut().enumerate() {
-                    *v = at(y + x);
+                    *v = at(x, y);
                 }
                 row[0] = row[1];
                 row[width + 1] = row[width];
@@ -86,6 +96,8 @@ pub struct TangentField {
     /// fields built from an image (the tensor eigenvector code only returns
     /// unit vectors); explicit vectors are not trusted.
     unit: bool,
+    /// Whether they all pass [`is_unit`].
+    exact: bool,
 }
 
 impl TangentField {
@@ -100,12 +112,13 @@ impl TangentField {
         workers: usize,
         value: impl Fn(usize) -> [f64; CH] + Sync,
     ) -> Self {
-        let o = orientations(width, height, (0, 0, width, height), radius, workers, value);
+        let (t, exact) = tensor::tangents(width, height, radius, workers, value);
         Self {
             width,
             height,
-            t: bordered(width, height, workers, |i| [o[i].c, o[i].s]),
+            t,
             unit: true,
+            exact,
         }
     }
 
@@ -115,7 +128,8 @@ impl TangentField {
         Self {
             width,
             height,
-            t: bordered(width, height, 1, |i| t[i]),
+            exact: t.iter().all(is_unit),
+            t: bordered(width, height, 1, |x, y| t[y * width + x]),
             unit: false,
         }
     }
@@ -147,18 +161,10 @@ impl TangentField {
     }
 
     /// Whether every tangent has length 1 within a few ulp, so that every
-    /// step of a streamline is [`STEP`] within a few ulp too.
-    pub fn is_unit(&self, workers: usize) -> bool {
-        let stride = self.width + 2;
-        let bad = AtomicBool::new(false);
-        for_each_row_range(self.t.len() / stride, workers, |rows| {
-            let near = |t: &[f64; 2]| (t[0] * t[0] + t[1] * t[1] - 1.0).abs() <= UNIT_ERROR;
-            let row = |y: usize| &self.t[y * stride..(y + 1) * stride];
-            if !rows.map(row).all(|r| r.iter().all(near)) {
-                bad.store(true, Ordering::Relaxed);
-            }
-        });
-        !bad.into_inner()
+    /// step of a streamline is [`STEP`] within a few ulp too, and no part that
+    /// is tiny but not 0 (whose products might underflow).
+    pub fn is_unit(&self) -> bool {
+        self.exact
     }
 
     /// The tangent at `(x, y)`, interpolated bilinearly and pointing the way
