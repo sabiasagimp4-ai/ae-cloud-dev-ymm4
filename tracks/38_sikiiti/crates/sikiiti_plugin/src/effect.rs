@@ -60,10 +60,11 @@
 //! independently of the row chunking.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::from_bgra8;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 
 /// Smallest Threshold as a fraction (the AE slider's 0 %).
@@ -501,39 +502,410 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
 }
 
 pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
-    let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
     if w == 0 || h == 0 {
         return input.clone();
     }
-    let luts: LabLuts = (srgb_lut(), lab_lstar_lut());
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                // Finite values first (NaN is 0); alpha clipped
-                // to 0..1, colour kept raw (the formulas define
-                // what HDR means, as in the original's float
-                // path). The decision itself runs on the f32 fast
-                // path (see decide_fast).
-                let keep = decide_fast(
-                    &s,
-                    luts,
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                );
-                *cell = if keep {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    [0.0, 0.0, 0.0, 0.0]
-                };
+    let judge = Judge::new(settings);
+    // SAFETY: `row` writes every pixel of its row.
+    let out = unsafe {
+        new_rows(w * h, w, 32, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                judge.row(&input.pixels[(y0 + dy) * w..][..w], row);
             }
+        })
+    };
+    Image::new(w, h, out)
+}
+
+/// [`render`] of a premultiplied BGRA8 frame (`stride` bytes per row)
+/// straight into another one: the bytes of decoding, rendering and
+/// encoding it with `ae_plugin_kit::host_pixels`, without the images in
+/// between.
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    let judge = Judge::new(settings);
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    par_rows(out, out_stride, 32, workers, |y0, rows| {
+        for (y, row) in (y0..height).zip(rows.chunks_mut(out_stride)) {
+            judge.row_bgra8(&input[y * in_stride..][..width * 4], &mut row[..width * 4]);
         }
     });
-    Image::new(w, h, out)
+}
+
+/// The settings prepared for rows of pixels.
+struct Judge {
+    settings: Settings,
+    luts: LabLuts,
+    lab: LabBytes,
+}
+
+/// Lightness (Lab) of opaque 8-bit pixels.
+struct LabBytes {
+    /// Each byte's share of the luminance Y, for R, G and B.
+    light: [[f32; 256]; 3],
+    /// A pixel below the first Y surely fails, one from the second on
+    /// surely passes; in between the curve has to be read.
+    band: [f32; 2],
+}
+
+impl LabBytes {
+    fn new(luts: LabLuts, threshold: f32) -> Self {
+        let step = LAB_LUT_MAX / LAB_LUT_STEPS as f32;
+        // The margin covers the rounding of the interpolation.
+        let fails = |i: usize| luts.1[i].max(luts.1[i + 1]) * 1.00001 < threshold;
+        let passes = |i: usize| luts.1[i].min(luts.1[i + 1]) * 0.99999 >= threshold;
+        let lo = (0..LAB_LUT_STEPS).find(|&i| !fails(i));
+        let hi = (0..LAB_LUT_STEPS).rfind(|&i| !passes(i));
+        Self {
+            light: [0.2126729, 0.7151522, 0.0721750].map(|w| {
+                std::array::from_fn(|c| w * srgb_to_linear_fast(luts.0, c as f32 / 255.0))
+            }),
+            band: [
+                lo.unwrap_or(LAB_LUT_STEPS) as f32 * step,
+                hi.map_or(0, |i| i + 1) as f32 * step,
+            ],
+        }
+    }
+}
+
+impl Judge {
+    fn new(settings: Settings) -> Self {
+        let s = settings.sanitized();
+        let luts: LabLuts = (srgb_lut(), lab_lstar_lut());
+        Self {
+            settings: s,
+            luts,
+            lab: LabBytes::new(luts, s.threshold),
+        }
+    }
+
+    /// Finite values first (NaN is 0); alpha clipped to 0..1, colour
+    /// kept raw (the formulas define what HDR means, as in the
+    /// original's float path). The decision itself runs on the f32 fast
+    /// path (see [`decide_fast`]).
+    fn keeps(&self, p: [f32; 4]) -> bool {
+        decide_fast(
+            &self.settings,
+            self.luts,
+            finite_or_zero(p[0]),
+            finite_or_zero(p[1]),
+            finite_or_zero(p[2]),
+            sanitize(p[3], 0.0, 1.0, 0.0),
+        )
+    }
+
+    fn row(&self, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.settings.mode != Mode::LightnessLab && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::row(self, src, dst) };
+        }
+        self.row_scalar(src, dst);
+    }
+
+    fn row_scalar(&self, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        for (d, p) in dst.iter_mut().zip(src) {
+            *d = [if self.keeps(*p) { 1.0 } else { 0.0 }; 4];
+        }
+    }
+
+    fn row_bgra8(&self, src: &[u8], dst: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::row_bgra8(self, src, dst) };
+        }
+        self.row_bgra8_scalar(src, dst);
+    }
+
+    fn row_bgra8_scalar(&self, src: &[u8], dst: &mut [u8]) {
+        for (d, p) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            let keep = self.keeps(from_bgra8([p[0], p[1], p[2], p[3]]));
+            d.fill(if keep { 255 } else { 0 });
+        }
+    }
+}
+
+/// Eight pixels per step, designed in `blood/effects/38_sikiiti/sikiiti.blood`;
+/// the arithmetic per pixel is that of `from_bgra8` and [`decide_fast`].
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{lut_lookup, Judge, Mode, Settings};
+    use std::arch::x86_64::*;
+
+    /// R, G, B and A of eight pixels.
+    type Px = [__m256; 4];
+
+    /// `c / 255` of bytes: rounding `c / 256 + c * (1 / 255 - 1 / 256)`,
+    /// whose first term is exact, gives the quotient for every byte (tested).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn unit(c: __m256i) -> __m256 {
+        let c = _mm256_cvtepi32_ps(c);
+        _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(1.0 / 256.0)),
+            _mm256_mul_ps(c, _mm256_set1_ps((1.0f64 / 255.0 - 1.0 / 256.0) as f32)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn decode(px: __m256i, opaque: bool) -> Px {
+        let byte = _mm256_set1_epi32(255);
+        let rgb = [
+            unit(_mm256_and_si256(_mm256_srli_epi32::<16>(px), byte)),
+            unit(_mm256_and_si256(_mm256_srli_epi32::<8>(px), byte)),
+            unit(_mm256_and_si256(px, byte)),
+        ];
+        if opaque {
+            return [rgb[0], rgb[1], rgb[2], _mm256_set1_ps(1.0)];
+        }
+        let a = unit(_mm256_srli_epi32::<24>(px));
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let [r, g, b] = rgb.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+        [r, g, b, a]
+    }
+
+    /// Eight pixels, R G B A R G B A .. to planes, and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn planes(p: [__m256; 4]) -> Px {
+        // Pixels 0 4 | 1 5 | 2 6 | 3 7 in registers of two.
+        let (lo01, hi01) = (
+            _mm256_unpacklo_ps(p[0], p[1]),
+            _mm256_unpackhi_ps(p[0], p[1]),
+        );
+        let (lo23, hi23) = (
+            _mm256_unpacklo_ps(p[2], p[3]),
+            _mm256_unpackhi_ps(p[2], p[3]),
+        );
+        [
+            _mm256_shuffle_ps::<0x44>(lo01, lo23),
+            _mm256_shuffle_ps::<0xee>(lo01, lo23),
+            _mm256_shuffle_ps::<0x44>(hi01, hi23),
+            _mm256_shuffle_ps::<0xee>(hi01, hi23),
+        ]
+    }
+
+    /// Runs `f(x, pixels at x..x + 8)` over a row; a short tail goes through
+    /// a buffer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_bgra8(src: &[u8], dst: &mut [u8], f: impl Fn(usize, __m256i) -> __m256i) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [0u8; 32];
+        for i in (0..src.len()).step_by(32) {
+            let left = (src.len() - i).min(32);
+            // SAFETY: `left` bytes are inside both slices, 32 in `tail`.
+            unsafe {
+                let mut from = src.as_ptr().add(i);
+                if left < 32 {
+                    tail[..left].copy_from_slice(&src[i..]);
+                    from = tail.as_ptr();
+                }
+                let v = f(i / 4, _mm256_loadu_si256(from.cast()));
+                if left == 32 {
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
+                } else {
+                    _mm256_storeu_si256(tail.as_mut_ptr().cast(), v);
+                    dst[i..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    /// Runs `$row::<MODE>` for the settings' mode: one loop per mode, with
+    /// only that mode's arithmetic in it.
+    macro_rules! per_mode {
+        ($mode:expr, $row:ident $args:tt) => {
+            match $mode {
+                Mode::Alpha => $row::<{ Mode::Alpha as i32 }> $args,
+                Mode::Luminance => $row::<{ Mode::Luminance as i32 }> $args,
+                Mode::Red => $row::<{ Mode::Red as i32 }> $args,
+                Mode::Green => $row::<{ Mode::Green as i32 }> $args,
+                Mode::Blue => $row::<{ Mode::Blue as i32 }> $args,
+                Mode::RgbAverage => $row::<{ Mode::RgbAverage as i32 }> $args,
+                Mode::RgbMax | Mode::ValueHsv => $row::<{ Mode::RgbMax as i32 }> $args,
+                Mode::RgbMin => $row::<{ Mode::RgbMin as i32 }> $args,
+                Mode::Saturation => $row::<{ Mode::Saturation as i32 }> $args,
+                Mode::Hue => $row::<{ Mode::Hue as i32 }> $args,
+                Mode::LightnessHsl => $row::<{ Mode::LightnessHsl as i32 }> $args,
+                Mode::Chroma => $row::<{ Mode::Chroma as i32 }> $args,
+                Mode::DistanceFromColor => $row::<{ Mode::DistanceFromColor as i32 }> $args,
+                Mode::LightnessLab => unreachable!("has its own rows"),
+            }
+        };
+    }
+
+    /// [`super::decide_fast`] of finite pixels, as a mask.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn decide<const MODE: i32>(s: &Settings, [r, g, b, a]: Px) -> __m256 {
+        let num = |v: f32| _mm256_set1_ps(v);
+        let zero = _mm256_setzero_ps();
+        let invert = _mm256_castsi256_ps(_mm256_set1_epi32(-(s.invert as i32)));
+        let threshold = num(s.threshold);
+        if MODE == Mode::DistanceFromColor as i32 {
+            // The clamped metric always reaches a threshold of 0.
+            let bound = if s.threshold <= 0.0 {
+                f32::INFINITY
+            } else {
+                3.0 * (1.0 - s.threshold) * (1.0 - s.threshold)
+            };
+            let square = |c: __m256, target: f32| {
+                let d = _mm256_sub_ps(c, num(target));
+                _mm256_mul_ps(d, d)
+            };
+            let [tr, tg, tb] = s.target;
+            let d = _mm256_add_ps(_mm256_add_ps(square(r, tr), square(g, tg)), square(b, tb));
+            // Not "greater" also holds for a square that overflowed.
+            let keep = _mm256_cmp_ps::<_CMP_NGT_UQ>(d, num(bound));
+            return _mm256_xor_ps(keep, invert);
+        }
+        let max = _mm256_max_ps(_mm256_max_ps(r, g), b);
+        let min = _mm256_min_ps(_mm256_min_ps(r, g), b);
+        let same = |x: __m256, y: __m256| _mm256_cmp_ps::<_CMP_EQ_OQ>(x, y);
+        let metric = if MODE == Mode::Alpha as i32 {
+            a
+        } else if MODE == Mode::Luminance as i32 {
+            let rg = _mm256_add_ps(_mm256_mul_ps(num(0.2126), r), _mm256_mul_ps(num(0.7152), g));
+            _mm256_add_ps(rg, _mm256_mul_ps(num(0.0722), b))
+        } else if MODE == Mode::Red as i32 {
+            r
+        } else if MODE == Mode::Green as i32 {
+            g
+        } else if MODE == Mode::Blue as i32 {
+            b
+        } else if MODE == Mode::RgbAverage as i32 {
+            _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(r, g), b), num(3.0))
+        } else if MODE == Mode::RgbMax as i32 {
+            max
+        } else if MODE == Mode::RgbMin as i32 {
+            min
+        } else if MODE == Mode::Saturation as i32 {
+            let v = _mm256_div_ps(_mm256_sub_ps(max, min), max);
+            _mm256_andnot_ps(same(max, zero), v)
+        } else if MODE == Mode::Hue as i32 {
+            // One division for the three sectors.
+            let delta = _mm256_sub_ps(max, min);
+            let (red, green) = (same(max, r), same(max, g));
+            let pick = |x: __m256, y: __m256, z: __m256| {
+                _mm256_blendv_ps(_mm256_blendv_ps(z, y, green), x, red)
+            };
+            let side = pick(
+                _mm256_sub_ps(g, b),
+                _mm256_sub_ps(b, r),
+                _mm256_sub_ps(r, g),
+            );
+            let h = _mm256_div_ps(side, delta);
+            let below = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(h, zero), num(6.0));
+            let h = _mm256_add_ps(h, pick(below, num(2.0), num(4.0)));
+            _mm256_andnot_ps(same(delta, zero), _mm256_div_ps(h, num(6.0)))
+        } else if MODE == Mode::LightnessHsl as i32 {
+            _mm256_div_ps(_mm256_add_ps(max, min), num(2.0))
+        } else {
+            _mm256_sub_ps(max, min)
+        };
+        _mm256_xor_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(metric, threshold), invert)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row_bgra8(j: &Judge, src: &[u8], dst: &mut [u8]) {
+        if j.settings.mode == Mode::LightnessLab {
+            return lab(j, src, dst);
+        }
+        per_mode!(j.settings.mode, bytes(&j.settings, src, dst));
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn bytes<const MODE: i32>(s: &Settings, src: &[u8], dst: &mut [u8]) {
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        map_bgra8(src, dst, |_, px| {
+            _mm256_castps_si256(if _mm256_testc_si256(px, alpha) == 1 {
+                decide::<MODE>(s, decode(px, true))
+            } else {
+                decide::<MODE>(s, decode(px, false))
+            })
+        });
+    }
+
+    /// Lightness (Lab): opaque pixels need three table reads, the others
+    /// take the pixel formula.
+    #[target_feature(enable = "avx2")]
+    fn lab(j: &Judge, src: &[u8], dst: &mut [u8]) {
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        let invert = _mm256_set1_epi32(-(j.settings.invert as i32));
+        let ([red, green, blue], [lo, hi]) = (&j.lab.light, j.lab.band);
+        for (s, d) in src.chunks(32).zip(dst.chunks_mut(32)) {
+            if s.len() < 32 {
+                return j.row_bgra8_scalar(s, d);
+            }
+            // SAFETY: `s` and `d` have 32 bytes, `y` eight floats.
+            unsafe {
+                let px = _mm256_loadu_si256(s.as_ptr().cast());
+                if _mm256_testc_si256(px, alpha) == 0 {
+                    j.row_bgra8_scalar(s, d);
+                    continue;
+                }
+                let y: [f32; 8] = std::array::from_fn(|i| {
+                    let p = &s[4 * i..][..3];
+                    red[p[2] as usize] + green[p[1] as usize] + blue[p[0] as usize]
+                });
+                let v = _mm256_loadu_ps(y.as_ptr());
+                let mut keep = _mm256_cmp_ps::<_CMP_GE_OQ>(v, _mm256_set1_ps(hi));
+                let maybe = _mm256_cmp_ps::<_CMP_GE_OQ>(v, _mm256_set1_ps(lo));
+                if _mm256_testc_ps(keep, maybe) == 0 {
+                    let exact = y.map(|y| {
+                        let keep = lut_lookup(j.luts.1, y) >= j.settings.threshold;
+                        -(keep as i32)
+                    });
+                    keep = _mm256_loadu_ps(exact.as_ptr().cast());
+                }
+                let out = _mm256_xor_si256(_mm256_castps_si256(keep), invert);
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), out);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row(j: &Judge, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        per_mode!(j.settings.mode, floats(&j.settings, src, dst));
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn floats<const MODE: i32>(s: &Settings, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        let one = _mm256_set1_ps(1.0);
+        let finite = |v: __m256| {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+            _mm256_and_ps(
+                v,
+                _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(f32::INFINITY)),
+            )
+        };
+        let mut from = [[0.0f32; 4]; 8];
+        for (src, dst) in src.chunks(8).zip(dst.chunks_mut(8)) {
+            let mut p = src.as_ptr();
+            if src.len() < 8 {
+                from[..src.len()].copy_from_slice(src);
+                p = from.as_ptr();
+            }
+            // SAFETY: eight pixels at `p`.
+            let two =
+                |i: usize| unsafe { _mm256_loadu2_m128(p.add(i + 4).cast(), p.add(i).cast()) };
+            let [r, g, b, a] = planes([two(0), two(1), two(2), two(3)]).map(finite);
+            let a = _mm256_min_ps(one, _mm256_max_ps(_mm256_setzero_ps(), a));
+            let keep = _mm256_movemask_ps(decide::<MODE>(s, [r, g, b, a]));
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = [(keep >> i & 1) as f32; 4];
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -938,5 +1310,60 @@ mod tests {
         }
         .sanitized();
         assert_eq!(s.threshold, 0.5);
+    }
+
+    #[test]
+    fn fast_rows_equal_the_pixel_formula_for_any_value() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            -0.0,
+            0.0,
+            1e-7,
+            3e30,
+            -2.0,
+            1.0,
+        ];
+        let src: Vec<[f32; 4]> = (0..1003usize)
+            .map(|i| {
+                std::array::from_fn(|c| match (i * 7 + c * 3) % 13 {
+                    k @ 0..=8 if i % 3 == 0 => odd[k],
+                    _ => (i * 13 + c * 101) as f32 % 1021.0 / 900.0,
+                })
+            })
+            .collect();
+        // All 256 values of a channel, greys, and groups without, with
+        // some and with full alpha.
+        let bytes: Vec<u8> = (0..48_012usize)
+            .map(|i| match (i / 32 % 5, i % 4) {
+                (0..=1, 3) => 255,
+                (2, 3) => 0,
+                (1, _) => (i / 160) as u8,
+                _ => (i * 31 + i / 251) as u8,
+            })
+            .collect();
+        for mode in (1..=15).map(Mode::from_popup) {
+            for threshold in [0.0, 0.004, 0.33, 0.5, 0.9, 1.0] {
+                for invert in [false, true] {
+                    let target = [0.2, 1.0, 0.6];
+                    let s = Settings {
+                        mode,
+                        threshold,
+                        target,
+                        invert,
+                    };
+                    let judge = Judge::new(s);
+                    let (mut a, mut b) = (vec![[9.0; 4]; src.len()], vec![[0.0; 4]; src.len()]);
+                    judge.row(&src, &mut a);
+                    judge.row_scalar(&src, &mut b);
+                    assert_eq!(a, b, "{s:?}");
+                    let (mut a, mut b) = (vec![9; bytes.len()], vec![0; bytes.len()]);
+                    judge.row_bgra8(&bytes, &mut a);
+                    judge.row_bgra8_scalar(&bytes, &mut b);
+                    assert_eq!(a, b, "{s:?}");
+                }
+            }
+        }
     }
 }
