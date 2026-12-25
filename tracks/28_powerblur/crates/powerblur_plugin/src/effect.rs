@@ -347,37 +347,91 @@ impl Rows {
     }
 }
 
-/// Tables per value row: `suf`, `pre`, `tot`, a padded row each.
+/// Tables per value row: `suf`, `pre`, `tot`.
 const TABLES: usize = 3;
 
-/// Fills the three tables of one channel's padded value row.
-fn build_tables(values: &[f32], out: &mut [f32], g: Grid, rows: Rows) {
+/// Fills the three tables (one after the other in `out`) of the pixels
+/// `from..to` of one channel's padded value row, extended to whole blocks.
+/// Returns the pixel of the tables' first element.
+fn build_tables(
+    values: &[f32],
+    out: &mut [f32],
+    g: Grid,
+    rows: Rows,
+    (from, to): (isize, isize),
+) -> isize {
     let w = rows.w;
     let v = &values[rows.pad..rows.pad + w];
-    let (suf_row, rest) = out.split_at_mut(rows.stride);
-    let (pre_row, tot_row) = rest.split_at_mut(rows.stride);
-    let suf = &mut suf_row[rows.pad..rows.pad + w];
-    let pre = &mut pre_row[rows.pad..rows.pad + w];
-    let tot = rows.body(tot_row, 0.0, 0.0);
+    let bs = g.bs as isize;
+    let off = g.off as isize;
+    let base = (from + off).div_euclid(bs) * bs - off;
+    let len = ((to + off + bs - 1).div_euclid(bs) * bs - off - base) as usize;
+    let (suf, rest) = out.split_at_mut(out.len() / TABLES);
+    let (pre, tot) = rest.split_at_mut(rest.len() / 2);
+    let (suf, pre, tot) = (&mut suf[..len], &mut pre[..len], &mut tot[..len]);
     let blocks = g.count(w);
-    for k in 0..blocks {
-        let x0 = (k * g.bs).max(g.off) - g.off;
-        let x1 = ((k + 1) * g.bs).min(w + g.off) - g.off;
-        let (v, pre, suf) = (&v[x0..x1], &mut pre[x0..x1], &mut suf[x0..x1]);
-        let n = v.len();
+    // The part inside the row, block by block.
+    let x0 = base.clamp(0, w as isize) as usize;
+    let x1 = (base + len as isize).clamp(0, w as isize) as usize;
+    let mut x = x0;
+    while x < x1 {
+        let k = g.block(x);
+        let end = |k: usize| ((k + 1) * g.bs - g.off).min(w);
+        let inner = |k: usize| k > 0 && k + 1 < blocks;
+        let at = (x as isize - base) as usize;
+        let (n, e) = (end(k) - x, end(k));
+        // Two whole blocks side by side: their sums wait for each other's
+        // additions no more than for their own.
+        if n == g.bs && e + n <= x1 {
+            let (a, b) = v[x..x + 2 * n].split_at(n);
+            let (pre_a, pre_b) = pre[at..at + 2 * n].split_at_mut(n);
+            let (suf_a, suf_b) = suf[at..at + 2 * n].split_at_mut(n);
+            let mut s = [0.0f32; 4];
+            for i in 0..n {
+                s[0] += a[i];
+                s[1] += b[i];
+                s[2] += a[n - 1 - i];
+                s[3] += b[n - 1 - i];
+                pre_a[i] = s[0];
+                pre_b[i] = s[1];
+                suf_a[n - 1 - i] = s[2];
+                suf_b[n - 1 - i] = s[3];
+            }
+            tot[at..at + n].fill(if inner(k) { s[0] } else { 0.0 });
+            tot[at + n..at + 2 * n].fill(if inner(k + 1) { s[1] } else { 0.0 });
+            x += 2 * n;
+            continue;
+        }
         let (mut up, mut down) = (0.0f32, 0.0f32);
         for i in 0..n {
-            up += v[i];
-            pre[i] = up;
-            down += v[n - 1 - i];
-            suf[n - 1 - i] = down;
+            up += v[x + i];
+            pre[at + i] = up;
+            down += v[e - 1 - i];
+            suf[at + n - 1 - i] = down;
         }
-        let inner = k > 0 && k + 1 < blocks;
-        tot[x0..x1].fill(if inner { up } else { 0.0 });
+        tot[at..at + n].fill(if inner(k) { up } else { 0.0 });
+        x = e;
     }
-    let (first, last) = (suf[0], pre[w - 1]);
-    rows.body(suf_row, first, 0.0);
-    rows.body(pre_row, 0.0, last);
+    // Beyond the edges.
+    let left = ((-base).max(0) as usize).min(len);
+    if left > 0 {
+        suf[..left].fill(
+            v[..(g.bs - g.off).min(w)]
+                .iter()
+                .rev()
+                .fold(0.0, |a, b| a + b),
+        );
+        pre[..left].fill(0.0);
+        tot[..left].fill(0.0);
+    }
+    let right = ((w as isize - base).max(0) as usize).min(len);
+    if right < len {
+        let start = ((blocks - 1) * g.bs).max(g.off) - g.off;
+        pre[right..].fill(v[start..].iter().fold(0.0, |a, b| a + b));
+        suf[right..].fill(0.0);
+        tot[right..].fill(0.0);
+    }
+    base
 }
 
 /// Each pixel's block number (of the pixel clamped to the row), padded.
@@ -516,46 +570,34 @@ impl Lanes for std::arch::x86_64::__m256 {
     }
 }
 
-/// One output row of one channel: where the disc's rows are.
+/// One output row of one channel, summed directly.
 struct Disc<'a> {
     rows: Rows,
-    /// The channel's value rows and tables (`tables` empty for direct sums).
+    /// The channel's value rows.
     values: &'a [f32],
-    tables: &'a [f32],
-    /// Half width, start of the padded value row and of the padded tables,
-    /// top to bottom.
-    spans: &'a [(usize, usize, usize)],
-    blocks: &'a [f32],
-    bs: usize,
+    /// Half width and start of the padded value row, top to bottom.
+    spans: &'a [(usize, usize)],
 }
 
 /// Lanes per step.
 const VECS: usize = STEP / 8;
 
-/// Adds the edge terms of a span: the first and the last pixel times the
-/// number of missing pixels, for the outputs from `x` on.
+/// The first and the last pixel of `row` times the number of pixels a span
+/// misses beyond them, for the eight outputs from `x` on.
 #[inline(always)]
-unsafe fn add_edges<L: Lanes>(
-    acc: &mut [L; VECS],
-    row: *const f32,
-    w: usize,
-    x: usize,
-    half: usize,
-) {
+unsafe fn edges<L: Lanes>(row: *const f32, w: usize, x: usize, half: usize) -> (L, L) {
     // SAFETY: the caller's: `row` has `w` pixels.
     unsafe {
         let steps = L::load([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0].as_ptr());
         let (first, last) = (L::splat(*row), L::splat(*row.add(w - 1)));
-        for v in 0..VECS {
-            let at = |k: isize| L::splat((k + (x + 8 * v) as isize) as f32).add(steps);
-            let left = L::splat(0.0).sub(at(-(half as isize))).positive();
-            let right = at(half as isize - (w as isize - 1)).positive();
-            acc[v] = acc[v].add(left.mul(first)).add(right.mul(last));
-        }
+        let at = |k: isize| L::splat((k + x as isize) as f32).add(steps);
+        let left = L::splat(0.0).sub(at(-(half as isize))).positive();
+        let right = at(half as isize - (w as isize - 1)).positive();
+        (left.mul(first), right.mul(last))
     }
 }
 
-/// The disc sums of the outputs `x..x + STEP`.
+/// The direct disc sums of the outputs `x..x + STEP`.
 #[inline(always)]
 unsafe fn sum_step<L: Lanes>(d: &Disc, x: usize, out: *mut f32) {
     let w = d.rows.w;
@@ -563,66 +605,19 @@ unsafe fn sum_step<L: Lanes>(d: &Disc, x: usize, out: *mut f32) {
     // slices; x + STEP + half <= stride - pad.
     unsafe {
         let mut acc = [L::splat(0.0); VECS];
-        for &(half, value_row, table_row) in d.spans {
+        for &(half, value_row) in d.spans {
             let row = d.values.as_ptr().add(value_row + d.rows.pad);
             let a = row.add(x).wrapping_sub(half);
-            let edge = x < half || x + STEP + half > w;
-            if d.tables.is_empty() {
-                for k in 0..=2 * half {
-                    for (v, acc) in acc.iter_mut().enumerate() {
-                        *acc = acc.add(L::load(a.add(k + 8 * v)));
-                    }
-                }
-            } else {
-                let suf = d.tables.as_ptr().add(table_row + d.rows.pad + x - half);
-                let pre = suf.add(d.rows.stride + 2 * half);
-                let tot = suf.add(2 * d.rows.stride);
-                let block = d.blocks.as_ptr().add(d.rows.pad + x - half);
-                // Blocks between the ends: `inner`, and one more where the
-                // span's phase makes it touch another block.
-                let inner = 2 * half / d.bs;
-                if inner == 0 || edge {
-                    for (v, acc) in acc.iter_mut().enumerate() {
-                        let first = L::load(block.add(8 * v));
-                        let last = L::load(block.add(8 * v + 2 * half));
-                        let crossing = first.less(last);
-                        let one = L::splat(1.0);
-                        let within = last.less(first.add(one));
-                        if within.any() {
-                            // Pixels no lane reads inside the row are 0.
-                            let at = x + 8 * v;
-                            let from = half.saturating_sub(at + 7);
-                            let to = (2 * half).min((w + half).saturating_sub(at + 1));
-                            for k in from..=to {
-                                *acc = acc.add(L::load(a.add(8 * v + k)).and(within));
-                            }
-                        }
-                        if crossing.any() {
-                            *acc = acc.add(L::load(suf.add(8 * v)).and(crossing));
-                            for t in 1..=inner {
-                                let at = 8 * v + t * d.bs;
-                                let between = L::load(block.add(at)).less(last);
-                                *acc = acc.add(L::load(tot.add(at)).and(between));
-                            }
-                            *acc = acc.add(L::load(pre.add(8 * v)).and(crossing));
-                        }
-                    }
-                } else {
-                    for (v, acc) in acc.iter_mut().enumerate() {
-                        let mut s = acc.add(L::load(suf.add(8 * v)));
-                        for t in 1..inner {
-                            s = s.add(L::load(tot.add(8 * v + t * d.bs)));
-                        }
-                        let at = 8 * v + inner * d.bs;
-                        let last = L::load(block.add(8 * v + 2 * half));
-                        let between = L::load(block.add(at)).less(last);
-                        s = s.add(L::load(tot.add(at)).and(between));
-                        *acc = s.add(L::load(pre.add(8 * v)));
-                    }
+            for k in 0..=2 * half {
+                for (v, acc) in acc.iter_mut().enumerate() {
+                    *acc = acc.add(L::load(a.add(k + 8 * v)));
                 }
             }
-            if edge {
-                add_edges(&mut acc, row, w, x, half);
+            if x < half || x + STEP + half > w {
+                for (v, acc) in acc.iter_mut().enumerate() {
+                    let (left, right) = edges(row, w, x + 8 * v, half);
+                    *acc = acc.add(left).add(right);
+                }
             }
         }
         for (v, acc) in acc.iter().enumerate() {
@@ -631,16 +626,14 @@ unsafe fn sum_step<L: Lanes>(d: &Disc, x: usize, out: *mut f32) {
     }
 }
 
-/// The disc sums of the outputs `from..to` (`from` a multiple of [`STEP`]).
-/// `out` starts at pixel 0 and has room for whole steps.
+/// The direct disc sums of the outputs `from..to` (`from` a multiple of
+/// [`STEP`]). `out` starts at pixel 0 and has room for whole steps.
 fn sum_row(d: &Disc, from: usize, to: usize, out: &mut [f32]) {
     let rows = d.rows;
     let end = to.min(rows.w).next_multiple_of(STEP);
     assert!(from % STEP == 0 && end <= out.len() && end + rows.pad <= rows.stride);
-    assert!(d.blocks.len() >= rows.stride || d.tables.is_empty());
-    for &(half, value_row, table_row) in d.spans {
+    for &(half, value_row) in d.spans {
         assert!(half + STEP <= rows.pad && value_row + rows.stride <= d.values.len());
-        assert!(d.tables.is_empty() || table_row + TABLES * rows.stride <= d.tables.len());
     }
     #[inline(always)]
     unsafe fn all<L: Lanes>(d: &Disc, from: usize, end: usize, out: &mut [f32]) {
@@ -662,6 +655,772 @@ fn sum_row(d: &Disc, from: usize, to: usize, out: &mut [f32]) {
     }
     // SAFETY: the ranges are checked above.
     unsafe { all::<Plain>(d, from, end, out) }
+}
+
+/// Output rows that share their input rows' tables.
+const TABLE_BLOCK: usize = 64;
+
+/// A half width of the disc: its rows `dy` and its runs.
+struct Half {
+    half: usize,
+    dys: Vec<i32>,
+    runs: Vec<Run>,
+}
+
+/// The disc's distinct half widths.
+fn disc_halves(spans: &[(i32, i32)], tables: BlockTables) -> Vec<Half> {
+    let mut halves: Vec<Half> = Vec::new();
+    for &(dy, half) in spans {
+        let half = half as usize;
+        match halves.iter_mut().find(|h| h.half == half) {
+            Some(h) => h.dys.push(dy),
+            None => halves.push(Half {
+                half,
+                dys: vec![dy],
+                runs: tables.runs(half),
+            }),
+        }
+    }
+    halves
+}
+
+/// Outputs of neighbouring blocks that are summed together: vectors of eight
+/// blocks.
+const TILE_VECS: usize = 2;
+const TILE: usize = 8 * TILE_VECS;
+
+/// Output rows summed at a time; their sums stay in the L1 cache.
+const SUM_ROWS: usize = 32;
+
+/// The outputs at the same place of their blocks (`first..first + len`) need
+/// the same terms at every block, so whole vectors hold the same places of
+/// eight neighbouring blocks: no lane ever waits for a longer span.
+struct Run {
+    first: usize,
+    len: usize,
+    /// Where the terms of place `first` are in the block tables, in the order
+    /// they are added. The first and the last one move on with the place...
+    terms: Vec<usize>,
+    /// ...and those between them only when they are single pixels: whole
+    /// blocks do not.
+    pixels: bool,
+}
+
+/// A row's tables by place in the block, then block: values, `suf`, `pre`
+/// (whose last place is `tot`), `bs * width` each.
+#[derive(Clone, Copy)]
+struct BlockTables {
+    bs: usize,
+    /// Blocks before the tile's first one, and in all (a multiple of 8).
+    pad: usize,
+    width: usize,
+}
+
+impl BlockTables {
+    fn new(g: Grid, ext: usize) -> Self {
+        let pad = ext.div_ceil(g.bs);
+        BlockTables {
+            bs: g.bs,
+            pad,
+            width: (TILE + 2 * pad).next_multiple_of(8),
+        }
+    }
+
+    /// The runs of the half width `half`.
+    fn runs(&self, half: usize) -> Vec<Run> {
+        let bs = self.bs as isize;
+        let half = half as isize;
+        let mut runs: Vec<Run> = Vec::new();
+        for place in 0..bs {
+            let (a, b) = (place - half, place + half);
+            let (ka, kb) = (a.div_euclid(bs), b.div_euclid(bs));
+            let at = |table: isize, place: isize, block: isize| {
+                ((table * bs + place) * self.width as isize + self.pad as isize + block) as usize
+            };
+            let pixels = ka == kb;
+            let terms: Vec<usize> = if pixels {
+                (a..=b).map(|i| at(0, i.rem_euclid(bs), ka)).collect()
+            } else {
+                let whole = (ka + 1..kb).map(|k| at(2, bs - 1, k));
+                std::iter::once(at(1, a.rem_euclid(bs), ka))
+                    .chain(whole)
+                    .chain([at(2, b.rem_euclid(bs), kb)])
+                    .collect()
+            };
+            if let Some(run) = runs.last_mut() {
+                let step = run.len * self.width;
+                let ends = |t: &[usize]| (t[0], t[t.len() - 1]);
+                let (first, last) = ends(&run.terms);
+                if run.pixels == pixels
+                    && run.terms.len() == terms.len()
+                    && ends(&terms) == (first + step, last + step)
+                {
+                    run.len += 1;
+                    continue;
+                }
+            }
+            runs.push(Run {
+                first: place as usize,
+                len: 1,
+                terms,
+                pixels,
+            });
+        }
+        for run in &runs {
+            let moved = (run.len - 1) * self.width;
+            let end = 3 * self.bs * self.width;
+            let (first, last) = (run.terms[0], run.terms[run.terms.len() - 1]);
+            assert!(first.max(last) + moved + TILE <= end);
+            let stay = if run.pixels { moved } else { 0 };
+            assert!(run.terms.iter().all(|t| t + stay + TILE <= end));
+        }
+        runs
+    }
+
+    /// The tables of the values already in place.
+    #[inline(always)]
+    unsafe fn build<L: Lanes>(&self, values: &[f32], out: &mut [f32]) {
+        let len = self.bs * self.width;
+        assert!(values.len() >= len && out.len() >= 3 * len);
+        for b in (0..self.width).step_by(8) {
+            // SAFETY: b + 8 <= width.
+            unsafe {
+                let v = values.as_ptr().add(b);
+                let out = out.as_mut_ptr().add(b);
+                let (mut up, mut down) = (L::splat(0.0), L::splat(0.0));
+                for i in 0..self.bs {
+                    let (first, last) = (i * self.width, (self.bs - 1 - i) * self.width);
+                    let value = L::load(v.add(first));
+                    value.store(out.add(first));
+                    up = up.add(value);
+                    up.store(out.add(2 * len + first));
+                    down = down.add(L::load(v.add(last)));
+                    down.store(out.add(len + last));
+                }
+            }
+        }
+    }
+}
+
+const ONLY: usize = usize::MAX - 1;
+
+/// Adds a run's terms to the sums at `targets`, up to four at a time.
+/// Sums are ordered by place, then block.
+#[inline(always)]
+unsafe fn add_run<L: Lanes>(
+    run: &Run,
+    tables: &[f32],
+    width: usize,
+    targets: &[usize],
+    acc: &mut [Eight],
+) {
+    /// `M`: number of terms between the first and the last, if it is known;
+    /// ONLY: the first term is the last one.
+    #[inline(always)]
+    unsafe fn some<L: Lanes, const N: usize, const M: usize>(
+        run: &Run,
+        tables: &[f32],
+        width: usize,
+        targets: &[usize],
+        acc: &mut [Eight],
+    ) {
+        let mut at = [std::ptr::null_mut::<f32>(); N];
+        for (at, &t) in at.iter_mut().zip(targets) {
+            *at = acc[t + run.first * TILE_VECS..][..run.len * TILE_VECS]
+                .as_mut_ptr()
+                .cast();
+        }
+        let ends = 1..run.terms.len().max(2) - 1;
+        let (mut first, mut last) = (run.terms[0], run.terms[run.terms.len() - 1]);
+        let mut between = &run.terms[ends];
+        if M < ONLY {
+            between = &between[..M];
+        }
+        let step = if run.pixels { width } else { 0 };
+        let mut moved = 0;
+        // SAFETY: `BlockTables::runs` keeps the terms inside the tables, whose
+        // size `add_row` checks.
+        unsafe {
+            let tables = tables.as_ptr();
+            for place in 0..run.len {
+                for v in 0..TILE_VECS {
+                    let mut sums = [L::splat(0.0); N];
+                    for (s, at) in sums.iter_mut().zip(at) {
+                        *s = L::load(at.add((place * TILE_VECS + v) * 8));
+                    }
+                    if M != ONLY {
+                        let term = L::load(tables.add(first + 8 * v));
+                        for s in &mut sums {
+                            *s = s.add(term);
+                        }
+                    }
+                    for t in between {
+                        let term = L::load(tables.add(t + moved + 8 * v));
+                        for s in &mut sums {
+                            *s = s.add(term);
+                        }
+                    }
+                    let term = L::load(tables.add(last + 8 * v));
+                    for (s, at) in sums.iter_mut().zip(at) {
+                        s.add(term).store(at.add((place * TILE_VECS + v) * 8));
+                    }
+                }
+                first += width;
+                last += width;
+                moved += step;
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn all<L: Lanes, const N: usize>(
+        run: &Run,
+        tables: &[f32],
+        width: usize,
+        targets: &[usize],
+        acc: &mut [Eight],
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            match run.terms.len() {
+                1 => some::<L, N, ONLY>(run, tables, width, targets, acc),
+                2 => some::<L, N, 0>(run, tables, width, targets, acc),
+                3 => some::<L, N, 1>(run, tables, width, targets, acc),
+                4 => some::<L, N, 2>(run, tables, width, targets, acc),
+                _ => some::<L, N, { usize::MAX }>(run, tables, width, targets, acc),
+            }
+        }
+    }
+    for targets in targets.chunks(4) {
+        // SAFETY: the caller's.
+        unsafe {
+            match targets.len() {
+                1 => all::<L, 1>(run, tables, width, targets, acc),
+                2 => all::<L, 2>(run, tables, width, targets, acc),
+                3 => all::<L, 3>(run, tables, width, targets, acc),
+                _ => all::<L, 4>(run, tables, width, targets, acc),
+            }
+        }
+    }
+}
+
+/// `to[y * columns + x] = from[x * rows + y]`; both multiples of eight.
+fn transpose(from: &[f32], to: &mut [f32], rows: usize, columns: usize) {
+    assert!(rows % 8 == 0 && columns % 8 == 0);
+    assert!(from.len() >= rows * columns && to.len() >= rows * columns);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(from: &[f32], to: &mut [f32], rows: usize, columns: usize) {
+            for y in (0..rows).step_by(8) {
+                for x in (0..columns).step_by(8) {
+                    // SAFETY: the 8x8 block at (x, y) is inside.
+                    unsafe {
+                        let from = from.as_ptr().add(x * rows + y);
+                        let to = to.as_mut_ptr().add(y * columns + x);
+                        let mut a = [_mm256_setzero_ps(); 8];
+                        for (i, a) in a.iter_mut().enumerate() {
+                            *a = _mm256_loadu_ps(from.add(i * rows));
+                        }
+                        let mut b = a;
+                        for i in 0..4 {
+                            b[2 * i] = _mm256_unpacklo_ps(a[2 * i], a[2 * i + 1]);
+                            b[2 * i + 1] = _mm256_unpackhi_ps(a[2 * i], a[2 * i + 1]);
+                        }
+                        for i in [0, 4] {
+                            a[i] = _mm256_shuffle_ps::<0x44>(b[i], b[i + 2]);
+                            a[i + 1] = _mm256_shuffle_ps::<0xee>(b[i], b[i + 2]);
+                            a[i + 2] = _mm256_shuffle_ps::<0x44>(b[i + 1], b[i + 3]);
+                            a[i + 3] = _mm256_shuffle_ps::<0xee>(b[i + 1], b[i + 3]);
+                        }
+                        for i in 0..4 {
+                            let low = _mm256_permute2f128_ps::<0x20>(a[i], a[i + 4]);
+                            let high = _mm256_permute2f128_ps::<0x31>(a[i], a[i + 4]);
+                            _mm256_storeu_ps(to.add(i * columns), low);
+                            _mm256_storeu_ps(to.add((i + 4) * columns), high);
+                        }
+                    }
+                }
+            }
+        }
+        if ae_detmath::x4::available() {
+            // SAFETY: AVX2 is present, the lengths are checked.
+            return unsafe { avx2(from, to, rows, columns) };
+        }
+    }
+    for (y, to) in to[..rows * columns].chunks_exact_mut(columns).enumerate() {
+        for (x, to) in to.iter_mut().enumerate() {
+            *to = from[x * rows + y];
+        }
+    }
+}
+
+/// The disc sums through the row tables.
+///
+/// The loops run by input row: a pixel's spans still arrive from top to
+/// bottom, but one row's tables are read once for all the output rows they
+/// belong to. Output rows at which the disc is equally wide add exactly the
+/// same terms, so the terms are looked up once and added to each of them.
+struct TableSums<'a> {
+    rows: Rows,
+    grid: Grid,
+    channels: usize,
+    h: usize,
+    /// The channels' padded value rows, row by row.
+    values: &'a [f32],
+    blocks: Vec<f32>,
+    halves: Vec<Half>,
+    by_block: BlockTables,
+    ext: usize,
+}
+
+/// Eight aligned lanes in memory.
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+struct Eight([f32; 8]);
+
+/// The tables of one row: `suf` at pixel 0 (possibly out of bounds, only
+/// offset), and the distance to `pre` and from there to `tot`.
+#[derive(Clone, Copy)]
+struct Tables {
+    suf: *const f32,
+    stride: usize,
+}
+
+impl TableSums<'_> {
+    /// The sums of channel `c` for the output rows from `y0` on, `out.len() /
+    /// len` rows of `len` (w in whole steps). `skip` marks the steps nobody
+    /// needs, row by row.
+    fn sum(&self, c: usize, y0: usize, skip: &[bool], out: &mut [f32]) {
+        let w = self.rows.w;
+        let len = w.next_multiple_of(STEP);
+        let count = out.len() / len;
+        assert!(self.values.len() >= self.h * self.channels * self.rows.stride);
+        assert!(skip.len() >= count * len / STEP);
+        // The blocks no span reaches beyond the row from.
+        let Grid { bs, off } = self.grid;
+        let b0 = (self.ext + off).div_ceil(bs);
+        let b1 = (w + off).saturating_sub(self.ext) / bs;
+        if b1 < b0 + 8 {
+            return self.sum_edges(c, y0, skip, 0..w, out);
+        }
+        self.sum_edges(c, y0, skip, 0..b0 * bs - off, out);
+        self.sum_edges(c, y0, skip, (b1 * bs - off) / STEP * STEP..w, out);
+        self.sum_blocks(c, y0, skip, b0..b1, out);
+    }
+
+    /// The row of channel `c` that stands for row `y`, clamped to the frame.
+    fn row(&self, y: i32) -> usize {
+        y.clamp(0, self.h as i32 - 1) as usize
+    }
+
+    /// [`Self::sum`] of the outputs in `blocks`.
+    fn sum_blocks(
+        &self,
+        c: usize,
+        y0: usize,
+        skip: &[bool],
+        blocks: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        let Grid { bs, off } = self.grid;
+        let (w, rows, t) = (self.rows.w, self.rows, self.by_block);
+        let len = w.next_multiple_of(STEP);
+        let count = out.len() / len;
+        let ext = self.ext as i32;
+        let (first, last) = (y0 as i32 - ext, (y0 + count) as i32 + ext);
+        let (r0, r1) = (self.row(first), self.row(last - 1) + 1);
+        let size = bs * t.width;
+        let mut values = vec![0.0f32; (r1 - r0) * size];
+        let mut whole = vec![0.0f32; size];
+        let mut tables = vec![0.0f32; 3 * size];
+        let sums = bs * TILE_VECS;
+        let mut acc = vec![Eight([0.0; 8]); SUM_ROWS * sums];
+        let mut sorted = vec![0.0f32; bs * TILE];
+        let mut targets = Vec::with_capacity(SUM_ROWS);
+        for b in blocks.clone().step_by(TILE) {
+            // The rows' pixels by place; beyond the row they are 0.
+            let x0 = ((b - t.pad) * bs) as isize - off as isize + rows.pad as isize;
+            for (r, values) in (r0..r1).zip(values.chunks_exact_mut(size)) {
+                let row = &self.values[(r * self.channels + c) * rows.stride..][..rows.stride];
+                let from = if x0 >= 0 && x0 as usize + size <= row.len() {
+                    &row[x0 as usize..][..size]
+                } else {
+                    let start = x0.max(0) as usize;
+                    let end = (x0 + size as isize).min(row.len() as isize) as usize;
+                    whole.fill(0.0);
+                    whole[(start as isize - x0) as usize..][..end - start]
+                        .copy_from_slice(&row[start..end]);
+                    &whole
+                };
+                transpose(from, values, bs, t.width);
+            }
+            let x0 = b * bs - off;
+            let x1 = (b + TILE).min(blocks.end) * bs - off;
+            let skipped = |i: usize| {
+                skip[i * len / STEP..][x0 / STEP..x1.div_ceil(STEP)]
+                    .iter()
+                    .all(|s| *s)
+            };
+            for i0 in (0..count).step_by(SUM_ROWS) {
+                let i1 = (i0 + SUM_ROWS).min(count);
+                let used: [bool; SUM_ROWS] =
+                    std::array::from_fn(|i| i0 + i < i1 && !skipped(i0 + i));
+                if !used.contains(&true) {
+                    continue;
+                }
+                acc.fill(Eight([0.0; 8]));
+                let top = (y0 + i0) as i32;
+                for y in top - ext..(y0 + i1) as i32 + ext {
+                    let values = &values[(self.row(y) - r0) * size..][..size];
+                    self.add_row(y - top, values, &used, &mut tables, &mut targets, &mut acc);
+                }
+                for i in (i0..i1).filter(|i| used[i - i0]) {
+                    let acc = &acc[(i - i0) * sums..][..sums];
+                    // SAFETY: eight floats each.
+                    let acc = unsafe { std::slice::from_raw_parts(acc.as_ptr().cast(), 8 * sums) };
+                    transpose(acc, &mut sorted, TILE, bs);
+                    out[i * len + x0..i * len + x1].copy_from_slice(&sorted[..x1 - x0]);
+                }
+            }
+        }
+    }
+
+    /// Adds an input row (`y` rows below the first output row) to the sums of
+    /// the `used` output rows it belongs to.
+    fn add_row(
+        &self,
+        y: i32,
+        values: &[f32],
+        used: &[bool; SUM_ROWS],
+        tables: &mut [f32],
+        targets: &mut Vec<usize>,
+        acc: &mut [Eight],
+    ) {
+        #[inline(always)]
+        unsafe fn add<L: Lanes>(
+            s: &TableSums,
+            y: i32,
+            values: &[f32],
+            used: &[bool; SUM_ROWS],
+            tables: &mut [f32],
+            targets: &mut Vec<usize>,
+            acc: &mut [Eight],
+        ) {
+            assert!(tables.len() >= 3 * s.by_block.bs * s.by_block.width);
+            // SAFETY: the caller's: the CPU has the instructions.
+            unsafe {
+                s.by_block.build::<L>(values, tables);
+                for half in &s.halves {
+                    targets.clear();
+                    for dy in &half.dys {
+                        let i = y - dy;
+                        if (0..SUM_ROWS as i32).contains(&i) && used[i as usize] {
+                            targets.push(i as usize * s.grid.bs * TILE_VECS);
+                        }
+                    }
+                    for run in &half.runs {
+                        add_run::<L>(run, tables, s.by_block.width, targets, acc);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2")]
+            unsafe fn avx2(
+                s: &TableSums,
+                y: i32,
+                values: &[f32],
+                used: &[bool; SUM_ROWS],
+                tables: &mut [f32],
+                targets: &mut Vec<usize>,
+                acc: &mut [Eight],
+            ) {
+                type L = std::arch::x86_64::__m256;
+                unsafe { add::<L>(s, y, values, used, tables, targets, acc) }
+            }
+            if ae_detmath::x4::available() {
+                // SAFETY: AVX2 is present.
+                return unsafe { avx2(self, y, values, used, tables, targets, acc) };
+            }
+        }
+        // SAFETY: nothing needed.
+        unsafe { add::<Plain>(self, y, values, used, tables, targets, acc) }
+    }
+
+    /// [`Self::sum`] of the outputs `range` (from a whole step on), whose
+    /// spans may reach beyond the row.
+    fn sum_edges(
+        &self,
+        c: usize,
+        y0: usize,
+        skip: &[bool],
+        range: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        let (w, rows) = (self.rows.w, self.rows);
+        let len = w.next_multiple_of(STEP);
+        let count = out.len() / len;
+        assert!(self.blocks.len() >= rows.stride && self.ext + STEP <= rows.pad);
+        assert!(self.halves.iter().all(|h| h.half <= self.ext));
+        assert!(range.start % STEP == 0 && range.end <= w);
+        let first = y0 as i32 - self.ext as i32;
+        let last = (y0 + count + self.ext) as i32;
+        let (r0, r1) = (self.row(first), self.row(last - 1) + 1);
+        // Tiles whose tables stay in the cache.
+        let reach = self.ext + 8;
+        let tile = ((1usize << 16) / (r1 - r0)).clamp(2 * STEP, 1 << 16) / STEP * STEP;
+        let tile = tile.min(range.len().next_multiple_of(STEP));
+        let stride = tile + 2 * reach + 2 * self.grid.bs;
+        let mut tables = vec![0.0f32; (r1 - r0) * TABLES * stride];
+        let mut terms = vec![Eight([0.0; 8]); VECS * (self.grid.bs + self.ext / 2 + 8)];
+        let mut acc = vec![Eight([0.0; 8]); count * VECS];
+        let mut targets = Vec::with_capacity(count);
+        for x0 in range.clone().step_by(tile.max(STEP)) {
+            let reached = (x0 as isize - reach as isize, (x0 + tile + reach) as isize);
+            let mut base = 0;
+            for (r, out) in (r0..r1).zip(tables.chunks_exact_mut(TABLES * stride)) {
+                let values = &self.values[(r * self.channels + c) * rows.stride..][..rows.stride];
+                base = build_tables(values, out, self.grid, rows, reached);
+            }
+            for x in (x0..(x0 + tile).min(range.end)).step_by(STEP) {
+                let skipped = |i: usize| skip[(i * len + x) / STEP];
+                if (0..count).all(skipped) {
+                    continue;
+                }
+                acc.fill(Eight([0.0; 8]));
+                for y in first..last {
+                    let r = self.row(y);
+                    let at = (r - r0) * TABLES * stride;
+                    let tables = Tables {
+                        suf: tables[at..].as_ptr().wrapping_offset(-base),
+                        stride,
+                    };
+                    let row = (r * self.channels + c) * rows.stride + rows.pad;
+                    let row = self.values[row..].as_ptr();
+                    for h in &self.halves {
+                        targets.clear();
+                        targets.extend(h.dys.iter().filter_map(|dy| {
+                            let i = y - dy - y0 as i32;
+                            let ok = (0..count as i32).contains(&i) && !skipped(i as usize);
+                            ok.then_some(i as usize * VECS)
+                        }));
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        // SAFETY: the tables cover the tile and the disc's
+                        // extent, the value rows and block numbers the row
+                        // and their padding; `acc` has VECS elements at every
+                        // target.
+                        unsafe {
+                            self.add_spans(tables, row, x, h.half, &mut terms, &targets, &mut acc)
+                        };
+                    }
+                }
+                for (i, acc) in acc.chunks_exact(VECS).enumerate() {
+                    for (out, v) in out[i * len + x..][..STEP].chunks_exact_mut(8).zip(acc) {
+                        out.copy_from_slice(&v.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the spans of half width `half` around the outputs `x..x + STEP`
+    /// of one row to the sums at `targets`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn add_spans(
+        &self,
+        tables: Tables,
+        row: *const f32,
+        x: usize,
+        half: usize,
+        terms: &mut [Eight],
+        targets: &[usize],
+        acc: &mut [Eight],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2")]
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn avx2(
+                s: &TableSums,
+                tables: Tables,
+                row: *const f32,
+                x: usize,
+                half: usize,
+                terms: &mut [Eight],
+                targets: &[usize],
+                acc: &mut [Eight],
+            ) {
+                unsafe {
+                    type L = std::arch::x86_64::__m256;
+                    let ends = s.terms::<L>(tables, row, x, half, terms);
+                    add_terms::<L>(terms, ends, targets, acc);
+                }
+            }
+            if ae_detmath::x4::available() {
+                // SAFETY: AVX2 is present; the rest is the caller's.
+                return unsafe { avx2(self, tables, row, x, half, terms, targets, acc) };
+            }
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            let ends = self.terms::<Plain>(tables, row, x, half, terms);
+            add_terms::<Plain>(terms, ends, targets, acc);
+        }
+    }
+
+    /// The terms of the eight spans of every vector in the order they are
+    /// added, vector after vector; returns where each vector's terms end. A
+    /// lane with fewer terms than its neighbours gets +0 in between, which
+    /// changes no sum that started at +0.
+    #[inline(always)]
+    unsafe fn terms<L: Lanes>(
+        &self,
+        tables: Tables,
+        row: *const f32,
+        x: usize,
+        half: usize,
+        terms: &mut [Eight],
+    ) -> [usize; VECS] {
+        let w = self.rows.w;
+        let bs = self.grid.bs;
+        // Blocks between the ends: `inner`, and one more where the span's
+        // phase makes it touch another block.
+        let inner = 2 * half / bs;
+        let edge = x < half || x + STEP + half > w;
+        let mut n = 0;
+        let mut ends = [0; VECS];
+        // SAFETY: the caller's; at most max(2 half + 1, inner + 2) terms and
+        // two edges per vector, and 2 half + 1 > bs only when the span
+        // crosses blocks.
+        unsafe {
+            // Not closures: those would not be inlined into the AVX2 copy.
+            macro_rules! push {
+                ($v:expr) => {
+                    L::store($v, terms[n].0.as_mut_ptr());
+                    n += 1;
+                };
+            }
+            for (v, end) in ends.iter_mut().enumerate() {
+                let at = x + 8 * v;
+                let suf = tables.suf.wrapping_add(at).wrapping_sub(half);
+                let pre = suf.wrapping_add(tables.stride + 2 * half);
+                let tot = suf.wrapping_add(2 * tables.stride);
+                let block = self.blocks.as_ptr().add(self.rows.pad + at - half);
+                let first = L::load(block);
+                let last = L::load(block.add(2 * half));
+                let crossing = first.less(last);
+                let within = last.less(first.add(L::splat(1.0)));
+                let across = crossing.any();
+                if within.any() {
+                    // Pixels no lane reads inside the row are 0.
+                    let from = half.saturating_sub(at + 7);
+                    let to = (2 * half).min((w + half).saturating_sub(at + 1));
+                    let a = row.wrapping_add(at).wrapping_sub(half);
+                    if !across {
+                        for k in from..=to {
+                            push!(L::load(a.add(k)));
+                        }
+                    } else if inner == 0 && from < to {
+                        // Lanes inside one block add their pixels, the others
+                        // two sums: those can share the first and last term.
+                        let start = L::load(a.add(from)).and(within);
+                        push!(start.add(L::load(suf).and(crossing)));
+                        for k in from + 1..to {
+                            push!(L::load(a.add(k)).and(within));
+                        }
+                        let stop = L::load(a.add(to)).and(within);
+                        push!(stop.add(L::load(pre).and(crossing)));
+                    } else {
+                        for k in from..=to {
+                            push!(L::load(a.add(k)).and(within));
+                        }
+                        push!(L::load(suf).and(crossing));
+                        for t in 1..=inner {
+                            let between = L::load(block.add(t * bs)).less(last);
+                            push!(L::load(tot.wrapping_add(t * bs)).and(between));
+                        }
+                        push!(L::load(pre).and(crossing));
+                    }
+                } else {
+                    push!(L::load(suf));
+                    for t in 1..=inner {
+                        let v = L::load(tot.wrapping_add(t * bs));
+                        if t < inner && !edge {
+                            push!(v);
+                            continue;
+                        }
+                        let between = L::load(block.add(t * bs)).less(last);
+                        if between.any() {
+                            push!(v.and(between));
+                        }
+                    }
+                    push!(L::load(pre));
+                }
+                if edge {
+                    let (left, right) = edges::<L>(row, w, at, half);
+                    push!(left);
+                    push!(right);
+                }
+                *end = n;
+            }
+        }
+        ends
+    }
+}
+
+/// Adds every vector's terms to its sums at each target, up to four targets
+/// at a time.
+#[inline(always)]
+unsafe fn add_terms<L: Lanes>(
+    terms: &[Eight],
+    ends: [usize; VECS],
+    targets: &[usize],
+    acc: &mut [Eight],
+) {
+    #[inline(always)]
+    unsafe fn some<L: Lanes, const N: usize>(
+        terms: &[Eight],
+        ends: [usize; VECS],
+        targets: &[usize],
+        acc: &mut [Eight],
+    ) {
+        let targets: [usize; N] = std::array::from_fn(|i| targets[i]);
+        let mut start = 0;
+        for (v, end) in ends.into_iter().enumerate() {
+            // SAFETY: eight lanes each.
+            unsafe {
+                let mut sums = [L::splat(0.0); N];
+                for (s, t) in sums.iter_mut().zip(targets) {
+                    *s = L::load(acc[t + v].0.as_ptr());
+                }
+                for term in &terms[start..end] {
+                    let term = L::load(term.0.as_ptr());
+                    for s in &mut sums {
+                        *s = s.add(term);
+                    }
+                }
+                for (t, s) in targets.into_iter().zip(sums) {
+                    s.store(acc[t + v].0.as_mut_ptr());
+                }
+            }
+            start = end;
+        }
+    }
+    for targets in targets.chunks(4) {
+        // SAFETY: the caller's.
+        unsafe {
+            match targets.len() {
+                1 => some::<L, 1>(terms, ends, targets, acc),
+                2 => some::<L, 2>(terms, ends, targets, acc),
+                3 => some::<L, 3>(terms, ends, targets, acc),
+                _ => some::<L, 4>(terms, ends, targets, acc),
+            }
+        }
+    }
 }
 
 /// Output rows per band. The tables are built per band (its rows plus
@@ -856,16 +1615,22 @@ fn run<T: Send>(
     let taps: i32 = spans.iter().map(|&(_, half)| 2 * half + 1).sum();
     let grid = Grid::new(s.radius, x_origin);
     let direct = direct_sums(s.radius);
-    let blocks = if direct {
-        Vec::new()
-    } else {
-        block_numbers(grid, rows)
-    };
-    let table_len = TABLES * row_len;
-    let band = band_rows(h, ext).next_multiple_of(BLOCK);
+    let table = (!direct).then(|| TableSums {
+        rows,
+        grid,
+        channels,
+        h,
+        values: &values,
+        blocks: block_numbers(grid, rows),
+        halves: disc_halves(&spans, BlockTables::new(grid, ext)),
+        by_block: BlockTables::new(grid, ext),
+        ext,
+    });
+    let block = if direct { BLOCK } else { TABLE_BLOCK };
+    let band = band_rows(h, ext).next_multiple_of(block);
     // Columns summed before moving on to the next output row, so that the
-    // rows and tables of a disc stay in the cache.
-    let reach = (2 * ext + BLOCK) * if direct { 4 } else { 16 };
+    // rows of a disc stay in the cache.
+    let reach = (2 * ext + BLOCK) * 4;
     let columns = ((1usize << 20) / reach).clamp(2 * STEP, 1 << 16) / STEP * STEP;
     for y0 in (0..h).step_by(band) {
         if cancel() {
@@ -873,27 +1638,11 @@ fn run<T: Send>(
         }
         let n = workers();
         let y1 = (y0 + band).min(h);
-        let t0 = y0.saturating_sub(ext);
-        let t1 = (y1 + ext).min(h);
-        let tables = if direct {
-            Vec::new()
-        } else {
-            let build = |r0: usize, chunk: &mut [f32]| {
-                for (i, out) in chunk.chunks_exact_mut(TABLES * rows.stride).enumerate() {
-                    let row = (t0 + r0) * channels + i;
-                    build_tables(&values[row * rows.stride..][..rows.stride], out, grid, rows);
-                }
-            };
-            // SAFETY: every row is written completely before it is read.
-            unsafe { new_rows((t1 - t0) * table_len, table_len, 4, n, build) }
-        };
-        let block_len = stride * BLOCK;
         let end = out.len().min(y1 * stride);
-        par_rows(&mut out[y0 * stride..end], stride, BLOCK, n, |r0, chunk| {
+        par_rows(&mut out[y0 * stride..end], stride, block, n, |r0, chunk| {
             let count = chunk.len().div_ceil(stride);
-            debug_assert!(chunk.len() <= block_len);
             let len = w.next_multiple_of(STEP);
-            let mut sums = vec![0.0f32; channels * BLOCK * len];
+            let mut sums = vec![0.0f32; channels * count * len];
             let mut line = vec![[0.0f32; 4]; if opaque { 0 } else { w }];
             // Transparent centers keep their colour; skip their sums.
             let mut skip = vec![false; count * len / STEP];
@@ -906,27 +1655,23 @@ fn run<T: Send>(
                 }
             }
             let mut at = Vec::with_capacity(spans.len());
-            for (c, plane) in sums.chunks_exact_mut(BLOCK * len).enumerate() {
+            for (c, plane) in sums.chunks_exact_mut(count * len).enumerate() {
+                if let Some(table) = &table {
+                    table.sum(c, y0 + r0, &skip, plane);
+                    continue;
+                }
                 for x0 in (0..w).step_by(columns) {
-                    for (i, acc) in plane.chunks_exact_mut(len).take(count).enumerate() {
+                    for (i, acc) in plane.chunks_exact_mut(len).enumerate() {
                         let y = (y0 + r0 + i) as i32;
                         at.clear();
                         at.extend(spans.iter().map(|&(dy, half)| {
                             let sy = (y + dy).clamp(0, h as i32 - 1) as usize;
-                            let table = if direct { 0 } else { (sy - t0) * channels + c };
-                            (
-                                half as usize,
-                                (sy * channels + c) * rows.stride,
-                                table * TABLES * rows.stride,
-                            )
+                            (half as usize, (sy * channels + c) * rows.stride)
                         }));
                         let disc = Disc {
                             rows,
                             values: &values,
-                            tables: &tables,
                             spans: &at,
-                            blocks: &blocks,
-                            bs: grid.bs,
                         };
                         let x1 = (x0 + columns).min(w);
                         let skip = &skip[i * len / STEP..];
@@ -946,7 +1691,7 @@ fn run<T: Send>(
             }
             for (i, row) in chunk.chunks_mut(stride).enumerate() {
                 let plane = |c: usize| {
-                    let first = (c * BLOCK + i) * len;
+                    let first = (c * count + i) * len;
                     sums.get(first..first + w).unwrap_or(&[])
                 };
                 let sums = Sums {
@@ -1065,48 +1810,91 @@ fn written(row: &mut [MaybeUninit<[f32; 4]>]) -> &mut [[f32; 4]] {
 /// The final byte of a mean, by the leading bits of the mean.
 ///
 /// The curve (power, sRGB encoding, rounding to 8 bits) is monotone and its
-/// computed values are within 1e-5 of the exact ones, so an interval of means
-/// whose two ends give the same byte, with a much larger margin than that,
-/// has one byte. The other intervals (about one mean in 30 for p = 3) are
-/// marked [`Bytes::EXACT`] and computed.
+/// computed values are within 1e-5 of the exact ones: only means within
+/// [`Bytes::MARGIN`] levels of a step between two bytes have to be computed.
+/// The table holds, for each interval of 2^`shift` consecutive floats, where
+/// that zone begins and how wide it is, and the bytes on both sides of it.
 struct Bytes {
     inv_p: f32,
-    table: Vec<u16>,
+    /// Bits of the first interval's first float.
+    first: u32,
+    shift: u32,
+    /// Bits of the zone's first float, or `NONE`.
+    zones: Vec<i32>,
+    /// Byte before the zone, after it << 8, and the zone's width << 16 in
+    /// units of 2^`unit` floats.
+    sides: Vec<i32>,
+    unit: u32,
 }
 
 impl Bytes {
-    const EXACT: u16 = 0x100;
-    /// An interval has 2^SHIFT consecutive floats.
-    const SHIFT: u32 = 13;
-    /// The table covers 2^-64..2^64; all smaller means are its first
-    /// interval, all larger ones its last.
-    const FIRST: u32 = (127 - 64) << (23 - Self::SHIFT);
-    const LEN: usize = 128 << (23 - Self::SHIFT);
-    const MARGIN: f32 = 1.0 / 256.0;
+    const MARGIN: f64 = 1.0 / 256.0;
+    const NONE: i32 = i32::MAX;
+    /// Most intervals (small enough for the L1 cache).
+    const LEN: u32 = 4096;
 
     fn new(inv_p: f32) -> Self {
-        let mut ends: Vec<f32> = (0..=Self::LEN as u32)
-            .map(|i| f32::from_bits((Self::FIRST + i) << Self::SHIFT))
-            .collect();
-        ends[0] = 0.0;
-        ends[Self::LEN] = f32::MAX;
-        Self::encode(&mut ends, inv_p);
-        let mut table: Vec<u16> = ends
-            .windows(2)
-            .map(|e| {
-                let level = |v: f32| v.clamp(0.0, 1.0) * 255.0 + 0.5;
-                let lo = level(e[0].min(e[1])) - Self::MARGIN;
-                let hi = level(e[0].max(e[1])) + Self::MARGIN;
-                if lo.floor() == hi.floor() || (hi >= 255.0 && lo >= 255.0) {
-                    (lo as u16).min(255)
+        // The mean that is encoded as `level` / 255.
+        let mean = |level: f64| {
+            let v = level / 255.0;
+            let linear = if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ae_detmath::pow((v + 0.055) / 1.055, 2.4)
+            };
+            ae_detmath::pow(linear, 1.0 / inv_p as f64) as f32
+        };
+        // The zones and the bytes on both sides, by rising mean.
+        let mut steps: Vec<(u32, u32, i32)> = (1..=255)
+            .map(|k| {
+                let at = |d: f64| mean(k as f64 - 0.5 + d).to_bits();
+                let (a, b) = (at(-Self::MARGIN), at(Self::MARGIN));
+                let sides = if inv_p > 0.0 {
+                    k - 1 | k << 8
                 } else {
-                    Self::EXACT
-                }
+                    k | (k - 1) << 8
+                };
+                (a.min(b).saturating_sub(1), a.max(b) + 1, sides)
             })
             .collect();
-        // The gather reads 32 bits per entry.
-        table.push(0);
-        Bytes { inv_p, table }
+        if inv_p < 0.0 {
+            steps.reverse();
+        }
+        let first = steps[0].0;
+        let range = steps[254].1 - first;
+        let shift = (0..32u32).find(|s| range >> s < Self::LEN).unwrap_or(0);
+        let unit = shift.saturating_sub(12);
+        let (mut zones, mut sides) = (Vec::new(), Vec::new());
+        let mut next = 0;
+        for i in 0..=range >> shift {
+            let start = first + (i << shift);
+            let end = start.saturating_add(1 << shift);
+            while next < 255 && steps[next].1 <= start {
+                next += 1;
+            }
+            let here = &steps[next..];
+            let here = &here[..here.partition_point(|z| z.0 < end)];
+            let (zone, side) = match (here.first(), here.last()) {
+                // Several steps in one interval become one wide zone.
+                (Some(a), Some(b)) => {
+                    let (from, to) = (a.0.max(start), b.1.min(end));
+                    let units = (to - from).div_ceil(1 << unit) as i32;
+                    (from as i32, a.2 & 0xff | b.2 & 0xff00 | units << 16)
+                }
+                _ if next < 255 => (Self::NONE, steps[next].2 & 0xff),
+                _ => (Self::NONE, steps[254].2 >> 8),
+            };
+            zones.push(zone);
+            sides.push(side);
+        }
+        Bytes {
+            inv_p,
+            first,
+            shift,
+            zones,
+            sides,
+            unit,
+        }
     }
 
     /// The table for `inv_p`, kept for the next frame.
@@ -1124,10 +1912,20 @@ impl Bytes {
         linear_to_srgb_slice(means);
     }
 
+    /// The byte of `mean`, or `None` inside a zone.
     #[inline(always)]
-    fn index(mean: f32) -> usize {
-        let bits = mean.to_bits() >> Self::SHIFT;
-        bits.clamp(Self::FIRST, Self::FIRST + Self::LEN as u32 - 1) as usize - Self::FIRST as usize
+    fn byte(&self, mean: f32) -> Option<u8> {
+        let bits = mean.to_bits();
+        let i = (bits.saturating_sub(self.first) >> self.shift) as usize;
+        let i = i.min(self.zones.len() - 1);
+        let (into, sides) = (bits as i32 - self.zones[i], self.sides[i]);
+        if into < 0 {
+            Some(sides as u8)
+        } else if into >> self.unit < sides >> 16 {
+            None
+        } else {
+            Some((sides >> 8) as u8)
+        }
     }
 
     /// An opaque BGRA8 row from the colour sums.
@@ -1145,12 +1943,12 @@ impl Bytes {
         for x in start..w {
             for (c, plane) in planes.iter().enumerate() {
                 let mean = plane[x] / count;
-                let byte = self.table[Self::index(mean)];
-                if byte == Self::EXACT {
+                let byte = self.byte(mean);
+                if byte.is_none() {
                     exact.0.push((4 * x + c) as u32);
                     exact.1.push(mean);
                 }
-                out[4 * x + c] = byte as u8;
+                out[4 * x + c] = byte.unwrap_or(0);
             }
             out[4 * x + 3] = 255;
         }
@@ -1171,29 +1969,39 @@ impl Bytes {
         exact: &mut (Vec<u32>, Vec<f32>),
     ) -> usize {
         use std::arch::x86_64::*;
-        assert!(self.table.len() > Self::LEN);
+        assert!(!self.zones.is_empty() && self.zones.len() == self.sides.len());
         let n = out.len() / 32 * 8;
         let planes = planes.map(|p| &p[..n]);
-        let first = _mm256_set1_epi32(Self::FIRST as i32);
-        let last = _mm256_set1_epi32(Self::LEN as i32 - 1);
+        let zero = _mm256_setzero_si256();
+        let first = _mm256_set1_epi32(self.first as i32);
+        let end = _mm256_set1_epi32(self.zones.len() as i32 - 1);
+        let shift = _mm_cvtsi32_si128(self.shift as i32);
+        let unit = _mm_cvtsi32_si128(self.unit as i32);
         for x in (0..n).step_by(8) {
             let mut px = _mm256_set1_epi32(0xff00_0000u32 as i32);
             for (c, plane) in planes.iter().enumerate() {
-                // SAFETY: eight values at x; the index is within the table.
-                let (mean, byte) = unsafe {
-                    let sum = _mm256_loadu_ps(plane.as_ptr().add(x));
-                    let mean = _mm256_div_ps(sum, _mm256_set1_ps(count));
-                    let i = _mm256_srli_epi32::<{ Self::SHIFT as i32 }>(_mm256_castps_si256(mean));
-                    let i = _mm256_max_epi32(_mm256_sub_epi32(i, first), _mm256_setzero_si256());
-                    let i = _mm256_min_epi32(i, last);
+                // SAFETY: eight values at x.
+                let sum = unsafe { _mm256_loadu_ps(plane.as_ptr().add(x)) };
+                let mean = _mm256_div_ps(sum, _mm256_set1_ps(count));
+                let bits = _mm256_castps_si256(mean);
+                let i = _mm256_max_epi32(_mm256_sub_epi32(bits, first), zero);
+                let i = _mm256_min_epi32(_mm256_srl_epi32(i, shift), end);
+                // SAFETY: the index is within the tables.
+                let (zone, sides) = unsafe {
                     (
-                        mean,
-                        _mm256_i32gather_epi32::<2>(self.table.as_ptr().cast(), i),
+                        _mm256_i32gather_epi32::<4>(self.zones.as_ptr(), i),
+                        _mm256_i32gather_epi32::<4>(self.sides.as_ptr(), i),
                     )
                 };
-                // EXACT's bit as the sign.
-                let flag = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(byte));
-                let mut todo = _mm256_movemask_ps(flag) as u32;
+                let into = _mm256_sub_epi32(bits, zone);
+                let before = _mm256_srai_epi32::<31>(into);
+                let inside = _mm256_cmpgt_epi32(
+                    _mm256_srli_epi32::<16>(sides),
+                    _mm256_srl_epi32(into, unit),
+                );
+                let inside = _mm256_castsi256_ps(_mm256_andnot_si256(before, inside));
+                let byte = _mm256_blendv_epi8(_mm256_srli_epi32::<8>(sides), sides, before);
+                let mut todo = _mm256_movemask_ps(inside) as u32;
                 if todo != 0 {
                     let mut means = [0.0f32; 8];
                     // SAFETY: eight values.
@@ -1964,7 +2772,7 @@ mod tests {
 
     #[test]
     fn kernels_equal_the_pixel_by_pixel_sums() {
-        for (w, h) in [(1usize, 1usize), (7, 5), (130, 9), (301, 4)] {
+        for (w, h) in [(1usize, 1usize), (7, 5), (130, 9), (641, 40)] {
             let packed: Vec<[f32; 4]> = (0..w * h)
                 .map(|i| {
                     let v = ((i * 37 % 101) as f32) / 97.0;
@@ -1975,63 +2783,86 @@ mod tests {
                 (1.0f32, 0i32),
                 (9.0, 5),
                 (12.0, 0),
+                (12.77, 1),
                 (20.0, 17),
                 (32.0, -9),
                 (70.0, 3),
             ] {
                 let grid = Grid::new(r, origin);
-                let rows = Rows::new(w, r.ceil() as usize);
+                let ext = r.ceil() as usize;
+                let rows = Rows::new(w, ext);
                 let direct = direct_sums(r);
-                let blocks = block_numbers(grid, rows);
+                let spans = disc_spans(r);
                 let ts = 2 * w + grid.count(w);
                 let mut old = vec![[0.0f32; 4]; h * ts];
                 for y in 0..h {
                     build_row_tables(&packed[y * w..][..w], &mut old[y * ts..][..ts], grid);
                 }
-                for c in 0..4 {
-                    let mut values = vec![9.0f32; h * rows.stride];
-                    let mut tables = vec![9.0f32; TABLES * h * rows.stride];
-                    for y in 0..h {
-                        let row = &mut values[y * rows.stride..][..rows.stride];
-                        for (v, px) in rows.body(row, 0.0, 0.0).iter_mut().zip(&packed[y * w..]) {
-                            *v = px[c];
-                        }
-                        let out = &mut tables[TABLES * y * rows.stride..][..TABLES * rows.stride];
-                        build_tables(row, out, grid, rows);
-                    }
-                    let y = h / 2;
-                    let mut want = vec![[0.0f32; 4]; w];
-                    let mut spans = Vec::new();
-                    for (dy, half) in disc_spans(r) {
+                let mut want = vec![[0.0f32; 4]; h * w];
+                for (y, want) in want.chunks_exact_mut(w).enumerate() {
+                    for &(dy, half) in &spans {
                         let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
                         let (row, all) = (&packed[sy * w..][..w], vec![true; w]);
                         if direct {
-                            add_span_direct(&mut want, &all, row, half);
+                            add_span_direct(want, &all, row, half);
                         } else {
-                            add_span(&mut want, &all, row, &old[sy * ts..][..ts], half, grid);
+                            add_span(want, &all, row, &old[sy * ts..][..ts], half, grid);
                         }
-                        let at = sy * rows.stride;
-                        spans.push((half as usize, at, TABLES * at));
                     }
-                    let disc = Disc {
+                }
+                let mut values = vec![9.0f32; 4 * h * rows.stride];
+                for (i, row) in values.chunks_exact_mut(rows.stride).enumerate() {
+                    for (v, px) in rows
+                        .body(row, 0.0, 0.0)
+                        .iter_mut()
+                        .zip(&packed[i / 4 * w..])
+                    {
+                        *v = px[i % 4];
+                    }
+                }
+                let table = (!direct).then(|| {
+                    let by_block = BlockTables::new(grid, ext);
+                    TableSums {
                         rows,
+                        grid,
+                        channels: 4,
+                        h,
                         values: &values,
-                        tables: if direct { &[] } else { &tables },
-                        spans: &spans,
-                        blocks: &blocks,
-                        bs: grid.bs,
-                    };
-                    let mut best = vec![0.0f32; w.next_multiple_of(STEP)];
-                    let mut plain = best.clone();
-                    sum_row(&disc, 0, w, &mut best);
-                    for x in (0..w).step_by(STEP) {
-                        // SAFETY: `sum_row` checked the same ranges.
-                        unsafe { sum_step::<Plain>(&disc, x, plain.as_mut_ptr().add(x)) };
+                        blocks: block_numbers(grid, rows),
+                        halves: disc_halves(&spans, by_block),
+                        by_block,
+                        ext,
                     }
-                    for x in 0..w {
-                        let bits = want[x][c].to_bits();
-                        assert_eq!(best[x].to_bits(), bits, "{w}x{h} r {r} x {x} c {c}");
-                        assert_eq!(plain[x].to_bits(), bits, "{w}x{h} r {r} x {x} c {c}");
+                });
+                let len = w.next_multiple_of(STEP);
+                for c in 0..4 {
+                    let mut got = vec![0.0f32; h * len];
+                    match &table {
+                        Some(t) => t.sum(c, 0, &vec![false; h * len / STEP], &mut got),
+                        None => {
+                            for (y, out) in got.chunks_exact_mut(len).enumerate() {
+                                let at = |&(dy, half): &(i32, i32)| {
+                                    let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                                    (half as usize, (4 * sy + c) * rows.stride)
+                                };
+                                let disc = Disc {
+                                    rows,
+                                    values: &values,
+                                    spans: &spans.iter().map(at).collect::<Vec<_>>(),
+                                };
+                                sum_row(&disc, 0, w, out);
+                                let mut plain = vec![0.0f32; STEP];
+                                // SAFETY: `sum_row` checked the same ranges.
+                                unsafe { sum_step::<Plain>(&disc, 0, plain.as_mut_ptr()) };
+                                assert_eq!(plain, out[..STEP]);
+                            }
+                        }
+                    }
+                    for (i, want) in want.iter().enumerate() {
+                        let (x, y) = (i % w, i / w);
+                        let got = got[y * len + x];
+                        let same = got.to_bits() == want[c].to_bits();
+                        assert!(same, "{w}x{h} r {r} at {x},{y} c {c}: {got} {}", want[c]);
                     }
                 }
             }
@@ -2040,7 +2871,7 @@ mod tests {
 
     #[test]
     fn byte_table_equals_the_curve() {
-        for inv_p in [1.0f32 / 3.0, 1.0, -0.5, 20.0] {
+        for inv_p in [1.0f32 / 3.0, 1.0, -0.5, 20.0, 1.0e3, -1.0e3, 0.05, -0.05] {
             let bytes = Bytes::new(inv_p);
             let w = 200_000;
             let means: Vec<f32> = (0..w as u32)
