@@ -48,9 +48,7 @@
 use ae_plugin_kit::alpha::{premultiply, unpremultiply, unpremultiply_in_place};
 use ae_plugin_kit::host_pixels::{decode_bgra8, encode_bgra8};
 use ae_plugin_kit::image::{finite_or_zero, Image};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS,
-};
+use ae_plugin_kit::parallel::{for_each_row_chunk, par_rows, workers_for, DEFAULT_MAX_WORKERS};
 use ae_plugin_kit::pixels::Rgba;
 
 // ---------------------------------------------------------------------
@@ -878,9 +876,11 @@ pub fn render_window<'a>(
         }
         layers.push((img, w));
     }
-    let (width, height) = dims?;
+    // Nothing to render without a frame.
+    dims?;
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
+        let (width, height) = dims?;
         let weights: Vec<f32> = layers.iter().map(|l| l.1).collect();
         let plan = Plan::new(s, &weights, base_frame(s, frame), (width, height));
         let rows = |y: usize, rows: &mut Vec<&'a [Rgba]>| {
@@ -893,7 +893,7 @@ pub fn render_window<'a>(
         };
         // SAFETY: AVX2 is present; `strip` writes every pixel of its rows.
         let px = unsafe {
-            new_rows(width * height, width, STRIP, workers, |y0, out| {
+            ae_plugin_kit::parallel::new_rows(width * height, width, STRIP, workers, |y0, out| {
                 avx2::strip(&plan, &rows, y0, out, width)
             })
         };

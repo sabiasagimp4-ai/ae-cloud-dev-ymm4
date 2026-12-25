@@ -52,9 +52,9 @@ pub use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{
-    for_each_row_range, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
-};
+#[cfg(target_arch = "x86_64")]
+use ae_plugin_kit::parallel::for_each_row_range;
+use ae_plugin_kit::parallel::{par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
 
 /// Smallest Stitch Size in pixels (the original's SA_STITCH_SIZE_MIN).
 pub const MIN_SIZE: f32 = 3.0;
