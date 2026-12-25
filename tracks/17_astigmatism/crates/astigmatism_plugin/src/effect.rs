@@ -56,13 +56,16 @@
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
+use ae_plugin_kit::imaging::light::{copy_bgra8, Frame, Rows};
 use ae_plugin_kit::imaging::polar::{
-    blur_radius, blur_theta, sample_polar, theta_samples, to_polar,
+    blur_theta_row, theta_samples, widen, Columns, Grid, Spots, SPAN,
 };
-use ae_plugin_kit::imaging::{gaussian_kernel, linear_to_srgb, smoothstep32, srgb_to_linear};
+use ae_plugin_kit::imaging::weigh::weigh_along;
+use ae_plugin_kit::imaging::{gaussian_kernel, reflect_index, smoothstep32};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_chunk, new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Largest Amount (percent of the prototype's blend strength).
 pub const MAX_AMOUNT: f32 = 200.0;
@@ -177,40 +180,80 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if w == 0 || h == 0 {
         return input.clone();
     }
-    // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
-    let clean = Image::new(
-        w,
-        h,
-        input
-            .pixels
-            .iter()
-            .map(|p| {
-                [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ]
-            })
-            .collect(),
-    );
+    let mut out = vec![[0.0f32; 4]; w * h];
     // Amount 0 is the identity, exactly (no sRGB round trip, no polar
     // resampling).
     if s.amount == 0.0 {
-        return clean;
+        // Finite values (NaN is 0); alpha clipped to 0..1, colour kept.
+        for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
+            for (o, p) in chunk.iter_mut().zip(&input.pixels[y0 * w..]) {
+                *o = p.map(finite_or_zero);
+                o[3] = sanitize(p[3], 0.0, 1.0, 0.0);
+            }
+        });
+    } else {
+        let rows = Rows::straight(&mut out, w);
+        render_rows(&s, Frame::Straight(&input.pixels), w, h, workers, rows);
     }
+    Image::new(w, h, out)
+}
+
+/// [`render`] of premultiplied BGRA8 rows (`w * 4` bytes, `stride` bytes
+/// apart) into the like.
+pub fn render_bgra8(
+    settings: Settings,
+    (data, stride): (&[u8], usize),
+    w: usize,
+    h: usize,
+    (out, out_stride): (&mut [u8], usize),
+) {
+    let s = settings.sanitized();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    if s.amount == 0.0 {
+        par_rows(out, out_stride, 64, workers, |y0, rows| {
+            for (y, row) in (y0..).zip(rows.chunks_mut(out_stride)) {
+                copy_bgra8(&data[y * stride..][..w * 4], &mut row[..w * 4]);
+            }
+        });
+        return;
+    }
+    let rows = Rows::bgra8(out, out_stride);
+    render_rows(&s, Frame::Bgra8 { data, stride }, w, h, workers, rows);
+}
+
+/// Rows handed to a thread at a time.
+const ROWS: usize = 32;
+
+/// Below this no blur or mix of linear values can overflow.
+const BOUNDED: f32 = 1.0e30;
+
+fn render_rows<T: Send>(
+    s: &Settings,
+    frame: Frame,
+    w: usize,
+    h: usize,
+    workers: usize,
+    rows: Rows<T>,
+) {
     // To linear light.
-    let lin: Vec<[f32; 3]> = clean
-        .pixels
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
+    let bounded = AtomicBool::new(true);
+    // SAFETY: floats; every pixel is written.
+    let lin: Vec<[f32; 4]> = unsafe {
+        new_rows(w * h, w, ROWS, workers, |y0, rows| {
+            for (y, row) in (y0..).zip(rows.chunks_exact_mut(w)) {
+                frame.linear_row(y, row);
+                // Linear 8-bit colours always are.
+                if matches!(frame, Frame::Straight(_))
+                    && !row.as_flattened().iter().all(|v| v.abs() <= BOUNDED)
+                {
+                    bounded.store(false, Ordering::Relaxed);
+                }
+            }
         })
-        .collect();
+    };
     // Geometry: the centre in pixels, the farthest corner distance
     // (the prototype's r.max() at the default centre), and one polar
     // column per pixel of radius out to just past that corner.
@@ -221,58 +264,292 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     let rmax = (dxm * dxm + dym * dym).sqrt();
     let nr = (rmax.ceil() as usize + 1).max(1);
     let nt = theta_samples(nr, N_THETA, POLAR_PIXEL_CAP);
-    // Unwrap, blur both ways in polar space.
-    let polar = to_polar(&lin, w, h, cx, cy, nr, nt, workers);
-    let kernel = gaussian_kernel(s.blur as f64);
-    let p_rad = blur_radius(&polar, nr, nt, &kernel, workers);
-    let p_tan = blur_theta(&polar, nr, nt, &kernel, workers);
-    drop(polar);
-    // Map back and mix, per pixel: inside the focus ring the
-    // tangential blur wins, outside it the radial blur wins.
+    let grid = Grid::new(w, h, cx, cy, nr, nt);
     let focus = s.focus / 100.0;
-    let ring_lo = focus - FOCUS_HALF_WIDTH;
-    let ring_hi = focus + FOCUS_HALF_WIDTH;
-    let gain = STRENGTH_GAIN * (s.amount / 100.0);
-    let mut pixels = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut pixels, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (x, px) in row.iter_mut().enumerate() {
-                let dx = x as f32 - cx;
-                let dyy = y as f32 - cy;
-                let r = (dx * dx + dyy * dyy).sqrt();
-                let rn = if rmax > 0.0 { r / rmax } else { 0.0 };
-                // Deterministic atan2 (ae_detmath, no libm), as in
-                // track 14's from_polar.
-                let t = ae_detmath::atan2(dyy as f64, dx as f64);
-                let t = if t < 0.0 {
-                    t + std::f64::consts::TAU
-                } else {
-                    t
-                };
-                let ft = (t / std::f64::consts::TAU * nt as f64) as f32;
-                let a_rad = sample_polar(&p_rad, nr, nt, ft, r);
-                let a_tan = sample_polar(&p_tan, nr, nt, ft, r);
-                let wgt = smoothstep32(ring_lo, ring_hi, rn);
-                let strength = ((STRENGTH_OFFSET + rn).min(1.0) * gain).clamp(0.0, 1.0);
-                let src = lin[y * w + x];
-                let mut rgb = [0.0f32; 3];
-                for c in 0..3 {
-                    let direc = (1.0 - wgt) * a_tan[c] + wgt * a_rad[c];
-                    rgb[c] = linear_to_srgb((1.0 - strength) * src[c] + strength * direc);
-                }
-                *px = [rgb[0], rgb[1], rgb[2], clean.pixels[y * w + x][3]];
+    let mut mix = Mix {
+        rmax,
+        ring_lo: focus - FOCUS_HALF_WIDTH,
+        ring_hi: focus + FOCUS_HALF_WIDTH,
+        gain: STRENGTH_GAIN * (s.amount / 100.0),
+        both: !(bounded.into_inner() && rmax > 0.0),
+    };
+    // Inside the focus ring only the tangential blur counts, outside it only
+    // the radial one (a zero weight removes any finite value): the columns
+    // in which each is needed, with room for a group of pixels.
+    const ROOM: f32 = 12.0;
+    let (rad_from, tan_to) = if mix.both {
+        (0, nr)
+    } else {
+        (
+            ((mix.ring_lo * rmax - ROOM).max(0.0) as usize).min(nr - 1),
+            ((mix.ring_hi * rmax + ROOM).max(1.0) as usize).min(nr),
+        )
+    };
+    // Unwrap, blur both ways in polar space.
+    let used = grid.used();
+    let kernel = gaussian_kernel(s.blur as f64);
+    let tan = blur_tangential(&grid, &lin, &kernel, &used, tan_to, workers);
+    let rad = blur_radial(&grid, &lin, &kernel, &used, rad_from, workers);
+    let tan = Columns {
+        pixels: &tan,
+        from: 0,
+        width: tan_to,
+    };
+    let rad = Columns {
+        pixels: &rad,
+        from: rad_from,
+        width: nr - rad_from,
+    };
+    // 0 / 0 has no meaning for a single pixel.
+    if rmax <= 0.0 {
+        mix.rmax = 1.0;
+    }
+    // Map back and mix, a tile at a time: its samples lie close together.
+    let put = rows.put;
+    let (row_len, per) = (rows.row_len, rows.per);
+    par_rows(rows.out, row_len, ROWS, workers, |y0, chunk| {
+        let count = chunk.len().div_ceil(row_len);
+        let mut spots = Spots::default();
+        let mut out = [[0.0f32; 4]; SPAN];
+        for x0 in (0..w).step_by(SPAN) {
+            let n = SPAN.min(w - x0);
+            for dy in 0..count {
+                let y = y0 + dy;
+                grid.locate(y, x0, n, &mut spots);
+                let src = &lin[y * w + x0..][..n];
+                mix.span(src, &spots, &tan, &rad, &mut out[..n]);
+                put(&out[..n], &mut chunk[dy * row_len + x0 * per..][..n * per]);
             }
         }
     });
-    Image::new(w, h, pixels)
+}
+
+/// The columns `0..width` of the polar image blurred along the angle, where
+/// `used` asks for them (0 elsewhere).
+fn blur_tangential(
+    grid: &Grid,
+    lin: &[[f32; 4]],
+    kernel: &[f32],
+    used: &[(usize, usize)],
+    width: usize,
+    workers: usize,
+) -> Vec<[f32; 4]> {
+    let nt = grid.nt;
+    let used: Vec<(usize, usize)> = used.iter().map(|&(a, b)| (a, b.min(width))).collect();
+    let read = widen(&used, kernel.len() / 2);
+    let polar = polar_rows(nt, width, &read, workers, |t, a, out, _| {
+        grid.unwrap_row(lin, t, a, out);
+    });
+    polar_rows(nt, width, &used, workers, |t, a, out, lines| {
+        blur_theta_row(&polar, width, nt, kernel, t, a, lines, out);
+    })
+}
+
+/// The columns from `from` on of the polar image blurred along the radius
+/// (reflected at both ends), where `used` asks for them (0 elsewhere).
+fn blur_radial(
+    grid: &Grid,
+    lin: &[[f32; 4]],
+    kernel: &[f32],
+    used: &[(usize, usize)],
+    from: usize,
+    workers: usize,
+) -> Vec<[f32; 4]> {
+    let (nr, r) = (grid.nr, kernel.len() / 2);
+    let used: Vec<(usize, usize)> = used
+        .iter()
+        .map(|&(a, b)| (a.max(from) - from, b.max(from) - from))
+        .collect();
+    let buffer = || vec![[0.0f32; 4]; nr - from + 2 * r];
+    polar_rows_with(
+        grid.nt,
+        nr - from,
+        &used,
+        workers,
+        buffer,
+        |t, a, out, row| {
+            // `row` holds the columns from a - r to b + r.
+            let (a, b) = (a + from, a + from + out.len());
+            let (c0, c1) = (a.saturating_sub(r), (b + r).min(nr));
+            let at = |c: usize| c + r - a;
+            grid.unwrap_row(lin, t, c0, &mut row[at(c0)..at(c1)]);
+            for p in (0..at(c0)).chain(at(c1)..b - a + 2 * r) {
+                row[p] = row[at(reflect_index((p + a) as isize - r as isize, nr))];
+            }
+            let row = row[..b - a + 2 * r].as_flattened();
+            weigh_along(row, 4, kernel, out.as_flattened_mut());
+        },
+    )
+}
+
+/// [`polar_rows_with`] a buffer for the lines of a blur across rows.
+fn polar_rows<'a>(
+    nt: usize,
+    width: usize,
+    ranges: &[(usize, usize)],
+    workers: usize,
+    f: impl Fn(usize, usize, &mut [[f32; 4]], &mut Vec<&'a [f32]>) + Sync,
+) -> Vec<[f32; 4]> {
+    polar_rows_with(nt, width, ranges, workers, Vec::new, f)
+}
+
+/// A polar image of `nt` rows with `width` columns: `f(row, a, pixels, buffer)`
+/// writes the columns `a..b` of the row's range, the others are 0.
+fn polar_rows_with<B>(
+    nt: usize,
+    width: usize,
+    ranges: &[(usize, usize)],
+    workers: usize,
+    buffer: impl Fn() -> B + Sync,
+    f: impl Fn(usize, usize, &mut [[f32; 4]], &mut B) + Sync,
+) -> Vec<[f32; 4]> {
+    // SAFETY: floats; every pixel is written, and `f` only writes.
+    unsafe {
+        new_rows(nt * width, width, ROWS, workers, |t0, rows| {
+            let mut buffer = buffer();
+            for (t, row) in (t0..).zip(rows.chunks_exact_mut(width)) {
+                let (a, b) = ranges[t];
+                let b = b.max(a);
+                row[..a].fill([0.0; 4]);
+                row[b..].fill([0.0; 4]);
+                if a < b {
+                    f(t, a, &mut row[a..b], &mut buffer);
+                }
+            }
+        })
+    }
+}
+
+/// How the two blurs and the original are mixed over the radius: inside the
+/// focus ring the tangential blur wins, outside it the radial blur wins.
+struct Mix {
+    rmax: f32,
+    ring_lo: f32,
+    ring_hi: f32,
+    gain: f32,
+    /// Read both blurs also where one has no weight.
+    both: bool,
+}
+
+impl Mix {
+    /// Weight of the radial blur, and strength of the blurs over the
+    /// original, at distance `r` from the centre.
+    #[inline(always)]
+    fn weights(&self, r: f32) -> (f32, f32) {
+        let rn = r / self.rmax;
+        let weight = smoothstep32(self.ring_lo, self.ring_hi, rn);
+        let strength = ((STRENGTH_OFFSET + rn).min(1.0) * self.gain).clamp(0.0, 1.0);
+        (weight, strength)
+    }
+
+    /// The result for the pixels at `spots`, whose originals are `src`. The
+    /// polar samples of a blur without any weight in a group of eight pixels
+    /// are not read. Designed in blood/effects/17_astigmatism.
+    fn span(
+        &self,
+        src: &[[f32; 4]],
+        spots: &Spots,
+        tan: &Columns,
+        rad: &Columns,
+        out: &mut [[f32; 4]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        let done = if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            unsafe { self.span_avx2(src, spots, tan, rad, out) }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        for (i, (o, src)) in out.iter_mut().zip(src).enumerate().skip(done) {
+            let (weight, strength) = self.weights(spots.radius[i]);
+            let sample = |blur: &Columns, any: bool| match any || self.both {
+                true => blur.at(spots, i),
+                false => [0.0; 4],
+            };
+            let (tan, rad) = (sample(tan, weight < 1.0), sample(rad, weight > 0.0));
+            for c in 0..3 {
+                let direc = (1.0 - weight) * tan[c] + weight * rad[c];
+                o[c] = (1.0 - strength) * src[c] + strength * direc;
+            }
+            o[3] = src[3];
+        }
+    }
+
+    /// Returns the number of pixels done.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn span_avx2(
+        &self,
+        src: &[[f32; 4]],
+        spots: &Spots,
+        tan: &Columns,
+        rad: &Columns,
+        out: &mut [[f32; 4]],
+    ) -> usize {
+        use ae_plugin_kit::imaging::polar::avx2::spread2;
+        use std::arch::x86_64::*;
+        let n = src.len().min(out.len()).min(SPAN) / 8 * 8;
+        let set = |v: f32| _mm256_set1_ps(v);
+        let (zero, one) = (set(0.0), set(1.0));
+        let limit = |v: __m256| _mm256_min_ps(_mm256_max_ps(v, zero), one);
+        for i in (0..n).step_by(8) {
+            // SAFETY: eight pixels at i in all the arrays.
+            unsafe {
+                let r = _mm256_loadu_ps(spots.radius.as_ptr().add(i));
+                let rn = _mm256_div_ps(r, set(self.rmax));
+                let t = _mm256_div_ps(
+                    _mm256_sub_ps(rn, set(self.ring_lo)),
+                    set(self.ring_hi - self.ring_lo),
+                );
+                let t = limit(t);
+                let u = _mm256_sub_ps(set(3.0), _mm256_mul_ps(set(2.0), t));
+                let weight = _mm256_mul_ps(_mm256_mul_ps(t, t), u);
+                let strength = _mm256_min_ps(_mm256_add_ps(set(STRENGTH_OFFSET), rn), one);
+                let strength = limit(_mm256_mul_ps(strength, set(self.gain)));
+                let any = |v: __m256| self.both || _mm256_movemask_ps(v) != 0;
+                let tans = any(_mm256_cmp_ps::<_CMP_LT_OQ>(weight, one))
+                    .then(|| (tan, tan.eight(spots, i)));
+                let rads = any(_mm256_cmp_ps::<_CMP_GT_OQ>(weight, zero))
+                    .then(|| (rad, rad.eight(spots, i)));
+                let (mut weights, mut strengths) = ([0.0f32; 8], [0.0f32; 8]);
+                _mm256_storeu_ps(weights.as_mut_ptr(), weight);
+                _mm256_storeu_ps(strengths.as_mut_ptr(), strength);
+                for j in [0, 2, 4, 6] {
+                    let direc = match (&tans, &rads) {
+                        (Some((tan, a)), Some((rad, b))) => {
+                            let weight = spread2(&weights[j]);
+                            let (tan, rad) = (tan.two(spots, i, a, j), rad.two(spots, i, b, j));
+                            _mm256_add_ps(
+                                _mm256_mul_ps(_mm256_sub_ps(one, weight), tan),
+                                _mm256_mul_ps(weight, rad),
+                            )
+                        }
+                        // A weight of 1 and one of 0.
+                        (Some((blur, at)), None) | (None, Some((blur, at))) => {
+                            blur.two(spots, i, at, j)
+                        }
+                        (None, None) => zero,
+                    };
+                    let strength = spread2(&strengths[j]);
+                    let own = _mm256_loadu_ps(src.as_ptr().add(i + j).cast());
+                    let v = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_sub_ps(one, strength), own),
+                        _mm256_mul_ps(strength, direc),
+                    );
+                    let v = _mm256_blend_ps::<0x88>(v, own);
+                    _mm256_storeu_ps(out.as_mut_ptr().add(i + j).cast(), v);
+                }
+            }
+        }
+        n
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use ae_plugin_kit::imaging::reflect_index;
 
     fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Image {
         let mut px = Vec::with_capacity(w * h);
