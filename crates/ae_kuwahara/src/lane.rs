@@ -41,6 +41,8 @@ pub trait Lane:
     fn or(self, mask: Self, o: Self) -> Self;
     /// Whether any lane of a mask is set.
     fn any(self) -> bool;
+    /// The sign of every lane, the first in bit 0.
+    fn signs(self) -> u32;
     /// `[a0, b0, a2, b2]` and `[a1, b1, a3, b3]`.
     fn unzip(self, o: Self) -> (Self, Self);
     /// `[a0, a1, b0, b1]` and `[a2, a3, b2, b3]`.
@@ -192,6 +194,12 @@ impl Lane for Plain {
         self.0.iter().any(|m| m.to_bits() != 0)
     }
     #[inline(always)]
+    fn signs(self) -> u32 {
+        let [a, b, c, d] = self.0;
+        let bit = |v: f64, i: u32| u32::from(v.is_sign_negative()) << i;
+        bit(a, 0) | bit(b, 1) | bit(c, 2) | bit(d, 3)
+    }
+    #[inline(always)]
     fn unzip(self, o: Self) -> (Self, Self) {
         let ([a, b, c, d], [e, f, g, h]) = (self.0, o.0);
         (Self([a, e, c, g]), Self([b, f, d, h]))
@@ -298,6 +306,10 @@ mod x86 {
         #[inline(always)]
         fn any(self) -> bool {
             unsafe { _mm256_movemask_pd(self.0) != 0 }
+        }
+        #[inline(always)]
+        fn signs(self) -> u32 {
+            unsafe { _mm256_movemask_pd(self.0) as u32 }
         }
         #[inline(always)]
         fn unzip(self, o: Self) -> (Self, Self) {

@@ -55,9 +55,15 @@ struct Taps {
     offset: Vec<i32>,
     /// Weights of four windows.
     weight: Vec<f64>,
-    /// Of the taps on the other side of the centre, `-offset` away, in the
-    /// sector on the other side.
-    back: Vec<f64>,
+    /// Weights that differ on the other side of the centre, where the
+    /// opposite tap is in the opposite sector: the position in `weight` and
+    /// that weight.
+    other: Vec<(usize, [f64; 4])>,
+    /// Weights every sector has.
+    counts: [usize; 8],
+    /// Step, sizes and orientations of the windows listed: in flat areas all
+    /// pixels have the same.
+    windows: [[f64; 4]; 5],
 }
 
 impl Taps {
@@ -65,7 +71,9 @@ impl Taps {
         Self {
             offset: vec![0; 8 * HALF],
             weight: vec![0.0; 8 * HALF * 4 + 4],
-            back: vec![0.0; 8 * HALF * 4 + 4],
+            other: Vec::with_capacity(8 * HALF),
+            counts: [0; 8],
+            windows: [[0.0; 4]; 5],
         }
     }
 }
@@ -183,8 +191,13 @@ impl<const K: usize, const BORDER: bool> Kernel for Four<'_, K, BORDER> {
 
             // SAFETY: all taps are inside the planes, see above.
             let results = unsafe {
-                let counts = list(&shapes, on, step, (kx, ky), self.stride, self.taps);
-                let sums = add::<L, K, BORDER>(&self.planes, self.at, self.taps, &counts);
+                let [c, s, a] = self.orientations;
+                let windows = [[step; 4], self.sizes, c, s, a];
+                if self.taps.windows != windows {
+                    self.taps.windows = windows;
+                    list(&shapes, on, step, (kx, ky), self.stride, self.taps);
+                }
+                let sums = add::<L, K, BORDER>(&self.planes, self.at, self.taps);
                 self.finish.run(&sums)
             };
             for (r, o) in results.iter().zip(self.out.iter_mut()) {
@@ -197,7 +210,7 @@ impl<const K: usize, const BORDER: bool> Kernel for Four<'_, K, BORDER> {
 
 /// Lists the weights of [`crate::sector::sector_weights`] for the taps before
 /// the centre, a multiple of `step` and at most `kx`, `ky` steps away.
-/// Returns how many every sector has. Windows not in `on` get weight 0.
+/// Windows not in `on` get weight 0.
 /// # Safety
 /// `kx` and `ky` must be at most [`MAX_TAP_RADIUS`].
 #[inline(always)]
@@ -208,7 +221,7 @@ unsafe fn list<L: Lane>(
     (kx, ky): (usize, usize),
     stride: usize,
     taps: &mut Taps,
-) -> [usize; 8] {
+) {
     let k = L::splat;
     let (zero, one) = (k(0.0), k(1.0));
     let [m0, m1, m2, m3] = shapes.m;
@@ -219,10 +232,12 @@ unsafe fn list<L: Lane>(
     let det = (m0 * m3 - m1 * m2) * a;
     let thin = det * det;
     let per_step = k(1.0 / step);
-    let mut n = [0usize; 8];
+    // Volatile, or the compiler counts in vectors, which is slower.
+    let mut counts = [0usize; 8];
+    let n = counts.as_mut_ptr();
     let offset = taps.offset.as_mut_ptr();
     let weight = taps.weight.as_mut_ptr();
-    let back = taps.back.as_mut_ptr();
+    taps.other.clear();
     for j in 0..=ky {
         // Rows from the top.
         let up = ((ky - j) as f64) * step;
@@ -231,10 +246,13 @@ unsafe fn list<L: Lane>(
         let (lo, hi) = {
             let half = (a - thin * fy * fy).max(zero).sqrt();
             let middle = middle * fy;
-            // A tap more on both sides, for what rounding might do.
+            // A little more on both sides, for what rounding might do.
             let far = k(kx as f64);
-            let lo = (((middle - half) * per_step).floor() - one).or(row, far);
-            let hi = (((middle + half) * per_step).floor() + k(2.0)).or(row, zero - far);
+            let more = k(1e-3);
+            let lo = zero - ((half - middle) * per_step + more).floor();
+            let lo = lo.or(row, far + one);
+            let hi = ((middle + half) * per_step + more).floor();
+            let hi = hi.or(row, zero - far - one);
             let (lo, hi) = (array(lo), array(hi));
             let mut ends = (lo[0], hi[0]);
             for i in 1..4 {
@@ -260,11 +278,17 @@ unsafe fn list<L: Lane>(
             let half = k(std::f64::consts::FRAC_1_SQRT_2);
             let (u, v) = ((x - y) * half, (x + y) * half);
             let mut z = [zero; 8];
+            // Bit i: the weight may not be 0 in lane i.
+            let lanes = inside.signs();
+            let mut used = [0u32; 8];
             macro_rules! sectors {
                 ($q:literal, $along:ident, $across:ident) => {
                     let bend = k(ETA) * $across * $across;
-                    let a = ($along + k(ZETA) - bend).max(zero);
-                    let b = (k(ZETA) - $along - bend).max(zero);
+                    let a = $along + k(ZETA) - bend;
+                    let b = k(ZETA) - $along - bend;
+                    used[$q] = !a.signs() & lanes;
+                    used[$q + 1] = !b.signs() & lanes;
+                    let (a, b) = (a.max(zero), b.max(zero));
                     z[$q] = a * a;
                     z[$q + 1] = b * b;
                 };
@@ -275,26 +299,31 @@ unsafe fn list<L: Lane>(
             sectors!(6, u, v);
             let two = z[0] + z[1];
             let total = two + z[2] + z[3] + z[4] + z[5] + z[6] + z[7];
-            // The opposite tap adds the sectors in another order.
-            let turned = two + z[3] + z[2] + z[5] + z[4] + z[7] + z[6];
             let scale = |total: L| (falloff / total).only(total.gt(zero)).only(inside);
             let there = scale(total);
-            let mut opposite = there;
-            if total.gt(turned).any_of(turned.gt(total)).any() {
-                opposite = scale(turned);
-            }
             let at = ((line + i) as f64 * step) as i32;
+            // The opposite tap adds the sectors in another order, which matters
+            // near the centre only, where both of a pair are not 0.
+            if (used[2] & used[3]) | (used[4] & used[5]) | (used[6] & used[7]) != 0 {
+                let turned = two + z[3] + z[2] + z[5] + z[4] + z[7] + z[6];
+                let opposite = scale(turned);
+                for q in 0..8 {
+                    if used[q] != 0 {
+                        let to = q * HALF + n.add(q).read_volatile();
+                        taps.other.push((4 * to, array(z[q] * opposite)));
+                    }
+                }
+            }
             for q in 0..8 {
-                let to = q * HALF + n[q];
-                let w = z[q] * there;
+                let count = n.add(q).read_volatile();
+                let to = q * HALF + count;
                 *offset.add(to) = at;
-                w.store(weight.add(4 * to));
-                (z[q] * opposite).store(back.add(4 * to));
-                n[q] += usize::from(w.gt(zero).any());
+                (z[q] * there).store(weight.add(4 * to));
+                n.add(q).write_volatile(count + usize::from(used[q] != 0));
             }
         }
     }
-    n
+    taps.counts = counts;
 }
 
 /// Adds the listed taps, those of the centre and the opposite ones to the
@@ -305,47 +334,76 @@ unsafe fn list<L: Lane>(
 unsafe fn add<L: Lane, const K: usize, const BORDER: bool>(
     planes: &[&[f64]; K],
     at: usize,
-    taps: &Taps,
-    n: &[usize; 8],
+    taps: &mut Taps,
 ) -> [[L; K]; 8] {
+    let n = taps.counts;
     // The centre is a little in every sector; the eight weights are equal.
     let z = ZETA * ZETA;
     let centre = L::splat(z * (1.0 / (z + z + z + z + z + z + z + z)));
+    let mut sums = [[L::splat(0.0); K]; 8];
+    macro_rules! tap {
+        ($acc:ident, $base:ident, $w:expr, $o:expr) => {
+            let (w, o) = ($w, $o);
+            for p in 0..K - 1 {
+                $acc[p] = $acc[p] + w * L::load($base[p].offset(o));
+            }
+            $acc[K - 1] = if BORDER {
+                $acc[K - 1] + w * L::load($base[K - 1].offset(o))
+            } else {
+                $acc[K - 1] + w
+            };
+        };
+    }
     let base = planes.map(
         #[inline(always)]
         |p| p.as_ptr().add(at),
     );
-    let mut sums = [[L::splat(0.0); K]; 8];
     for q in 0..8 {
         let mut acc = [L::splat(0.0); K];
-        macro_rules! tap {
-            ($w:expr, $o:expr) => {
-                let (w, o) = ($w, $o);
-                for p in 0..K - 1 {
-                    acc[p] = acc[p] + w * L::load(base[p].offset(o));
-                }
-                acc[K - 1] = if BORDER {
-                    acc[K - 1] + w * L::load(base[K - 1].offset(o))
-                } else {
-                    acc[K - 1] + w
-                };
-            };
-        }
         let offset = taps.offset.as_ptr().add(q * HALF);
         let weight = taps.weight.as_ptr().add(4 * q * HALF);
         for i in 0..n[q] {
-            tap!(L::load(weight.add(4 * i)), *offset.add(i) as isize);
+            tap!(
+                acc,
+                base,
+                L::load(weight.add(4 * i)),
+                *offset.add(i) as isize
+            );
         }
-        tap!(centre, 0);
-        let q = q ^ 1;
-        let offset = taps.offset.as_ptr().add(q * HALF);
-        let weight = taps.back.as_ptr().add(4 * q * HALF);
-        for i in (0..n[q]).rev() {
-            tap!(L::load(weight.add(4 * i)), -(*offset.add(i) as isize));
+        tap!(acc, base, centre, 0);
+        sums[q] = acc;
+    }
+    turn(taps);
+    // -o is !o + 1, which can be an index as it is.
+    let base = planes.map(
+        #[inline(always)]
+        |p| p.as_ptr().add(at + 1),
+    );
+    for q in 0..8 {
+        let mut acc = sums[q];
+        let from = q ^ 1;
+        let offset = taps.offset.as_ptr().add(from * HALF);
+        let weight = taps.weight.as_ptr().add(4 * from * HALF);
+        for i in (0..n[from]).rev() {
+            tap!(
+                acc,
+                base,
+                L::load(weight.add(4 * i)),
+                !*offset.add(i) as isize
+            );
         }
         sums[q] = acc;
     }
+    turn(taps);
     sums
+}
+
+/// Changes the listed weights to those of the opposite taps, or back.
+#[inline(always)]
+fn turn(taps: &mut Taps) {
+    for (at, w) in &mut taps.other {
+        taps.weight[*at..*at + 4].swap_with_slice(w);
+    }
 }
 
 impl<R: Rows> Fitted<'_, R> {

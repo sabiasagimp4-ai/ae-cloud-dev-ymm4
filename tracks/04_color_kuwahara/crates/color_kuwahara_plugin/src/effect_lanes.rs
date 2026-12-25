@@ -8,7 +8,6 @@ use ae_kuwahara::lane::{run, transpose, Kernel, Lane};
 use ae_kuwahara::pixels::{four, put, Sink, Source, PIECE};
 use ae_kuwahara::squares::Rows;
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
-use ae_plugin_kit::image::finite_or_zero;
 
 /// Every pixel's size.
 pub struct Sizes<'a>(pub Source<'a>, pub &'a Settings);
@@ -20,7 +19,7 @@ impl Sizes<'_> {
             run(SizeOf {
                 pixels,
                 settings: self.1,
-                out: &mut out[i..],
+                out: &mut out[i..][..pixels.len()],
             });
         });
     }
@@ -36,7 +35,7 @@ impl Rows for Sizes<'_> {
             run(SizeOf {
                 pixels,
                 settings: self.1,
-                out: &mut sizes,
+                out: &mut sizes[..pixels.len()],
             });
             for (o, s) in out[i..].iter_mut().zip(&sizes[..pixels.len()]) {
                 *o = *s as f64;
@@ -46,63 +45,125 @@ impl Rows for Sizes<'_> {
 }
 
 struct SizeOf<'a> {
-    /// At most [`PIECE`].
     pixels: &'a [[f32; 4]],
     settings: &'a Settings,
     out: &'a mut [f32],
 }
 impl Kernel for SizeOf<'_> {
     type Out = ();
-    /// f32 throughout, in loops without branches for the compiler to
-    /// vectorise.
     #[inline(always)]
     fn run<L: Lane>(self) {
         let s = self.settings;
-        let n = self.pixels.len();
-        let mut p = [[0.0f32; PIECE]; 4];
-        for (i, v) in self.pixels.iter().enumerate() {
-            for c in 0..4 {
-                p[c][i] = v[c];
+        let k = |v: f32| F8([v; 8]);
+        let (zero, one) = (k(0.0), k(1.0));
+        let hue = |i: usize| k(s.hue_sizes[i % 6]);
+        for (p, out) in self.pixels.chunks(8).zip(self.out.chunks_mut(8)) {
+            let mut c = [zero; 4];
+            for (i, p) in p.iter().enumerate() {
+                for (c, v) in c.iter_mut().zip(p) {
+                    c.0[i] = *v;
+                }
             }
-        }
-        let mut sizes = [0.0f32; PIECE];
-        let hue = |i: usize| s.hue_sizes[i % 6];
-        let pick = |a: bool, x: f32, y: f32| if a { x } else { y };
-        for i in 0..PIECE {
-            let c = |v: f32| {
-                let v = finite_or_zero(v);
-                let v = pick(v < 0.0, 0.0, v);
-                pick(v > 1.0, 1.0, v)
+            let [r, g, b, a] = c;
+            // Values that are not finite count as 0.
+            let clean = |v: F8| {
+                let v = zero.or(v.gt(zero).not(), v);
+                zero.or(v.gt(k(f32::MAX)), one.or(v.gt(one), v))
             };
-            let (r, g, b) = (c(p[0][i]), c(p[1][i]), c(p[2][i]));
-            let rg = (pick(r > g, r, g), pick(r < g, r, g));
-            let (max, min) = (pick(rg.0 > b, rg.0, b), pick(rg.1 < b, rg.1, b));
-            let chroma = max - min;
-            // Hue in sectors, 0 = red, 1 = yellow, ... 5 = magenta.
-            let red = (g - b) / chroma;
-            let red = pick(red < 0.0, red + 6.0, red);
-            let green = (b - r) / chroma + 2.0;
-            let blue = (r - g) / chroma + 4.0;
-            let h = pick(max == r, red, pick(max == g, green, blue));
-            let h = pick(h >= 6.0, 0.0, h);
-            let (mut k, mut from, mut to) = (0.0, hue(0), hue(1));
+            let (r, g, b) = (clean(r), clean(g), clean(b));
+            let max = r.or(r.gt(g), g);
+            let max = max.or(max.gt(b), b);
+            let min = g.or(r.gt(g), r);
+            let min = b.or(min.gt(b), min);
+            let chroma = max.sub(min);
+            // Hue in sectors, 0 = red, 1 = yellow, ... 5 = magenta. Where
+            // chroma is 0 it is not used.
+            let red = g.sub(b).div(chroma);
+            let red = red.add(k(6.0)).or(zero.gt(red), red);
+            let green = b.sub(r).div(chroma).add(k(2.0));
+            let blue = r.sub(g).div(chroma).add(k(4.0));
+            let h = green.or(max.gt(g).not(), blue);
+            let h = red.or(max.gt(r).not(), h);
+            let h = zero.or(k(6.0).gt(h).not(), h);
+            let (mut floor, mut from, mut to) = (zero, hue(0), hue(1));
             for j in 1..6 {
-                let on = h >= j as f32;
-                k = pick(on, j as f32, k);
-                from = pick(on, hue(j), from);
-                to = pick(on, hue(j + 1), to);
+                let on = k(j as f32).gt(h).not();
+                floor = k(j as f32).or(on, floor);
+                from = hue(j).or(on, from);
+                to = hue(j + 1).or(on, to);
             }
-            let f = h - k;
-            let hue_size = from * (1.0 - f) + to * f;
-            let w = chroma / s.threshold;
-            let w = pick(s.threshold <= 0.0, 1.0, pick(w < 1.0, w, 1.0));
-            let size = s.gray_size + (hue_size - s.gray_size) * w;
-            let gray = !(p[3][i] > TRANSPARENT_EPSILON) | (chroma <= 0.0);
-            let size = pick(gray, s.gray_size, size) * s.scale;
-            let size = pick(size < 0.0, 0.0, size);
-            sizes[i] = pick(size > MAX_SIZE, MAX_SIZE, size);
+            let f = h.sub(floor);
+            let hue_size = from.mul(one.sub(f)).add(to.mul(f));
+            let w = if s.threshold <= 0.0 {
+                one
+            } else {
+                let w = chroma.div(k(s.threshold));
+                one.or(w.gt(one), w)
+            };
+            let gray = k(s.gray_size);
+            let size = gray.add(hue_size.sub(gray).mul(w));
+            let size = size.or(chroma.gt(zero), gray);
+            let size = size.or(a.gt(k(TRANSPARENT_EPSILON)), gray);
+            let size = size.mul(k(s.scale));
+            let size = zero.or(zero.gt(size), size);
+            let size = k(MAX_SIZE).or(size.gt(k(MAX_SIZE)), size);
+            out.copy_from_slice(&size.0[..out.len()]);
         }
-        self.out[..n].copy_from_slice(&sizes[..n]);
+    }
+}
+
+/// Eight f32, in a form the compiler turns into vectors.
+#[derive(Clone, Copy)]
+struct F8([f32; 8]);
+/// All bits of a value or none.
+#[derive(Clone, Copy)]
+struct M8([u32; 8]);
+
+macro_rules! each {
+    ($i:ident => $v:expr) => {{
+        let mut o = [Default::default(); 8];
+        for $i in 0..8 {
+            o[$i] = $v;
+        }
+        o
+    }};
+}
+
+impl F8 {
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Self(each!(i => self.0[i] + o.0[i]))
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Self(each!(i => self.0[i] - o.0[i]))
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        Self(each!(i => self.0[i] * o.0[i]))
+    }
+    #[inline(always)]
+    fn div(self, o: Self) -> Self {
+        Self(each!(i => self.0[i] / o.0[i]))
+    }
+    #[inline(always)]
+    fn gt(self, o: Self) -> M8 {
+        M8(each!(i => u32::from(self.0[i] > o.0[i]).wrapping_neg()))
+    }
+    /// `self` where `mask` is set, else `o`.
+    #[inline(always)]
+    fn or(self, mask: M8, o: Self) -> Self {
+        Self(each!(i => {
+            let (a, b) = (self.0[i].to_bits(), o.0[i].to_bits());
+            f32::from_bits(a & mask.0[i] | b & !mask.0[i])
+        }))
+    }
+}
+
+impl M8 {
+    #[inline(always)]
+    fn not(self) -> Self {
+        Self(each!(i => !self.0[i]))
     }
 }
 
