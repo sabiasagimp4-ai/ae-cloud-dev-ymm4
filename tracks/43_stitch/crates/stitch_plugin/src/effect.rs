@@ -333,7 +333,23 @@ fn render_pixel<G: Fn(usize, usize) -> [f32; 4]>(
 ) -> [f32; 4] {
     let (cx, cy, u, v) = st.cell(input.layer_x(bx), input.layer_y(by));
     let (cov, shade, _) = st.thread(u, v);
+    let mut q = [0.0; 4];
+    if cov > 0.0 {
+        // The cell centre's colour, sampled in buffer
+        // coordinates: the centre is a layer position, the
+        // buffer sits at `origin` within the layer.
+        q = clean((input.get)(input.column(cx), input.line(cy)));
+    }
+    let mut o = [0.0; 4];
+    if s.amount < 1.0 {
+        o = clean((input.get)(bx, by));
+    }
+    composite(s, (cov, shade), q, o)
+}
 
+/// A thread of colour `q` with its coverage and shade over the fabric, faded
+/// to the own pixel `o`.
+fn composite(s: &Settings, (cov, shade): (f64, f64), q: [f32; 4], o: [f32; 4]) -> [f32; 4] {
     // The fabric, premultiplied once (the original stores it so
     // in the context).
     let fa = clamp01(s.fabric_opacity as f64);
@@ -345,10 +361,6 @@ fn render_pixel<G: Fn(usize, usize) -> [f32; 4]>(
     ];
 
     if cov > 0.0 {
-        // The cell centre's colour, sampled in buffer
-        // coordinates: the centre is a layer position, the
-        // buffer sits at `origin` within the layer.
-        let q = clean((input.get)(input.column(cx), input.line(cy)));
         // `q` is straight; the original loads premultiplied.
         let sp = [
             q[0] as f64 * q[3] as f64,
@@ -368,7 +380,6 @@ fn render_pixel<G: Fn(usize, usize) -> [f32; 4]>(
     }
 
     if s.amount < 1.0 {
-        let o = clean((input.get)(bx, by));
         let op = [
             o[0] as f64 * o[3] as f64,
             o[1] as f64 * o[3] as f64,
@@ -511,6 +522,20 @@ pub fn render_bgra8(
     if std::is_x86_feature_detected!("avx2") {
         assert!(out.len() >= out_stride * (height - 1) + width * 4 && out_stride >= width * 4);
         let rows = Rows::new(out.as_mut_ptr(), out_stride);
+        if s.fabric.iter().all(|c| (0.0..=1.0).contains(c)) {
+            let quick = Quick::new(&s);
+            let cells = Cells::new(&s, &source, Region::full(width, height));
+            for_each_row_range(height, workers, |range| {
+                // SAFETY: AVX2 is present. `out` has `height` rows (checked
+                // above), and `cells` lists each of them once.
+                unsafe {
+                    avx2::weave_bgra8(&quick, &cells, range, (input, in_stride), |y| {
+                        rows.get(y, width * 4)
+                    })
+                }
+            });
+            return;
+        }
         weave(
             &s,
             &source,
@@ -574,10 +599,69 @@ struct Row {
     colour: [Vec<f32>; 4],
 }
 
-/// Runs `f(y, row)` for every row of `region`. The threads depend on a
-/// row's height inside its cell alone, and with a whole number of pixels
-/// per stitch few heights exist (they repeat but for rounding), so the rows
-/// are taken in the order of that height and share the threads.
+#[cfg(target_arch = "x86_64")]
+impl Row {
+    fn new(n: usize) -> Self {
+        Self {
+            cov: vec![0.0; n],
+            shade: vec![0.0; n],
+            colour: std::array::from_fn(|_| vec![0.0; n]),
+        }
+    }
+}
+
+/// The cells of a region.
+#[cfg(target_arch = "x86_64")]
+struct Cells {
+    stitch: Stitch,
+    /// Each column's position in its cell, padded to whole groups of eight.
+    u: Vec<f64>,
+    /// Pixels coloured by the same column of the input: (end, column).
+    runs: Vec<(usize, usize)>,
+    /// The rows in the order of their height in the cell: its bits, the row
+    /// and the input's row that colours it. The threads depend on the height
+    /// alone, and with a whole number of pixels per stitch few exist (they
+    /// repeat but for rounding), so that rows share the threads.
+    rows: Vec<(u64, usize, usize)>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Cells {
+    fn new<G: Fn(usize, usize) -> [f32; 4]>(
+        s: &Settings,
+        input: &Source<G>,
+        region: Region,
+    ) -> Self {
+        let st = s.stitch();
+        let n = region.width.next_multiple_of(8);
+        let mut u = Vec::with_capacity(n);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for x in 0..n {
+            let (cx, _, ux, _) = st.cell(input.layer_x(region.x + x), 0.0);
+            u.push(ux);
+            let column = input.column(cx);
+            match runs.last_mut() {
+                Some(run) if run.1 == column => run.0 = x + 1,
+                _ => runs.push((x + 1, column)),
+            }
+        }
+        let mut rows: Vec<(u64, usize, usize)> = (0..region.height)
+            .map(|y| {
+                let (_, cy, _, v) = st.cell(0.0, input.layer_y(region.y + y));
+                (v.to_bits(), y, input.line(cy))
+            })
+            .collect();
+        rows.sort_unstable();
+        Self {
+            stitch: st,
+            u,
+            runs,
+            rows,
+        }
+    }
+}
+
+/// Runs `f(y, row)` for every row of `region`.
 #[cfg(target_arch = "x86_64")]
 fn weave<G: Fn(usize, usize) -> [f32; 4] + Sync>(
     s: &Settings,
@@ -586,42 +670,18 @@ fn weave<G: Fn(usize, usize) -> [f32; 4] + Sync>(
     workers: usize,
     f: impl Fn(usize, &Row) + Sync,
 ) {
-    let st = s.stitch();
-    let n = region.width.next_multiple_of(8);
-    let mut u = Vec::with_capacity(n);
-    // Pixels coloured by the same column of the input: (end, column).
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for x in 0..n {
-        let (cx, _, ux, _) = st.cell(input.layer_x(region.x + x), 0.0);
-        u.push(ux);
-        let column = input.column(cx);
-        match runs.last_mut() {
-            Some(run) if run.1 == column => run.0 = x + 1,
-            _ => runs.push((x + 1, column)),
-        }
-    }
-    let mut order: Vec<(u64, usize, usize)> = (0..region.height)
-        .map(|y| {
-            let (_, cy, _, v) = st.cell(0.0, input.layer_y(region.y + y));
-            (v.to_bits(), y, input.line(cy))
-        })
-        .collect();
-    order.sort_unstable();
+    let cells = Cells::new(s, input, region);
     for_each_row_range(region.height, workers, |rows| {
-        let mut row = Row {
-            cov: vec![0.0; n],
-            shade: vec![0.0; n],
-            colour: std::array::from_fn(|_| vec![0.0; n]),
-        };
+        let mut row = Row::new(cells.u.len());
         let mut height = None;
-        for &(v, y, line) in &order[rows] {
+        for &(v, y, line) in &cells.rows[rows] {
             if height != Some(v) {
                 height = Some(v);
                 // SAFETY: `weave` only runs with AVX2.
-                unsafe { avx2::threads(&st, &u, f64::from_bits(v), &mut row) };
+                unsafe { avx2::threads(&cells.stitch, &cells.u, f64::from_bits(v), &mut row) };
             }
             let mut x = 0;
-            for &(end, column) in &runs {
+            for &(end, column) in &cells.runs {
                 let q = clean((input.get)(column, line));
                 for (plane, q) in row.colour.iter_mut().zip(q) {
                     // Eight at a time, over the end: the next run follows.
@@ -639,12 +699,67 @@ fn weave<G: Fn(usize, usize) -> [f32; 4] + Sync>(
     });
 }
 
+/// Bytes from a linear f32 formula: each byte of a result is the nearest
+/// whole number to `stitch * light + fabric * (1 - alpha * cover) + own *
+/// (1 - amount)`, all in bytes and premultiplied. At most a dozen roundings of
+/// values below 256, here and in the exact formula, keep the two less than
+/// [`Quick::ERROR`] apart, so that only values closer than that to a boundary
+/// between two bytes need the exact one.
+#[cfg(target_arch = "x86_64")]
+struct Quick {
+    settings: Settings,
+    /// Premultiplied.
+    fabric: [f64; 4],
+    /// The value of bare fabric is often exactly between two bytes. Moved by
+    /// this it is clearly on the side to which the exact formula goes (0 if
+    /// that depends on the own pixel).
+    nudge: [f32; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Quick {
+    const ERROR: f32 = 1.0 / 2048.0;
+
+    fn new(s: &Settings) -> Self {
+        let fa = clamp01(s.fabric_opacity as f64);
+        let [r, g, b] = s.fabric.map(|c| c as f64 * fa);
+        let fabric = [r, g, b, fa];
+        // Exact bytes over every opaque own byte.
+        let bare: Vec<[u8; 4]> = (0..256)
+            .map(|own| {
+                let o = own as f32 / 255.0;
+                to_bgra8(composite(s, (0.0, 0.0), [0.0; 4], [o, o, o, 1.0]))
+            })
+            .collect();
+        let nudge = std::array::from_fn(|k| {
+            let clear = |d: &f32| {
+                bare.iter().enumerate().all(|(own, exact)| {
+                    let own = if k == 3 { 255 } else { own };
+                    let v = (fabric[k] * 255.0 * s.amount as f64) as f32 + d;
+                    let v = v + own as f32 * (1.0 - s.amount);
+                    let byte = exact[[2, 1, 0, 3][k]] as f32;
+                    (v - byte).abs() < 0.5 - 2.0 * Self::ERROR
+                })
+            };
+            [4.0 * Self::ERROR, -4.0 * Self::ERROR]
+                .into_iter()
+                .find(clear)
+                .unwrap_or(0.0)
+        });
+        Self {
+            settings: *s,
+            fabric,
+            nudge,
+        }
+    }
+}
+
 /// Eight pixels per step, designed in `blood/effects/43_stitch/stitch.blood`;
 /// the arithmetic per value is that of [`Stitch::thread`], [`render_pixel`],
 /// `from_bgra8` and `to_bgra8`.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Row, Settings, Stitch};
+    use super::{Cells, Quick, Row, Settings, Stitch};
     use std::arch::x86_64::*;
 
     /// R, G, B and A of eight pixels.
@@ -970,6 +1085,293 @@ mod avx2 {
             } else {
                 encode(straight([lo, hi]), false)
             }
+        });
+    }
+
+    /// What the pixels of a row at one height in the cell need, in planes.
+    struct Tables {
+        n: usize,
+        planes: Vec<f32>,
+        /// Threads at the height, and a little above or below it.
+        row: Row,
+    }
+
+    /// Planes, all but the last two times Amount: `cov * shade`.
+    const LIGHT: usize = 0;
+    /// Coverage per unit of an alpha byte, and as a share.
+    const UNIT_COVER: usize = 1;
+    const COVER: usize = 2;
+    /// The fabric's R, G, B and A beside an opaque stitch, nudged in holes;
+    /// the alpha with the stitch's and an opaque own pixel's.
+    const FABRIC: usize = 3;
+    /// All bits where no thread is.
+    const HOLE: usize = 7;
+    /// All bits where a thread surely covers and is lit fully.
+    const FULL: usize = 8;
+
+    impl Tables {
+        fn new(n: usize) -> Self {
+            Self {
+                n,
+                planes: vec![0.0; 9 * n],
+                row: Row::new(n),
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        fn fill(&mut self, quick: &Quick, cells: &Cells, v: f64) {
+            let n = self.n;
+            let amount = quick.settings.amount as f64;
+            let mask = |on: bool| f32::from_bits(if on { !0 } else { 0 });
+            self.planes[FULL * n..].fill(mask(quick.settings.amount < 1.0));
+            // Heights that differ by rounding alone share the tables: for
+            // `FULL` the pixel must be so on both sides.
+            let near: &[f64] = if quick.settings.amount < 1.0 {
+                &[-1e-9, 1e-9, 0.0]
+            } else {
+                &[0.0]
+            };
+            for dv in near {
+                threads(&cells.stitch, &cells.u, v + dv, &mut self.row);
+                let lit = self.row.cov.iter().zip(&self.row.shade);
+                for (full, (cov, shade)) in self.planes[FULL * n..].iter_mut().zip(lit) {
+                    if *cov != 1.0 || *shade != 1.0 {
+                        *full = 0.0;
+                    }
+                }
+            }
+            for x in 0..n {
+                let cov = self.row.cov[x];
+                let c = cov * amount;
+                let mut set = |plane: usize, v: f32| self.planes[plane * n + x] = v;
+                set(LIGHT, (c * self.row.shade[x]) as f32);
+                set(UNIT_COVER, (c / 255.0) as f32);
+                set(COVER, c as f32);
+                set(HOLE, mask(cov == 0.0));
+                for k in 0..4 {
+                    let mut v = quick.fabric[k] * 255.0 * (amount - c);
+                    if k == 3 {
+                        v += 255.0 * c + 255.0 * (1.0 - amount);
+                    }
+                    let nudge = if cov == 0.0 { quick.nudge[k] } else { 0.0 };
+                    set(FABRIC + k, v as f32 + nudge);
+                }
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn get(&self, plane: usize, x: usize) -> __m256 {
+            let v = &self.planes[plane * self.n + x..][..8];
+            // SAFETY: eight values.
+            unsafe { _mm256_loadu_ps(v.as_ptr()) }
+        }
+    }
+
+    /// What is opaque: everything; all but the fabric; nothing for sure.
+    const SOLID: i32 = 0;
+    const SOLID_PIXELS: i32 = 1;
+    const ANY: i32 = 2;
+
+    /// The rows `range` of `cells`.
+    #[target_feature(enable = "avx2")]
+    pub fn weave_bgra8<'a>(
+        quick: &Quick,
+        cells: &Cells,
+        range: std::ops::Range<usize>,
+        (input, stride): (&[u8], usize),
+        out: impl Fn(usize) -> &'a mut [u8],
+    ) {
+        let s = &quick.settings;
+        let (n, v) = (cells.u.len(), _mm256_set1_epi32(0xff00_0000u32 as i32));
+        let mut tables = Tables::new(n);
+        // Each pixel's stitch colour, with room to write over the end.
+        let mut colours = vec![0u32; n + 8];
+        let mut redo: Vec<usize> = Vec::with_capacity(n / 8);
+        let mut group = Row::new(8);
+        let mut height = None;
+        for &(bits, y, line) in &cells.rows[range] {
+            let v_cell = f64::from_bits(bits);
+            // Equal but for rounding (which is below 1e-12).
+            let near = (v_cell * (1u64 << 36) as f64).round();
+            if height != Some(near) {
+                height = Some(near);
+                tables.fill(quick, cells, v_cell);
+            }
+            let dst = out(y);
+            let own = &input[y * stride..][..dst.len()];
+            let from = &input[line * stride..][..dst.len()];
+            let (mut x, mut alpha) = (0, 255);
+            for &(end, column) in &cells.runs {
+                let p = &from[4 * column..][..4];
+                alpha &= p[3];
+                let p = [u32::from_le_bytes([p[0], p[1], p[2], p[3]]); 8];
+                for at in (x..end).step_by(8) {
+                    colours[at..at + 8].copy_from_slice(&p);
+                }
+                x = end;
+            }
+            let mixed = s.amount < 1.0;
+            let solid = alpha == 255 && (!mixed || all_opaque(own, v));
+            redo.clear();
+            let args = (quick, &tables, &colours[..n], own, &mut *dst, &mut redo);
+            match (solid, s.fabric_opacity >= 1.0, mixed) {
+                (true, true, false) => linear::<SOLID, false>(args),
+                (true, true, true) => linear::<SOLID, true>(args),
+                (true, false, false) => linear::<SOLID_PIXELS, false>(args),
+                (true, false, true) => linear::<SOLID_PIXELS, true>(args),
+                (false, _, false) => linear::<ANY, false>(args),
+                (false, _, true) => linear::<ANY, true>(args),
+            }
+            for &x in &redo {
+                threads(&cells.stitch, &cells.u[x..x + 8], v_cell, &mut group);
+                let q = &colours[x..x + 8];
+                // SAFETY: eight values each.
+                unsafe {
+                    let q = decode(_mm256_loadu_si256(q.as_ptr().cast()), false);
+                    for (plane, q) in group.colour.iter_mut().zip(q) {
+                        _mm256_storeu_ps(plane[..8].as_mut_ptr(), q);
+                    }
+                }
+                let end = dst.len().min(4 * x + 32);
+                row_bgra8(s, &group, &own[4 * x..end], &mut dst[4 * x..end]);
+            }
+        }
+    }
+
+    /// Whether every pixel's alpha is 255.
+    #[target_feature(enable = "avx2")]
+    fn all_opaque(row: &[u8], alpha: __m256i) -> bool {
+        let groups = row.chunks_exact(32);
+        let rest = groups.remainder();
+        let and = groups.fold(alpha, |and, px| {
+            // SAFETY: 32 bytes.
+            _mm256_and_si256(and, unsafe { _mm256_loadu_si256(px.as_ptr().cast()) })
+        });
+        _mm256_testc_si256(and, alpha) == 1 && rest.chunks_exact(4).all(|p| p[3] == 255)
+    }
+
+    /// A row by the formula of [`Quick`]; the groups in which it does not
+    /// decide every byte are listed in `redo`.
+    #[target_feature(enable = "avx2")]
+    fn linear<const KIND: i32, const MIXED: bool>(
+        (quick, tables, colours, own, dst, redo): (
+            &Quick,
+            &Tables,
+            &[u32],
+            &[u8],
+            &mut [u8],
+            &mut Vec<usize>,
+        ),
+    ) {
+        let amount = quick.settings.amount;
+        let rest = _mm256_set1_ps(1.0 - amount);
+        let limit = _mm256_set1_ps(0.5 - Quick::ERROR);
+        let byte = _mm256_set1_epi32(255);
+        let fabric = quick.fabric.map(|c| _mm256_set1_ps((c * 255.0) as f32));
+        let redo = std::cell::RefCell::new(redo);
+        map_bgra8(own, dst, |x, mut own| {
+            // SAFETY: eight values.
+            let mut q = unsafe { _mm256_loadu_si256(colours[x..x + 8].as_ptr().cast()) };
+            if KIND == ANY {
+                // A colour without alpha counts as 0.
+                let seen = |px: __m256i| {
+                    let none =
+                        _mm256_cmpeq_epi32(_mm256_srli_epi32::<24>(px), _mm256_setzero_si256());
+                    _mm256_andnot_si256(none, px)
+                };
+                (q, own) = (seen(q), seen(own));
+            }
+            let channel = |px: __m256i, k: usize| match k {
+                0 => _mm256_and_si256(_mm256_srli_epi32::<16>(px), byte),
+                1 => _mm256_and_si256(_mm256_srli_epi32::<8>(px), byte),
+                2 => _mm256_and_si256(px, byte),
+                _ => _mm256_srli_epi32::<24>(px),
+            };
+            let value = |px: __m256i, k: usize| _mm256_cvtepi32_ps(channel(px, k));
+            let light = tables.get(LIGHT, x);
+            let hole = tables.get(HOLE, x);
+            let mut miss = _mm256_setzero_ps();
+            let mut whole = |v: __m256| {
+                let near = _mm256_cvtps_epi32(v);
+                let off = _mm256_sub_ps(v, _mm256_cvtepi32_ps(near));
+                miss = _mm256_max_ps(miss, _mm256_andnot_ps(_mm256_set1_ps(-0.0), off));
+                near
+            };
+            let packed = |[r, g, b, a]: [__m256i; 4]| {
+                let bg = _mm256_or_si256(b, _mm256_slli_epi32::<8>(g));
+                let ra = _mm256_or_si256(r, _mm256_slli_epi32::<8>(a));
+                _mm256_or_si256(bg, _mm256_slli_epi32::<16>(ra))
+            };
+            let out = if KIND == ANY {
+                let cover = _mm256_mul_ps(value(q, 3), tables.get(UNIT_COVER, x));
+                let bare = _mm256_sub_ps(_mm256_set1_ps(amount), cover);
+                std::array::from_fn(|k| {
+                    let share = if k == 3 { tables.get(COVER, x) } else { light };
+                    let v = _mm256_mul_ps(value(q, k), share);
+                    let v = _mm256_add_ps(v, _mm256_mul_ps(fabric[k], bare));
+                    let v = if MIXED {
+                        _mm256_add_ps(v, _mm256_mul_ps(value(own, k), rest))
+                    } else {
+                        _mm256_add_ps(v, _mm256_and_ps(hole, _mm256_set1_ps(quick.nudge[k])))
+                    };
+                    whole(_mm256_min_ps(v, _mm256_set1_ps(255.0)))
+                })
+            } else {
+                std::array::from_fn(|k| {
+                    if k == 3 {
+                        return if KIND == SOLID {
+                            byte
+                        } else {
+                            whole(tables.get(FABRIC + 3, x))
+                        };
+                    }
+                    let v = _mm256_mul_ps(value(q, k), light);
+                    let mut v = _mm256_add_ps(v, tables.get(FABRIC + k, x));
+                    if MIXED {
+                        v = _mm256_add_ps(v, _mm256_mul_ps(value(own, k), rest));
+                    }
+                    whole(v)
+                })
+            };
+            let out = packed(out);
+            let unsure = _mm256_cmp_ps::<_CMP_GT_OQ>(miss, limit);
+            if _mm256_testz_ps(unsure, unsure) == 1 {
+                return out;
+            }
+            // Exactly between two bytes is frequent where the own pixel mixes
+            // with bare fabric or a fully lit thread. The exact formula is
+            // short there: a fade of opaque colours.
+            let flat = _mm256_or_ps(hole, tables.get(FULL, x));
+            if KIND == SOLID && MIXED && _mm256_testc_ps(flat, unsure) == 1 {
+                let amount = num(amount as f64);
+                let exact = |k: usize| {
+                    let half = |q: __m128, o: __m128, hole: __m128i| {
+                        let hole = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(hole));
+                        let to = _mm256_blendv_pd(_mm256_cvtps_pd(q), num(quick.fabric[k]), hole);
+                        let o = _mm256_cvtps_pd(o);
+                        _mm256_add_pd(o, _mm256_mul_pd(_mm256_sub_pd(to, o), amount))
+                    };
+                    let (q, o) = (unit(channel(q, k)), unit(channel(own, k)));
+                    let hole = _mm256_castps_si256(hole);
+                    joined(
+                        half(
+                            _mm256_castps256_ps128(q),
+                            _mm256_castps256_ps128(o),
+                            _mm256_castsi256_si128(hole),
+                        ),
+                        half(
+                            _mm256_extractf128_ps::<1>(q),
+                            _mm256_extractf128_ps::<1>(o),
+                            _mm256_extracti128_si256::<1>(hole),
+                        ),
+                    )
+                };
+                let exact = encode([exact(0), exact(1), exact(2), _mm256_set1_ps(1.0)], true);
+                return _mm256_blendv_epi8(out, exact, _mm256_castps_si256(flat));
+            }
+            redo.borrow_mut().push(x);
+            out
         });
     }
 }
@@ -1581,6 +1983,59 @@ mod tests {
                 for (i, p) in out.chunks_exact(4).enumerate() {
                     let want = to_bgra8(render_pixel(&s, &st, &source, i % w, i / w));
                     assert_eq!(p, want, "{s:?} {i}");
+                }
+            }
+        }
+    }
+
+    /// The quick formula on frames of every kind of alpha, with settings
+    /// that put many values exactly between two bytes.
+    #[test]
+    fn quick_bytes_equal_the_pixel_formula() {
+        let (w, h) = (131, 40);
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9e37_79b9) >> 13) as u8;
+        let opaque: Vec<u8> = (0..4 * w * h)
+            .map(|i| if i % 4 == 3 { 255 } else { noise(i) })
+            .collect();
+        let any: Vec<u8> = (0..4 * w * h)
+            .map(|i| match (i / 4 / 24 % 3, i % 4) {
+                (0, 3) => 255,
+                (1, 3) => 0,
+                _ => noise(i),
+            })
+            .collect();
+        for (input, size) in [&opaque, &any]
+            .iter()
+            .flat_map(|i| [12.0, 60.0, 5.3].map(|s| (*i, s)))
+        {
+            for fabric in [[240.0 / 255.0, 0.5, 0.0], [1.0, 1.0 / 3.0, 77.0 / 255.0]] {
+                for fabric_opacity in [1.0, 0.5, 0.0] {
+                    for amount in [1.0, 0.5, 0.25, 0.3, 0.0] {
+                        let s = Settings {
+                            size,
+                            fabric,
+                            fabric_opacity,
+                            amount,
+                            ..Default::default()
+                        };
+                        let get = |x: usize, y: usize| {
+                            let p = &input[4 * (y * w + x)..][..4];
+                            from_bgra8([p[0], p[1], p[2], p[3]])
+                        };
+                        let source = Source {
+                            width: w,
+                            height: h,
+                            origin: (0, 0),
+                            get,
+                        };
+                        let st = s.sanitized().stitch();
+                        let mut out = vec![9; 4 * w * h];
+                        render_bgra8(s, (input, 4 * w), (&mut out, 4 * w), w, h);
+                        for (i, p) in out.chunks_exact(4).enumerate() {
+                            let want = render_pixel(&s.sanitized(), &st, &source, i % w, i / w);
+                            assert_eq!(p, to_bgra8(want), "{s:?} {} {}", i % w, i / w);
+                        }
+                    }
                 }
             }
         }

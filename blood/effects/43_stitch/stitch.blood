@@ -4,6 +4,10 @@ namespace stitch
 // two steps: the threads of a row depend on its height inside the cell alone
 // and serve every row at the same height; the row kernel then colours them.
 // The arithmetic per value is that of the Rust core.
+//
+// Before that, `fx_stitch_quick` decides nearly every byte from a linear
+// f32 formula whose error is known, and lists the groups that have a value
+// too close to a rounding boundary for the exact kernels.
 
 // c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
 const K0: f32 = 0.00390625
@@ -160,4 +164,118 @@ struct Look { fabric: [f64; 4], amount: f64 }
         for k in 0..n - i { dst[i + k] = tmp[k] }
     }
     0
+}
+
+/// Nearest whole numbers as bits (value below 2^23), and by how much `v`
+/// misses them.
+@inline(always) fn near(v: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let m = v + f8(8388608.0)
+    let tmp: [u8; 32] = [0; 32]
+    m.store(mut tmp, 0)
+    (std.simd.u32x8.load(tmp, 0) & u8s(255), (v - (m - f8(8388608.0))).abs())
+}
+
+/// A colour without alpha counts as 0.
+@inline(always) fn seen(px: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.select(px >= u8s(0x01000000), px, u8s(0)) }
+
+@inline(always) fn channel(px: simd<u32, 8>, shift: u32) -> simd<f32, 8> { ((px >> u8s(shift)) & u8s(255)).to_f32() }
+
+@inline(always) fn plane(tab: [f32], k: u64, n: u64, at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(tab, k * n + at) }
+
+/// Whole groups of eight pixels. Each byte is the nearest whole number to
+/// `stitch * light + fabric * (1 - alpha * cover) + own * rest`, up to an
+/// error below 1/2048. `q` holds each pixel's stitch colour (BGRA8). `tab`
+/// has planes of light, cover per unit of a byte, cover, the fabric beside an
+/// opaque stitch (R, G, B, A) and 1 in the holes between the threads, all but
+/// the last times Amount; `fabric` R, G, B, A in bytes, and the nudge of
+/// each in the holes: where the value there is exactly between two bytes, it
+/// is moved to the side to which the exact formula goes (already part of the
+/// fabric planes). `kind`: 0 all pixels opaque, 1 stitches and own pixels
+/// (if they show) opaque, 2 any alpha.
+/// `tab` also marks the fully covered and lit pixels; `plain`: the fabric (R, G,
+/// B) and Amount in f64.
+@export("fx_stitch_quick") pub fn stitch_quick(mut dst: [u8], own: [u8], q: [u8], tab: [f32], fabric: [f32], amount: f32, kind: i32, plain: [f64], mut redo: [u32]) -> i32 {
+    match (kind, amount < 1.0) {
+        (0, false) => quick(0, false, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+        (0, true) => quick(0, true, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+        (1, false) => quick(1, false, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+        (1, true) => quick(1, true, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+        (_, false) => quick(2, false, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+        (_, true) => quick(2, true, mut dst, own, q, tab, fabric, amount, plain, mut redo),
+    }
+}
+
+@inline(always) fn quick(kind: i32, mixed: bool, mut dst: [u8], own: [u8], q: [u8], tab: [f32], fabric: [f32], amount: f32, plain: [f64], mut redo: [u32]) -> i32 {
+    let n = q.len() / 4
+    let count: u64 = 0
+    let i: u64 = 0
+    let rest = f8(1.0 - amount)
+    while i + 32 <= dst.len() {
+        let at = i / 4
+        let px = std.simd.u32x8.load(q, i)
+        let mine = std.simd.u32x8.load(own, i)
+        let light = plane(tab, 0, n, at)
+        let miss = f8(0.0)
+        let bytes = if kind == 0 { u8s(0xff000000) } else { u8s(0) }
+        if kind < 2 {
+            for k in 0..3 {
+                let v = channel(px, 16 - 8 * k.to_u32()) * light + plane(tab, 3 + k, n, at)
+                if mixed { v = v + channel(mine, 16 - 8 * k.to_u32()) * rest }
+                let r = near(v)
+                miss = sel(r.1 > miss, r.1, miss)
+                bytes = bytes | (r.0 << u8s(16 - 8 * k.to_u32()))
+            }
+            if kind == 1 {
+                let r = near(plane(tab, 6, n, at))
+                miss = sel(r.1 > miss, r.1, miss)
+                bytes = bytes | (r.0 << u8s(24))
+            }
+        } else {
+            px = seen(px)
+            mine = seen(mine)
+            let hole = plane(tab, 7, n, at)
+            let bare = f8(amount) - channel(px, 24) * plane(tab, 1, n, at)
+            for k in 0..4 {
+                let shift = if k == 3 { 24u32 } else { 16 - 8 * k.to_u32() }
+                let v = channel(px, shift) * (if k == 3 { plane(tab, 2, n, at) } else { light }) + f8(fabric[k]) * bare + f8(fabric[4 + k]) * hole
+                if mixed { v = v + channel(mine, shift) * rest }
+                v = sel(v < f8(255.0), v, f8(255.0))
+                let r = near(v)
+                miss = sel(r.1 > miss, r.1, miss)
+                bytes = bytes | (r.0 << u8s(shift))
+            }
+        }
+        bytes.store(mut dst, i)
+        i += 32
+        let unsure = miss > f8(0.49951171875)
+        if unsure.any() {
+            if kind == 0 && mixed {
+                // Exactly between two bytes is frequent where the own pixel
+                // mixes with bare fabric or a fully lit thread; the exact
+                // formula is short there.
+                let hole = plane(tab, 7, n, at) > f8(0.0)
+                let flat = hole | (plane(tab, 8, n, at) > f8(0.0))
+                if !(unsure & !flat).any() {
+                    let v = u8s(0xff000000)
+                    for k in 0..3 {
+                        let shift = 16 - 8 * k.to_u32()
+                        let o = halves(unit((mine >> u8s(shift)) & u8s(255)))
+                        let q = halves(unit((px >> u8s(shift)) & u8s(255)))
+                        let m = hole.to_array()
+                        let m0 = std.simd.boolx4.from_array([m[0], m[1], m[2], m[3]])
+                        let m1 = std.simd.boolx4.from_array([m[4], m[5], m[6], m[7]])
+                        let s0 = sel4(m0, d4(plain[k]), q.0)
+                        let s1 = sel4(m1, d4(plain[k]), q.1)
+                        let a = d4(plain[3])
+                        v = v | (byte(joined(o.0 + (s0 - o.0) * a, o.1 + (s1 - o.1) * a)) << u8s(shift))
+                    }
+                    std.simd.u32x8.select(flat, v, bytes).store(mut dst, i - 32)
+                    continue
+                }
+            }
+            redo[count] = at.to_u32()
+            count += 1
+        }
+    }
+    count.to_i32()
 }
