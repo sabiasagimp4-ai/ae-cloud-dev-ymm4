@@ -58,7 +58,7 @@ pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::light::{copy_bgra8, Frame, Rows};
 use ae_plugin_kit::imaging::polar::{
-    blur_theta_row, theta_samples, widen, Columns, Grid, Spots, SPAN,
+    blur_theta_rows, fetch_pixels, polar_image, theta_samples, widen, Columns, Grid, Spots, SPAN,
 };
 use ae_plugin_kit::imaging::weigh::weigh_along;
 use ae_plugin_kit::imaging::{gaussian_kernel, reflect_index, smoothstep32};
@@ -309,20 +309,26 @@ fn render_rows<T: Send>(
     let (row_len, per) = (rows.row_len, rows.per);
     par_rows(rows.out, row_len, ROWS, workers, |y0, chunk| {
         let count = chunk.len().div_ceil(row_len);
-        let mut spots = Spots::default();
         let mut out = [[0.0f32; 4]; SPAN];
         for x0 in (0..w).step_by(SPAN) {
             let n = SPAN.min(w - x0);
-            for dy in 0..count {
-                let y = y0 + dy;
-                grid.locate(y, x0, n, &mut spots);
+            let ahead = |y: usize, s: &Spots| {
+                fetch_pixels(&lin[y * w + x0..][..n]);
+                rad.fetch(s, n);
+                tan.fetch(s, n);
+            };
+            grid.walk(x0, n, y0..y0 + count, ahead, |y, spots| {
+                let dy = y - y0;
                 let src = &lin[y * w + x0..][..n];
-                mix.span(src, &spots, &tan, &rad, &mut out[..n]);
+                mix.span(src, spots, &tan, &rad, &mut out[..n]);
                 put(&out[..n], &mut chunk[dy * row_len + x0 * per..][..n * per]);
-            }
+            });
         }
     });
 }
+
+/// Colours; the alpha stays that of the frame.
+type Rgb = [f32; 3];
 
 /// The columns `0..width` of the polar image blurred along the angle, where
 /// `used` asks for them (0 elsewhere).
@@ -333,15 +339,15 @@ fn blur_tangential(
     used: &[(usize, usize)],
     width: usize,
     workers: usize,
-) -> Vec<[f32; 4]> {
+) -> Vec<Rgb> {
     let nt = grid.nt;
     let used: Vec<(usize, usize)> = used.iter().map(|&(a, b)| (a, b.min(width))).collect();
     let read = widen(&used, kernel.len() / 2);
-    let polar = polar_rows(nt, width, &read, workers, |t, a, out, _| {
-        grid.unwrap_row(lin, t, a, out);
+    let polar = polar_image(&read, width, workers, |t0, rows| {
+        grid.unwrap_rows(lin, t0, &read[t0..], rows, width, |c| c);
     });
-    polar_rows(nt, width, &used, workers, |t, a, out, lines| {
-        blur_theta_row(&polar, width, nt, kernel, t, a, lines, out);
+    polar_image(&used, width, workers, |t0, rows| {
+        blur_theta_rows(&polar, width, nt, kernel, t0, &used[t0..], rows);
     })
 }
 
@@ -354,70 +360,42 @@ fn blur_radial(
     used: &[(usize, usize)],
     from: usize,
     workers: usize,
-) -> Vec<[f32; 4]> {
+) -> Vec<Rgb> {
     let (nr, r) = (grid.nr, kernel.len() / 2);
+    let width = nr - from;
     let used: Vec<(usize, usize)> = used
         .iter()
         .map(|&(a, b)| (a.max(from) - from, b.max(from) - from))
         .collect();
-    let buffer = || vec![[0.0f32; 4]; nr - from + 2 * r];
-    polar_rows_with(
-        grid.nt,
-        nr - from,
-        &used,
-        workers,
-        buffer,
-        |t, a, out, row| {
-            // `row` holds the columns from a - r to b + r.
-            let (a, b) = (a + from, a + from + out.len());
-            let (c0, c1) = (a.saturating_sub(r), (b + r).min(nr));
-            let at = |c: usize| c + r - a;
-            grid.unwrap_row(lin, t, c0, &mut row[at(c0)..at(c1)]);
-            for p in (0..at(c0)).chain(at(c1)..b - a + 2 * r) {
-                row[p] = row[at(reflect_index((p + a) as isize - r as isize, nr))];
-            }
-            let row = row[..b - a + 2 * r].as_flattened();
-            weigh_along(row, 4, kernel, out.as_flattened_mut());
-        },
-    )
-}
-
-/// [`polar_rows_with`] a buffer for the lines of a blur across rows.
-fn polar_rows<'a>(
-    nt: usize,
-    width: usize,
-    ranges: &[(usize, usize)],
-    workers: usize,
-    f: impl Fn(usize, usize, &mut [[f32; 4]], &mut Vec<&'a [f32]>) + Sync,
-) -> Vec<[f32; 4]> {
-    polar_rows_with(nt, width, ranges, workers, Vec::new, f)
-}
-
-/// A polar image of `nt` rows with `width` columns: `f(row, a, pixels, buffer)`
-/// writes the columns `a..b` of the row's range, the others are 0.
-fn polar_rows_with<B>(
-    nt: usize,
-    width: usize,
-    ranges: &[(usize, usize)],
-    workers: usize,
-    buffer: impl Fn() -> B + Sync,
-    f: impl Fn(usize, usize, &mut [[f32; 4]], &mut B) + Sync,
-) -> Vec<[f32; 4]> {
-    // SAFETY: floats; every pixel is written, and `f` only writes.
-    unsafe {
-        new_rows(nt * width, width, ROWS, workers, |t0, rows| {
-            let mut buffer = buffer();
-            for (t, row) in (t0..).zip(rows.chunks_exact_mut(width)) {
-                let (a, b) = ranges[t];
-                let b = b.max(a);
-                row[..a].fill([0.0; 4]);
-                row[b..].fill([0.0; 4]);
-                if a < b {
-                    f(t, a, &mut row[a..b], &mut buffer);
-                }
-            }
+    let read: Vec<(usize, usize)> = used
+        .iter()
+        .map(|&(a, b)| match a < b {
+            true => ((a + from).saturating_sub(r), (b + from + r).min(nr)),
+            false => (0, 0),
         })
-    }
+        .collect();
+    polar_image(&used, width, workers, |t0, rows| {
+        // Column c is at c + r - from.
+        let stride = width + 2 * r;
+        let at = |c: usize| c + r - from;
+        let mut plain = vec![[0.0f32; 3]; rows.len() / width * stride];
+        grid.unwrap_rows(lin, t0, &read[t0..], &mut plain, stride, at);
+        let rows = rows.chunks_exact_mut(width);
+        for ((t, row), plain) in (t0..).zip(rows).zip(plain.chunks_exact_mut(stride)) {
+            let (a, b) = used[t];
+            if a >= b {
+                continue;
+            }
+            // What the blur reads beyond the ends.
+            let (c0, c1) = read[t];
+            for p in (a..at(c0)).chain(at(c1)..b + 2 * r) {
+                let c = (p + from) as isize - r as isize;
+                plain[p] = plain[at(reflect_index(c, nr))];
+            }
+            let plain = plain[a..b + 2 * r].as_flattened();
+            weigh_along(plain, 3, kernel, row[a..b].as_flattened_mut());
+        }
+    })
 }
 
 /// How the two blurs and the original are mixed over the radius: inside the
@@ -449,8 +427,8 @@ impl Mix {
         &self,
         src: &[[f32; 4]],
         spots: &Spots,
-        tan: &Columns,
-        rad: &Columns,
+        tan: &Columns<3>,
+        rad: &Columns<3>,
         out: &mut [[f32; 4]],
     ) {
         #[cfg(target_arch = "x86_64")]
@@ -464,7 +442,7 @@ impl Mix {
         let done = 0;
         for (i, (o, src)) in out.iter_mut().zip(src).enumerate().skip(done) {
             let (weight, strength) = self.weights(spots.radius[i]);
-            let sample = |blur: &Columns, any: bool| match any || self.both {
+            let sample = |blur: &Columns<3>, any: bool| match any || self.both {
                 true => blur.at(spots, i),
                 false => [0.0; 4],
             };
@@ -484,8 +462,8 @@ impl Mix {
         &self,
         src: &[[f32; 4]],
         spots: &Spots,
-        tan: &Columns,
-        rad: &Columns,
+        tan: &Columns<3>,
+        rad: &Columns<3>,
         out: &mut [[f32; 4]],
     ) -> usize {
         use ae_plugin_kit::imaging::polar::avx2::spread2;
