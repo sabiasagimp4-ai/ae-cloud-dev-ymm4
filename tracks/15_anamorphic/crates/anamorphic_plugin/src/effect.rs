@@ -52,12 +52,8 @@
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::imaging::light::{copy_bgra8, Frame, Rows};
-use ae_plugin_kit::imaging::weigh::{add_along, weigh_lines};
-use ae_plugin_kit::imaging::{gaussian_kernel, luma709, smoothstep32};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, par_map, par_rows, workers_for, DEFAULT_MIN_ELEMENTS,
-};
+use ae_plugin_kit::imaging::{blur_channels_v, gaussian_kernel, luma709, smoothstep32, Edge};
+use ae_plugin_kit::parallel::{for_each_row_chunk, workers_for, DEFAULT_MIN_ELEMENTS};
 
 /// Largest Threshold (linear luminance where the bright pass opens).
 pub const MAX_THRESHOLD: f32 = 2.0;
@@ -88,253 +84,66 @@ pub const TINT: [f32; 3] = [0.55, 0.75, 1.35];
 /// prototype's 1.8 at the default aspect).
 pub const BOKEH_SIGMA_Y: f64 = 7.0;
 
-// ---------------------------------------------------------------------------
-// Rows. Designed in blood/effects/15_anamorphic/anamorphic.blood.
-
-/// Pixels filtered at a time; blocks that no highlight reaches are skipped.
-const BLOCK: usize = 32;
-
-/// The bright pass of a row between room for `pad` pixels on each side.
-struct Bright {
-    /// r g b of every pixel; zero outside `runs`.
-    padded: Vec<f32>,
-    pad: usize,
+/// Horizontal RGB blur with clamp edges. A padded row lets each Gaussian tap
+/// update contiguous output and source slices while retaining the shared
+/// blur's tap order and per-channel f32 multiply/add sequence.
+fn blur_rgb_h_clamp(
+    src: &[[f32; 3]],
     w: usize,
-    /// Padded pixels `from..to` that may be other than zero, ascending.
-    runs: Vec<(usize, usize)>,
-}
-
-impl Bright {
-    fn new(w: usize, pad: usize) -> Self {
-        Self {
-            padded: vec![0.0; (w + 2 * pad) * 3],
-            pad,
-            w,
-            runs: Vec::new(),
-        }
-    }
-
-    /// The linear colours scaled by a smoothstep of their luminance from
-    /// `lo` to `hi`, with the edge pixels repeated on both sides.
-    fn fill(&mut self, lin: &[[f32; 4]], lo: f32, hi: f32) {
-        let (w, pad) = (self.w, self.pad);
-        for (a, b) in self.runs.drain(..) {
-            self.padded[a * 3..b * 3].fill(0.0);
-        }
-        let row = &mut self.padded[pad * 3..(pad + w) * 3];
-        bright_row(lin, lo, hi, row, pad, &mut self.runs);
-        let first = [row[0], row[1], row[2]];
-        let last = [row[w * 3 - 3], row[w * 3 - 2], row[w * 3 - 1]];
-        if pad > 0 && first != [0.0; 3] {
-            self.padded[..pad * 3].as_chunks_mut().0.fill(first);
-            self.runs.insert(0, (0, pad));
-        }
-        if pad > 0 && last != [0.0; 3] {
-            self.padded[(pad + w) * 3..].as_chunks_mut().0.fill(last);
-            self.runs.push((pad + w, w + 2 * pad));
-        }
-    }
-
-    /// The row convolved with `kernel` (edges repeated), into `out`. Blocks
-    /// of `BLOCK` pixels that only see zeros are `false` in `some` and not
-    /// written. The other zeros a block sees may be left out as well: a zero
-    /// sample adds a signed zero, which never changes a sum that starts at
-    /// +0, so every sum is that of all taps in kernel order.
-    fn blur(&self, kernel: &[f32], out: &mut [f32], some: &mut [bool]) {
-        let from = self.pad - kernel.len() / 2;
-        for (b, (out, some)) in out.chunks_mut(BLOCK * 3).zip(some).enumerate() {
-            // Output x sees the padded pixels from x + from on.
-            let (first, n) = (b * BLOCK + from, out.len() / 3);
-            let mut next = 0;
-            *some = false;
-            for &(a, z) in &self.runs {
-                // The taps for which any pixel of the block sees the run.
-                let i0 = (a + 1).saturating_sub(first + n).max(next);
-                let i1 = z.saturating_sub(first).min(kernel.len());
-                if i0 >= i1 {
+    h: usize,
+    kernel: &[f32],
+    workers: usize,
+) -> Vec<[f32; 3]> {
+    let radius = kernel.len() / 2;
+    let padded_len = w + 2 * radius;
+    let mut out = vec![[0.0f32; 3]; w * h];
+    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
+        let mut padded = vec![[0.0f32; 3]; padded_len];
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (dy, dst) in chunk.chunks_mut(w).enumerate() {
+            let y = y0 + dy;
+            let src_row = &src[y * w..(y + 1) * w];
+            for (p, sample) in padded.iter_mut().enumerate() {
+                let sx = (p as isize - radius as isize).clamp(0, w as isize - 1) as usize;
+                *sample = src_row[sx];
+            }
+            // Runs of non-zero samples in the padded row. A zero sample
+            // adds a signed zero, which never changes an accumulator that
+            // starts at +0.0, so skipping it keeps every output identical.
+            runs.clear();
+            let mut q = 0;
+            while q < padded_len {
+                if padded[q] == [0.0; 3] {
+                    q += 1;
                     continue;
                 }
-                if !*some {
-                    *some = true;
-                    out.fill(0.0);
+                let start = q;
+                while q < padded_len && padded[q] != [0.0; 3] {
+                    q += 1;
                 }
-                add_along(&self.padded[(first + i0) * 3..], 3, &kernel[i0..i1], out);
-                next = i1;
+                runs.push((start, q));
+            }
+            if runs.is_empty() {
+                continue;
+            }
+            for (tap, &weight) in kernel.iter().enumerate() {
+                for &(a, b) in &runs {
+                    // Output x reads padded[x + tap].
+                    let x0 = a.saturating_sub(tap);
+                    let x1 = (b.saturating_sub(tap)).min(w);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    for (acc, sample) in dst[x0..x1].iter_mut().zip(&padded[x0 + tap..x1 + tap]) {
+                        for c in 0..3 {
+                            acc[c] += weight * sample[c];
+                        }
+                    }
+                }
             }
         }
-    }
-}
-
-/// `lin` scaled by the luminance mask into `out` (r g b per pixel), where it
-/// is not zero; those pixels, `pad` further right, are added to `runs`.
-fn bright_row(
-    lin: &[[f32; 4]],
-    lo: f32,
-    hi: f32,
-    out: &mut [f32],
-    pad: usize,
-    runs: &mut Vec<(usize, usize)>,
-) {
-    let mut found = |a: usize, b: usize| match runs.last_mut() {
-        Some(run) if run.1 == a + pad => run.1 = b + pad,
-        _ => runs.push((a + pad, b + pad)),
-    };
-    #[cfg(target_arch = "x86_64")]
-    let done = if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is present.
-        unsafe { avx2::bright_row(lin, lo, hi, out, &mut found) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let done = 0;
-    for (i, p) in lin.iter().enumerate().skip(done) {
-        let m = smoothstep32(lo, hi, luma709([p[0], p[1], p[2]]));
-        if m != 0.0 {
-            out[i * 3..][..3].copy_from_slice(&[p[0] * m, p[1] * m, p[2] * m]);
-            found(i, i + 1);
-        }
-    }
-}
-
-/// What is added to a block of pixels: r g b per pixel, `None` for nothing.
-struct Light<'a> {
-    long: Option<&'a [f32]>,
-    short: Option<&'a [f32]>,
-    glow: Option<&'a [f32]>,
-}
-
-/// Adds `streak * (long + STREAK_SHORT_WEIGHT * short)` (0 if there is no
-/// long blur) `+ bokeh * glow` to the colours of `lin`.
-fn add_light(lin: &mut [[f32; 4]], light: &Light, streak: [f32; 3], bokeh: f32) {
-    const NONE: [f32; BLOCK * 3] = [0.0; BLOCK * 3];
-    if light.long.is_none() && light.glow.is_none() {
-        return;
-    }
-    let long = light.long.unwrap_or(&NONE);
-    let short = light.short.unwrap_or(&NONE);
-    let glow = light.glow.unwrap_or(&NONE);
-    #[cfg(target_arch = "x86_64")]
-    let done = if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is present.
-        unsafe { avx2::add_light(lin, long, short, glow, streak, bokeh) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let done = 0;
-    for (i, p) in lin.iter_mut().enumerate().skip(done) {
-        for c in 0..3 {
-            let at = i * 3 + c;
-            let a = 0.0 + streak[c] * (long[at] + STREAK_SHORT_WEIGHT * short[at]);
-            p[c] += a + bokeh * glow[at];
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx2 {
-    use super::STREAK_SHORT_WEIGHT;
-    use std::arch::x86_64::*;
-
-    /// Returns the number of pixels done.
-    #[target_feature(enable = "avx2")]
-    pub fn bright_row(
-        lin: &[[f32; 4]],
-        lo: f32,
-        hi: f32,
-        out: &mut [f32],
-        found: &mut impl FnMut(usize, usize),
-    ) -> usize {
-        // Eight pixels, stored as twelve triples of which four are cut off.
-        let n = lin.len().min((out.len() / 3).saturating_sub(1)) / 8 * 8;
-        let set = |v: f32| _mm256_set1_ps(v);
-        for i in (0..n).step_by(8) {
-            // SAFETY: eight pixels at i, and one float after their triples.
-            unsafe {
-                let p: [__m256; 4] =
-                    std::array::from_fn(|j| _mm256_loadu_ps(lin.as_ptr().add(i + 2 * j).cast()));
-                // Every channel of pixels 0 2 4 6 | 1 3 5 7.
-                let (rg0, rg1) = (
-                    _mm256_unpacklo_ps(p[0], p[1]),
-                    _mm256_unpacklo_ps(p[2], p[3]),
-                );
-                let (b0, b1) = (
-                    _mm256_unpackhi_ps(p[0], p[1]),
-                    _mm256_unpackhi_ps(p[2], p[3]),
-                );
-                let r = _mm256_shuffle_ps::<0x44>(rg0, rg1);
-                let g = _mm256_shuffle_ps::<0xee>(rg0, rg1);
-                let b = _mm256_shuffle_ps::<0x44>(b0, b1);
-                let rg =
-                    _mm256_add_ps(_mm256_mul_ps(set(0.2126), r), _mm256_mul_ps(set(0.7152), g));
-                let luma = _mm256_add_ps(rg, _mm256_mul_ps(set(0.0722), b));
-                // Most of a frame is not bright: no division there.
-                let above = _mm256_cmp_ps::<_CMP_NLE_UQ>(luma, set(lo));
-                if _mm256_movemask_ps(above) == 0 {
-                    continue;
-                }
-                let t = _mm256_div_ps(_mm256_sub_ps(luma, set(lo)), set(hi - lo));
-                // The second operand for NaN, as `clamp` keeps it.
-                let t = _mm256_min_ps(set(1.0), _mm256_max_ps(set(0.0), t));
-                let u = _mm256_sub_ps(set(3.0), _mm256_mul_ps(set(2.0), t));
-                let m = _mm256_mul_ps(_mm256_mul_ps(t, t), u);
-                let m = [
-                    _mm256_permute_ps::<0x00>(m),
-                    _mm256_permute_ps::<0x55>(m),
-                    _mm256_permute_ps::<0xaa>(m),
-                    _mm256_permute_ps::<0xff>(m),
-                ];
-                for j in 0..4 {
-                    let v = _mm256_mul_ps(p[j], m[j]);
-                    let to = out.as_mut_ptr().add((i + 2 * j) * 3);
-                    _mm_storeu_ps(to, _mm256_castps256_ps128(v));
-                    _mm_storeu_ps(to.add(3), _mm256_extractf128_ps::<1>(v));
-                }
-                // The float after the triples belongs to the next pixel.
-                *out.get_unchecked_mut((i + 8) * 3) = 0.0;
-                found(i, i + 8);
-            }
-        }
-        n
-    }
-
-    /// Returns the number of pixels done.
-    #[target_feature(enable = "avx2")]
-    pub fn add_light(
-        lin: &mut [[f32; 4]],
-        long: &[f32],
-        short: &[f32],
-        glow: &[f32],
-        streak: [f32; 3],
-        bokeh: f32,
-    ) -> usize {
-        let len = lin.len();
-        assert!(long.len().min(short.len()).min(glow.len()) >= len * 3);
-        // The load of a triple reads one float more.
-        let n = len.saturating_sub(1) / 2 * 2;
-        let [r, g, b] = streak;
-        let streak = _mm256_setr_ps(r, g, b, 0.0, r, g, b, 0.0);
-        let half = _mm256_set1_ps(STREAK_SHORT_WEIGHT);
-        let bokeh = _mm256_set1_ps(bokeh);
-        for i in (0..n).step_by(2) {
-            // SAFETY: pixels i and i + 1, and the float after their triples.
-            unsafe {
-                let load = |v: &[f32]| {
-                    let at = v.as_ptr().add(i * 3);
-                    let a = _mm256_castps128_ps256(_mm_loadu_ps(at));
-                    _mm256_insertf128_ps::<1>(a, _mm_loadu_ps(at.add(3)))
-                };
-                let blurs = _mm256_add_ps(load(long), _mm256_mul_ps(half, load(short)));
-                let a = _mm256_add_ps(_mm256_setzero_ps(), _mm256_mul_ps(streak, blurs));
-                let a = _mm256_add_ps(a, _mm256_mul_ps(bokeh, load(glow)));
-                let to = lin.as_mut_ptr().add(i).cast();
-                let p = _mm256_loadu_ps(to);
-                _mm256_storeu_ps(to, _mm256_blend_ps::<0x88>(_mm256_add_ps(p, a), p));
-            }
-        }
-        n
-    }
+    });
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,11 +196,6 @@ impl Settings {
             bokeh_aspect: keep(self.bokeh_aspect, 1.0, d.bokeh_aspect),
         }
     }
-
-    /// Both gains at zero are the identity, exactly (no sRGB round trip).
-    fn is_off(&self) -> bool {
-        self.streak_intensity == 0.0 && self.bokeh_intensity == 0.0
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -421,153 +225,110 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if w == 0 || h == 0 {
         return input.clone();
     }
-    let mut out = vec![[0.0f32; 4]; w * h];
-    if s.is_off() {
-        // Finite values (NaN is 0); alpha clipped to 0..1, colour kept.
-        for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-            for (o, p) in chunk.iter_mut().zip(&input.pixels[y0 * w..]) {
-                *o = p.map(finite_or_zero);
-                o[3] = sanitize(p[3], 0.0, 1.0, 0.0);
-            }
-        });
-    } else {
-        let rows = Rows::straight(&mut out, w);
-        render_rows(&s, Frame::Straight(&input.pixels), w, h, workers, rows);
+    // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
+    let clean = Image::new(
+        w,
+        h,
+        par_map(w * h, w, workers, |i| {
+            let p = input.pixels[i];
+            [
+                finite_or_zero(p[0]),
+                finite_or_zero(p[1]),
+                finite_or_zero(p[2]),
+                sanitize(p[3], 0.0, 1.0, 0.0),
+            ]
+        }),
+    );
+    // Both gains at zero are the identity, exactly (no sRGB round trip).
+    if s.streak_intensity == 0.0 && s.bokeh_intensity == 0.0 {
+        return clean;
     }
-    Image::new(w, h, out)
-}
-
-/// [`render`] of premultiplied BGRA8 rows (`w * 4` bytes, `stride` bytes
-/// apart) into the like.
-pub fn render_bgra8(
-    settings: Settings,
-    (data, stride): (&[u8], usize),
-    w: usize,
-    h: usize,
-    (out, out_stride): (&mut [u8], usize),
-) {
-    let s = settings.sanitized();
-    if w == 0 || h == 0 {
-        return;
-    }
-    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, 32);
-    if s.is_off() {
-        par_rows(out, out_stride, 64, workers, |y0, rows| {
-            for (y, row) in (y0..).zip(rows.chunks_mut(out_stride)) {
-                copy_bgra8(&data[y * stride..][..w * 4], &mut row[..w * 4]);
-            }
-        });
-        return;
-    }
-    let rows = Rows::bgra8(out, out_stride);
-    render_rows(&s, Frame::Bgra8 { data, stride }, w, h, workers, rows);
-}
-
-/// The bright pass of a row blurred horizontally for the bokeh glow.
-struct Glow {
-    /// r g b of the blocks that are `true` in `some`.
-    row: Vec<f32>,
-    some: Vec<bool>,
-}
-
-fn render_rows<T: Send>(
-    s: &Settings,
-    frame: Frame,
-    w: usize,
-    h: usize,
-    workers: usize,
-    rows: Rows<T>,
-) {
-    let (lo, hi) = (s.threshold, s.threshold + KNEE);
-    let blocks = w.div_ceil(BLOCK);
-    // First the rows that the vertical blur of the glow reads; `None` for
-    // rows without highlights.
-    let ky = gaussian_kernel(BOKEH_SIGMA_Y);
-    let glow: Option<Vec<Vec<Option<Glow>>>> = (s.bokeh_intensity > 0.0).then(|| {
-        let kx = gaussian_kernel(BOKEH_SIGMA_Y * s.bokeh_aspect as f64);
-        par_map(h.div_ceil(ROWS), workers, |i| {
-            let mut lin = vec![[0.0f32; 4]; w];
-            let mut bright = Bright::new(w, kx.len() / 2);
-            (i * ROWS..((i + 1) * ROWS).min(h))
-                .map(|y| {
-                    frame.linear_row(y, &mut lin);
-                    bright.fill(&lin, lo, hi);
-                    if bright.runs.is_empty() {
-                        return None;
-                    }
-                    let mut g = Glow {
-                        row: vec![0.0; w * 3],
-                        some: vec![false; blocks],
-                    };
-                    bright.blur(&kx, &mut g.row, &mut g.some);
-                    Some(g)
-                })
-                .collect()
-        })
+    let mut lin = vec![[0.0f32; 3]; w * h];
+    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
+        for (dst, p) in rows.iter_mut().zip(&clean.pixels[first * w..]) {
+            *dst = [p[0], p[1], p[2]];
+        }
+        ae_plugin_kit::imaging::srgb_to_linear_slice(rows.as_flattened_mut());
     });
-    let long = gaussian_kernel(s.streak_length as f64);
-    let short = gaussian_kernel(s.streak_length as f64 * STREAK_SHORT_RATIO);
-    let streak = TINT.map(|t| s.streak_intensity * t);
-    let put = rows.put;
-    let (row_len, per) = (rows.row_len, rows.per);
-    par_rows(rows.out, row_len, ROWS, workers, |y0, chunk| {
-        let mut lin = vec![[0.0f32; 4]; w];
-        let mut bright = Bright::new(w, long.len().max(short.len()) / 2);
-        let mut blurred = [(); 2].map(|_| (vec![0.0f32; w * 3], vec![false; blocks]));
-        let (mut near, mut lines, mut weights) = (Vec::new(), Vec::new(), Vec::new());
-        for (y, row) in (y0..).zip(chunk.chunks_mut(row_len)) {
-            frame.linear_row(y, &mut lin);
-            // The bright pass was empty if the glow's row is.
-            let dark = |g: &Vec<Vec<Option<Glow>>>| g[y / ROWS][y % ROWS].is_none();
-            let streaks = s.streak_intensity > 0.0 && !glow.as_ref().is_some_and(dark);
-            if streaks {
-                bright.fill(&lin, lo, hi);
-                for (kernel, (out, some)) in [&long, &short].into_iter().zip(&mut blurred) {
-                    bright.blur(kernel, out, some);
+    // Bright pass: the linear colour scaled by the luminance mask.
+    let bp: Vec<[f32; 3]> = par_map(w * h, w, workers, |i| {
+        let p = &lin[i];
+        let m = smoothstep32(s.threshold, s.threshold + KNEE, luma709(*p));
+        [p[0] * m, p[1] * m, p[2] * m]
+    });
+    let mut add = vec![[0.0f32; 3]; w * h];
+    if s.streak_intensity > 0.0 {
+        let long = blur_rgb_h_clamp(&bp, w, h, &gaussian_kernel(s.streak_length as f64), workers);
+        let short = blur_rgb_h_clamp(
+            &bp,
+            w,
+            h,
+            &gaussian_kernel(s.streak_length as f64 * STREAK_SHORT_RATIO),
+            workers,
+        );
+        let (long, short) = (&long, &short);
+        for_each_row_chunk(&mut add, w, workers, |y0, chunk| {
+            for (j, a) in chunk.iter_mut().enumerate() {
+                let i = y0 * w + j;
+                for c in 0..3 {
+                    a[c] += s.streak_intensity
+                        * TINT[c]
+                        * (long[i][c] + STREAK_SHORT_WEIGHT * short[i][c]);
                 }
             }
-            // The rows with highlights that the glow comes from.
-            near.clear();
-            if let Some(glow) = &glow {
-                for (i, &k) in ky.iter().enumerate() {
-                    let y = (y + i).saturating_sub(ky.len() / 2).min(h - 1);
-                    near.extend(glow[y / ROWS][y % ROWS].as_ref().map(|g| (g, k)));
+        });
+    }
+    if s.bokeh_intensity > 0.0 {
+        let kx = gaussian_kernel(BOKEH_SIGMA_Y * s.bokeh_aspect as f64);
+        let ky = gaussian_kernel(BOKEH_SIGMA_Y);
+        let glow = blur_channels_v(
+            &blur_rgb_h_clamp(&bp, w, h, &kx, workers),
+            w,
+            h,
+            &ky,
+            Edge::Clamp,
+            workers,
+        );
+        let glow = &glow;
+        for_each_row_chunk(&mut add, w, workers, |y0, chunk| {
+            for (a, g) in chunk.iter_mut().zip(&glow[y0 * w..]) {
+                for c in 0..3 {
+                    a[c] += s.bokeh_intensity * g[c];
                 }
             }
-            for (b, lin) in lin.chunks_mut(BLOCK).enumerate() {
-                let at = b * BLOCK * 3..b * BLOCK * 3 + lin.len() * 3;
-                let blur = |i: usize| {
-                    let (out, some) = &blurred[i];
-                    (streaks && some[b]).then(|| &out[at.clone()])
-                };
-                // The rows of this block that are other than zero.
-                lines.clear();
-                weights.clear();
-                for &(g, k) in &near {
-                    if g.some[b] {
-                        lines.push(&g.row[at.clone()]);
-                        weights.push(k);
-                    }
-                }
-                let mut sum = [0.0f32; BLOCK * 3];
-                let sum = &mut sum[..at.len()];
-                let light = Light {
-                    long: blur(0),
-                    short: blur(1),
-                    glow: (!lines.is_empty()).then(|| {
-                        weigh_lines(&lines, &weights, sum);
-                        &*sum
-                    }),
-                };
-                add_light(lin, &light, streak, s.bokeh_intensity);
+        });
+    }
+    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
+        for (p, delta) in rows.iter_mut().zip(&add[first * w..]) {
+            for c in 0..3 {
+                p[c] += delta[c];
             }
-            put(&lin, &mut row[..w * per]);
+        }
+        ae_plugin_kit::imaging::linear_to_srgb_slice(rows.as_flattened_mut());
+    });
+    let pixels = par_map(w * h, w, workers, |i| {
+        let [r, g, b] = lin[i];
+        [r, g, b, clean.pixels[i][3]]
+    });
+    Image::new(w, h, pixels)
+}
+
+/// Fill a row-major buffer (`w` wide) in parallel by mapping each index.
+fn par_map<T: Copy + Default + Send>(
+    n: usize,
+    w: usize,
+    workers: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let mut out = vec![T::default(); n];
+    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
+        let base = y0 * w;
+        for (i, o) in chunk.iter_mut().enumerate() {
+            *o = f(base + i);
         }
     });
+    out
 }
-
-/// Rows handed to a thread at a time.
-const ROWS: usize = 16;
 
 #[cfg(test)]
 mod tests {
@@ -583,39 +344,34 @@ mod tests {
         Image::new(w, h, px)
     }
 
-    /// The blur that skips zeros against the plain one, on rows with a few
-    /// highlights.
     #[test]
-    fn sparse_blur_equals_the_shared_clamped_blur() {
-        for w in [1, 7, 33, 200] {
-            for (every, lo) in [(1, -1.0), (1, 0.5), (29, 0.0), (90, 0.0), (500, 0.0)] {
-                let lin: Vec<[f32; 4]> = (0..w)
-                    .map(|i| match i % every {
-                        0 => [i as f32 * 0.013, (i % 7) as f32 * 0.17, 1.0, 0.5],
-                        _ => [0.0; 4],
-                    })
-                    .collect();
-                let bp: Vec<[f32; 3]> = lin
-                    .iter()
-                    .map(|p| {
-                        let m = smoothstep32(lo, lo + KNEE, luma709([p[0], p[1], p[2]]));
-                        [p[0] * m, p[1] * m, p[2] * m]
-                    })
-                    .collect();
-                let mut bright = Bright::new(w, 25);
-                for kernel in [vec![1.0], gaussian_kernel(1.3), gaussian_kernel(8.0)] {
-                    bright.fill(&lin, lo, lo + KNEE);
-                    let mut got = vec![f32::NAN; w * 3];
-                    let mut some = vec![true; w.div_ceil(BLOCK)];
-                    bright.blur(&kernel, &mut got, &mut some);
-                    for (got, some) in got.chunks_mut(BLOCK * 3).zip(some) {
-                        if !some {
-                            got.fill(0.0);
+    fn contiguous_horizontal_blur_matches_shared_clamp_order() {
+        for (w, h) in [(1, 5), (7, 4), (19, 3)] {
+            let src: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| {
+                    [
+                        i as f32 * 0.013,
+                        (i % 7) as f32 * -0.17,
+                        1.0 - i as f32 * 0.002,
+                    ]
+                })
+                .collect();
+            for kernel in [vec![1.0], gaussian_kernel(1.3), gaussian_kernel(8.0)] {
+                for workers in [1, 3] {
+                    let got = blur_rgb_h_clamp(&src, w, h, &kernel, workers);
+                    let expected = ae_plugin_kit::imaging::blur_channels_h(
+                        &src,
+                        w,
+                        h,
+                        &kernel,
+                        Edge::Clamp,
+                        workers,
+                    );
+                    for (a, b) in got.iter().zip(&expected) {
+                        for c in 0..3 {
+                            assert_eq!(a[c].to_bits(), b[c].to_bits());
                         }
                     }
-                    let edge = ae_plugin_kit::imaging::Edge::Clamp;
-                    let want = ae_plugin_kit::imaging::blur_channels_h(&bp, w, 1, &kernel, edge, 1);
-                    assert_eq!(got, want.as_flattened(), "{w} {every} {lo}");
                 }
             }
         }

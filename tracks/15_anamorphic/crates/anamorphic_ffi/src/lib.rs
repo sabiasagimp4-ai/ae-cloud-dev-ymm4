@@ -26,6 +26,7 @@
 #[allow(dead_code)]
 #[path = "../../anamorphic_plugin/src/effect.rs"]
 mod effect;
+mod rows;
 // The GPU version of the effect; the CPU core stays the reference and
 // the fallback (no adapter, small frame, any GPU failure).
 mod gpu;
@@ -39,7 +40,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use ae_plugin_kit::host_pixels::{decode_rgba32f, encode_rgba32f};
-use ae_plugin_kit::imaging::light::separate;
 use effect::Settings;
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
@@ -256,26 +256,23 @@ unsafe fn process_inner(
     {
         return ONMK_OK;
     }
+    // SAFETY: lengths and strides validated above; the caller guarantees
+    // the buffers are at least this large (see the ABI contract).
+    let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     if format == ONMK_FORMAT_BGRA8_PREMULT {
-        // SAFETY: lengths and strides validated above; the caller guarantees
-        // that the buffers are at least this large and that nothing else
-        // uses them meanwhile.
-        let (input, output) = unsafe { separate(in_ptr, in_len, out_ptr, out_len) };
-        effect::render_bgra8(settings, (&input, in_stride), w, h, (output, out_stride));
+        let (from, to) = (in_ptr as usize, out_ptr as usize);
+        let copy = (from < to + out_len && to < from + in_len).then(|| input.to_vec());
+        let src = copy.as_deref().unwrap_or(input);
+        // Overlapping input has been copied before the first write.
+        let dst = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        rows::render(settings, src, in_stride, dst, out_stride, w, h);
         return ONMK_OK;
     }
-    // The float format. In f32 units the lengths are a quarter, exactly
-    // because strides are multiples of 4.
-    // SAFETY: as above, and in_ptr is 4-byte aligned per the ABI contract for
-    // this format (Direct2D map pitch is 4-byte aligned, and hosts must not
-    // pass unaligned buffers).
+    // Float buffers are aligned by the host contract.
     let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
-    let decoded = decode_rgba32f(floats, in_stride / 4, w, h);
-    let rendered = gpu::render(settings, &decoded);
-    // SAFETY: same guarantee and alignment contract as the input side, which
-    // is not used any more.
-    let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-    encode_rgba32f(&rendered, floats, out_stride / 4);
+    let rendered = gpu::render(settings, &decode_rgba32f(floats, in_stride / 4, w, h));
+    let output = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
+    encode_rgba32f(&rendered, output, out_stride / 4);
     ONMK_OK
 }
 

@@ -1,14 +1,14 @@
 namespace astigmatism
 
-/// [`anamorphic.colours`].
+/// [`colours`].
 @export("fx_linear_colours") pub fn linear_colours(src: [f32], mut out: [f32]) -> i32 {
-    anamorphic.colours(src, mut out)
+    colours(src, mut out)
     0
 }
 
-/// [`anamorphic.sums`]: both polar blurs.
+/// [`sums`]: both polar blurs.
 @export("fx_blur") pub fn blur(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) -> i32 {
-    anamorphic.sums(src, starts, kernel, mut out)
+    sums(src, starts, kernel, mut out)
     0
 }
 
