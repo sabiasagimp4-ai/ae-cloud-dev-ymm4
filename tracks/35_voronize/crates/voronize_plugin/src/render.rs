@@ -163,7 +163,7 @@ impl<'a> Scene<'a> {
 
     #[inline(always)]
     unsafe fn draw_with<L: Lanes>(&self, first: usize, out: &mut [[f32; 4]], width: usize) {
-        let mut lists = Lists::default();
+        let mut lists = Lists::EMPTY;
         // Lower boxes for small cells: fewer sites to go through.
         let cell_y = self.field.metric.map_or(self.field.bin, |m| m.1);
         let tall = (cell_y as usize).clamp(1, PATCH_ROWS);
@@ -220,6 +220,12 @@ impl<'a> Scene<'a> {
         let border = L::load(&found.border, 0);
         match s.output_mode {
             OutputMode::Image => {
+                if found.edge == 0 && r.amount >= 1.0 {
+                    for (out, &site) in out.iter_mut().zip(&found.site) {
+                        *out = colours[site as usize].out;
+                    }
+                    return;
+                }
                 if found.edge != 0 {
                     let e = band(border, r.edge_width, s.hard_edge)
                         .mul(L::splat(clamp01(s.edge_opacity)));
@@ -344,4 +350,37 @@ pub fn render_frame(
         });
     }
     Image::new(width, height, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without AVX2 the frame is the same.
+    #[test]
+    fn plain_lanes_draw_the_same() {
+        let (w, h) = (75, 41);
+        let pixel = |i: usize| [0.01 * (i % w) as f32, 0.02 * (i / w) as f32, 0.4, 1.0];
+        let img = Image::new(w, h, (0..w * h).map(pixel).collect());
+        for n in 0..32 {
+            let s = Settings {
+                density_mode: [DensityMode::Uniform, DensityMode::Hue][n % 2],
+                cell_size: 9.0,
+                independent_size: n & 2 != 0,
+                output_mode: OutputMode::from_popup(1 + (n as i32 >> 2 & 3)),
+                edge_on: true,
+                edge_width: if n < 16 { 1.0 } else { 6.0 },
+                ..Settings::default()
+            };
+            let ctx = Ctx::new(s, &img, None, FrameSetup::new((w, h)));
+            let scene = Scene::new(&ctx, w, h, 1);
+            let mut wide = vec![[0.0f32; 4]; w * h];
+            let mut plain = wide.clone();
+            scene.draw(0, &mut wide, w);
+            // SAFETY: plain lanes run anywhere.
+            unsafe { scene.draw_with::<Plain>(0, &mut plain, w) };
+            let bits = |v: &[[f32; 4]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&wide), bits(&plain), "{n}");
+        }
+    }
 }

@@ -43,6 +43,8 @@ fn pixels_differ(pa: &[f32; 4], pb: &[f32; 4]) -> bool {
 const RIGHT: u8 = 1;
 /// It differs from the one below.
 const DOWN: u8 = 2;
+/// On the first pixel of a row: not all of the row is opaque.
+const CLEAR: u8 = 4;
 
 /// Per pixel which of its neighbours it differs from.
 struct Steps {
@@ -70,26 +72,45 @@ impl Steps {
     }
 }
 
+/// Eight pixels ahead of the walk along the corners of a row, so that their
+/// surroundings are in the cache by then.
+#[inline(always)]
+fn fetch(px: &[[f32; 4]], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a hint; SSE is always there.
+    unsafe {
+        use std::arch::x86_64::*;
+        _mm_prefetch::<_MM_HINT_T0>(px.as_ptr().wrapping_add(at).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (px, at);
+}
+
 /// The flags of one row; `next` is the pixel after it in memory.
 fn steps_row(row: &[[f32; 4]], next: Option<&[f32; 4]>, below: &[[f32; 4]], out: &mut [u8]) {
     assert!(below.len() == row.len() && out.len() == row.len());
-    let mut done = 0;
+    let (mut done, mut opaque) = (0, true);
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU has AVX2.
-        done = unsafe { steps_wide(row, below, out) };
+        (done, opaque) = unsafe { steps_wide(row, below, out) };
     }
     for i in done..row.len() {
         let after = row.get(i + 1).or(next).unwrap_or(&row[i]);
         out[i] = u8::from(pixels_differ(&row[i], after)) * RIGHT
             | u8::from(pixels_differ(&row[i], &below[i])) * DOWN;
+        opaque &= row[i][3] == 1.0;
+    }
+    if !opaque {
+        out[0] |= CLEAR;
     }
 }
 
-/// `steps_row` eight pixels at a time; returns how many are done.
+/// `steps_row` eight pixels at a time; returns how many are
+/// done and whether these are all opaque.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn steps_wide(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> usize {
+unsafe fn steps_wide(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> (usize, bool) {
     use std::arch::x86_64::*;
     let none = _mm256_set1_ps(-0.0);
     // Bits of the pixels `a..a + 8` that differ from those from `b` on.
@@ -114,11 +135,17 @@ unsafe fn steps_wide(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> us
         let sum = _mm256_add_ps(sum, odd(h0, h1));
         _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GT_OQ>(sum, _mm256_set1_ps(0.04)))
     };
+    let one = _mm256_set1_ps(1.0);
+    let mut opaque = _mm256_cmp_ps::<_CMP_EQ_OQ>(one, one);
     let mut i = 0;
     // The last pixel's neighbour is not in the row.
     while i + 9 <= row.len() {
         let a = row.as_ptr().add(i);
         let right = _mm256_and_si256(differ(a, a.add(1)), _mm256_set1_epi32(RIGHT as i32));
+        for k in 0..4 {
+            let two = _mm256_loadu_ps(a.add(2 * k).cast());
+            opaque = _mm256_and_ps(opaque, _mm256_cmp_ps::<_CMP_EQ_OQ>(two, one));
+        }
         let down = _mm256_and_si256(
             differ(a, below.as_ptr().add(i)),
             _mm256_set1_epi32(DOWN as i32),
@@ -133,7 +160,7 @@ unsafe fn steps_wide(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> us
         _mm_storel_epi64(out.as_mut_ptr().add(i).cast(), bytes);
         i += 8;
     }
-    i
+    (i, _mm256_movemask_ps(opaque) & 0x88 == 0x88)
 }
 
 /// `b` is a neighbour of `a`: beside, above or below it.
@@ -938,6 +965,7 @@ fn corner_rows(
     let w = width as usize;
     let differ = |a: i32, b: i32| pixels_differ(&in_rgba[a as usize], &in_rgba[b as usize]);
     let mut corners = vec![0u8; w];
+    let mut places = Vec::with_capacity(w);
     for j in rows {
         // A pixel that differs from the one to its right and either from the
         // one above or from the one below, but not from the one to its left.
@@ -948,61 +976,69 @@ fn corner_rows(
         for (c, ((left, own), up)) in corners[1..].iter_mut().zip(beside.zip(&up[1..w - 1])) {
             *c = own & !left & ((own ^ up) >> 1) & 1;
         }
+        places.clear();
         for (block, flags) in corners.chunks(16).enumerate() {
             if <[u8; 16]>::try_from(flags).is_ok_and(|f| u128::from_ne_bytes(f) == 0) {
                 continue;
             }
-            for (k, _) in flags.iter().enumerate().filter(|f| *f.1 != 0) {
-                let i = (block * 16 + k) as i32;
-                let t = j * width + i;
-                let up = up[i as usize] & DOWN != 0;
-                let mut core = [CornerRun::default(); 4];
-                if up {
-                    if !differ(t - width, t + 1)
-                        && differ(t - width + 1, t - width)
-                        && differ(t - width + 1, t + 1)
-                    {
-                        continue;
-                    }
-                    corner_up_left_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_up_right_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_up_top_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_up_bottom_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_adjust_ends(&mut core, line_weight);
-                    if core[1].length > 0 {
-                        corner_up_left_blend(in_rgba, out, width, i, t, &core);
-                        corner_up_right_blend(in_rgba, out, width, i, t, &core);
-                        if core[2].length > 1 {
-                            corner_up_top_blend(in_rgba, out, width, j, t, &core);
-                            corner_up_bottom_blend(in_rgba, out, width, j, t, &core);
-                        }
-                    } else if core[2].length > 0 {
+            let places_here = flags.iter().enumerate().filter(|f| *f.1 != 0);
+            places.extend(places_here.map(|(k, _)| block * 16 + k));
+        }
+        for (n, &i) in places.iter().enumerate() {
+            if let Some(&ahead) = places.get(n + 8) {
+                for row in [at - w, at, at + w] {
+                    fetch(in_rgba, row + ahead);
+                }
+            }
+            let i = i as i32;
+            let t = j * width + i;
+            let up = up[i as usize] & DOWN != 0;
+            let mut core = [CornerRun::default(); 4];
+            if up {
+                if !differ(t - width, t + 1)
+                    && differ(t - width + 1, t - width)
+                    && differ(t - width + 1, t + 1)
+                {
+                    continue;
+                }
+                corner_up_left_count(steps, width, height, i, j, t, &mut core, false);
+                corner_up_right_count(steps, width, height, i, j, t, &mut core, false);
+                corner_up_top_count(steps, width, height, i, j, t, &mut core, false);
+                corner_up_bottom_count(steps, width, height, i, j, t, &mut core, false);
+                corner_adjust_ends(&mut core, line_weight);
+                if core[1].length > 0 {
+                    corner_up_left_blend(in_rgba, out, width, i, t, &core);
+                    corner_up_right_blend(in_rgba, out, width, i, t, &core);
+                    if core[2].length > 1 {
                         corner_up_top_blend(in_rgba, out, width, j, t, &core);
                         corner_up_bottom_blend(in_rgba, out, width, j, t, &core);
                     }
-                } else {
-                    if !differ(t + width, t + 1)
-                        && differ(t + width + 1, t + width)
-                        && differ(t + width + 1, t + 1)
-                    {
-                        continue;
-                    }
-                    corner_down_left_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_down_right_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_down_top_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_down_bottom_count(steps, width, height, i, j, t, &mut core, false);
-                    corner_adjust_ends(&mut core, line_weight);
-                    if core[1].length > 0 {
-                        corner_down_left_blend(in_rgba, out, width, i, t, &core);
-                        corner_down_right_blend(in_rgba, out, width, i, t, &core);
-                        if core[3].length > 1 {
-                            corner_down_top_blend(in_rgba, out, width, j, t, &core);
-                            corner_down_bottom_blend(in_rgba, out, width, j, t, &core);
-                        }
-                    } else if core[3].length > 0 {
+                } else if core[2].length > 0 {
+                    corner_up_top_blend(in_rgba, out, width, j, t, &core);
+                    corner_up_bottom_blend(in_rgba, out, width, j, t, &core);
+                }
+            } else {
+                if !differ(t + width, t + 1)
+                    && differ(t + width + 1, t + width)
+                    && differ(t + width + 1, t + 1)
+                {
+                    continue;
+                }
+                corner_down_left_count(steps, width, height, i, j, t, &mut core, false);
+                corner_down_right_count(steps, width, height, i, j, t, &mut core, false);
+                corner_down_top_count(steps, width, height, i, j, t, &mut core, false);
+                corner_down_bottom_count(steps, width, height, i, j, t, &mut core, false);
+                corner_adjust_ends(&mut core, line_weight);
+                if core[1].length > 0 {
+                    corner_down_left_blend(in_rgba, out, width, i, t, &core);
+                    corner_down_right_blend(in_rgba, out, width, i, t, &core);
+                    if core[3].length > 1 {
                         corner_down_top_blend(in_rgba, out, width, j, t, &core);
                         corner_down_bottom_blend(in_rgba, out, width, j, t, &core);
                     }
+                } else if core[3].length > 0 {
+                    corner_down_top_blend(in_rgba, out, width, j, t, &core);
+                    corner_down_bottom_blend(in_rgba, out, width, j, t, &core);
                 }
             }
         }
@@ -1010,8 +1046,8 @@ fn corner_rows(
 }
 
 /// The Corner Smooth driver: remove the staircase along cell
-/// boundaries over the whole completed frame. `finish` then goes over
-/// every pixel.
+/// boundaries over the whole completed frame. `finish` is then done to
+/// every pixel; it must leave opaque ones alone.
 pub fn corner_smooth(
     px: &mut [[f32; 4]],
     width: usize,
@@ -1037,12 +1073,49 @@ pub fn corner_smooth(
         out.bands
     });
     par_rows(px, width, BAND, workers, |first, rows| {
+        for (y, row) in (first..).zip(rows.chunks_mut(width)) {
+            if steps.flags[y * width] & CLEAR != 0 {
+                finish(row);
+            }
+        }
         let base = first * width;
         for from in &blends {
             for &(to, value) in &from[first / BAND] {
-                rows[to as usize - base] = value;
+                let to = &mut rows[to as usize - base];
+                *to = value;
+                finish(std::slice::from_mut(to));
             }
         }
-        finish(rows);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The flags eight pixels at a time are those of each pair of pixels.
+    #[test]
+    fn steps_match_single_pixels() {
+        let (w, h) = (37, 6);
+        let value = |i: usize| (i * i % 7) as f32 * 0.01;
+        let px: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                [
+                    value(i),
+                    value(i + 3),
+                    value(i / 2),
+                    1.0 - value(i / w) * 0.5,
+                ]
+            })
+            .collect();
+        let steps = Steps::new(&px, w, h, 2);
+        for (i, &flags) in steps.flags.iter().enumerate() {
+            let to = |j: usize| px.get(j).is_some_and(|q| pixels_differ(&px[i], q));
+            assert_eq!(flags & RIGHT != 0, to(i + 1), "{i}");
+            assert_eq!(flags & DOWN != 0, to(i + w), "{i}");
+            let row = &px[i / w * w..][..w];
+            let clear = i % w == 0 && row.iter().any(|p| p[3] != 1.0);
+            assert_eq!(flags & CLEAR != 0, clear, "{i}");
+        }
+    }
 }

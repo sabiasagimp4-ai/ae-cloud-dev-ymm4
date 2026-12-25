@@ -7,11 +7,15 @@
 //!
 //! For a box of pixels only few sites can be the nearest one, and only few can
 //! have an edge closer than the distance up to which the output depends on it.
-//! These are listed once per box; the pixels then go through the lists eight at
-//! a time, with the operations of `edge_from_uniform_tile` and its siblings.
+//! These are listed once per box, by bounds for the box as a whole; the pixels
+//! then go through the lists eight at a time, with the operations of `edge_from_uniform_tile` and its siblings.
 //! Designed in blood/effects/35_voronize.
 
-use super::lanes::{first, Lanes, WIDTH};
+use super::lanes::{Lanes, WIDTH};
+use super::SCATTER_SUBDIV;
+
+/// Bins per block side at most.
+const SUBDIV: usize = SCATTER_SUBDIV as usize;
 
 /// Rows per box at most.
 pub const PATCH_ROWS: usize = 8;
@@ -75,27 +79,55 @@ impl Axis {
     }
 }
 
-/// Some sites, in the order in which ties are decided.
-#[derive(Default)]
-struct Sites {
-    x: Vec<f32>,
-    y: Vec<f32>,
-    /// Their blocks.
-    bx: Vec<f32>,
-    by: Vec<f32>,
-    /// Their bins.
-    bin: Vec<u32>,
+/// More sites than a box can have within reach.
+const CAP: usize = 1024;
+
+/// A place for list entries past the last one: farther away than any site, but
+/// still good for products.
+const FAR: f32 = 1e9;
+
+/// A bin's number among the bits of ordinary floats: these can be compared and
+/// picked together with the distances.
+#[inline(always)]
+fn id(bin: usize) -> f32 {
+    f32::from_bits(1f32.to_bits() + bin as u32)
+}
+#[inline(always)]
+fn bin_of(id: f32) -> u32 {
+    id.to_bits() - 1f32.to_bits()
 }
 
-/// The lists for one box.
-#[derive(Default)]
+/// The lists for one box: the sites within reach in the order in which ties are
+/// decided, and which of them can be nearest or have an edge that matters.
 pub struct Lists {
-    /// The sites whose edges can matter, and which of them can be nearest.
-    all: Sites,
-    near: Vec<u32>,
-    keys: Vec<(u64, u32)>,
+    x: [f32; CAP],
+    y: [f32; CAP],
+    /// Their blocks.
+    bx: [f32; CAP],
+    by: [f32; CAP],
+    /// Their bins, as `id` has them.
+    id: [f32; CAP],
+    near: [u32; CAP],
+    nears: usize,
+    edge: [u32; CAP],
+    edges: usize,
     /// Some pixel of the box does not see all of the sites.
     partly: bool,
+}
+
+impl Lists {
+    pub const EMPTY: Self = Self {
+        x: [0.0; CAP],
+        y: [0.0; CAP],
+        bx: [0.0; CAP],
+        by: [0.0; CAP],
+        id: [0.0; CAP],
+        near: [0; CAP],
+        nears: 0,
+        edge: [0; CAP],
+        edges: 0,
+        partly: false,
+    };
 }
 
 /// What the search found for the pixels of one row of a box.
@@ -153,7 +185,7 @@ impl<L: Lanes> Place<L> {
     /// Of the edge between the nearest site and site `k`: the distance, still
     /// to be divided by a length, and that length squared.
     #[inline(always)]
-    unsafe fn edge(&self, metric: bool, s: &Sites, k: usize) -> (L, L) {
+    unsafe fn edge(&self, metric: bool, s: &Lists, k: usize) -> (L, L) {
         let half = L::splat(0.5);
         let at = [
             L::splat(*s.x.get_unchecked(k)),
@@ -176,6 +208,42 @@ impl<L: Lanes> Place<L> {
         let sum = over[0].add(over[1]);
         let len2 = len[0].mul(len[0]).add(len[1].mul(len[1]));
         (if metric { sum.abs() } else { sum }, len2)
+    }
+}
+
+/// A box of pixels from `at` on, of the size `size`, in search units.
+struct Extent {
+    at: [f32; 2],
+    size: [f32; 2],
+    /// 1 / cell size for the normalized search.
+    scale: Option<[f32; 2]>,
+}
+
+impl Extent {
+    /// How far the box is on the side of site `m` of the edge to the sites `k`
+    /// at least, and the square of the length that is to be divided by, both as
+    /// `Place::edge` has them; the squared distance of the sites.
+    #[inline(always)]
+    unsafe fn bound<L: Lanes>(&self, m: [f32; 2], k: [L; 2]) -> (L, L, L) {
+        let zero = L::splat(0.0);
+        let half = L::splat(0.5);
+        let mut over = [zero; 2];
+        let mut e = [zero; 2];
+        for i in 0..2 {
+            e[i] = k[i].sub(L::splat(m[i]));
+            let to_k = k[i].sub(L::splat(self.at[i]));
+            let middle = half.mul(to_k.add(L::splat(m[i] - self.at[i])));
+            let widest = e[i].mul(L::splat(self.size[i])).max(zero);
+            over[i] = e[i].mul(middle).sub(widest);
+        }
+        let over = over[0].add(over[1]);
+        let apart = e[0].mul(e[0]).add(e[1].mul(e[1]));
+        let Some(scale) = self.scale else {
+            return (over, apart, apart);
+        };
+        let qx = e[0].mul(L::splat(scale[0]));
+        let qy = e[1].mul(L::splat(scale[1]));
+        (over, qx.mul(qx).add(qy.mul(qy)), apart)
     }
 }
 
@@ -234,9 +302,9 @@ impl Field {
             let size = x0.abs().max(x1.abs()) + y0.abs().max(y1.abs());
             reach += 2.0 * (limit * 1.05 + 0.05) / small + 0.02 * self.bin + size * 1e-6;
         }
-        let radius2 = radius2 * 1.0001;
-        let reach2 = reach * reach;
-        let block = |g: i32| g.div_euclid(self.block);
+        let reach2 = L::splat(reach * reach);
+        // Pixels see the blocks around their own. The columns start with a block.
+        let block = |g: i32| g >> self.block.trailing_zeros();
         let low = |at: f32, g: i32| {
             let by_reach = ((at - reach) / self.bin - 0.02).floor() as i32;
             by_reach.max((block(g) - 2) * self.block)
@@ -247,67 +315,136 @@ impl Field {
         };
         let (cols, _) = self.clip(low(x0, gx0), high(x1, gx1), self.first.0, self.cols);
         let (rows, _) = self.clip(low(y0, gy0), high(y1, gy1), self.first.1, self.rows);
-        let keys = &mut lists.keys;
-        keys.clear();
+        // Bins per block side: 1 or 4.
+        let k = self.block as usize;
+        let shift = self.block.trailing_zeros();
+        let c0 = cols.start >> shift << shift;
+        if cols.end <= c0 || cols.end - c0 > 56 {
+            return Listed::Unsafe;
+        }
+        let (first_bx, first_by) = (block(self.first.0), block(self.first.1));
+        let (mut bx0, mut bx1) = (i32::MAX, i32::MIN);
+        let (mut by0, mut by1) = (i32::MAX, i32::MIN);
+        let mut n = 0;
         let mut close = false;
-        for r in rows {
-            let at = r * self.stride;
-            for c in cols.clone().step_by(WIDTH) {
-                let (sx, sy) = (L::load(&self.x, at + c), L::load(&self.y, at + c));
-                let (dx, dy) = (gap(sx, x0, x1), gap(sy, y0, y1));
-                let d2 = dx.mul(dx).add(dy.mul(dy));
-                let near = d2.le(L::splat(radius2)).bits();
-                let mut bits = d2.le(L::splat(reach2)).bits() & first(cols.end - c);
-                while bits != 0 {
-                    let i = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    let bin = at + c + i as usize;
-                    close |= *self.close.get_unchecked(bin);
-                    // Blocks by rows, then the bins of a block by rows.
-                    let (gx, gy) = ((c + i as usize) as u64, r as u64);
-                    let k = self.block as u64;
-                    let key = (gy / k) << 40 | (gx / k) << 16 | (gy % k) << 8 | (gx % k) << 1;
-                    keys.push((key | u64::from(near >> i & 1), bin as u32));
+        // Row by row which sites are within reach, then block by block, the bins
+        // of each by rows: the order in which ties are decided.
+        let mut r = rows.start;
+        while r < rows.end {
+            let q = r >> shift;
+            let end = ((q + 1) << shift).min(rows.end);
+            let mut hits = [0u64; SUBDIV];
+            let mut any = 0;
+            for (hits, r) in hits.iter_mut().zip(r..end) {
+                let at = r * self.stride;
+                for c in (c0..cols.end).step_by(WIDTH) {
+                    let (sx, sy) = (L::load(&self.x, at + c), L::load(&self.y, at + c));
+                    let (dx, dy) = (gap(sx, x0, x1), gap(sy, y0, y1));
+                    let d2 = dx.mul(dx).add(dy.mul(dy));
+                    *hits |= u64::from(d2.le(reach2).bits()) << (c - c0);
+                }
+                *hits &= (1 << (cols.end - c0)) - 1;
+                any |= *hits;
+            }
+            let by = first_by + q as i32;
+            if any != 0 {
+                (by0, by1) = (by0.min(by), by1.max(by));
+            }
+            while any != 0 {
+                let at = any.trailing_zeros() as usize >> shift << shift;
+                let mask = ((1u64 << k) - 1) << at;
+                any &= !mask;
+                let bx = first_bx + ((c0 + at) >> shift) as i32;
+                (bx0, bx1) = (bx0.min(bx), bx1.max(bx));
+                for (hits, r) in hits.iter().zip(r..end) {
+                    let mut hits = hits & mask;
+                    while hits != 0 {
+                        let bin = r * self.stride + c0 + hits.trailing_zeros() as usize;
+                        hits &= hits - 1;
+                        if n == CAP - WIDTH {
+                            return Listed::Unsafe;
+                        }
+                        close |= self.close[bin];
+                        lists.x[n] = self.x[bin];
+                        lists.y[n] = self.y[bin];
+                        lists.bx[n] = bx as f32;
+                        lists.by[n] = by as f32;
+                        lists.id[n] = id(bin);
+                        n += 1;
+                    }
+                }
+            }
+            r = end;
+        }
+        if close || n == 0 {
+            return Listed::Unsafe;
+        }
+        lists.x[n..n + WIDTH].fill(FAR);
+        lists.y[n..n + WIDTH].fill(FAR);
+        // The site with the smallest farthest pixel, and those it does not beat
+        // for all of the box: these can be nearest.
+        let (mut best, mut least) = (0, f32::INFINITY);
+        for i in (0..n).step_by(WIDTH) {
+            let dx = far(L::load(&lists.x, i), x0, x1);
+            let dy = far(L::load(&lists.y, i), y0, y1);
+            let d = dx.mul(dx).add(dy.mul(dy));
+            if d.lt(L::splat(least)).bits() != 0 {
+                let mut lanes = [0.0; WIDTH];
+                d.store(&mut lanes);
+                for (lane, &d) in lanes.iter().enumerate() {
+                    if d < least {
+                        (best, least) = (i + lane, d);
+                    }
                 }
             }
         }
-        if close {
-            return Listed::Unsafe;
-        }
-        if self.block > 1 {
-            keys.sort_unstable();
-        }
-        let all = &mut lists.all;
-        all.x.clear();
-        all.y.clear();
-        all.bx.clear();
-        all.by.clear();
-        all.bin.clear();
-        lists.near.clear();
-        let (first_bx, first_by) = (block(self.first.0), block(self.first.1));
-        let (mut bx0, mut bx1) = (f32::INFINITY, f32::NEG_INFINITY);
-        let (mut by0, mut by1) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &(key, bin) in keys.iter() {
-            if key & 1 == 1 {
-                lists.near.push(all.x.len() as u32);
+        let extent = Extent {
+            at: [x0, y0],
+            size: [x1 - x0, y1 - y0],
+            scale: self.metric.map(|(cx, cy)| [1.0 / cx, 1.0 / cy]),
+        };
+        let best = [lists.x[best], lists.y[best]];
+        lists.nears = 0;
+        for i in (0..n).step_by(WIDTH) {
+            let k = [L::load(&lists.x, i), L::load(&lists.y, i)];
+            let (over, _, apart) = extent.bound(best, k);
+            let room = L::splat(1e-4 * least).add(L::splat(1e-5).mul(apart));
+            let mut maybe = over.le(room).bits();
+            while maybe != 0 {
+                lists.near[lists.nears] = i as u32 + maybe.trailing_zeros();
+                lists.nears += 1;
+                maybe &= maybe - 1;
             }
-            all.x.push(self.x[bin as usize]);
-            all.y.push(self.y[bin as usize]);
-            all.bin.push(bin);
-            let bx = (first_bx + (key >> 16 & 0xff_ffff) as i32) as f32;
-            let by = (first_by + (key >> 40) as i32) as f32;
-            (bx0, bx1) = (bx0.min(bx), bx1.max(bx));
-            (by0, by1) = (by0.min(by), by1.max(by));
-            all.bx.push(bx);
-            all.by.push(by);
+        }
+        // The sites whose edge with one of those comes nearer than the limit.
+        lists.edges = 0;
+        if limit > 0.0 {
+            let to = limit * 1.01 + 0.01;
+            let room = L::splat(to * to);
+            let zero = L::splat(0.0);
+            for i in (0..n).step_by(WIDTH) {
+                let k = [L::load(&lists.x, i), L::load(&lists.y, i)];
+                let mut maybe = 0;
+                for &m in &lists.near[..lists.nears] {
+                    let m = [lists.x[m as usize], lists.y[m as usize]];
+                    let (over, len2, apart) = extent.bound(m, k);
+                    let away = zero.le(over).and(room.mul(len2).le(over.mul(over)));
+                    maybe |= zero.lt(apart).except(away).bits();
+                }
+                while maybe != 0 {
+                    lists.edge[lists.edges] = i as u32 + maybe.trailing_zeros();
+                    lists.edges += 1;
+                    maybe &= maybe - 1;
+                }
+            }
         }
         let (cols, rows) = (&b.cols.block, &b.rows.block);
-        lists.partly = cols[b.x + WIDTH - 1] - bx0 > 2.0
-            || bx1 - cols[b.x] > 2.0
-            || rows[b.y.end - 1] - by0 > 2.0
-            || by1 - rows[b.y.start] > 2.0;
-        if let [one] = &all.bin[..] {
-            return Listed::One(*one);
+        lists.partly = cols[b.x + WIDTH - 1] - bx0 as f32 > 2.0
+            || bx1 as f32 - cols[b.x] > 2.0
+            || rows[b.y.end - 1] - by0 as f32 > 2.0
+            || by1 as f32 - rows[b.y.start] > 2.0;
+        if lists.nears == 1 && lists.edges == 0 {
+            return Listed::One(bin_of(lists.id[lists.near[0] as usize]));
         }
         Listed::Some
     }
@@ -349,14 +486,14 @@ impl Field {
     /// Searches the lists for the pixels of row `y` of a box.
     #[inline(always)]
     pub unsafe fn search<L: Lanes>(&self, b: &Patch, y: usize, limit: f32, lists: &Lists) -> Found {
-        let s = &lists.all;
+        let s = lists;
         let zero = L::splat(0.0);
         let px = L::load(&b.cols.at, b.x);
         let py = b.rows.at[y];
         let mut best = L::splat(1e30);
-        let (mut site, mut mx, mut my) = (zero, zero, zero);
+        let (mut site, mut mx, mut my) = (L::splat(id(0)), zero, zero);
         let (mut nx, mut ny) = (zero, zero);
-        for &k in &lists.near {
+        for &k in &s.near[..s.nears] {
             let k = k as usize;
             let (sx, sy) = (*s.x.get_unchecked(k), *s.y.get_unchecked(k));
             let dx = L::splat(sx).sub(px);
@@ -364,7 +501,7 @@ impl Field {
             let d = dx.mul(dx).add(L::splat(dy * dy));
             let less = d.lt(best);
             best = less.pick(d, best);
-            site = less.pick(L::splat(k as f32), site);
+            site = less.pick(L::splat(*s.id.get_unchecked(k)), site);
             mx = less.pick(dx, mx);
             my = less.pick(L::splat(dy), my);
             if self.metric.is_some() {
@@ -376,8 +513,8 @@ impl Field {
         best.store(&mut found.near2);
         let mut lanes = [0.0; WIDTH];
         site.store(&mut lanes);
-        found.site = lanes.map(|k| s.bin[k as usize]);
-        if limit <= 0.0 {
+        found.site = lanes.map(bin_of);
+        if s.edges == 0 {
             return found;
         }
         let py = L::splat(py);
@@ -393,7 +530,7 @@ impl Field {
         // with more room than their rounding needs.
         let room = L::splat(limit * limit * 1.001);
         let mut clear = zero.le(zero);
-        for k in 0..s.x.len() {
+        for k in s.edge[..s.edges].iter().map(|&k| k as usize) {
             let (over, len2) = at.edge(self.metric.is_some(), s, k);
             clear = clear
                 .and(zero.le(over))
@@ -406,12 +543,12 @@ impl Field {
         let two = L::splat(2.0);
         let mut least = L::splat(1e30);
         let mut other = site;
-        for k in 0..s.x.len() {
+        for k in s.edge[..s.edges].iter().map(|&k| k as usize) {
             if lists.partly && (s.by[k] - row).abs() > 2.0 {
                 continue;
             }
             let (over, len2) = at.edge(self.metric.is_some(), s, k);
-            let id = L::splat(k as f32);
+            let id = L::splat(*s.id.get_unchecked(k));
             let d = over.div(len2.sqrt());
             let mut less = d.lt(least);
             less = less.except(id.eq(site));
@@ -427,7 +564,7 @@ impl Field {
             other = less.pick(id, other);
         }
         other.store(&mut lanes);
-        found.other = lanes.map(|k| s.bin[k as usize]);
+        found.other = lanes.map(bin_of);
         least.store(&mut found.border);
         found.edge = least.lt(L::splat(limit)).bits();
         found

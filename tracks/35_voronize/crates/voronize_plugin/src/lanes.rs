@@ -3,16 +3,6 @@
 
 pub const WIDTH: usize = 8;
 
-/// The bits of the first `n` lanes.
-#[inline(always)]
-pub fn first(n: usize) -> u32 {
-    if n >= WIDTH {
-        0xff
-    } else {
-        (1 << n) - 1
-    }
-}
-
 /// Comparisons give masks: lanes with all bits set or none.
 ///
 /// # Safety
