@@ -1,0 +1,268 @@
+namespace anamorphic
+
+@inline(always) fn v8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always) fn at8(xs: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, i) }
+
+/// The filter of every separable blur:
+/// `out[p] = sum over i of kernel[i] * src[starts[i] + p]`, added up in kernel
+/// order from 0. The sums of 96 neighbouring outputs stay in registers while
+/// the kernel runs over them.
+@export("fx_weigh") pub fn weigh(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) -> i32 {
+    let n = out.len()
+    let taps = kernel.len()
+    let p: u64 = 0
+    while p + 96 <= n {
+        let a0 = v8(0.0)
+        let a1 = a0
+        let a2 = a0
+        let a3 = a0
+        let a4 = a0
+        let a5 = a0
+        let a6 = a0
+        let a7 = a0
+        let a8 = a0
+        let a9 = a0
+        let a10 = a0
+        let a11 = a0
+        for i in 0..taps {
+            let k = v8(kernel[i])
+            let from = starts[i] + p
+            let row = src[from..from + 96]
+            a0 = a0 + k * at8(row, 0)
+            a1 = a1 + k * at8(row, 8)
+            a2 = a2 + k * at8(row, 16)
+            a3 = a3 + k * at8(row, 24)
+            a4 = a4 + k * at8(row, 32)
+            a5 = a5 + k * at8(row, 40)
+            a6 = a6 + k * at8(row, 48)
+            a7 = a7 + k * at8(row, 56)
+            a8 = a8 + k * at8(row, 64)
+            a9 = a9 + k * at8(row, 72)
+            a10 = a10 + k * at8(row, 80)
+            a11 = a11 + k * at8(row, 88)
+        }
+        a0.store_slice(mut out, p)
+        a1.store_slice(mut out, p + 8)
+        a2.store_slice(mut out, p + 16)
+        a3.store_slice(mut out, p + 24)
+        a4.store_slice(mut out, p + 32)
+        a5.store_slice(mut out, p + 40)
+        a6.store_slice(mut out, p + 48)
+        a7.store_slice(mut out, p + 56)
+        a8.store_slice(mut out, p + 64)
+        a9.store_slice(mut out, p + 72)
+        a10.store_slice(mut out, p + 80)
+        a11.store_slice(mut out, p + 88)
+        p += 96
+    }
+    while p + 8 <= n {
+        let a = v8(0.0)
+        for i in 0..taps { a = a + v8(kernel[i]) * at8(src, starts[i] + p) }
+        a.store_slice(mut out, p)
+        p += 8
+    }
+    while p < n {
+        let a: f32 = 0.0
+        for i in 0..taps { a += kernel[i] * src[starts[i] + p] }
+        out[p] = a
+        p += 1
+    }
+    0
+}
+
+/// The filter along a row of r g b triples: `out[x] = sum over i of
+/// kernel[i] * padded[x + i]`, added up in kernel order from 0. `next` (a
+/// buffer) gets the first pixel other than zero from each one on: taps that
+/// only see zeros are left out, as adding a signed zero never changes a sum
+/// that starts at +0.
+@export("fx_blur_row") pub fn blur_row(padded: [f32], kernel: [f32], mut next: [u32], mut out: [f32]) -> i32 {
+    let count = next.len()
+    let taps = kernel.len()
+    let nearest: u32 = 0xffffffff
+    let q = count
+    while q > 0 {
+        q -= 1
+        if padded[3 * q] != 0.0 || padded[3 * q + 1] != 0.0 || padded[3 * q + 2] != 0.0 { nearest = q.to_u32() }
+        next[q] = nearest
+    }
+    let n = out.len()
+    let p: u64 = 0
+    while p + 96 <= n {
+        let x = p / 3
+        let a0 = v8(0.0)
+        let a1 = a0
+        let a2 = a0
+        let a3 = a0
+        let a4 = a0
+        let a5 = a0
+        let a6 = a0
+        let a7 = a0
+        let a8 = a0
+        let a9 = a0
+        let a10 = a0
+        let a11 = a0
+        let i: u64 = 0
+        while i < taps {
+            let first = next[x + i].to_u64()
+            if first >= x + i + 32 {
+                i = first - x - 31
+                continue
+            }
+            let k = v8(kernel[i])
+            let from = 3 * i + p
+            let row = padded[from..from + 96]
+            a0 = a0 + k * at8(row, 0)
+            a1 = a1 + k * at8(row, 8)
+            a2 = a2 + k * at8(row, 16)
+            a3 = a3 + k * at8(row, 24)
+            a4 = a4 + k * at8(row, 32)
+            a5 = a5 + k * at8(row, 40)
+            a6 = a6 + k * at8(row, 48)
+            a7 = a7 + k * at8(row, 56)
+            a8 = a8 + k * at8(row, 64)
+            a9 = a9 + k * at8(row, 72)
+            a10 = a10 + k * at8(row, 80)
+            a11 = a11 + k * at8(row, 88)
+            i += 1
+        }
+        a0.store_slice(mut out, p + 0)
+        a1.store_slice(mut out, p + 8)
+        a2.store_slice(mut out, p + 16)
+        a3.store_slice(mut out, p + 24)
+        a4.store_slice(mut out, p + 32)
+        a5.store_slice(mut out, p + 40)
+        a6.store_slice(mut out, p + 48)
+        a7.store_slice(mut out, p + 56)
+        a8.store_slice(mut out, p + 64)
+        a9.store_slice(mut out, p + 72)
+        a10.store_slice(mut out, p + 80)
+        a11.store_slice(mut out, p + 88)
+        p += 96
+    }
+    while p < n {
+        let a: f32 = 0.0
+        for i in 0..taps { a += kernel[i] * padded[3 * i + p] }
+        out[p] = a
+        p += 1
+    }
+    0
+}
+
+/// The colours (r g b per pixel) scaled by a smoothstep of their Rec. 709
+/// luminance from `lo` to `hi`. Returns 1 if any is not 0.
+@export("fx_bright_row") pub fn bright_row(lin: [f32], lo: f32, hi: f32, mut out: [f32]) -> i32 {
+    let some: i32 = 0
+    let n = lin.len()
+    let i: u64 = 0
+    while i + 3 <= n {
+        let r = lin[i]
+        let g = lin[i + 1]
+        let b = lin[i + 2]
+        let luma: f32 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        // Most of a frame is not bright; NaN goes the long way.
+        if luma <= lo {
+            out[i] = r * 0.0
+            out[i + 1] = g * 0.0
+            out[i + 2] = b * 0.0
+        } else {
+            let t = (luma - lo) / (hi - lo)
+            t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            let m = t * t * (3.0 - 2.0 * t)
+            out[i] = r * m
+            out[i + 1] = g * m
+            out[i + 2] = b * m
+            some = 1
+        }
+        i += 3
+    }
+    some
+}
+
+/// `add += gain * (long + weight * short)`, one gain per channel.
+@export("fx_add_streak") pub fn add_streak(
+    long: [f32], short: [f32], gains: [f32], weight: f32, mut add: [f32]
+) -> i32 {
+    let n = add.len()
+    let g = [
+        std.simd.f32x8.from_array([gains[0], gains[1], gains[2], gains[0], gains[1], gains[2], gains[0], gains[1]]),
+        std.simd.f32x8.from_array([gains[2], gains[0], gains[1], gains[2], gains[0], gains[1], gains[2], gains[0]]),
+        std.simd.f32x8.from_array([gains[1], gains[2], gains[0], gains[1], gains[2], gains[0], gains[1], gains[2]])]
+    let i: u64 = 0
+    while i + 24 <= n {
+        for j in 0..3 {
+            let p = i + 8 * j
+            let v = g[j] * (at8(long, p) + v8(weight) * at8(short, p))
+            (at8(add, p) + v).store_slice(mut add, p)
+        }
+        i += 24
+    }
+    while i < n {
+        add[i] += gains[i % 3] * (long[i] + weight * short[i])
+        i += 1
+    }
+    0
+}
+
+/// `add += gain * glow`.
+@export("fx_add_glow") pub fn add_glow(glow: [f32], gain: f32, mut add: [f32]) -> i32 {
+    let n = add.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        (at8(add, i) + v8(gain) * at8(glow, i)).store_slice(mut add, i)
+        i += 8
+    }
+    while i < n {
+        add[i] += gain * glow[i]
+        i += 1
+    }
+    0
+}
+
+/// The colours of straight RGBA pixels in linear light, r g b per pixel.
+/// Any finite values.
+@export("fx_linear_rgb") pub fn linear_rgb(src: [f32], mut out: [f32]) -> i32 {
+    let n = src.len() / 4
+    let x: u64 = 0
+    let v: [f32; 24] = [0.0; 24]
+    while x < n {
+        let count = std.num.min(n - x, 8u64)
+        for j in 0..count {
+            v[3 * j] = src[4 * (x + j)]
+            v[3 * j + 1] = src[4 * (x + j) + 1]
+            v[3 * j + 2] = src[4 * (x + j) + 2]
+        }
+        for j in 0..3 { shared.srgb_to_linear8(at8(v, 8 * j)).store_slice(mut v, 8 * j) }
+        if count == 8 {
+            for j in 0..3 { at8(v, 8 * j).store_slice(mut out, 3 * x + 8 * j) }
+        } else {
+            for j in 0..3 * count { out[3 * x + j] = v[j] }
+        }
+        x += count
+    }
+    0
+}
+
+/// The first three channels of `out` from `lin + add` (r g b per pixel) in
+/// sRGB. Any finite values.
+@export("fx_srgb_rgb") pub fn srgb_rgb(lin: [f32], add: [f32], mut out: [f32]) -> i32 {
+    let n = out.len() / 4
+    let x: u64 = 0
+    let v: [f32; 24] = [0.0; 24]
+    while x < n {
+        let count = std.num.min(n - x, 8u64)
+        if count == 8 {
+            for j in 0..3 { (at8(lin, 3 * x + 8 * j) + at8(add, 3 * x + 8 * j)).store_slice(mut v, 8 * j) }
+        } else {
+            for j in 0..3 * count { v[j] = lin[3 * x + j] + add[3 * x + j] }
+        }
+        for j in 0..3 { shared.linear_to_srgb8(at8(v, 8 * j)).store_slice(mut v, 8 * j) }
+        for j in 0..count {
+            out[4 * (x + j)] = v[3 * j]
+            out[4 * (x + j) + 1] = v[3 * j + 1]
+            out[4 * (x + j) + 2] = v[3 * j + 2]
+        }
+        x += count
+    }
+    0
+}
