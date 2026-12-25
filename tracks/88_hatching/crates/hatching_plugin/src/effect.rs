@@ -960,6 +960,57 @@ mod kernels {
             p
         }
 
+        /// Half of `ae_detmath::atan2(y, x)` rounded to f32, for f32 values.
+        /// The angle comes from one division and a short polynomial, within
+        /// 1e-12 of the exact one (as is that of `atan2`, within 1e-14): so
+        /// both round to the same f32 unless it is that close to the middle
+        /// between two. The mask tells in which lanes it is not.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn half_angle(y: __m256d, x: __m256d) -> (__m128, __m256d) {
+            let set = |v: f64| _mm256_set1_pd(v);
+            let sign = set(-0.0);
+            let (ax, ay) = (_mm256_andnot_pd(sign, x), _mm256_andnot_pd(sign, y));
+            let n = _mm256_min_pd(ax, ay);
+            // The angle of (0, 0) is 0.
+            let d = _mm256_max_pd(_mm256_max_pd(ax, ay), set(f64::MIN_POSITIVE));
+            // Beyond an eighth turn's half, the angle from the diagonal.
+            let high = _mm256_cmp_pd::<_CMP_GT_OQ>(n, _mm256_mul_pd(d, set(0.414_213_562)));
+            let q = _mm256_div_pd(
+                _mm256_blendv_pd(n, _mm256_sub_pd(n, d), high),
+                _mm256_blendv_pd(d, _mm256_add_pd(n, d), high),
+            );
+            // atan(q) / q by q^2 up to tan(pi/8)^2, a Chebyshev fit.
+            const C: [f64; 8] = [
+                0.9999999999992710,
+                -0.33333333278382177,
+                0.1999999318869682,
+                -0.14285391253030177,
+                0.11103534809736477,
+                -0.08993216352451312,
+                0.06977001185857164,
+                -0.03770166816592129,
+            ];
+            let a = _mm256_mul_pd(q, horner(&C, _mm256_mul_pd(q, q)));
+            let a = _mm256_add_pd(a, _mm256_and_pd(high, set(std::f64::consts::FRAC_PI_4)));
+            // Unfold the octants: a, pi/2 - a, then pi - a, then the sign.
+            let steep = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, ax);
+            let a = _mm256_blendv_pd(a, _mm256_sub_pd(set(std::f64::consts::FRAC_PI_2), a), steep);
+            let left = _mm256_cmp_pd::<_CMP_LT_OQ>(x, _mm256_setzero_pd());
+            let a = _mm256_blendv_pd(a, _mm256_sub_pd(set(std::f64::consts::PI), a), left);
+            let below = _mm256_cmp_pd::<_CMP_LT_OQ>(y, _mm256_setzero_pd());
+            let a = _mm256_mul_pd(set(0.5), _mm256_xor_pd(a, _mm256_and_pd(below, sign)));
+            // The 29 bits that f32 lacks, seen from the middle.
+            const NEAR: i64 = 1 << 14;
+            let low = _mm256_and_si256(
+                _mm256_sub_epi64(_mm256_castpd_si256(a), _mm256_set1_epi64x((1 << 28) - NEAR)),
+                _mm256_set1_epi64x((1 << 29) - 1),
+            );
+            let near = _mm256_castsi256_pd(_mm256_cmpgt_epi64(_mm256_set1_epi64x(2 * NEAR), low));
+            let unsure = _mm256_or_pd(near, _mm256_cmp_pd::<_CMP_UNORD_Q>(a, a));
+            (_mm256_cvtpd_ps(a), unsure)
+        }
+
         /// cos and sin of `theta` plus a quarter turn as `ae_detmath::sin_cos`
         /// gives them, for `theta` within [-pi/2, pi/2]: the sum is in the
         /// quadrants 0, 1 or 2.
@@ -1022,16 +1073,17 @@ mod kernels {
                     let load = |v: &[f32]| _mm256_loadu_ps(v.as_ptr().add(x));
                     let y2 = _mm256_mul_ps(_mm256_set1_ps(2.0), load(xy));
                     let x2 = _mm256_sub_ps(load(xx), load(yy));
-                    let theta = |y: __m128, x: __m128| {
-                        let a = ae_detmath::x4::avx2::atan2(_mm256_cvtps_pd(y), _mm256_cvtps_pd(x));
-                        _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_set1_pd(0.5), a))
+                    let half = |v: __m256| {
+                        [
+                            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+                            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+                        ]
                     };
-                    let a = theta(_mm256_castps256_ps128(y2), _mm256_castps256_ps128(x2));
-                    let b = theta(
-                        _mm256_extractf128_ps::<1>(y2),
-                        _mm256_extractf128_ps::<1>(x2),
-                    );
-                    if _mm_movemask_ps(_mm_cmpunord_ps(a, b)) != 0 {
+                    let ([y0, y1], [x0, x1]) = (half(y2), half(x2));
+                    let ((a, near0), (b, near1)) = (half_angle(y0, x0), half_angle(y1, x1));
+                    let near = _mm256_castpd_ps(_mm256_or_pd(near0, near1));
+                    let unsure = _mm256_or_ps(near, _mm256_cmp_ps::<_CMP_UNORD_Q>(y2, x2));
+                    if _mm256_movemask_ps(unsure) != 0 {
                         plain::turn(x, xx, xy, yy, tone, grad, &mut out[..x + 8]);
                         continue;
                     }
@@ -1727,6 +1779,32 @@ mod tests {
                     assert_eq!(draw(true), draw(false), "{w}x{h}, scale {scale}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn angles_match_the_plain_ones() {
+        // Tensors of all sizes and directions; exact octant borders too.
+        let mut rng = ae_detmath::SplitMix64::new(5);
+        let mut number = || {
+            let v = rng.next_f64() as f32 * 2.0 - 1.0;
+            let e = (rng.next_f64() * 12.0) as i32;
+            let v = v * 10f32.powi(-e);
+            if rng.next_f64() < 0.1 {
+                (v * 64.0).round()
+            } else {
+                v
+            }
+        };
+        let tone = [0.5; 8];
+        for _ in 0..200_000 {
+            let [xx, xy, yy]: [[f32; 8]; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| number()));
+            let (mut a, mut b) = ([[0.0; 4]; 8], [[0.0; 4]; 8]);
+            kernels::turn(&xx, &xy, &yy, &tone, &tone, &mut a);
+            kernels::plain::turn(0, &xx, &xy, &yy, &tone, &tone, &mut b);
+            let bits = |v: &[[f32; 4]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&a), bits(&b), "{xx:?} {xy:?} {yy:?}");
         }
     }
 
