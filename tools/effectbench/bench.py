@@ -85,6 +85,10 @@ def verify_inputs():
     yield "photo 1920x1080 bgra8", img, 0, False
     yield "crop 317x211 alpha", with_alpha(small), 0, True
     yield "crop 7x5", np.ascontiguousarray(img[500:505, 900:907]), 0, True
+    yield "single bgra8", img[:1, :1].copy(), 0, True
+    special = np.resize(np.array([0, -0., np.inf, -np.inf, np.nan, 1, -1], np.float32), (5, 7, 4))
+    yield "single float", special[:1, :1].copy(), 1, True
+    yield "crop 7x5 float special", special, 1, True
     rgba = small[:, :, [2, 1, 0, 3]].astype(np.float32) / 255
     rgba[:, :, :3] = rgba[:, :, :3] * 2.5 - 0.3
     yield "crop 317x211 float HDR", np.ascontiguousarray(rgba), 1, True
@@ -123,10 +127,8 @@ def verify(args):
                 new.run(frames, b, p, fmt)
                 total += 1
                 if a.tobytes() != b.tobytes():
-                    if fmt == 1 and np.array_equal(a, b, equal_nan=True):
-                        continue
-                    d = np.nanmax(np.abs(a.astype(np.float64) - b.astype(np.float64)))
-                    worst.append(f"  {label}: {name}: {(a != b).sum()} values, max {d:g}")
+                    diff = np.count_nonzero(a.view(np.uint8) != b.view(np.uint8))
+                    worst.append(f"  {label}: {name}: {diff} bytes")
         bad += len(worst)
         print(f"{track}: {'identical' if not worst else 'DIFFERENT'}", flush=True)
         print("\n".join(worst[:20]), end="\n" if worst else "")
