@@ -8,10 +8,15 @@
 //! with 9 + Seed rather than NumPy PCG64.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::from_bgra8;
 use ae_plugin_kit::image::finite_or_zero;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::imaging::{gaussian_kernel_ruled, KernelRadius};
-use ae_plugin_kit::parallel::{workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
+use ae_plugin_kit::parallel::{
+    new_rows, par_map, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const SCALE_MIN: f32 = 0.25;
 pub const SCALE_MAX: f32 = 8.0;
@@ -34,8 +39,6 @@ const TANGENT_SIGMA: f32 = 1.5;
 const TENSOR_SIGMA: f32 = 4.0;
 const STEP: f32 = 1.6;
 const MAX_STEPS: usize = 7;
-/// Lines traced per work item.
-const LINES_PER_JOB: usize = 512;
 const LIGHT_GRAD_MIN: f32 = 0.015;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,21 +108,18 @@ impl Params {
     }
 }
 
-struct Rng {
-    sm: ae_detmath::SplitMix64,
+/// Workers for a `w x h` frame.
+pub fn default_workers(w: usize, h: usize) -> usize {
+    workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS)
 }
 
-impl Rng {
-    fn new(seed: i32) -> Self {
-        Self {
-            sm: ae_detmath::SplitMix64::new((9i64.wrapping_add(seed as i64)) as u64),
-        }
-    }
-    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.sm.next_f64()
-    }
+/// The `n`-th number of the SplitMix64 stream, uniform in [lo, hi).
+fn uniform(seed: u64, n: u64, lo: f64, hi: f64) -> f64 {
+    let state = seed.wrapping_add(n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    lo + (hi - lo) * ae_detmath::SplitMix64::new(state).next_f64()
 }
 
+/// SciPy reflect (half-sample symmetric), unlike reflect-101.
 #[inline]
 fn reflect_half_sample(i: isize, n: usize) -> usize {
     if n <= 1 {
@@ -134,433 +134,1301 @@ fn reflect_half_sample(i: isize, n: usize) -> usize {
     }
 }
 
-/// SciPy reflect (half-sample symmetric), unlike reflect-101.
-fn gaussian_reflect(src: &[f32], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<f32> {
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let kernel = gaussian_kernel_ruled(sigma as f64, KernelRadius::Sigma4Rounded);
-    let radius = kernel.len() / 2;
-    let taps = kernel.len();
-    let mut x_indices = Vec::with_capacity(w * taps);
-    for x in 0..w {
-        for k in 0..taps {
-            x_indices.push(reflect_half_sample(
-                x as isize + k as isize - radius as isize,
-                w,
-            ));
-        }
-    }
-    let mut y_offsets = Vec::with_capacity(h * taps);
-    for y in 0..h {
-        for k in 0..taps {
-            y_offsets.push(reflect_half_sample(y as isize + k as isize - radius as isize, h) * w);
-        }
-    }
-    let mut horizontal = vec![0.0; w * h];
-    ae_plugin_kit::parallel::for_each_row_chunk(&mut horizontal, w, workers, |y0, rows| {
-        for (dy, row) in rows.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (x, value) in row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (k, &weight) in kernel.iter().enumerate() {
-                    let sx = x_indices[x * taps + k];
-                    acc += src[y * w + sx] * weight;
-                }
-                *value = acc;
-            }
-        }
-    });
-    let mut out = vec![0.0; w * h];
-    ae_plugin_kit::parallel::for_each_row_chunk(&mut out, w, workers, |y0, rows| {
-        for (dy, row) in rows.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (x, value) in row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (k, &weight) in kernel.iter().enumerate() {
-                    let source_row = y_offsets[y * taps + k];
-                    acc += horizontal[source_row + x] * weight;
-                }
-                *value = acc;
-            }
-        }
-    });
-    out
+/// Rows a filter step makes at once; the rings below count in such bands.
+const BAND: usize = 4;
+/// Row length unit of the rings: the filters need no tails.
+const PAD: usize = 16;
+
+/// The last `cap` bands of an image that is computed from top to bottom.
+struct Ring<'a> {
+    data: &'a mut [f32],
+    stride: usize,
+    cap: usize,
 }
 
-#[inline]
-fn sample(src: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let a = src[y0 * w + x0] * (1.0 - fx) + src[y0 * w + x1] * fx;
-    let b = src[y1 * w + x0] * (1.0 - fx) + src[y1 * w + x1] * fx;
-    a * (1.0 - fy) + b * fy
-}
-
-fn gradient(src: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut gx = vec![0.0; w * h];
-    let mut gy = vec![0.0; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            gx[i] = if w <= 1 {
-                0.0
-            } else if x == 0 {
-                src[i + 1] - src[i]
-            } else if x + 1 == w {
-                src[i] - src[i - 1]
-            } else {
-                (src[i + 1] - src[i - 1]) * 0.5
-            };
-            gy[i] = if h <= 1 {
-                0.0
-            } else if y == 0 {
-                src[i + w] - src[i]
-            } else if y + 1 == h {
-                src[i] - src[i - w]
-            } else {
-                (src[i + w] - src[i - w]) * 0.5
-            };
-        }
+impl<'a> Ring<'a> {
+    /// Takes its memory off the front of `rest`.
+    fn take(rest: &mut &'a mut [f32], stride: usize, cap: usize) -> Self {
+        let (data, tail) = std::mem::take(rest).split_at_mut(cap * BAND * stride);
+        *rest = tail;
+        Self { data, stride, cap }
     }
-    (gx, gy)
+    fn at(&self, y: usize) -> usize {
+        y % (self.cap * BAND) * self.stride
+    }
+    fn row(&self, y: usize) -> &[f32] {
+        &self.data[self.at(y)..][..self.stride]
+    }
+    fn row_mut(&mut self, y: usize) -> &mut [f32] {
+        let at = self.at(y);
+        &mut self.data[at..][..self.stride]
+    }
+    fn band_mut(&mut self, band: usize) -> &mut [f32] {
+        let at = self.at(band * BAND);
+        &mut self.data[at..][..BAND * self.stride]
+    }
 }
 
+/// Bands kept of: tone, tone filtered along x, blurred tone, gradient length
+/// and the three tensor parts filtered along x.
+const TONE: usize = 8;
+const TONE_X: usize = 5;
+const BLURRED: usize = 3;
+const GRAD: usize = 5;
+const TENSOR: usize = 9;
+
+thread_local! {
+    /// The rings' memory, kept by every thread between blocks and frames.
+    static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `row[..w]` with the half-sample reflection on both sides, filtered.
+fn filter_x(row: &[f32], w: usize, kernel: &[f32], line: &mut [f32], out: &mut [f32]) {
+    let r = kernel.len() / 2;
+    line[r..r + w].copy_from_slice(&row[..w]);
+    for i in 0..r {
+        line[i] = row[reflect_half_sample(i as isize - r as isize, w)];
+        line[r + w + i] = row[reflect_half_sample((w + i) as isize, w)];
+    }
+    kernels::blur_h(&line[..out.len() + 2 * r], kernel, out);
+}
+
+/// The rows `band * BAND ..` of the filter along y over `ring`.
+fn filter_y(ring: &Ring, band: usize, h: usize, kernel: &[f32], out: &mut [f32]) {
+    let mut at = [0usize; 64];
+    let at = &mut at[..kernel.len() + BAND - 1];
+    let top = (band * BAND) as isize - (kernel.len() / 2) as isize;
+    for (m, at) in at.iter_mut().enumerate() {
+        // Rows below the image only go into output rows below it.
+        *at = ring.at(reflect_half_sample(top + m as isize, h));
+    }
+    kernels::blur_v4(ring.data, at, kernel, out, ring.stride);
+}
+
+/// Per pixel: tone, the direction of the lines (x, y) and the length of the
+/// blurred tone's gradient, side by side because they are sampled together.
+/// `tone_row(y, row)` gives the tone. The filters run as a stream of rows
+/// through small rings, so that nothing but the result goes to memory.
 fn tangent_field(
-    tone: &[f32],
     w: usize,
     h: usize,
     workers: usize,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let blurred = gaussian_reflect(tone, w, h, TANGENT_SIGMA, workers);
-    let (gx, gy) = gradient(&blurred, w, h);
-    let grad: Vec<f32> = gx
-        .iter()
-        .zip(&gy)
-        .map(|(x, y)| (x * x + y * y).sqrt())
-        .collect();
-    let xx: Vec<f32> = gx.iter().map(|v| v * v).collect();
-    let xy: Vec<f32> = gx.iter().zip(&gy).map(|(x, y)| x * y).collect();
-    let yy: Vec<f32> = gy.iter().map(|v| v * v).collect();
-    let jxx = gaussian_reflect(&xx, w, h, TENSOR_SIGMA, workers);
-    let jxy = gaussian_reflect(&xy, w, h, TENSOR_SIGMA, workers);
-    let jyy = gaussian_reflect(&yy, w, h, TENSOR_SIGMA, workers);
-    let mut turned = vec![[0.0f32; 2]; w * h];
-    ae_plugin_kit::parallel::for_each_row_chunk(&mut turned, w.max(1), workers, |y0, rows| {
-        for (i, t) in (y0 * w..).zip(rows.iter_mut()) {
-            let theta = (0.5f64
-                * ae_detmath::atan2((2.0 * jxy[i]) as f64, (jxx[i] - jyy[i]) as f64))
-                as f32;
-            let (s, c) = ae_detmath::sin_cos(theta as f64 + core::f64::consts::FRAC_PI_2);
-            *t = [c as f32, s as f32];
+    tone_row: impl Fn(usize, &mut [f32]) + Sync,
+) -> Vec<[f32; 4]> {
+    let fine = gaussian_kernel_ruled(TANGENT_SIGMA as f64, KernelRadius::Sigma4Rounded);
+    let wide = gaussian_kernel_ruled(TENSOR_SIGMA as f64, KernelRadius::Sigma4Rounded);
+    // The rings' sizes belong to these radii.
+    assert!(fine.len() / 2 <= 2 * BAND && wide.len() / 2 <= 4 * BAND);
+    let stride = w.div_ceil(PAD) * PAD;
+    let bands = h.div_ceil(BAND);
+    let block = bands.div_ceil(workers).max(16) * BAND;
+    let run = |y0: usize, out: &mut [[f32; 4]]| {
+        let mut scratch = SCRATCH.take();
+        let need = stride * BAND * (TONE + TONE_X + BLURRED + GRAD + 3 * TENSOR + 3)
+            + 6 * (stride + 2 * PAD);
+        if scratch.len() < need {
+            scratch.resize(need, 0.0);
         }
-    });
-    let (tx, ty) = turned.into_iter().map(|[x, y]| (x, y)).unzip();
-    (tx, ty, grad)
+        let mut rest = &mut scratch[..];
+        let mut tone = Ring::take(&mut rest, stride, TONE);
+        let mut tone_x = Ring::take(&mut rest, stride, TONE_X);
+        let mut blurred = Ring::take(&mut rest, stride, BLURRED);
+        let mut grad = Ring::take(&mut rest, stride, GRAD);
+        let mut tensor: [Ring; 3] = std::array::from_fn(|_| Ring::take(&mut rest, stride, TENSOR));
+        let (smooth, rest) = rest.split_at_mut(3 * BAND * stride);
+        let (line, rest) = rest.split_at_mut(stride + 2 * PAD);
+        let (products, _) = rest.split_at_mut(3 * (stride + 2 * PAD));
+
+        let first = y0 / BAND;
+        let last = (y0 + out.len() / w).div_ceil(BAND);
+        let mut next_tensor = first.saturating_sub(4);
+        let mut next_blurred = next_tensor.saturating_sub(1);
+        let mut next_tone = next_blurred.saturating_sub(2);
+        for band in first..last {
+            while next_tensor < (band + 5).min(bands) {
+                while next_blurred < (next_tensor + 2).min(bands) {
+                    while next_tone < (next_blurred + 3).min(bands) {
+                        for y in next_tone * BAND..((next_tone + 1) * BAND).min(h) {
+                            tone_row(y, &mut tone.row_mut(y)[..w]);
+                            filter_x(tone.row(y), w, &fine, line, tone_x.row_mut(y));
+                        }
+                        next_tone += 1;
+                    }
+                    let to = blurred.band_mut(next_blurred);
+                    filter_y(&tone_x, next_blurred, h, &fine, to);
+                    next_blurred += 1;
+                }
+                for y in next_tensor * BAND..((next_tensor + 1) * BAND).min(h) {
+                    let up = blurred.row(y.saturating_sub(1));
+                    let down = blurred.row((y + 1).min(h - 1));
+                    let inside = y > 0 && y + 1 < h;
+                    let dy = if inside { 0.5 } else { 1.0 };
+                    let (xx, other) = products.split_at_mut(stride);
+                    let (xy, yy) = other.split_at_mut(stride);
+                    let mid = blurred.row(y);
+                    kernels::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad.row_mut(y));
+                    for (part, ring) in [xx, xy, yy].into_iter().zip(&mut tensor) {
+                        filter_x(part, w, &wide, line, ring.row_mut(y));
+                    }
+                }
+                next_tensor += 1;
+            }
+            for (ring, to) in tensor.iter().zip(smooth.chunks_exact_mut(BAND * stride)) {
+                filter_y(ring, band, h, &wide, to);
+            }
+            let (xx, other) = smooth.split_at(BAND * stride);
+            let (xy, yy) = other.split_at(BAND * stride);
+            for y in band * BAND..((band + 1) * BAND).min(h) {
+                let at = (y - band * BAND) * stride..(y - band * BAND + 1) * stride;
+                kernels::turn(
+                    &xx[at.clone()],
+                    &xy[at.clone()],
+                    &yy[at],
+                    tone.row(y),
+                    grad.row(y),
+                    &mut out[(y - y0) * w..][..w],
+                );
+            }
+        }
+        SCRATCH.set(scratch);
+    };
+    // SAFETY: every pixel of every row is written.
+    unsafe { new_rows(w * h, w, block, workers, run) }
 }
 
-#[derive(Clone, Copy)]
-struct Point {
-    x: f32,
-    y: f32,
-}
-
-fn raster_segment(canvas: &mut [[u8; 3]], w: usize, h: usize, a: Point, b: Point, color: [u8; 3]) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    // Pillow's coordinate conversion truncates positive fractional values.
-    let mut x0 = a.x as isize;
-    let mut y0 = a.y as isize;
-    let x1 = b.x as isize;
-    let y1 = b.y as isize;
-    // Standard symmetric integer Bresenham: an exact half-error advances
-    // both axes, matching its `>=` / `<=` tie rule deterministically.
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    loop {
-        if x0 >= 0 && y0 >= 0 && x0 < w as isize && y0 < h as isize {
-            canvas[y0 as usize * w + x0 as usize] = color;
-        }
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        let twice = 2 * err;
-        if twice >= dy {
-            err += dy;
-            x0 += sx;
-        }
-        if twice <= dx {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn trace_level(
-    tone: &[f32],
-    tx: &[f32],
-    ty: &[f32],
-    grad: &[f32],
-    w: usize,
-    h: usize,
+/// What a line of a tone level depends on besides the field.
+struct Values {
+    /// Lines start where the tone is below this.
     threshold: f32,
-    spacing: f32,
-    angle: f32,
+    /// Length of a step in pixels.
     step: f32,
-    rng: &mut Rng,
-    workers: usize,
-) -> Vec<Vec<Point>> {
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let mut xs = Vec::new();
+    /// cos and sin of the angle to the tangent, unless it is 0.
+    angle: Option<(f32, f32)>,
+    /// Whether flat areas get no lines.
+    gated: bool,
+}
+
+/// What the lines of one tone level have in common.
+struct Level {
+    /// Seeds per row, and in total.
+    columns: usize,
+    count: usize,
+    /// Position of the level's first number in the random stream.
+    first: u64,
+    spacing: f32,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    values: Values,
+}
+
+fn grid(spacing: f32, end: usize) -> Vec<f32> {
+    let mut v = Vec::new();
     let mut x = spacing * 0.5;
-    while x < w as f32 {
-        xs.push(x);
+    while x < end as f32 {
+        v.push(x);
         x += spacing;
     }
-    let mut ys = Vec::new();
-    let mut y = spacing * 0.5;
-    while y < h as f32 {
-        ys.push(y);
-        y += spacing;
+    v
+}
+
+/// The tone levels; `next` is the position in the random stream.
+fn levels(w: usize, h: usize, scale: f32, next: &mut u64) -> Vec<Level> {
+    (0..THRESHOLDS.len())
+        .map(|k| {
+            let spacing = SPACINGS[k] * scale;
+            let (xs, ys) = (grid(spacing, w), grid(spacing, h));
+            let angle = LEVEL_ANGLES[k];
+            let (si, co) = ae_detmath::sin_cos(angle as f64);
+            let count = xs.len() * ys.len();
+            let first = *next;
+            // One number for x and one for y per seed.
+            *next += 2 * count as u64;
+            Level {
+                columns: xs.len(),
+                count,
+                first,
+                spacing,
+                xs,
+                ys,
+                values: Values {
+                    threshold: THRESHOLDS[k],
+                    step: STEP * scale,
+                    angle: (angle != 0.0).then_some((co as f32, si as f32)),
+                    gated: k == 0,
+                },
+            }
+        })
+        .collect()
+}
+
+impl Level {
+    /// The seeds `from..to`, jittered around the grid. The stream has all x
+    /// offsets first, then all y offsets, both in row-major mesh order.
+    fn seeds(&self, rng: u64, from: usize, to: usize) -> Vec<[f32; 2]> {
+        let reach = (self.spacing as f64) / 3.0;
+        let (n, first) = (self.count as u64, self.first);
+        (from..to)
+            .map(|i| {
+                let gx = self.xs[i % self.columns] as f64;
+                let gy = self.ys[i / self.columns] as f64;
+                [
+                    (gx + uniform(rng, first + i as u64, -(self.spacing as f64) / 3.0, reach))
+                        as f32,
+                    (gy + uniform(
+                        rng,
+                        first + n + i as u64,
+                        -(self.spacing as f64) / 3.0,
+                        reach,
+                    )) as f32,
+                ]
+            })
+            .collect()
     }
-    let mut seeds = Vec::with_capacity(xs.len() * ys.len());
-    // Match NumPy's vector calls: consume the entire x jitter array first,
-    // then the entire y jitter array, both in row-major mesh order.
-    for &gy in &ys {
-        for &gx in &xs {
-            seeds.push(Point {
-                x: (gx as f64 + rng.uniform(-(spacing as f64) / 3.0, (spacing as f64) / 3.0))
-                    as f32,
-                y: gy,
-            });
+}
+
+/// Rows of the frame that one job traces: the levels share the part of the
+/// field that is in the cache.
+const ROWS_PER_JOB: usize = 48;
+
+/// Draws all levels of one plate into `paper`. Every line is a function of
+/// its own seed and only sets bits, so the order of the lines does not matter.
+fn trace_plate(
+    field: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    levels: &[Level],
+    rng: u64,
+    paper: Paper,
+    workers: usize,
+) {
+    par_map(h.div_ceil(ROWS_PER_JOB), workers, |job| {
+        let rows = (job * ROWS_PER_JOB) as f32..((job + 1) * ROWS_PER_JOB) as f32;
+        for level in levels {
+            let from = level.ys.partition_point(|&y| y < rows.start) * level.columns;
+            let to = level.ys.partition_point(|&y| y < rows.end) * level.columns;
+            let seeds = level.seeds(rng, from, to);
+            kernels::trace(field, w, h, &seeds, &level.values, paper);
+        }
+    });
+}
+
+/// Where the lines are drawn: a byte per pixel with one bit per plate.
+#[derive(Clone, Copy)]
+struct Paper<'a> {
+    mask: &'a [AtomicU8],
+    w: usize,
+    h: usize,
+    /// How far to the right the plate is printed.
+    shift: isize,
+    bit: u8,
+}
+
+impl Paper<'_> {
+    /// Whether the plate's pixel is on the plate and on the paper.
+    #[inline(always)]
+    fn has(&self, x: i32, y: i32) -> bool {
+        let (w, h) = (self.w as i32, self.h as i32);
+        (0..w).contains(&x) && (0..w).contains(&(x + self.shift as i32)) && (0..h).contains(&y)
+    }
+
+    /// The plate's pixel `(x, y)`, unless it is outside. While a plate is
+    /// drawn all threads set the same bit and the others do not change, so
+    /// two plain accesses do.
+    #[inline(always)]
+    fn dot(&self, x: i32, y: i32) {
+        if self.has(x, y) {
+            let m = &self.mask[y as usize * self.w + (x + self.shift as i32) as usize];
+            m.store(m.load(Ordering::Relaxed) | self.bit, Ordering::Relaxed);
         }
     }
-    for p in &mut seeds {
-        p.y = (p.y as f64 + rng.uniform(-(spacing as f64) / 3.0, (spacing as f64) / 3.0)) as f32;
+
+    /// Bresenham's line: an exact half-error advances both axes.
+    fn line(&self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32)) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.dot(x0, y0);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let twice = 2 * err;
+            if twice >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if twice <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
     }
-    let (si, co) = ae_detmath::sin_cos(angle as f64);
-    let co = co as f32;
-    let si = si as f32;
-    let mut kept = Vec::new();
-    for p in seeds {
-        if sample(tone, w, h, p.x, p.y) >= threshold {
-            continue;
+}
+
+/// The finished lines, waiting for the frame's alpha.
+pub struct Drawing {
+    w: usize,
+    /// Per pixel, one bit per plate that has ink there.
+    mask: Vec<AtomicU8>,
+    /// The colour of every combination of plates.
+    colors: [[f32; 3]; 8],
+    /// The same as a mask over a BGRA8 pixel.
+    kept: [u32; 8],
+}
+
+/// What a plate is made of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Plane {
+    Luminance,
+    /// Red, green or blue.
+    Channel(usize),
+}
+
+/// The tone of a row of straight RGBA pixels.
+pub fn tone_row(row: &[[f32; 4]], plane: Plane, tone: &mut [f32]) {
+    match plane {
+        Plane::Luminance => {
+            for (t, p) in tone.iter_mut().zip(row) {
+                let [r, g, b] = [0, 1, 2].map(|c| finite_or_zero(p[c]));
+                *t = r * 0.2126 + g * 0.7152 + b * 0.0722;
+            }
         }
-        if threshold == THRESHOLDS[0] && sample(grad, w, h, p.x, p.y) <= LIGHT_GRAD_MIN {
-            continue;
+        Plane::Channel(c) => {
+            for (t, p) in tone.iter_mut().zip(row) {
+                *t = finite_or_zero(p[c]);
+            }
         }
-        let mut dx = sample(tx, w, h, p.x, p.y);
-        let mut dy = sample(ty, w, h, p.x, p.y);
-        if angle != 0.0 {
-            (dx, dy) = (dx * co - dy * si, dx * si + dy * co);
-        }
-        let norm = (dx * dx + dy * dy).sqrt() + 1.0e-12;
-        kept.push((p, dx / norm, dy / norm));
     }
-    // The random numbers are used up above, so every line is a function
-    // of its own seed; the order of the lines is kept.
-    let kept = &kept;
-    let traced =
-        ae_plugin_kit::parallel::par_map(kept.len().div_ceil(LINES_PER_JOB), workers, |job| {
-            let from = job * LINES_PER_JOB;
-            let mut lines = Vec::with_capacity(LINES_PER_JOB);
-            for &(seed, dx, dy) in &kept[from..(from + LINES_PER_JOB).min(kept.len())] {
-                let walk = |direction: f32| -> Vec<Point> {
-                    let mut cx = seed.x;
-                    let mut cy = seed.y;
-                    let mut vx = dx * direction;
-                    let mut vy = dy * direction;
-                    let mut points = vec![Point { x: cx, y: cy }];
+}
+
+/// [`tone_row`] of a row of premultiplied BGRA8 pixels.
+pub fn tone_row_bgra8(row: &[u8], plane: Plane, tone: &mut [f32]) {
+    let done = kernels::tone_row_bgra8(row, plane, tone);
+    for (px, t) in row.chunks_exact(4).zip(tone).skip(done) {
+        let p = from_bgra8([px[0], px[1], px[2], px[3]]);
+        tone_row(&[p], plane, std::slice::from_mut(t));
+    }
+}
+
+/// Hatches the `w x h` image whose tones `read(y, plane, row)` gives (called
+/// from several threads, possibly several times for a row).
+pub fn draw(
+    params: Params,
+    w: usize,
+    h: usize,
+    workers: usize,
+    read: impl Fn(usize, Plane, &mut [f32]) + Sync,
+) -> Drawing {
+    let params = params.sanitized();
+    let workers = workers.max(1);
+    let mut drawing = Drawing {
+        w,
+        mask: vec![0u8; w * h].into_iter().map(AtomicU8::new).collect(),
+        colors: [[1.0; 3]; 8],
+        kept: [0; 8],
+    };
+    if w == 0 || h == 0 {
+        return drawing;
+    }
+    let rng = 9i64.wrapping_add(params.seed as i64) as u64;
+    let shift = params.misregistration.round() as isize;
+    let plates: &[(Plane, isize)] = match params.mode {
+        Mode::Ink => &[(Plane::Luminance, 0)],
+        Mode::ColourPrint => &[
+            (Plane::Channel(0), -shift),
+            (Plane::Channel(1), 0),
+            (Plane::Channel(2), shift),
+        ],
+    };
+    let mut next = 0;
+    for (i, &(plane, shift)) in plates.iter().enumerate() {
+        let field = tangent_field(w, h, workers, |y, tone| read(y, plane, tone));
+        let paper = Paper {
+            mask: &drawing.mask,
+            w,
+            h,
+            shift,
+            bit: 1 << i,
+        };
+        let levels = levels(w, h, params.scale, &mut next);
+        trace_plate(&field, w, h, &levels, rng, paper, workers);
+    }
+    for (bits, color) in drawing.colors.iter_mut().enumerate() {
+        for (c, v) in color.iter_mut().enumerate() {
+            // Ink takes every channel; the plates multiply, so that a red
+            // line takes the green and the blue.
+            let taken = match params.mode {
+                Mode::Ink => bits & 1,
+                Mode::ColourPrint => bits & !(1 << c),
+            };
+            *v = if taken == 0 { 1.0 } else { 0.0 };
+        }
+        let keep = |c: usize| if color[c] == 0.0 { 0 } else { 255 };
+        drawing.kept[bits] = u32::from_le_bytes([keep(2), keep(1), keep(0), 255]);
+    }
+    drawing
+}
+
+impl Drawing {
+    /// Turns row `y` of the input into row `y` of the result.
+    pub fn paint_row(&self, y: usize, row: &mut [[f32; 4]]) {
+        let mask = &self.mask[y * self.w..][..self.w];
+        for (p, m) in row.iter_mut().zip(mask) {
+            let [r, g, b] = self.colors[(m.load(Ordering::Relaxed) & 7) as usize];
+            let a = if p[3].is_finite() {
+                p[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *p = [r, g, b, a];
+        }
+    }
+
+    /// [`Drawing::paint_row`] of premultiplied BGRA8 pixels: every channel
+    /// becomes the alpha or 0.
+    pub fn paint_row_bgra8(&self, y: usize, row: &mut [u8]) {
+        let mask = &self.mask[y * self.w..][..self.w];
+        let done = kernels::paint_row_bgra8(mask, &self.kept, row);
+        for (px, m) in row.chunks_exact_mut(4).zip(mask).skip(done) {
+            let kept = self.kept[(m.load(Ordering::Relaxed) & 7) as usize];
+            let v = u32::from(px[3]) * 0x0101_0101 & kept;
+            px.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// The hot loops, designed in `blood/effects/88_hatching/hatching.blood`. Each
+/// has a plain version that defines the result and one for AVX2 with the same
+/// operations in the same order for every value.
+mod kernels {
+    use super::*;
+
+    macro_rules! on_avx2 {
+        ($call:expr) => {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                #[allow(unused_unsafe)]
+                // SAFETY: AVX2 is present.
+                return unsafe { $call };
+            }
+        };
+    }
+
+    /// `out[x] = 0 + src[x] k[0] + src[x + 1] k[1] + ..`; `out` is a multiple
+    /// of `PAD` long.
+    pub fn blur_h(src: &[f32], kernel: &[f32], out: &mut [f32]) {
+        assert!(src.len() >= out.len() + kernel.len() - 1 && out.len().is_multiple_of(PAD));
+        on_avx2!(avx2::blur_h(src, kernel, out));
+        plain::blur_h(src, kernel, out)
+    }
+
+    /// Four output rows of the filter along y at once: they read nearly the
+    /// same input rows. `at[m]` is where input row `y - r + m` starts.
+    pub fn blur_v4(ring: &[f32], at: &[usize], kernel: &[f32], out: &mut [f32], stride: usize) {
+        assert!(stride.is_multiple_of(PAD) && out.len() == BAND * stride);
+        assert!(at.len() == kernel.len() + BAND - 1 && kernel.len() >= BAND);
+        assert!(at.iter().all(|a| a + stride <= ring.len()));
+        on_avx2!(avx2::blur_v4(ring, at, kernel, out, stride));
+        plain::blur_v4(ring, at, kernel, out, stride)
+    }
+
+    /// Central differences of the row `mid`, one-sided at the border, their
+    /// products and the length of the gradient. `dy` is the factor of the
+    /// vertical difference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gradient_products(
+        up: &[f32],
+        mid: &[f32],
+        down: &[f32],
+        dy: f32,
+        w: usize,
+        xx: &mut [f32],
+        xy: &mut [f32],
+        yy: &mut [f32],
+        grad: &mut [f32],
+    ) {
+        on_avx2!(avx2::gradient_products(
+            up, mid, down, dy, w, xx, xy, yy, grad
+        ));
+        plain::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad)
+    }
+
+    /// The field's pixels from the blurred tensor of a row.
+    pub fn turn(
+        xx: &[f32],
+        xy: &[f32],
+        yy: &[f32],
+        tone: &[f32],
+        grad: &[f32],
+        out: &mut [[f32; 4]],
+    ) {
+        assert!([xx, xy, yy, tone, grad]
+            .iter()
+            .all(|v| v.len() >= out.len()));
+        on_avx2!(avx2::turn(xx, xy, yy, tone, grad, out));
+        plain::turn(0, xx, xy, yy, tone, grad, out)
+    }
+
+    /// Traces the line of every seed that is dark enough, both ways, and
+    /// draws it. Points of a line are at least a fifth of a pixel apart (the
+    /// step is 0.4 or more, the direction at least 1/2 long), so none of its
+    /// segments is empty.
+    pub fn trace(
+        field: &[[f32; 4]],
+        w: usize,
+        h: usize,
+        seeds: &[[f32; 2]],
+        level: &Values,
+        paper: Paper,
+    ) {
+        assert!(w > 0 && h > 0 && field.len() == w * h);
+        on_avx2!(avx2::trace(field, w, h, seeds, level, paper));
+        plain::trace(field, w, h, seeds, level, paper)
+    }
+
+    /// Returns how many pixels are done.
+    pub fn tone_row_bgra8(row: &[u8], plane: Plane, tone: &mut [f32]) -> usize {
+        on_avx2!(avx2::tone_row_bgra8(row, plane, tone));
+        0
+    }
+
+    /// Returns how many pixels are done.
+    pub fn paint_row_bgra8(mask: &[AtomicU8], kept: &[u32; 8], row: &mut [u8]) -> usize {
+        on_avx2!(avx2::paint_row_bgra8(mask, kept, row));
+        0
+    }
+
+    pub mod plain {
+        use super::*;
+
+        pub fn blur_h(src: &[f32], kernel: &[f32], out: &mut [f32]) {
+            out.fill(0.0);
+            for (k, &weight) in kernel.iter().enumerate() {
+                for (o, s) in out.iter_mut().zip(&src[k..]) {
+                    *o += s * weight;
+                }
+            }
+        }
+
+        pub fn blur_v4(ring: &[f32], at: &[usize], kernel: &[f32], out: &mut [f32], stride: usize) {
+            for (o, row) in out.chunks_exact_mut(stride).enumerate() {
+                row.fill(0.0);
+                for (&at, &weight) in at[o..].iter().zip(kernel) {
+                    for (v, s) in row.iter_mut().zip(&ring[at..]) {
+                        *v += s * weight;
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub fn gradient_products(
+            up: &[f32],
+            mid: &[f32],
+            down: &[f32],
+            dy: f32,
+            w: usize,
+            xx: &mut [f32],
+            xy: &mut [f32],
+            yy: &mut [f32],
+            grad: &mut [f32],
+        ) {
+            let (up, mid, down) = (&up[..w], &mid[..w], &down[..w]);
+            let (xx, xy, yy, grad) = (&mut xx[..w], &mut xy[..w], &mut yy[..w], &mut grad[..w]);
+            let mut put = |x: usize, gx: f32| {
+                let gy = (down[x] - up[x]) * dy;
+                xx[x] = gx * gx;
+                xy[x] = gx * gy;
+                yy[x] = gy * gy;
+                grad[x] = (gx * gx + gy * gy).sqrt();
+            };
+            if w <= 1 {
+                put(0, 0.0);
+                return;
+            }
+            put(0, mid[1] - mid[0]);
+            for x in 1..w - 1 {
+                put(x, (mid[x + 1] - mid[x - 1]) * 0.5);
+            }
+            put(w - 1, mid[w - 1] - mid[w - 2]);
+        }
+
+        pub fn turn(
+            from: usize,
+            xx: &[f32],
+            xy: &[f32],
+            yy: &[f32],
+            tone: &[f32],
+            grad: &[f32],
+            out: &mut [[f32; 4]],
+        ) {
+            for (x, o) in out.iter_mut().enumerate().skip(from) {
+                let (y2, x2) = ((2.0 * xy[x]) as f64, (xx[x] - yy[x]) as f64);
+                let theta = (0.5f64 * ae_detmath::atan2(y2, x2)) as f32;
+                let (s, c) = ae_detmath::sin_cos(theta as f64 + core::f64::consts::FRAC_PI_2);
+                *o = [tone[x], c as f32, s as f32, grad[x]];
+            }
+        }
+
+        /// Bilinear sample of all four fields, clamped to the image.
+        #[inline(always)]
+        fn sample(field: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+            let x = x.clamp(0.0, (w - 1) as f32);
+            let y = y.clamp(0.0, (h - 1) as f32);
+            let (x0, y0) = (x as usize, y as usize);
+            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+            let [a, b, c, d] =
+                [(y0, x0), (y0, x1), (y1, x0), (y1, x1)].map(|(y, x)| field[y * w + x]);
+            std::array::from_fn(|i| {
+                let top = a[i] * (1.0 - fx) + b[i] * fx;
+                let bottom = c[i] * (1.0 - fx) + d[i] * fx;
+                top * (1.0 - fy) + bottom * fy
+            })
+        }
+
+        pub fn trace(
+            field: &[[f32; 4]],
+            w: usize,
+            h: usize,
+            seeds: &[[f32; 2]],
+            level: &Values,
+            paper: Paper,
+        ) {
+            let turn = |x: f32, y: f32| match level.angle {
+                Some((co, si)) => (x * co - y * si, x * si + y * co),
+                None => (x, y),
+            };
+            let pixel = |[x, y]: [f32; 2]| (x as i32, y as i32);
+            for &seed in seeds {
+                let [tone, tx, ty, grad] = sample(field, w, h, seed[0], seed[1]);
+                if tone >= level.threshold || (level.gated && grad <= LIGHT_GRAD_MIN) {
+                    continue;
+                }
+                let (dx, dy) = turn(tx, ty);
+                let norm = (dx * dx + dy * dy).sqrt() + 1.0e-12;
+                for direction in [-1.0, 1.0] {
+                    let mut at = seed;
+                    let mut v = [dx / norm * direction, dy / norm * direction];
                     for _ in 0..MAX_STEPS {
-                        let nx = cx + step * vx;
-                        let ny = cy + step * vy;
-                        let t = sample(tone, w, h, nx, ny);
-                        let mut ax = sample(tx, w, h, nx, ny);
-                        let mut ay = sample(ty, w, h, nx, ny);
-                        if angle != 0.0 {
-                            (ax, ay) = (ax * co - ay * si, ax * si + ay * co);
-                        }
+                        let to = [at[0] + level.step * v[0], at[1] + level.step * v[1]];
+                        let [tone, tx, ty, _] = sample(field, w, h, to[0], to[1]);
+                        let (mut ax, mut ay) = turn(tx, ty);
                         // Preserve the prototype's raw tangent dot products here.
-                        let dot = ax * vx + ay * vy;
-                        if dot < 0.0 {
-                            ax = -ax;
-                            ay = -ay;
+                        if ax * v[0] + ay * v[1] < 0.0 {
+                            (ax, ay) = (-ax, -ay);
                         }
-                        let cosang = (ax * vx + ay * vy).clamp(-1.0, 1.0);
-                        let ok = t < threshold + 0.08
-                            && cosang > 0.5
-                            && nx > 0.0
-                            && nx < (w - 1) as f32
-                            && ny > 0.0
-                            && ny < (h - 1) as f32;
+                        let ok = tone < level.threshold + 0.08
+                            && ax * v[0] + ay * v[1] > 0.5
+                            && to[0] > 0.0
+                            && to[0] < (w - 1) as f32
+                            && to[1] > 0.0
+                            && to[1] < (h - 1) as f32;
                         if !ok {
                             break;
                         }
-                        cx = nx;
-                        cy = ny;
-                        vx = ax;
-                        vy = ay;
-                        points.push(Point { x: cx, y: cy });
+                        // The line runs from the backward end to the forward one.
+                        if direction < 0.0 {
+                            paper.line(pixel(to), pixel(at));
+                        } else {
+                            paper.line(pixel(at), pixel(to));
+                        }
+                        at = to;
+                        v = [ax, ay];
                     }
-                    points
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use super::*;
+        use std::arch::x86_64::*;
+
+        #[target_feature(enable = "avx2")]
+        pub fn blur_h(src: &[f32], kernel: &[f32], out: &mut [f32]) {
+            let (n, taps) = (out.len(), kernel.len());
+            let mut x = 0;
+            while x < n {
+                // SAFETY: `src` is `taps - 1` longer than `out`, whose length
+                // is a multiple of 16 (checked by the caller).
+                unsafe {
+                    let from = src.as_ptr().add(x);
+                    let to = out.as_mut_ptr().add(x);
+                    if x + 32 <= n {
+                        let mut a = [_mm256_setzero_ps(); 4];
+                        for k in 0..taps {
+                            let kw = _mm256_broadcast_ss(kernel.get_unchecked(k));
+                            for (j, a) in a.iter_mut().enumerate() {
+                                let v = _mm256_loadu_ps(from.add(k + 8 * j));
+                                *a = _mm256_add_ps(*a, _mm256_mul_ps(v, kw));
+                            }
+                        }
+                        for (j, a) in a.iter().enumerate() {
+                            _mm256_storeu_ps(to.add(8 * j), *a);
+                        }
+                        x += 32;
+                    } else {
+                        let mut a = [_mm256_setzero_ps(); 2];
+                        for k in 0..taps {
+                            let kw = _mm256_broadcast_ss(kernel.get_unchecked(k));
+                            for (j, a) in a.iter_mut().enumerate() {
+                                let v = _mm256_loadu_ps(from.add(k + 8 * j));
+                                *a = _mm256_add_ps(*a, _mm256_mul_ps(v, kw));
+                            }
+                        }
+                        for (j, a) in a.iter().enumerate() {
+                            _mm256_storeu_ps(to.add(8 * j), *a);
+                        }
+                        x += PAD;
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn blur_v4(ring: &[f32], at: &[usize], kernel: &[f32], out: &mut [f32], stride: usize) {
+            let taps = kernel.len();
+            for x in (0..stride).step_by(PAD) {
+                let mut acc = [[_mm256_setzero_ps(); 2]; BAND];
+                // SAFETY: every row `at[m]..at[m] + stride` is inside `ring`,
+                // `out` has `BAND` rows, and `m - o` is a tap of the kernel.
+                unsafe {
+                    let row = |m: usize| {
+                        let p = ring.as_ptr().add(at.get_unchecked(m) + x);
+                        [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8))]
+                    };
+                    let tap = |k: usize| _mm256_broadcast_ss(kernel.get_unchecked(k));
+                    let add = |a: &mut [__m256; 2], v: [__m256; 2], k: __m256| {
+                        a[0] = _mm256_add_ps(a[0], _mm256_mul_ps(v[0], k));
+                        a[1] = _mm256_add_ps(a[1], _mm256_mul_ps(v[1], k));
+                    };
+                    for m in 0..BAND - 1 {
+                        let v = row(m);
+                        for (o, a) in acc.iter_mut().enumerate().take(m + 1) {
+                            add(a, v, tap(m - o));
+                        }
+                    }
+                    for m in BAND - 1..taps {
+                        let v = row(m);
+                        for (o, a) in acc.iter_mut().enumerate() {
+                            add(a, v, tap(m - o));
+                        }
+                    }
+                    for m in taps..taps + BAND - 1 {
+                        let v = row(m);
+                        for (o, a) in acc.iter_mut().enumerate().skip(m + 1 - taps) {
+                            add(a, v, tap(m - o));
+                        }
+                    }
+                    for (o, a) in acc.iter().enumerate() {
+                        let to = out.as_mut_ptr().add(o * stride + x);
+                        _mm256_storeu_ps(to, a[0]);
+                        _mm256_storeu_ps(to.add(8), a[1]);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2")]
+        pub fn gradient_products(
+            up: &[f32],
+            mid: &[f32],
+            down: &[f32],
+            dy: f32,
+            w: usize,
+            xx: &mut [f32],
+            xy: &mut [f32],
+            yy: &mut [f32],
+            grad: &mut [f32],
+        ) {
+            plain::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn horner<const N: usize>(c: &[f64; N], x: __m256d) -> __m256d {
+            let mut p = _mm256_set1_pd(c[N - 1]);
+            for &k in c[..N - 1].iter().rev() {
+                p = _mm256_add_pd(_mm256_set1_pd(k), _mm256_mul_pd(x, p));
+            }
+            p
+        }
+
+        /// cos and sin of `theta` plus a quarter turn as `ae_detmath::sin_cos`
+        /// gives them, for `theta` within [-pi/2, pi/2]: the sum is in the
+        /// quadrants 0, 1 or 2.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn quarter_turned(theta: __m128) -> (__m128, __m128) {
+            let set = |v: f64| _mm256_set1_pd(v);
+            const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
+            let x = _mm256_add_pd(_mm256_cvtps_pd(theta), set(HALF_PI));
+            let t = _mm256_mul_pd(x, set(std::f64::consts::FRAC_2_PI));
+            let one = _mm256_cmp_pd::<_CMP_GE_OQ>(t, set(0.5));
+            let two = _mm256_cmp_pd::<_CMP_GE_OQ>(t, set(1.5));
+            let k = _mm256_add_pd(_mm256_and_pd(one, set(1.0)), _mm256_and_pd(two, set(1.0)));
+            let r = _mm256_sub_pd(
+                _mm256_sub_pd(x, _mm256_mul_pd(k, set(HALF_PI))),
+                _mm256_mul_pd(k, set(6.123_233_995_736_766e-17)),
+            );
+            let r2 = _mm256_mul_pd(r, r);
+            const S: [f64; 6] = [
+                1.0,
+                -1.0 / 6.0,
+                1.0 / 120.0,
+                -1.0 / 5040.0,
+                1.0 / 362_880.0,
+                -1.0 / 39_916_800.0,
+            ];
+            const C: [f64; 7] = [
+                1.0,
+                -0.5,
+                1.0 / 24.0,
+                -1.0 / 720.0,
+                1.0 / 40_320.0,
+                -1.0 / 3_628_800.0,
+                1.0 / 479_001_600.0,
+            ];
+            let s = _mm256_mul_pd(r, horner(&S, r2));
+            let c = horner(&C, r2);
+            // Quadrant 0: (s, c), 1: (c, -s), 2: (-s, -c).
+            let sign = set(-0.0);
+            let middle = _mm256_andnot_pd(two, one);
+            let sin = _mm256_xor_pd(_mm256_blendv_pd(s, c, middle), _mm256_and_pd(two, sign));
+            let cos = _mm256_xor_pd(_mm256_blendv_pd(c, s, middle), _mm256_and_pd(one, sign));
+            (_mm256_cvtpd_ps(cos), _mm256_cvtpd_ps(sin))
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn turn(
+            xx: &[f32],
+            xy: &[f32],
+            yy: &[f32],
+            tone: &[f32],
+            grad: &[f32],
+            out: &mut [[f32; 4]],
+        ) {
+            let n = out.len() / 8 * 8;
+            for x in (0..n).step_by(8) {
+                // SAFETY: eight values at `x` of every slice (checked by the
+                // caller).
+                unsafe {
+                    let load = |v: &[f32]| _mm256_loadu_ps(v.as_ptr().add(x));
+                    let y2 = _mm256_mul_ps(_mm256_set1_ps(2.0), load(xy));
+                    let x2 = _mm256_sub_ps(load(xx), load(yy));
+                    let theta = |y: __m128, x: __m128| {
+                        let a = ae_detmath::x4::avx2::atan2(_mm256_cvtps_pd(y), _mm256_cvtps_pd(x));
+                        _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_set1_pd(0.5), a))
+                    };
+                    let a = theta(_mm256_castps256_ps128(y2), _mm256_castps256_ps128(x2));
+                    let b = theta(
+                        _mm256_extractf128_ps::<1>(y2),
+                        _mm256_extractf128_ps::<1>(x2),
+                    );
+                    if _mm_movemask_ps(_mm_cmpunord_ps(a, b)) != 0 {
+                        plain::turn(x, xx, xy, yy, tone, grad, &mut out[..x + 8]);
+                        continue;
+                    }
+                    let (ca, sa) = quarter_turned(a);
+                    let (cb, sb) = quarter_turned(b);
+                    let c = _mm256_set_m128(cb, ca);
+                    let s = _mm256_set_m128(sb, sa);
+                    let (t, g) = (load(tone), load(grad));
+                    let (t0, t1) = (_mm256_unpacklo_ps(t, c), _mm256_unpackhi_ps(t, c));
+                    let (s0, s1) = (_mm256_unpacklo_ps(s, g), _mm256_unpackhi_ps(s, g));
+                    let p04 = _mm256_shuffle_ps::<0x44>(t0, s0);
+                    let p15 = _mm256_shuffle_ps::<0xee>(t0, s0);
+                    let p26 = _mm256_shuffle_ps::<0x44>(t1, s1);
+                    let p37 = _mm256_shuffle_ps::<0xee>(t1, s1);
+                    let to = out.as_mut_ptr().add(x).cast::<f32>();
+                    _mm256_storeu_ps(to, _mm256_permute2f128_ps::<0x20>(p04, p15));
+                    _mm256_storeu_ps(to.add(8), _mm256_permute2f128_ps::<0x20>(p26, p37));
+                    _mm256_storeu_ps(to.add(16), _mm256_permute2f128_ps::<0x31>(p04, p15));
+                    _mm256_storeu_ps(to.add(24), _mm256_permute2f128_ps::<0x31>(p26, p37));
+                }
+            }
+            plain::turn(n, xx, xy, yy, tone, grad, out);
+        }
+
+        /// The field and the border values of [`sample`].
+        struct Field<'a> {
+            pixels: &'a [[f32; 4]],
+            w: usize,
+            h: usize,
+            right: __m256,
+            below: __m256,
+        }
+
+        /// The four fields at eight points. A pixel's fields lie side by
+        /// side, so a point needs four loads whatever their number.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn sample(f: &Field, px: __m256, py: __m256) -> [__m256; 4] {
+            let zero = _mm256_setzero_ps();
+            // `max` gives its second operand for NaN.
+            let x = _mm256_min_ps(_mm256_max_ps(px, zero), f.right);
+            let y = _mm256_min_ps(_mm256_max_ps(py, zero), f.below);
+            let (x0, y0) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
+            let fx = _mm256_sub_ps(x, _mm256_cvtepi32_ps(x0));
+            let fy = _mm256_sub_ps(y, _mm256_cvtepi32_ps(y0));
+            let one = _mm256_set1_ps(1.0);
+            let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
+            let (w, h) = (f.w as i32, f.h as i32);
+            let at = _mm256_add_epi32(_mm256_mullo_epi32(y0, _mm256_set1_epi32(w)), x0);
+            // How far the neighbours are, 0 at the border.
+            let dx = _mm256_srli_epi32::<31>(_mm256_cmpgt_epi32(_mm256_set1_epi32(w - 1), x0));
+            let dy = _mm256_and_si256(
+                _mm256_cmpgt_epi32(_mm256_set1_epi32(h - 1), y0),
+                _mm256_set1_epi32(w),
+            );
+            let mut index = [[0i32; 8]; 3];
+            let row;
+            // SAFETY: the pixels `(x0 or x0 + 1, y0 or y0 + 1)` are inside the
+            // image after the clamping above.
+            unsafe {
+                _mm256_storeu_si256(index[0].as_mut_ptr().cast(), at);
+                _mm256_storeu_si256(index[1].as_mut_ptr().cast(), dx);
+                _mm256_storeu_si256(index[2].as_mut_ptr().cast(), dy);
+                let [at, dx, dy] = index;
+                let corner = |i: usize, below: bool, right: bool| {
+                    let mut p = f.pixels.as_ptr().offset(at[i] as isize);
+                    if below {
+                        p = p.offset(dy[i] as isize);
+                    }
+                    if right {
+                        p = p.offset(dx[i] as isize);
+                    }
+                    p.cast::<f32>()
                 };
-                let mut backward = walk(-1.0);
-                backward.reverse();
-                let forward = walk(1.0);
-                backward.extend(forward);
-                let mut clean = Vec::with_capacity(backward.len());
-                for p in backward {
-                    if clean.last().is_none_or(|q: &Point| {
-                        (p.x - q.x).abs() > 1e-9 || (p.y - q.y).abs() > 1e-9
-                    }) {
-                        clean.push(p);
-                    }
+                // The weights of points i and i + 4, spread over their fields.
+                macro_rules! lerp {
+                    ($i:literal) => {{
+                        let pair = |below: bool, right: bool| {
+                            _mm256_insertf128_ps::<1>(
+                                _mm256_castps128_ps256(_mm_loadu_ps(corner($i, below, right))),
+                                _mm_loadu_ps(corner($i + 4, below, right)),
+                            )
+                        };
+                        const LANES: i32 = $i * 0x55;
+                        let (fx, gx) = (
+                            _mm256_permute_ps::<LANES>(fx),
+                            _mm256_permute_ps::<LANES>(gx),
+                        );
+                        let (fy, gy) = (
+                            _mm256_permute_ps::<LANES>(fy),
+                            _mm256_permute_ps::<LANES>(gy),
+                        );
+                        let line = |below: bool| {
+                            _mm256_add_ps(
+                                _mm256_mul_ps(pair(below, false), gx),
+                                _mm256_mul_ps(pair(below, true), fx),
+                            )
+                        };
+                        _mm256_add_ps(
+                            _mm256_mul_ps(line(false), gy),
+                            _mm256_mul_ps(line(true), fy),
+                        )
+                    }};
                 }
-                if clean.len() >= 2 {
-                    lines.push(clean);
-                }
+                row = [lerp!(0), lerp!(1), lerp!(2), lerp!(3)];
             }
-            lines
-        });
-    traced.into_iter().flatten().collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plate(
-    tone: &[f32],
-    w: usize,
-    h: usize,
-    params: Params,
-    color: [u8; 3],
-    rng: &mut Rng,
-    workers: usize,
-) -> Vec<[u8; 3]> {
-    let (tx, ty, grad) = tangent_field(tone, w, h, workers);
-    let mut canvas = vec![[255u8; 3]; w * h];
-    for k in 0..THRESHOLDS.len() {
-        let spacing = SPACINGS[k] * params.scale;
-        let lines = trace_level(
-            tone,
-            &tx,
-            &ty,
-            &grad,
-            w,
-            h,
-            THRESHOLDS[k],
-            spacing,
-            LEVEL_ANGLES[k],
-            STEP * params.scale,
-            rng,
-            workers,
-        );
-        for line in lines {
-            for pair in line.windows(2) {
-                raster_segment(&mut canvas, w, h, pair[0], pair[1], color);
-            }
+            let (a, b) = (
+                _mm256_unpacklo_ps(row[0], row[1]),
+                _mm256_unpackhi_ps(row[0], row[1]),
+            );
+            let (c, d) = (
+                _mm256_unpacklo_ps(row[2], row[3]),
+                _mm256_unpackhi_ps(row[2], row[3]),
+            );
+            [
+                _mm256_shuffle_ps::<0x44>(a, c),
+                _mm256_shuffle_ps::<0xee>(a, c),
+                _mm256_shuffle_ps::<0x44>(b, d),
+                _mm256_shuffle_ps::<0xee>(b, d),
+            ]
         }
-    }
-    canvas
-}
 
-fn merge_plates(plates: [&[[u8; 3]]; 3], w: usize, h: usize, shift: isize) -> Vec<[u8; 3]> {
-    let mut result = vec![[255u8; 3]; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut out = [255u8; 3];
-            for (plate_index, dx) in [(-shift), 0, shift].into_iter().enumerate() {
-                let sx = x as isize - dx;
-                if sx >= 0 && sx < w as isize {
-                    let px = plates[plate_index][y * w + sx as usize];
-                    for c in 0..3 {
-                        out[c] = ((out[c] as u16 * px[c] as u16) / 255) as u8;
-                    }
-                }
-            }
-            result[y * w + x] = out;
-        }
-    }
-    result
-}
-
-fn render_full(params: Params, input: &Image, workers: usize) -> Image {
-    let (w, h) = (input.width, input.height);
-    if w == 0 || h == 0 {
-        return Image::new(w, h, Vec::new());
-    }
-    let mut alpha = Vec::with_capacity(w * h);
-    let mut rgb = Vec::with_capacity(w * h);
-    for p in &input.pixels {
-        rgb.push([
-            finite_or_zero(p[0]),
-            finite_or_zero(p[1]),
-            finite_or_zero(p[2]),
-        ]);
-        alpha.push(if p[3].is_finite() {
-            p[3].clamp(0.0, 1.0)
-        } else {
-            0.0
-        });
-    }
-    let mut rng = Rng::new(params.seed);
-    let result = match params.mode {
-        Mode::Ink => {
-            let tone: Vec<f32> = rgb
-                .iter()
-                .map(|p| p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722)
-                .collect();
-            plate(&tone, w, h, params, [0, 0, 0], &mut rng, workers)
-        }
-        Mode::ColourPrint => {
-            let channels = [0usize, 1, 2];
-            let inks = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
-            let mut plates = Vec::with_capacity(3);
-            for ch in channels {
-                let tone: Vec<f32> = rgb.iter().map(|p| p[ch]).collect();
-                plates.push(plate(&tone, w, h, params, inks[ch], &mut rng, workers));
-            }
-            merge_plates(
-                [&plates[0], &plates[1], &plates[2]],
-                w,
-                h,
-                params.misregistration.round() as isize,
+        /// Rotates `(x, y)` by the level's angle.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn rotate(level: &Values, x: __m256, y: __m256) -> (__m256, __m256) {
+            let Some((co, si)) = level.angle else {
+                return (x, y);
+            };
+            let (co, si) = (_mm256_set1_ps(co), _mm256_set1_ps(si));
+            (
+                _mm256_sub_ps(_mm256_mul_ps(x, co), _mm256_mul_ps(y, si)),
+                _mm256_add_ps(_mm256_mul_ps(x, si), _mm256_mul_ps(y, co)),
             )
         }
-    };
-    let pixels = result
-        .into_iter()
-        .zip(alpha)
-        .map(|(c, a)| {
-            [
-                c[0] as f32 / 255.0,
-                c[1] as f32 / 255.0,
-                c[2] as f32 / 255.0,
-                a,
-            ]
-        })
-        .collect();
-    Image::new(w, h, pixels)
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn dot(ax: __m256, ay: __m256, bx: __m256, by: __m256) -> __m256 {
+            _mm256_add_ps(_mm256_mul_ps(ax, bx), _mm256_mul_ps(ay, by))
+        }
+
+        /// Eight walks side by side from the points `(x, y)` in the unit
+        /// directions `(u, v)`. The first four go backward: their segments
+        /// are drawn towards the seed. Walks that end stay where they are.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn walk(f: &Field, level: &Values, paper: Paper, start: &[[f32; 8]; 4], count: u32) {
+            // SAFETY: arrays of eight.
+            let [mut x, mut y, mut u, mut v] =
+                unsafe { [0, 1, 2, 3].map(|i| _mm256_loadu_ps(start[i].as_ptr())) };
+            let set = |v: f32| _mm256_set1_ps(v);
+            let zero = _mm256_setzero_ps();
+            let sign = set(-0.0);
+            let step = set(level.step);
+            let limit = set(level.threshold + 0.08);
+            let mut alive = _mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                _mm256_set1_epi32(count as i32),
+                _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3),
+            ));
+            let backward = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
+            let (mut px, mut py) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
+            for n in 0..MAX_STEPS {
+                let nx = _mm256_add_ps(x, _mm256_mul_ps(step, u));
+                let ny = _mm256_add_ps(y, _mm256_mul_ps(step, v));
+                let [tone, tx, ty, _] = sample(f, nx, ny);
+                let (ax, ay) = rotate(level, tx, ty);
+                let back = _mm256_cmp_ps::<_CMP_LT_OQ>(dot(ax, ay, u, v), zero);
+                let flip = _mm256_and_ps(back, sign);
+                let (ax, ay) = (_mm256_xor_ps(ax, flip), _mm256_xor_ps(ay, flip));
+                let ok = [
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(tone, limit),
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(dot(ax, ay, u, v), set(0.5)),
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(nx, zero),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(nx, f.right),
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(ny, zero),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(ny, f.below),
+                ];
+                alive = ok.into_iter().fold(alive, |a, b| _mm256_and_ps(a, b));
+                let bits = _mm256_movemask_ps(alive) as u32;
+                if bits == 0 {
+                    return;
+                }
+                x = _mm256_blendv_ps(x, nx, alive);
+                y = _mm256_blendv_ps(y, ny, alive);
+                (u, v) = (ax, ay);
+                let (qx, qy) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
+                draw(paper, bits, n == 0, backward, [px, py], [qx, qy]);
+                (px, py) = (qx, qy);
+            }
+        }
+
+        /// The segments between the pixels `p` and `q` of the walks in `bits`,
+        /// from `q` to `p` where `backward`. Up to two pixels apart, what lies
+        /// between the ends is one step from the first towards the last (or
+        /// is the last): no loop is needed.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn draw(
+            paper: Paper,
+            bits: u32,
+            first: bool,
+            backward: __m256i,
+            [px, py]: [__m256i; 2],
+            [qx, qy]: [__m256i; 2],
+        ) {
+            let (dx, dy) = (_mm256_sub_epi32(qx, px), _mm256_sub_epi32(qy, py));
+            let far = _mm256_cmpgt_epi32(
+                _mm256_max_epi32(_mm256_abs_epi32(dx), _mm256_abs_epi32(dy)),
+                _mm256_set1_epi32(2),
+            );
+            let far = _mm256_movemask_ps(_mm256_castsi256_ps(far)) as u32 & bits;
+            let mut index = [[0i32; 8]; 2];
+            let mut inside = [0u32; 2];
+            // One step from p towards q, or from q towards p.
+            let one = _mm256_set1_epi32(1);
+            let (sx, sy) = (_mm256_sign_epi32(one, dx), _mm256_sign_epi32(one, dy));
+            let mx =
+                _mm256_blendv_epi8(_mm256_add_epi32(px, sx), _mm256_sub_epi32(qx, sx), backward);
+            let my =
+                _mm256_blendv_epi8(_mm256_add_epi32(py, sy), _mm256_sub_epi32(qy, sy), backward);
+            let (w, h) = (
+                _mm256_set1_epi32(paper.w as i32),
+                _mm256_set1_epi32(paper.h as i32),
+            );
+            let within = |v: __m256i, n: __m256i| {
+                _mm256_andnot_si256(
+                    _mm256_cmpgt_epi32(_mm256_setzero_si256(), v),
+                    _mm256_cmpgt_epi32(n, v),
+                )
+            };
+            for (i, (x, y)) in [(mx, my), (qx, qy)].into_iter().enumerate() {
+                let to = _mm256_add_epi32(x, _mm256_set1_epi32(paper.shift as i32));
+                let ok =
+                    _mm256_and_si256(within(y, h), _mm256_and_si256(within(x, w), within(to, w)));
+                inside[i] = _mm256_movemask_ps(_mm256_castsi256_ps(ok)) as u32;
+                let at = _mm256_add_epi32(_mm256_mullo_epi32(y, w), to);
+                // SAFETY: an array of eight.
+                unsafe { _mm256_storeu_si256(index[i].as_mut_ptr().cast(), at) };
+            }
+            if first || far != 0 {
+                let pixels = |x: __m256i, y: __m256i| {
+                    let mut a = [[0i32; 8]; 2];
+                    // SAFETY: arrays of eight.
+                    unsafe {
+                        _mm256_storeu_si256(a[0].as_mut_ptr().cast(), x);
+                        _mm256_storeu_si256(a[1].as_mut_ptr().cast(), y);
+                    }
+                    move |i: usize| (a[0][i], a[1][i])
+                };
+                let (p, q) = (pixels(px, py), pixels(qx, qy));
+                let mut left = if first { bits } else { far };
+                while left != 0 {
+                    let i = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    paper.dot(p(i).0, p(i).1);
+                    if far >> i & 1 == 1 {
+                        if i < 4 {
+                            paper.line(q(i), p(i));
+                        } else {
+                            paper.line(p(i), q(i));
+                        }
+                    }
+                }
+            }
+            for (at, inside) in index.iter().zip(inside) {
+                let mut left = bits & !far & inside;
+                while left != 0 {
+                    let i = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    // SAFETY: the pixel was found to be inside.
+                    let m = unsafe { paper.mask.get_unchecked(at[i] as usize) };
+                    m.store(m.load(Ordering::Relaxed) | paper.bit, Ordering::Relaxed);
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn trace(
+            field: &[[f32; 4]],
+            w: usize,
+            h: usize,
+            seeds: &[[f32; 2]],
+            level: &Values,
+            paper: Paper,
+        ) {
+            assert!(paper.w == w && paper.h == h && paper.mask.len() == w * h);
+            let f = Field {
+                pixels: field,
+                w,
+                h,
+                right: _mm256_set1_ps((w - 1) as f32),
+                below: _mm256_set1_ps((h - 1) as f32),
+            };
+            let set = |v: f32| _mm256_set1_ps(v);
+            // Walks waiting for their group: x, y and direction.
+            let mut start = [[0.0f32; 8]; 4];
+            let mut waiting = 0;
+            for group in seeds.chunks(8) {
+                let mut at = [[0.0f32; 8]; 2];
+                for (i, p) in group.iter().enumerate() {
+                    (at[0][i], at[1][i]) = (p[0], p[1]);
+                }
+                // SAFETY: arrays of eight, here and below.
+                let (x, y) = unsafe {
+                    (
+                        _mm256_loadu_ps(at[0].as_ptr()),
+                        _mm256_loadu_ps(at[1].as_ptr()),
+                    )
+                };
+                let [tone, tx, ty, grad] = sample(&f, x, y);
+                let mut out = _mm256_cmp_ps::<_CMP_GE_OQ>(tone, set(level.threshold));
+                if level.gated {
+                    let flat = _mm256_cmp_ps::<_CMP_LE_OQ>(grad, set(LIGHT_GRAD_MIN));
+                    out = _mm256_or_ps(out, flat);
+                }
+                let mut left = !_mm256_movemask_ps(out) as u32 & ((1u32 << group.len()) - 1);
+                if left == 0 {
+                    continue;
+                }
+                let (dx, dy) = rotate(level, tx, ty);
+                let norm = _mm256_sqrt_ps(dot(dx, dy, dx, dy));
+                let norm = _mm256_add_ps(norm, set(1.0e-12));
+                let mut unit = [[0.0f32; 8]; 2];
+                unsafe {
+                    _mm256_storeu_ps(unit[0].as_mut_ptr(), _mm256_div_ps(dx, norm));
+                    _mm256_storeu_ps(unit[1].as_mut_ptr(), _mm256_div_ps(dy, norm));
+                }
+                while left != 0 {
+                    let i = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    for (to, sign) in [(waiting, -1.0), (waiting + 4, 1.0)] {
+                        start[0][to] = at[0][i];
+                        start[1][to] = at[1][i];
+                        start[2][to] = unit[0][i] * sign;
+                        start[3][to] = unit[1][i] * sign;
+                    }
+                    waiting += 1;
+                    if waiting == 4 {
+                        walk(&f, level, paper, &start, 4);
+                        waiting = 0;
+                    }
+                }
+            }
+            if waiting > 0 {
+                walk(&f, level, paper, &start, waiting as u32);
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn tone_row_bgra8(row: &[u8], plane: Plane, tone: &mut [f32]) -> usize {
+            use ae_plugin_kit::host_pixels::lanes::decode;
+            let n = tone.len().min(row.len() / 4) / 8 * 8;
+            for (px, to) in row.chunks_exact(32).zip(tone.chunks_exact_mut(8)) {
+                let p = decode(px);
+                let v = match plane {
+                    Plane::Luminance => {
+                        let r = _mm256_mul_ps(p[0], _mm256_set1_ps(0.2126));
+                        let g = _mm256_mul_ps(p[1], _mm256_set1_ps(0.7152));
+                        let b = _mm256_mul_ps(p[2], _mm256_set1_ps(0.0722));
+                        _mm256_add_ps(_mm256_add_ps(r, g), b)
+                    }
+                    Plane::Channel(c) => p[c],
+                };
+                // SAFETY: eight values.
+                unsafe { _mm256_storeu_ps(to.as_mut_ptr(), v) };
+            }
+            n
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn paint_row_bgra8(mask: &[AtomicU8], kept: &[u32; 8], row: &mut [u8]) -> usize {
+            let n = mask.len().min(row.len() / 4) / 8 * 8;
+            let alpha = _mm256_setr_epi8(
+                3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, //
+                3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+            );
+            // SAFETY: eight mask bytes and pixels per step; no thread draws
+            // any more.
+            unsafe {
+                let kept = _mm256_loadu_si256(kept.as_ptr().cast());
+                for x in (0..n).step_by(8) {
+                    let m = _mm_loadl_epi64(mask.as_ptr().add(x).cast());
+                    let keep = _mm256_permutevar8x32_epi32(kept, _mm256_cvtepu8_epi32(m));
+                    let p = row.as_mut_ptr().add(4 * x).cast();
+                    let a = _mm256_shuffle_epi8(_mm256_loadu_si256(p), alpha);
+                    _mm256_storeu_si256(p, _mm256_and_si256(a, keep));
+                }
+            }
+            n
+        }
+    }
 }
 
 /// Render the entire layer.
 pub fn render(params: Params, input: &Image) -> Image {
-    let workers = workers_for(
-        input.width * input.height,
-        DEFAULT_MIN_ELEMENTS,
-        DEFAULT_MAX_WORKERS,
-    );
+    let workers = default_workers(input.width, input.height);
     render_with_workers(params, input, workers)
 }
 
@@ -572,7 +1440,24 @@ pub fn render_region(params: Params, input: &Image, region: Region) -> Image {
 
 /// Worker-count-invariant render entry point, used by native parity tests.
 pub fn render_with_workers(params: Params, input: &Image, workers: usize) -> Image {
-    render_full(params.sanitized(), input, workers.max(1))
+    let (w, h) = (input.width, input.height);
+    if w == 0 || h == 0 {
+        return Image::new(w, h, Vec::new());
+    }
+    let row = |y: usize| &input.pixels[y * w..(y + 1) * w];
+    let drawing = draw(params, w, h, workers, |y, plane, tone| {
+        tone_row(row(y), plane, tone)
+    });
+    // SAFETY: every row is written before it is read.
+    let pixels = unsafe {
+        new_rows(w * h, w, 32, workers, |y0, rows| {
+            for (y, out) in (y0..).zip(rows.chunks_exact_mut(w)) {
+                out.copy_from_slice(row(y));
+                drawing.paint_row(y, out);
+            }
+        })
+    };
+    Image::new(w, h, pixels)
 }
 
 #[cfg(test)]
@@ -599,26 +1484,20 @@ mod tests {
         let gray = image(80, 80, |_, _| [0.55, 0.55, 0.55, 1.0]);
         let out = render(Params::default(), &gray);
         assert!(out.pixels.iter().any(|p| p[0] < 1.0));
-        let flat_tone = vec![0.55; 80 * 80];
-        let flat_grad = vec![0.0; 80 * 80];
-        let tx = vec![1.0; 80 * 80];
-        let ty = vec![0.0; 80 * 80];
-        let mut rng = Rng::new(0);
-        assert!(trace_level(
-            &flat_tone,
-            &tx,
-            &ty,
-            &flat_grad,
-            80,
-            80,
-            THRESHOLDS[0],
-            SPACINGS[0],
-            0.0,
-            STEP,
-            &mut rng,
-            1,
-        )
-        .is_empty());
+        // The lightest level needs an edge, whatever the tone.
+        let flat = vec![[0.55, 1.0, 0.0, 0.0]; 80 * 80];
+        let level = &levels(80, 80, 1.0, &mut 0)[0];
+        let mask: Vec<AtomicU8> = (0..80 * 80).map(|_| AtomicU8::new(0)).collect();
+        let paper = Paper {
+            mask: &mask,
+            w: 80,
+            h: 80,
+            shift: 0,
+            bit: 1,
+        };
+        let seeds = level.seeds(9, 0, level.count);
+        kernels::trace(&flat, 80, 80, &seeds, &level.values, paper);
+        assert!(mask.iter().all(|m| m.load(Ordering::Relaxed) == 0));
         let bright_small = image(8, 8, |_, _| [0.9, 0.9, 0.9, 1.0]);
         assert!(render(Params::default(), &bright_small)
             .pixels
@@ -686,25 +1565,198 @@ mod tests {
         assert_eq!(cropped.pixels, full.crop(region).pixels);
     }
 
+    /// Straight pixels of a BGRA8 image with noise, edges and all alphas.
+    fn bytes(w: usize, h: usize) -> Vec<u8> {
+        let mut state = 7u32;
+        (0..w * h)
+            .flat_map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let (x, y) = (i % w, i / w);
+                let a = if y % 3 == 0 {
+                    255
+                } else {
+                    (state >> 24) as usize
+                };
+                let v = |s: usize| (((x * s + y * 3) % 256) * a / 255) as u8;
+                [v(1), v(2), v(3), a as u8]
+            })
+            .collect()
+    }
+
     #[test]
     fn colour_plates_multiply_and_shift_with_white_fill() {
-        let red = vec![[255, 255, 255], [255, 0, 0], [255, 255, 255]];
-        let green = vec![[255, 255, 255]; 3];
-        let blue = vec![[255, 255, 255]; 3];
-        let merged = merge_plates([&red, &green, &blue], 3, 1, 1);
-        assert_eq!(merged[0], [255, 0, 0]); // red plate is shifted left
-        assert_eq!(merged[1], [255, 255, 255]);
-        assert_eq!(merged[2], [255, 255, 255]); // outside fill remains white
+        let mask = [0u8, 1, 2, 4, 3, 7].map(AtomicU8::new);
+        let input = image(1, 1, |_, _| [0.2, 0.4, 0.6, 1.0]);
+        let colours = |mode| {
+            let params = Params {
+                mode,
+                ..Params::default()
+            };
+            let mut d = draw(params, 1, 1, 1, |y, plane, tone| {
+                tone_row(&input.pixels[y..y + 1], plane, tone)
+            });
+            d.w = 6;
+            d.mask = mask
+                .iter()
+                .map(|m| AtomicU8::new(m.load(Ordering::Relaxed)))
+                .collect();
+            let mut row = [[0.5, 0.5, 0.5, 1.0]; 6];
+            d.paint_row(0, &mut row);
+            row.map(|p| [p[0], p[1], p[2]])
+        };
+        let white = [1.0; 3];
+        let (red, green, blue) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let black = [0.0; 3];
+        assert_eq!(
+            colours(Mode::ColourPrint),
+            [white, red, green, blue, black, black]
+        );
+        assert_eq!(colours(Mode::Ink)[..2], [white, black]);
 
-        let cyan = vec![[255, 255, 255], [0, 255, 255], [255, 255, 255]];
-        let magenta = vec![[255, 255, 255]; 3];
-        let yellow = vec![[255, 255, 255]; 3];
-        let mult = merge_plates([&cyan, &magenta, &yellow], 3, 1, 0);
-        assert_eq!(mult[1], [0, 255, 255]);
+        // A plate printed to the left loses what leaves the paper.
+        let mask: Vec<AtomicU8> = (0..3).map(|_| AtomicU8::new(0)).collect();
+        let paper = Paper {
+            mask: &mask,
+            w: 3,
+            h: 1,
+            shift: -1,
+            bit: 1,
+        };
+        paper.line((0, 0), (1, 0));
+        let bits: Vec<u8> = mask.iter().map(|m| m.load(Ordering::Relaxed)).collect();
+        assert_eq!(bits, [1, 0, 0]);
+    }
 
-        let blue = vec![[255, 255, 255], [0, 0, 255], [255, 255, 255]];
-        let white = vec![[255, 255, 255]; 3];
-        let shifted_blue = merge_plates([&white, &white, &blue], 3, 1, 1);
-        assert_eq!(shifted_blue[2], [0, 0, 255]);
+    #[test]
+    fn short_segments_are_bresenham_lines() {
+        for (x, y) in (-2i32..=2).flat_map(|x| (-2i32..=2).map(move |y| (x, y))) {
+            let sheet = || -> Vec<AtomicU8> { (0..49).map(|_| AtomicU8::new(0)).collect() };
+            let (a, b) = (sheet(), sheet());
+            let paper = |mask| Paper {
+                mask,
+                w: 7,
+                h: 7,
+                shift: 0,
+                bit: 1,
+            };
+            paper(&a).line((3, 3), (3 + x, 3 + y));
+            for (x, y) in [(0, 0), (x.signum(), y.signum()), (x, y)] {
+                paper(&b).dot(3 + x, 3 + y);
+            }
+            let bits = |m: &[AtomicU8]| -> Vec<u8> {
+                m.iter().map(|m| m.load(Ordering::Relaxed)).collect()
+            };
+            assert_eq!(bits(&a), bits(&b), "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn fast_kernels_match_the_plain_ones() {
+        for (w, h) in [(1, 1), (7, 5), (61, 40), (200, 90)] {
+            let data = bytes(w, h);
+            let tones = |plane| -> Vec<f32> {
+                let mut fast = vec![0.0; w * h];
+                let mut plain = fast.clone();
+                for y in 0..h {
+                    let row = &data[y * w * 4..(y + 1) * w * 4];
+                    tone_row_bgra8(row, plane, &mut fast[y * w..(y + 1) * w]);
+                    let p: Vec<[f32; 4]> = row
+                        .chunks_exact(4)
+                        .map(|p| from_bgra8([p[0], p[1], p[2], p[3]]))
+                        .collect();
+                    tone_row(&p, plane, &mut plain[y * w..(y + 1) * w]);
+                }
+                assert_eq!(fast, plain);
+                fast
+            };
+            tones(Plane::Channel(2));
+            let tone = tones(Plane::Luminance);
+            let read = |y: usize, row: &mut [f32]| row.copy_from_slice(&tone[y * w..(y + 1) * w]);
+            let field = tangent_field(w, h, 1, read);
+            assert_eq!(field, tangent_field(w, h, 3, read));
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+            let kernel = gaussian_kernel_ruled(4.0, KernelRadius::Sigma4Rounded);
+            let src: Vec<f32> = (0..48 + 35 * 48)
+                .map(|i| tone[i % tone.len()] - 0.3)
+                .collect();
+            let (mut a, mut b) = (vec![0.0; 48], vec![0.0; 48]);
+            kernels::blur_h(&src[..80], &kernel, &mut a);
+            kernels::plain::blur_h(&src[..80], &kernel, &mut b);
+            assert_eq!(bits(&a), bits(&b));
+            let at: Vec<usize> = (0..36).map(|m| m * 48 % (35 * 48)).collect();
+            let (mut a, mut b) = (vec![0.0; 192], vec![0.0; 192]);
+            kernels::blur_v4(&src, &at, &kernel, &mut a, 48);
+            kernels::plain::blur_v4(&src, &at, &kernel, &mut b, 48);
+            assert_eq!(bits(&a), bits(&b));
+
+            let huge: Vec<f32> = (0..35)
+                .map(|i| [0.0, -0.0, 1e-20, -3.0, 2.5, 1e30, f32::INFINITY, f32::NAN][i * i % 8])
+                .collect();
+            for (xx, xy, yy) in [
+                (&src[..35], &src[40..75], &src[80..115]),
+                (&huge[..], &src[..35], &src[1..36]),
+                (&src[..35], &huge[..], &src[1..36]),
+                (&huge[..], &huge[..], &huge[..]),
+            ] {
+                let (mut a, mut b) = ([[0.0; 4]; 35], [[0.0; 4]; 35]);
+                kernels::turn(xx, xy, yy, &src, &src, &mut a);
+                kernels::plain::turn(0, xx, xy, yy, &src, &src, &mut b);
+                assert_eq!(bits(a.as_flattened()), bits(b.as_flattened()));
+            }
+
+            for (scale, shift) in [(0.25, 0), (1.0, -3), (1.25, 5), (4.0, 2)] {
+                for level in levels(w, h, scale, &mut 0) {
+                    let seeds = level.seeds(9, 0, level.count);
+                    let draw = |plain: bool| -> Vec<u8> {
+                        let mask: Vec<AtomicU8> = (0..w * h).map(|_| AtomicU8::new(2)).collect();
+                        let paper = Paper {
+                            mask: &mask,
+                            w,
+                            h,
+                            shift,
+                            bit: 1,
+                        };
+                        if plain {
+                            kernels::plain::trace(&field, w, h, &seeds, &level.values, paper);
+                        } else {
+                            kernels::trace(&field, w, h, &seeds, &level.values, paper);
+                        }
+                        mask.into_iter().map(AtomicU8::into_inner).collect()
+                    };
+                    assert_eq!(draw(true), draw(false), "{w}x{h}, scale {scale}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_are_painted_like_floats() {
+        // Every alpha under every combination of plates.
+        let mut d = draw(Params::default(), 1, 1, 1, |_, _, t| t.fill(1.0));
+        for mode in [Mode::Ink, Mode::ColourPrint] {
+            let params = Params {
+                mode,
+                ..Params::default()
+            };
+            let table = draw(params, 1, 1, 1, |_, _, t| t.fill(1.0));
+            (d.colors, d.kept) = (table.colors, table.kept);
+            d.w = 256;
+            for bits in 0..8 {
+                d.mask = (0..256).map(|_| AtomicU8::new(bits)).collect();
+                let mut fast: Vec<u8> = (0..=255u8).flat_map(|a| [a / 2, 0, a, a]).collect();
+                let mut row: Vec<[f32; 4]> = fast
+                    .chunks_exact(4)
+                    .map(|p| from_bgra8([p[0], p[1], p[2], p[3]]))
+                    .collect();
+                d.paint_row_bgra8(0, &mut fast);
+                d.paint_row(0, &mut row);
+                let slow: Vec<u8> = row
+                    .into_iter()
+                    .flat_map(ae_plugin_kit::host_pixels::to_bgra8)
+                    .collect();
+                assert_eq!(fast, slow);
+            }
+        }
     }
 }

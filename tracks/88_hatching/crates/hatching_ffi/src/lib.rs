@@ -134,6 +134,15 @@ unsafe fn process_inner(
     };
     let src_len = src_stride * (h - 1) + row_bytes;
     let dst_len = dst_stride * (h - 1) + row_bytes;
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    let apart = from + src_len <= to || to + dst_len <= from;
+    let in_place = from == to && src_stride == dst_stride;
+    if bpp == 4 && (apart || in_place) {
+        let params = settings_from(params, params_len);
+        // SAFETY: as the caller promises; both frames are apart or the same.
+        unsafe { render_bgra8(params, in_ptr, src_stride, out_ptr, dst_stride, w, h) };
+        return ONMK_OK;
+    }
     // SAFETY: caller promises the buffers meet the validated lengths.
     let src = unsafe { slice::from_raw_parts(in_ptr, src_len) };
     let image = if bpp == 4 {
@@ -162,6 +171,43 @@ unsafe fn process_inner(
         );
     }
     ONMK_OK
+}
+
+/// A BGRA8 frame without float images around the effect: the rows are read
+/// where the tone is needed, and only the alpha goes into the result.
+///
+/// # Safety
+/// The buffers must hold `h` rows of `w * 4` bytes at their strides, be
+/// readable and writable, and either not overlap or be the same.
+unsafe fn render_bgra8(
+    params: Params,
+    in_ptr: *const u8,
+    in_stride: usize,
+    out_ptr: *mut u8,
+    out_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    let workers = effect::default_workers(w, h);
+    // The addresses, for the worker threads.
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    let drawing = effect::draw(params, w, h, workers, |y, plane, tone| {
+        // SAFETY: inside the buffer, which nobody writes to yet.
+        let row = unsafe { slice::from_raw_parts((from as *const u8).add(y * in_stride), w * 4) };
+        effect::tone_row_bgra8(row, plane, tone);
+    });
+    ae_plugin_kit::parallel::for_each_row_range(h, workers, |rows| {
+        for y in rows {
+            // SAFETY: rows of the buffers; the output row belongs to this
+            // thread, and it is the input row itself or apart from the input.
+            let row = unsafe {
+                let row = (to as *mut u8).add(y * out_stride);
+                std::ptr::copy((from as *const u8).add(y * in_stride), row, w * 4);
+                slice::from_raw_parts_mut(row, w * 4)
+            };
+            drawing.paint_row_bgra8(y, row);
+        }
+    });
 }
 
 #[cfg(test)]
