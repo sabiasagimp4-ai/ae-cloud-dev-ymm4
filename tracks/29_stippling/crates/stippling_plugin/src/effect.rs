@@ -23,7 +23,7 @@
 //!   `0.02 + 0.98 * darkness^1.15` (normalized by its maximum) from a
 //!   fixed-seed `ae_detmath` SplitMix64 stream, then relaxed by 12
 //!   Lloyd iterations: every buffer pixel is assigned to its exact
-//!   nearest dot (uniform-grid bucket search, ties to the lowest dot
+//!   nearest dot (ties to the lowest dot
 //!   index) and each dot moves to the centroid of its pixels weighted
 //!   by `darkness + 0.02`;
 //! - `Edge Points` dots are rejection-sampled against the Sobel
@@ -57,12 +57,18 @@
 //! and the alpha is passed through (values made finite first, NaN is
 //! 0; alpha clipped to 0..1).
 
-#![allow(clippy::needless_range_loop)]
-
 use ae_detmath::SplitMix64;
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{decode_row_bgra8, from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
+use ae_plugin_kit::imaging::reflect_index;
+use ae_plugin_kit::parallel::{
+    par_map, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Long side of the internal buffer. The buffer keeps the frame's
 /// aspect ratio, so a 16:9 frame works at 640 x 360.
@@ -220,128 +226,216 @@ impl Settings {
 }
 
 // ---------------------------------------------------------------------------
-// Small deterministic helpers (the house copies, as in track 26)
+// The frame
 
-/// scipy.ndimage's `reflect` boundary: index -1 is pixel 0, -2 is
-/// pixel 1, index n is pixel n-1 (reflection about the edge pixel).
-fn reflect_index(i: i64, n: i64) -> usize {
-    let period = 2 * n;
-    let mut m = i % period;
-    if m < 0 {
-        m += period;
+/// The source of the pixels: straight colours, or the rows of a host frame,
+/// which are converted where they are needed.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Pixels(&'a [[f32; 4]]),
+    /// Premultiplied BGRA8.
+    Bytes(&'a (dyn Fn(usize) -> &'a [u8] + Sync)),
+}
+
+impl Source<'_> {
+    /// The finite colours of row `y`.
+    fn row(&self, y: usize, w: usize, row: &mut [[f32; 4]]) {
+        match self {
+            Source::Pixels(pixels) => {
+                for (to, p) in row.iter_mut().zip(&pixels[y * w..][..w]) {
+                    *to = clean(*p);
+                }
+            }
+            Source::Bytes(bytes) => decode_row_bgra8(bytes(y), row),
+        }
     }
-    if m >= n {
-        m = period - 1 - m;
+
+    /// The Rec. 601 luminance (the prototype's weights) of row `y`.
+    fn luminance(&self, y: usize, w: usize, row: &mut [f64]) {
+        match self {
+            Source::Pixels(pixels) => {
+                for (to, p) in row.iter_mut().zip(&pixels[y * w..][..w]) {
+                    *to = luminance([0, 1, 2].map(|c| finite_or_zero(p[c]) as f64));
+                }
+            }
+            Source::Bytes(bytes) => kernels::luminance_bgra8(bytes(y), row),
+        }
     }
-    m as usize
+}
+
+/// Finite values (NaN is 0); alpha clipped to 0..1, colour kept.
+fn clean(p: [f32; 4]) -> [f32; 4] {
+    [
+        finite_or_zero(p[0]),
+        finite_or_zero(p[1]),
+        finite_or_zero(p[2]),
+        sanitize(p[3], 0.0, 1.0, 0.0),
+    ]
 }
 
 /// Rec. 601 luminance (the prototype's weights), f64.
+#[inline(always)]
 fn luminance(p: [f64; 3]) -> f64 {
     0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
 }
 
-/// Bilinear sample of the frame at continuous position `(px, py)`,
-/// where pixel `(x, y)` covers `[x, x+1) x [y, y+1)`; positions
-/// outside the frame clamp to the edge.
-fn sample_frame(pixels: &[[f32; 4]], w: usize, h: usize, px: f64, py: f64) -> [f64; 3] {
-    let fx = px - 0.5;
-    let fy = py - 0.5;
-    let x0 = fx.floor();
-    let y0 = fy.floor();
-    let tx = fx - x0;
-    let ty = fy - y0;
-    let clamp_i = |v: f64, n: usize| (v as i64).clamp(0, n as i64 - 1) as usize;
-    let (xa, xb) = (clamp_i(x0, w), clamp_i(x0 + 1.0, w));
-    let (ya, yb) = (clamp_i(y0, h), clamp_i(y0 + 1.0, h));
-    let mut out = [0.0f64; 3];
-    for c in 0..3 {
-        let top = pixels[ya * w + xa][c] as f64 * (1.0 - tx) + pixels[ya * w + xb][c] as f64 * tx;
-        let bot = pixels[yb * w + xa][c] as f64 * (1.0 - tx) + pixels[yb * w + xb][c] as f64 * tx;
-        out[c] = top * (1.0 - ty) + bot * ty;
-    }
-    out
+/// The two pixels and the weight of the second for a bilinear sample at the
+/// continuous position `p`, where pixel `x` covers `[x, x+1)`; positions
+/// outside the `n` pixels clamp to the edge.
+#[inline(always)]
+fn between(p: f64, n: usize) -> (usize, usize, f64) {
+    let f = p - 0.5;
+    let first = f.floor();
+    let clamp = |v: f64| (v as i64).clamp(0, n as i64 - 1) as usize;
+    (clamp(first), clamp(first + 1.0), f - first)
 }
 
-/// Bilinear sample of a single-channel `iw` x `ih` image (same
-/// convention as [`sample_frame`]).
+/// Bilinear sample of a single-channel `iw` x `ih` image.
 fn sample_gray_rect(img: &[f64], iw: usize, ih: usize, px: f64, py: f64) -> f64 {
-    let fx = px - 0.5;
-    let fy = py - 0.5;
-    let x0 = fx.floor();
-    let y0 = fy.floor();
-    let tx = fx - x0;
-    let ty = fy - y0;
-    let clamp_x = |v: f64| (v as i64).clamp(0, iw as i64 - 1) as usize;
-    let clamp_y = |v: f64| (v as i64).clamp(0, ih as i64 - 1) as usize;
-    let (xa, xb) = (clamp_x(x0), clamp_x(x0 + 1.0));
-    let (ya, yb) = (clamp_y(y0), clamp_y(y0 + 1.0));
+    let (xa, xb, tx) = between(px, iw);
+    let (ya, yb, ty) = between(py, ih);
     let top = img[ya * iw + xa] * (1.0 - tx) + img[ya * iw + xb] * tx;
     let bot = img[yb * iw + xa] * (1.0 - tx) + img[yb * iw + xb] * tx;
     top * (1.0 - ty) + bot * ty
 }
 
+/// The frame's luminance on an intermediate grid of `mw` x `mh` points.
+struct Grid<'a> {
+    source: Source<'a>,
+    w: usize,
+    h: usize,
+    mw: usize,
+    mh: usize,
+    /// Where the columns are; empty if the grid is the frame's pixels.
+    columns: Vec<(usize, usize, f64)>,
+}
+
+impl<'a> Grid<'a> {
+    /// The grid of the frame's pixels, or a coarser one if the frame is
+    /// larger than [`MAX_GRID_LONG_SIDE`].
+    fn new(source: Source<'a>, w: usize, h: usize) -> Self {
+        let long = w.max(h);
+        let cap = (MAX_GRID_LONG_SIDE as f64 / long as f64).min(1.0);
+        let size = |n: usize| ((n as f64 * cap).round() as usize).max(1);
+        let (mw, mh) = (size(w), size(h));
+        let columns = if long > MAX_GRID_LONG_SIDE {
+            (0..mw)
+                .map(|i| between((i as f64 + 0.5) * w as f64 / mw as f64, w))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            source,
+            w,
+            h,
+            mw,
+            mh,
+            columns,
+        }
+    }
+
+    /// Row `j` of the grid; `pixels` is room for two rows of the frame.
+    fn row(&self, j: usize, pixels: &mut Vec<[f32; 4]>, row: &mut [f64]) {
+        if self.columns.is_empty() {
+            return self.source.luminance(j, self.w, row);
+        }
+        let w = self.w;
+        let (ya, yb, ty) = between((j as f64 + 0.5) * self.h as f64 / self.mh as f64, self.h);
+        pixels.resize(2 * w, [0.0; 4]);
+        let (above, below) = pixels.split_at_mut(w);
+        self.source.row(ya, w, above);
+        self.source.row(yb, w, below);
+        for (to, &(xa, xb, tx)) in row.iter_mut().zip(&self.columns) {
+            let v = [0, 1, 2].map(|c| {
+                let top = above[xa][c] as f64 * (1.0 - tx) + above[xb][c] as f64 * tx;
+                let bot = below[xa][c] as f64 * (1.0 - tx) + below[xb][c] as f64 * tx;
+                top * (1.0 - ty) + bot * ty
+            });
+            *to = luminance(v);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PIL-style triangle resampling (Image.resize with BILINEAR)
 
-/// Per-output-pixel `(input index, weight)` lists for one axis,
-/// weights normalized to sum to 1 over the clipped window.
-fn axis_weights(in_n: usize, out_n: usize) -> Vec<Vec<(usize, f64)>> {
+/// The inputs of one axis: output `o` is the sum of `weights[at..at + n]`
+/// times the inputs from `first` on, `(first, at, n)` being `outputs[o]`.
+struct Taps {
+    outputs: Vec<(usize, usize, usize)>,
+    weights: Vec<f64>,
+}
+
+/// The triangle filter's weights, normalized to sum to 1 over the clipped
+/// window; on an axis whose size does not change they collapse to one
+/// identity tap.
+fn axis_weights(in_n: usize, out_n: usize) -> Taps {
     let scale = in_n as f64 / out_n as f64;
     let filter_scale = scale.max(1.0);
     let support = filter_scale;
-    (0..out_n)
-        .map(|o| {
-            let center = (o as f64 + 0.5) * scale;
-            let lo = (center - support - 0.5).ceil() as i64;
-            let hi = (center + support - 0.5).floor() as i64;
-            let mut v: Vec<(usize, f64)> = Vec::new();
-            let mut sum = 0.0f64;
-            for i in lo..=hi {
-                if i < 0 || i >= in_n as i64 {
-                    continue;
+    let mut taps = Taps {
+        outputs: Vec::with_capacity(out_n),
+        weights: Vec::new(),
+    };
+    for o in 0..out_n {
+        let center = (o as f64 + 0.5) * scale;
+        let lo = (center - support - 0.5).ceil() as i64;
+        let hi = (center + support - 0.5).floor() as i64;
+        let at = taps.weights.len();
+        let mut first = 0;
+        let mut sum = 0.0f64;
+        for i in lo.max(0)..=hi.min(in_n as i64 - 1) {
+            let wgt = 1.0 - ((i as f64 + 0.5 - center) / filter_scale).abs();
+            if wgt > 0.0 {
+                if taps.weights.len() == at {
+                    first = i as usize;
                 }
-                let wgt = 1.0 - ((i as f64 + 0.5 - center) / filter_scale).abs();
-                if wgt > 0.0 {
-                    v.push((i as usize, wgt));
-                    sum += wgt;
-                }
+                taps.weights.push(wgt);
+                sum += wgt;
             }
-            if sum > 0.0 {
-                for e in &mut v {
-                    e.1 /= sum;
-                }
+        }
+        if sum > 0.0 {
+            for e in &mut taps.weights[at..] {
+                *e /= sum;
             }
-            v
-        })
-        .collect()
+        }
+        taps.outputs.push((first, at, taps.weights.len() - at));
+    }
+    taps
 }
 
-/// Resample a single-channel `in_w` x `in_h` image to `out_w` x
-/// `out_h` (horizontal pass, then vertical, as PIL does; on an axis
-/// whose size does not change the weights collapse to one identity
-/// tap).
-fn resample_rect(src: &[f64], in_w: usize, in_h: usize, out_w: usize, out_h: usize) -> Vec<f64> {
-    let wx = axis_weights(in_w, out_w);
-    let mut tmp = vec![0.0f64; out_w * in_h];
-    for y in 0..in_h {
-        for (x, taps) in wx.iter().enumerate() {
-            let mut acc = 0.0f64;
-            for &(i, wgt) in taps {
-                acc += wgt * src[y * in_w + i];
-            }
-            tmp[y * out_w + x] = acc;
-        }
-    }
-    let wy = axis_weights(in_h, out_h);
+/// Input rows that are filtered along x at once.
+const LANES: usize = 4;
+
+/// The grid resampled to `out_w` x `out_h`: along x, then along y, as PIL
+/// does. Every block of output rows streams over the input rows it needs.
+fn resample(grid: &Grid, out_w: usize, out_h: usize, workers: usize) -> Vec<f64> {
+    let (wx, wy) = (axis_weights(grid.mw, out_w), axis_weights(grid.mh, out_h));
     let mut out = vec![0.0f64; out_w * out_h];
-    for (y, taps) in wy.iter().enumerate() {
-        for &(i, wgt) in taps {
-            for x in 0..out_w {
-                out[y * out_w + x] += wgt * tmp[i * out_w + x];
+    let block = out_h.div_ceil(2 * workers).max(8);
+    par_rows(&mut out, out_w, block, workers, |y0, rows| {
+        let wanted = &wy.outputs[y0..y0 + rows.len() / out_w];
+        let first = wanted.iter().map(|t| t.0).min().unwrap_or(0);
+        let end = wanted.iter().map(|t| t.0 + t.2).max().unwrap_or(0);
+        let mut pixels = Vec::new();
+        let mut lines = vec![0.0f64; LANES * grid.mw];
+        let mut across = vec![[0.0f64; LANES]; grid.mw];
+        let mut narrow = vec![0.0f64; LANES * out_w];
+        for i0 in (first..end).step_by(LANES) {
+            let count = LANES.min(end - i0);
+            for (i, line) in lines.chunks_exact_mut(grid.mw).enumerate().take(count) {
+                grid.row(i0 + i, &mut pixels, line);
+            }
+            kernels::narrow(&lines, &mut across, &wx, &mut narrow);
+            for (o, row) in wanted.iter().zip(rows.chunks_exact_mut(out_w)) {
+                for i in o.0.max(i0)..(o.0 + o.2).min(i0 + count) {
+                    let line = &narrow[(i - i0) * out_w..][..out_w];
+                    kernels::add_scaled(row, line, wy.weights[o.1 + i - o.0]);
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -359,66 +453,113 @@ fn buffer_size(w: usize, h: usize) -> (usize, usize) {
 
 /// Separable Gaussian blur of a single-channel image, scipy's
 /// kernel (radius `4 * sigma`, rounded) and `reflect` boundary.
-fn gaussian_blur(src: &[f64], iw: usize, ih: usize, sigma: f64) -> Vec<f64> {
-    if sigma <= 0.0 {
-        return src.to_vec();
-    }
+fn gaussian_blur(src: &[f64], iw: usize, sigma: f64, workers: usize) -> Vec<f64> {
     let radius = (4.0 * sigma + 0.5) as usize;
-    let kernel: Vec<f64> = {
-        let mut k: Vec<f64> = (0..=2 * radius)
-            .map(|i| {
-                let d = i as f64 - radius as f64;
-                ae_detmath::exp(-0.5 * d * d / (sigma * sigma))
-            })
-            .collect();
-        let sum: f64 = k.iter().sum();
-        for v in &mut k {
-            *v /= sum;
+    let mut kernel: Vec<f64> = (0..=2 * radius)
+        .map(|i| {
+            let d = i as f64 - radius as f64;
+            ae_detmath::exp(-0.5 * d * d / (sigma * sigma))
+        })
+        .collect();
+    let sum: f64 = kernel.iter().sum();
+    for v in &mut kernel {
+        *v /= sum;
+    }
+    let ih = src.len() / iw;
+    let reflect = |i: usize, n: usize| reflect_index(i as isize - radius as isize, n);
+    let block = ih.div_ceil(workers).max(16);
+    let mut tmp = vec![0.0f64; src.len()];
+    par_rows(&mut tmp, iw, block, workers, |y0, rows| {
+        let mut line = vec![0.0f64; iw + 2 * radius];
+        for (y, row) in rows.chunks_exact_mut(iw).enumerate() {
+            let from = &src[(y0 + y) * iw..][..iw];
+            line[radius..radius + iw].copy_from_slice(from);
+            for i in 0..radius {
+                line[i] = from[reflect(i, iw)];
+                line[radius + iw + i] = from[reflect(radius + iw + i, iw)];
+            }
+            for (k, &weight) in kernel.iter().enumerate() {
+                kernels::add_scaled(row, &line[k..k + iw], weight);
+            }
         }
-        k
-    };
-    let (field, w, h) = (src, iw, ih);
-    ae_plugin_kit::imaging::blur_reflected_f64(field, w, h, &kernel)
+    });
+    let mut out = vec![0.0f64; src.len()];
+    par_rows(&mut out, iw, block, workers, |y0, rows| {
+        for (y, row) in rows.chunks_exact_mut(iw).enumerate() {
+            for (k, &weight) in kernel.iter().enumerate() {
+                let from = reflect(y0 + y + k, ih) * iw;
+                kernels::add_scaled(row, &tmp[from..from + iw], weight);
+            }
+        }
+    });
+    out
+}
+
+/// Raises every value to the power `y`.
+fn power(v: &mut [f64], y: f64, workers: usize) {
+    let block = v.len().div_ceil(2 * workers).max(1024);
+    par_rows(v, 1, block, workers, |_, v| ae_detmath::x4::pow_slice(v, y));
 }
 
 /// Sobel magnitude of the buffer luminance, normalized to a maximum
 /// of 1 and raised to [`EDGE_EXPONENT`] (the prototype's edge field
-/// for sampling). An all-flat luminance gives an all-zero field: a
-/// maximum at the resampling's numerical-noise level (relative to
-/// the luminance scale) counts as flat, so normalization never
-/// amplifies rounding noise into fake edges.
-fn edge_field(lum: &[f64], iw: usize, ih: usize) -> Vec<f64> {
-    let (nw, nh) = (iw as i64, ih as i64);
-    let at = |x: i64, y: i64| lum[reflect_index(y, nh) * iw + reflect_index(x, nw)];
+/// for sampling). `None` for an all-flat luminance: a maximum at the
+/// resampling's numerical-noise level (relative to the luminance scale)
+/// counts as flat, so normalization never amplifies rounding noise into
+/// fake edges.
+fn edge_field(lum: &[f64], iw: usize, workers: usize) -> Option<Vec<f64>> {
+    let ih = lum.len() / iw;
     let mut mag = vec![0.0f64; iw * ih];
-    let mut max = 0.0f64;
-    for y in 0..ih {
-        for x in 0..iw {
-            let (x, y) = (x as i64, y as i64);
-            let gx = -at(x - 1, y - 1) + at(x + 1, y - 1) - 2.0 * at(x - 1, y) + 2.0 * at(x + 1, y)
-                - at(x - 1, y + 1)
-                + at(x + 1, y + 1);
-            let gy = -at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1)
-                + at(x - 1, y + 1)
-                + 2.0 * at(x, y + 1)
-                + at(x + 1, y + 1);
-            let m = (gx * gx + gy * gy).sqrt();
-            mag[(y as usize) * iw + x as usize] = m;
-            if m > max {
-                max = m;
+    let block = ih.div_ceil(workers).max(16);
+    par_rows(&mut mag, iw, block, workers, |y0, rows| {
+        // Three rows with a reflected pixel on both sides.
+        let mut lines = [0; 3].map(|_| vec![0.0f64; iw + 2]);
+        for (y, row) in rows.chunks_exact_mut(iw).enumerate() {
+            for (dy, line) in lines.iter_mut().enumerate() {
+                let from = reflect_index((y0 + y + dy) as isize - 1, ih) * iw;
+                let from = &lum[from..from + iw];
+                line[1..=iw].copy_from_slice(from);
+                (line[0], line[iw + 1]) = (from[0], from[iw - 1]);
             }
+            kernels::sobel(&lines, row);
         }
-    }
+    });
+    let max = mag.iter().fold(0.0f64, |a, &b| if b > a { b } else { a });
     let lum_scale = lum.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
     if max > 1e-9 * (1.0 + lum_scale) {
         for v in &mut mag {
-            *v = ae_detmath::pow((*v / max).clamp(0.0, 1.0), EDGE_EXPONENT);
+            *v = (*v / max).clamp(0.0, 1.0);
         }
+        power(&mut mag, EDGE_EXPONENT, workers);
+        Some(mag)
     } else {
-        mag.iter_mut().for_each(|v| *v = 0.0);
+        None
     }
-    mag
 }
+
+/// What the state of a SplitMix64 stream grows by.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A SplitMix64 stream that can be entered anywhere.
+#[derive(Clone, Copy)]
+struct Stream {
+    state: u64,
+}
+
+impl Stream {
+    /// The stream `n` numbers further on.
+    fn ahead(self, n: usize) -> Self {
+        Self {
+            state: self.state.wrapping_add((n as u64).wrapping_mul(GOLDEN)),
+        }
+    }
+    fn numbers(self) -> SplitMix64 {
+        SplitMix64::new(self.state)
+    }
+}
+
+/// Candidates tested per work item.
+const CANDIDATES: usize = 1 << 14;
 
 /// Rejection-sample `n` points (buffer "cover" coordinates: pixel
 /// `(x, y)` covers `[x, x+1) x [y, y+1)`) with acceptance
@@ -426,157 +567,236 @@ fn edge_field(lum: &[f64], iw: usize, ih: usize) -> Vec<f64> {
 /// 0..1 with a maximum of 1 for the sampling to terminate quickly;
 /// after an unreachable-in-practice candidate cap the remaining
 /// points fall back to plain uniform samples, so the count is
-/// always honoured.
+/// always honoured. Every candidate takes three numbers of the stream, so
+/// they can be tested in any order.
 fn rejection_sample(
-    rng: &mut SplitMix64,
+    rng: &mut Stream,
     n: usize,
     field: &[f64],
     iw: usize,
-    ih: usize,
+    workers: usize,
 ) -> Vec<[f64; 2]> {
-    let mut pts = Vec::with_capacity(n);
+    let ih = field.len() / iw;
     let cap = n.saturating_mul(4096).saturating_add(1024);
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(n);
     let mut drawn = 0usize;
     while pts.len() < n && drawn < cap {
-        drawn += 1;
-        let x = rng.next_f64() * iw as f64;
-        let y = rng.next_f64() * ih as f64;
-        let a = rng.next_f64();
-        let px = (x as usize).min(iw - 1);
-        let py = (y as usize).min(ih - 1);
-        if a < field[py * iw + px] {
-            pts.push([x, y]);
+        // As many candidates as it probably takes.
+        let missing = (n - pts.len()) as f64;
+        let rate = if pts.is_empty() {
+            field.iter().sum::<f64>() / field.len() as f64
+        } else {
+            pts.len() as f64 / drawn as f64
+        };
+        let guess = missing / rate.max(1.0 / 4096.0) * 1.05 + 256.0;
+        let count = (guess as usize).min(cap - drawn);
+        let start = rng.ahead(3 * drawn);
+        let found = par_map(count.div_ceil(CANDIDATES), workers, |i| {
+            let from = i * CANDIDATES;
+            let count = CANDIDATES.min(count - from);
+            let mut found = Vec::new();
+            kernels::accept(start.ahead(3 * from), count, field, iw, ih, &mut found);
+            found
+        });
+        let mut used = count;
+        'all: for (i, part) in found.into_iter().enumerate() {
+            for (at, p) in part {
+                pts.push(p);
+                if pts.len() == n {
+                    used = i * CANDIDATES + at as usize + 1;
+                    break 'all;
+                }
+            }
         }
+        drawn += used;
     }
-    while pts.len() < n {
-        pts.push([rng.next_f64() * iw as f64, rng.next_f64() * ih as f64]);
+    *rng = rng.ahead(3 * drawn);
+    let missing = n - pts.len();
+    let mut rest = rng.numbers();
+    for _ in 0..missing {
+        pts.push([rest.next_f64() * iw as f64, rest.next_f64() * ih as f64]);
     }
+    *rng = rng.ahead(2 * missing);
     pts
 }
 
-/// Exact nearest dot of `(qx, qy)` among `points`, bucketed into a
-/// uniform grid of square `cell` buckets (`bw` x `bh`). Rings of
-/// buckets expand outward until every unsearched bucket is provably
-/// farther than the best distance found; comparisons are
-/// lexicographic in `(distance^2, index)`, so the result does not
-/// depend on the scan order.
-fn nearest_point(
-    buckets: &[Vec<u32>],
+/// Fixed-point unit of the dots' positions in the searches that only narrow
+/// the choice down.
+const FIXED: f64 = (1 << 20) as f64;
+
+/// Values behind the end of the dots' arrays.
+const PADDING: usize = 8;
+
+/// The dots sorted into square buckets, row by row. The place of a dot in
+/// this order is its rank.
+struct Dots {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    /// `x` and `y` in units of 1 / [`FIXED`], rounded.
+    fx: Vec<i32>,
+    fy: Vec<i32>,
+    /// The order in which the dots were sampled: it decides ties.
+    id: Vec<u32>,
+    /// The first rank of every bucket, and the number of dots.
+    start: Vec<u32>,
+    /// Side of a bucket, and their number per row and column.
+    cell: f64,
     bw: usize,
     bh: usize,
-    cell: f64,
-    points: &[[f64; 2]],
-    qx: f64,
-    qy: f64,
-) -> usize {
-    let bx = ((qx / cell) as usize).min(bw - 1) as i64;
-    let by = ((qy / cell) as usize).min(bh - 1) as i64;
-    let mut best_d2 = f64::INFINITY;
-    let mut best_i = usize::MAX;
-    let max_ring = bw.max(bh) as i64;
-    let mut ring = 0i64;
-    loop {
-        for byy in (by - ring)..=(by + ring) {
-            for bxx in (bx - ring)..=(bx + ring) {
-                if (bxx - bx).abs() != ring && (byy - by).abs() != ring {
-                    continue; // interior of the ring square: searched
-                }
-                if bxx < 0 || byy < 0 || bxx >= bw as i64 || byy >= bh as i64 {
-                    continue;
-                }
-                for &pi in &buckets[byy as usize * bw + bxx as usize] {
-                    let dx = points[pi as usize][0] - qx;
-                    let dy = points[pi as usize][1] - qy;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 < best_d2 || (d2 == best_d2 && (pi as usize) < best_i) {
-                        best_d2 = d2;
-                        best_i = pi as usize;
-                    }
-                }
-            }
-        }
-        // Every unsearched bucket is at Chebyshev ring > ring, so
-        // its points are more than `ring * cell` away from the query
-        // (the query sits inside its own bucket). Once that bound
-        // exceeds the best distance, the search is exact.
-        if best_i != usize::MAX && ring as f64 * cell > best_d2.sqrt() {
-            break;
-        }
-        ring += 1;
-        if ring > max_ring {
-            break;
-        }
-    }
-    best_i
 }
 
+impl Dots {
+    fn new(n: usize, iw: usize, ih: usize) -> Self {
+        let cell = (BUCKET * (iw * ih) as f64 / n as f64)
+            .sqrt()
+            .clamp(2.0, 64.0);
+        let bw = (iw as f64 / cell).ceil() as usize;
+        let bh = (ih as f64 / cell).ceil() as usize;
+        Self {
+            x: vec![0.0; n + PADDING],
+            y: vec![0.0; n + PADDING],
+            fx: vec![0; n + PADDING],
+            fy: vec![0; n + PADDING],
+            id: vec![0; n],
+            start: vec![0; bw * bh + 1],
+            cell,
+            bw,
+            bh,
+        }
+    }
+
+    fn bucket(&self, x: f64, y: f64) -> (usize, usize) {
+        (
+            ((x / self.cell) as usize).min(self.bw - 1),
+            ((y / self.cell) as usize).min(self.bh - 1),
+        )
+    }
+
+    /// Sorts the dots `points` with the numbers `ids`.
+    fn sort(&mut self, points: &[[f64; 2]], ids: &[u32], buckets: &mut Vec<u32>) {
+        buckets.clear();
+        buckets.extend(points.iter().map(|p| {
+            let (bx, by) = self.bucket(p[0], p[1]);
+            (by * self.bw + bx) as u32
+        }));
+        self.start.fill(0);
+        for &b in &*buckets {
+            self.start[b as usize] += 1;
+        }
+        let mut sum = 0;
+        for s in &mut self.start {
+            sum += *s;
+            *s = sum;
+        }
+        for (i, &b) in buckets.iter().enumerate().rev() {
+            let to = &mut self.start[b as usize];
+            *to -= 1;
+            let to = *to as usize;
+            let [x, y] = points[i];
+            (self.x[to], self.y[to], self.id[to]) = (x, y, ids[i]);
+            self.fx[to] = (x * FIXED + 0.5) as i32;
+            self.fy[to] = (y * FIXED + 0.5) as i32;
+        }
+    }
+}
+
+/// Dots per bucket, on average.
+const BUCKET: f64 = 1.0;
+
+/// Rows and columns of the blocks whose pixels share a list of candidates.
+const BLOCK: usize = 8;
+
 /// Lloyd relaxation: `iterations` rounds of assigning every buffer
-/// pixel to its exact nearest dot and moving each dot to the
-/// centroid of its pixels, weighted by `weights`. Dots whose cell
-/// is empty keep their position (the prototype's rule).
+/// pixel to its exact nearest dot (ties to the dot sampled first) and
+/// moving each dot to the centroid of its pixels, weighted by `weights`.
+/// Dots whose cell is empty keep their position (the prototype's rule).
+/// Gives the dots in another order.
 fn lloyd_relax(
-    points: &mut [[f64; 2]],
+    mut points: Vec<[f64; 2]>,
     weights: &[f64],
     iw: usize,
-    ih: usize,
     iterations: usize,
     workers: usize,
-) {
+) -> Vec<[f64; 2]> {
     let n = points.len();
     if n == 0 {
-        return;
+        return points;
     }
-    let cell = ((iw * ih) as f64 / n as f64).sqrt().clamp(2.0, 64.0);
-    let bw = (iw as f64 / cell).ceil() as usize;
-    let bh = (ih as f64 / cell).ceil() as usize;
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); bw * bh];
-    let mut owner = vec![0usize; iw * ih];
-    let mut mass = vec![0.0f64; n];
-    let mut sx = vec![0.0f64; n];
-    let mut sy = vec![0.0f64; n];
+    let ih = weights.len() / iw;
+    let stride = iw.div_ceil(BLOCK) * BLOCK;
+    let mut dots = Dots::new(n, iw, ih);
+    let mut ids: Vec<u32> = (0..n as u32).collect();
+    let mut buckets = Vec::new();
+    let mut owner = vec![0u32; stride * ih];
+    // The ranks that may own pixels of a row of blocks.
+    let reach: Vec<[AtomicU32; 2]> = (0..ih.div_ceil(BLOCK))
+        .map(|_| Default::default())
+        .collect();
     for _ in 0..iterations {
-        for b in &mut buckets {
-            b.clear();
-        }
-        for (i, p) in points.iter().enumerate() {
-            let bx = ((p[0] / cell) as usize).min(bw - 1);
-            let by = ((p[1] / cell) as usize).min(bh - 1);
-            buckets[by * bw + bx].push(i as u32);
-        }
-        mass.iter_mut().for_each(|v| *v = 0.0);
-        sx.iter_mut().for_each(|v| *v = 0.0);
-        sy.iter_mut().for_each(|v| *v = 0.0);
-        // Assign independently but reduce moments in the original raster order.
-        ae_plugin_kit::parallel::for_each_row_chunk(&mut owner, iw, workers, |first, rows| {
-            for (dy, row) in rows.chunks_exact_mut(iw).enumerate() {
-                for (x, id) in row.iter_mut().enumerate() {
-                    *id = nearest_point(
-                        &buckets,
-                        bw,
-                        bh,
-                        cell,
-                        points,
-                        x as f64 + 0.5,
-                        (first + dy) as f64 + 0.5,
-                    );
+        dots.sort(&points, &ids, &mut buckets);
+        ids.copy_from_slice(&dots.id);
+        let dots = &dots;
+        par_rows(&mut owner, stride, BLOCK, workers, |y0, rows| {
+            let mut scratch = SCRATCH.take();
+            let ranks = kernels::assign(dots, y0, stride, &mut scratch.near, rows);
+            SCRATCH.set(scratch);
+            reach[y0 / BLOCK][0].store(ranks.start, Ordering::Relaxed);
+            reach[y0 / BLOCK][1].store(ranks.end, Ordering::Relaxed);
+        });
+        // A cell's sums run in raster order. Every worker sums the cells of
+        // its own share of the dots, over all rows that may have some of
+        // their pixels; what it sums for the others is left unused.
+        let share = n.div_ceil(workers).max(256);
+        par_rows(&mut points, 1, share, workers, |from, points| {
+            let to = from + points.len();
+            let mut first = from;
+            let mut end = to;
+            let blocks: Vec<usize> = (0..reach.len())
+                .filter(|&b| {
+                    let [a, b] = [0, 1].map(|i| reach[b][i].load(Ordering::Relaxed) as usize);
+                    let used = a < to && b > from;
+                    if used {
+                        (first, end) = (first.min(a), end.max(b));
+                    }
+                    used
+                })
+                .collect();
+            let mut scratch = SCRATCH.take();
+            let sums = &mut scratch.sums;
+            sums.clear();
+            sums.resize(end - first, [0.0; 4]);
+            for b in blocks {
+                for y in b * BLOCK..((b + 1) * BLOCK).min(ih) {
+                    let owner = &owner[y * stride..][..iw];
+                    kernels::moments(owner, &weights[y * iw..][..iw], y, first, sums);
                 }
             }
+            for (i, p) in points.iter_mut().enumerate() {
+                let [mass, sx, sy, _] = sums[from + i - first];
+                *p = if mass > 1e-9 {
+                    [
+                        (sx / mass).clamp(0.5, iw as f64 - 0.5),
+                        (sy / mass).clamp(0.5, ih as f64 - 0.5),
+                    ]
+                } else {
+                    [dots.x[from + i], dots.y[from + i]]
+                };
+            }
+            SCRATCH.set(scratch);
         });
-        for (y, row) in owner.chunks_exact(iw).enumerate() {
-            for (x, &idx) in row.iter().enumerate() {
-                let wgt = weights[y * iw + x];
-                mass[idx] += wgt;
-                sx[idx] += wgt * (x as f64 + 0.5);
-                sy[idx] += wgt * (y as f64 + 0.5);
-            }
-        }
-        for i in 0..n {
-            if mass[i] > 1e-9 {
-                points[i][0] = (sx[i] / mass[i]).clamp(0.5, iw as f64 - 0.5);
-                points[i][1] = (sy[i] / mass[i]).clamp(0.5, ih as f64 - 0.5);
-            }
-        }
     }
+    points
+}
+
+/// Memory of a thread's kernels, kept between their calls.
+#[derive(Default)]
+struct Scratch {
+    near: Vec<f32>,
+    sums: Vec<[f64; 4]>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
 /// The whole point computation: relaxed main dots and fixed edge
@@ -588,123 +808,250 @@ fn stipple_points(
     dark: &[f64],
     lum: &[f64],
     iw: usize,
-    ih: usize,
-) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
-    let mut rng = SplitMix64::new(FIXED_SEED);
-    // Sampling density, normalized by its maximum (the prototype's
-    // `dens /= dens.max()`).
-    let mut dens: Vec<f64> = dark
-        .iter()
-        .map(|&d| {
-            DENSITY_FLOOR
-                + (1.0 - DENSITY_FLOOR) * ae_detmath::pow(d.clamp(0.0, 1.0), DENSITY_EXPONENT)
-        })
-        .collect();
-    let dmax = dens.iter().fold(0.0f64, |a, &b| a.max(b));
-    if dmax > 0.0 {
+) -> [Vec<[f64; 2]>; 2] {
+    let mut rng = Stream { state: FIXED_SEED };
+    let mut main = Vec::new();
+    if s.points > 0 {
+        // Sampling density, normalized by its maximum (the prototype's
+        // `dens /= dens.max()`).
+        let mut dens: Vec<f64> = dark.iter().map(|&d| d.clamp(0.0, 1.0)).collect();
+        power(&mut dens, DENSITY_EXPONENT, workers);
         for v in &mut dens {
-            *v /= dmax;
+            *v = DENSITY_FLOOR + (1.0 - DENSITY_FLOOR) * *v;
         }
+        let dmax = dens.iter().fold(0.0f64, |a, &b| if b > a { b } else { a });
+        if dmax > 0.0 {
+            for v in &mut dens {
+                *v /= dmax;
+            }
+        }
+        let dots = rejection_sample(&mut rng, s.points as usize, &dens, iw, workers);
+        let weights: Vec<f64> = dark.iter().map(|&d| d + LLOYD_WEIGHT_FLOOR).collect();
+        main = lloyd_relax(dots, &weights, iw, LLOYD_ITERATIONS, workers);
     }
-    let mut main = rejection_sample(&mut rng, s.points as usize, &dens, iw, ih);
-    let weights: Vec<f64> = dark.iter().map(|&d| d + LLOYD_WEIGHT_FLOOR).collect();
-    lloyd_relax(&mut main, &weights, iw, ih, LLOYD_ITERATIONS, workers);
-    // Edge dots, after relaxation (the prototype's order). A flat
-    // image has no edges: the field is all zero and no dots are
-    // invented.
+    // Edge dots are sampled after the main ones (the prototype's order). A
+    // flat image has no edges and gets none.
     let mut edge = Vec::new();
     if s.edge_points > 0 {
-        let field = edge_field(lum, iw, ih);
-        if field.iter().any(|&v| v > 0.0) {
-            edge = rejection_sample(&mut rng, s.edge_points as usize, &field, iw, ih);
+        if let Some(field) = edge_field(lum, iw, workers) {
+            edge = rejection_sample(&mut rng, s.edge_points as usize, &field, iw, workers);
         }
     }
-    (main, edge)
+    [main, edge]
 }
 
-/// The internal buffer's blurred darkness field and dimensions,
-/// passed around together.
-struct Buffer<'a> {
-    dark: &'a [f64],
-    iw: usize,
-    ih: usize,
+/// A disc in frame coordinates.
+#[derive(Clone, Copy)]
+struct Disc {
+    x: f64,
+    y: f64,
+    r: f64,
 }
 
-/// Draw the dots into a full-resolution grey image (1 is white
-/// paper, `1 - INK` inside a disc). Disc centres map buffer cover
-/// coordinates onto frame cover coordinates; radii are the
-/// prototype's at [`REF_LONG_SIDE`], scaled by `Dot Size` and the
-/// frame's long side over the reference.
-fn draw_dots(
-    s: &Settings,
-    buf: &Buffer,
-    main: &[[f64; 2]],
-    edge: &[[f64; 2]],
-    w: usize,
-    h: usize,
-) -> Vec<f64> {
-    let (dark, iw, ih) = (buf.dark, buf.iw, buf.ih);
-    let mut grey = vec![1.0f64; w * h];
-    let scale_r = w.max(h) as f64 / REF_LONG_SIDE * s.dot_size as f64;
-    let stamp = |grey: &mut [f64], cx: f64, cy: f64, r: f64| {
-        if r <= 0.0 {
-            return;
+/// Rows of the frame that are drawn as one work item.
+const BAND: usize = 32;
+
+/// The pixels of the `w` x `h` frame that the discs cover are 1 in the
+/// result. All discs have the same ink, so their order does not matter.
+fn draw_discs(discs: &[Disc], w: usize, h: usize, workers: usize) -> Vec<u8> {
+    let mut ink = vec![0u8; w * h];
+    // The first and the last row of every disc, and the discs of each band.
+    let rows = |d: &Disc| {
+        (
+            ((d.y - d.r - 0.5).ceil() as i64).max(0),
+            ((d.y + d.r - 0.5).floor() as i64).min(h as i64 - 1),
+        )
+    };
+    let mut bands: Vec<Vec<Disc>> = vec![Vec::new(); h.div_ceil(BAND)];
+    for d in discs {
+        let (y0, y1) = rows(d);
+        if d.r > 0.0 && y0 <= y1 {
+            for band in &mut bands[y0 as usize / BAND..=y1 as usize / BAND] {
+                band.push(*d);
+            }
         }
-        let x0 = ((cx - r - 0.5).ceil() as i64).max(0);
-        let x1 = ((cx + r - 0.5).floor() as i64).min(w as i64 - 1);
-        let y0 = ((cy - r - 0.5).ceil() as i64).max(0);
-        let y1 = ((cy + r - 0.5).floor() as i64).min(h as i64 - 1);
-        let r2 = r * r;
-        for y in y0..=y1 {
-            let dy = y as f64 + 0.5 - cy;
-            for x in x0..=x1 {
-                let dx = x as f64 + 0.5 - cx;
-                if dx * dx + dy * dy <= r2 {
-                    grey[y as usize * w + x as usize] = 1.0 - INK;
+    }
+    par_rows(&mut ink, w, BAND, workers, |first, ink| {
+        for d in &bands[first / BAND] {
+            let (y0, y1) = rows(d);
+            let x0 = ((d.x - d.r - 0.5).ceil() as i64).max(0);
+            let x1 = ((d.x + d.r - 0.5).floor() as i64).min(w as i64 - 1);
+            if x0 > x1 {
+                continue;
+            }
+            let r2 = d.r * d.r;
+            let end = (first + ink.len() / w) as i64;
+            for y in y0.max(first as i64)..=y1.min(end - 1) {
+                let dy = y as f64 + 0.5 - d.y;
+                let dy2 = dy * dy;
+                let inside = |x: i64| {
+                    let dx = x as f64 + 0.5 - d.x;
+                    dx * dx + dy2 <= r2
+                };
+                // The test holds for one run of pixels; its ends are next to
+                // where the circle's equation has them.
+                let half = (r2 - dy2).max(0.0).sqrt();
+                let mut a = ((d.x - half - 0.5).ceil() as i64).clamp(x0, x1 + 1);
+                let mut b = ((d.x + half - 0.5).floor() as i64).clamp(x0 - 1, x1);
+                while a > x0 && inside(a - 1) {
+                    a -= 1;
+                }
+                while a <= x1 && a <= b + 1 && !inside(a) {
+                    a += 1;
+                }
+                while b < x1 && inside(b + 1) {
+                    b += 1;
+                }
+                while b >= a && !inside(b) {
+                    b -= 1;
+                }
+                if a <= b {
+                    let row = &mut ink[(y as usize - first) * w..][..w];
+                    fill_ones(&mut row[a as usize..=b as usize]);
                 }
             }
         }
-    };
-    for p in main {
-        let d = sample_gray_rect(dark, iw, ih, p[0], p[1]).clamp(0.0, 1.0);
-        let r =
-            (RADIUS_BASE + RADIUS_SPAN * ae_detmath::pow(d, s.contrast as f64) + DISC_INFLATION)
-                * scale_r;
-        stamp(
-            &mut grey,
-            p[0] / iw as f64 * w as f64,
-            p[1] / ih as f64 * h as f64,
-            r,
-        );
+    });
+    ink
+}
+
+/// `v.fill(1)` for short slices.
+#[inline(always)]
+fn fill_ones(v: &mut [u8]) {
+    let n = v.len();
+    if n >= 8 {
+        for c in v.chunks_exact_mut(8) {
+            c.copy_from_slice(&[1; 8]);
+        }
+        v[n - 8..].copy_from_slice(&[1; 8]);
+    } else if n >= 4 {
+        v[..4].copy_from_slice(&[1; 4]);
+        v[n - 4..].copy_from_slice(&[1; 4]);
+    } else {
+        for v in v {
+            *v = 1;
+        }
     }
-    for p in edge {
-        let d = sample_gray_rect(dark, iw, ih, p[0], p[1]).clamp(0.0, 1.0);
-        let r = (EDGE_RADIUS_BASE + EDGE_RADIUS_SPAN * d + DISC_INFLATION) * scale_r;
-        stamp(
-            &mut grey,
-            p[0] / iw as f64 * w as f64,
-            p[1] / ih as f64 * h as f64,
-            r,
-        );
-    }
-    grey
 }
 
 // ---------------------------------------------------------------------------
 // Render
 
+/// The stippled frame, waiting for the frame's alpha and, with Mix, for its
+/// colours.
+pub struct Drawing {
+    w: usize,
+    /// 1 where a disc covers the pixel. Empty if Mix is 0: then the frame
+    /// stays as it is.
+    ink: Vec<u8>,
+    mix: f32,
+}
+
+/// The grey of the paper and of the ink.
+const GREYS: [f32; 2] = [1.0, (1.0 - INK) as f32];
+
+/// Stipples the `w` x `h` frame `source`.
+pub fn draw(settings: Settings, source: Source, w: usize, h: usize, workers: usize) -> Drawing {
+    let s = settings.sanitized();
+    let workers = workers.max(1);
+    let mut drawing = Drawing {
+        w,
+        ink: Vec::new(),
+        mix: s.mix / 100.0,
+    };
+    // Mix at 0% is the identity, exactly.
+    if w == 0 || h == 0 || s.mix <= 0.0 {
+        return drawing;
+    }
+    let (iw, ih) = buffer_size(w, h);
+    // The luminance, resampled to the internal resolution with the
+    // triangle kernel (the prototype's path: resize, then darkness
+    // from the resized luminance).
+    let lum = resample(&Grid::new(source, w, h), iw, ih, workers);
+    // Darkness, blurred at the prototype's sigma (scaled from the
+    // reference size to the buffer's long side).
+    let dark_raw: Vec<f64> = lum.iter().map(|&l| (1.0 - l).clamp(0.0, 1.0)).collect();
+    let sigma = DARKNESS_BLUR_SIGMA_REF * BUFFER_LONG_SIDE as f64 / REF_LONG_SIDE;
+    let dark = gaussian_blur(&dark_raw, iw, sigma, workers);
+    let [main, edge] = stipple_points(workers, &s, &dark, &lum, iw);
+
+    // Disc centres map buffer cover coordinates onto frame cover
+    // coordinates; radii are the prototype's at [`REF_LONG_SIDE`], scaled by
+    // `Dot Size` and the frame's long side over the reference.
+    let scale_r = w.max(h) as f64 / REF_LONG_SIDE * s.dot_size as f64;
+    let darkness = |p: &[f64; 2]| sample_gray_rect(&dark, iw, ih, p[0], p[1]).clamp(0.0, 1.0);
+    let mut dark_main: Vec<f64> = main.iter().map(darkness).collect();
+    power(&mut dark_main, s.contrast as f64, workers);
+    let mut discs = Vec::with_capacity(main.len() + edge.len());
+    let mut add = |p: &[f64; 2], r: f64| {
+        discs.push(Disc {
+            x: p[0] / iw as f64 * w as f64,
+            y: p[1] / ih as f64 * h as f64,
+            r,
+        })
+    };
+    for (p, d) in main.iter().zip(dark_main) {
+        add(
+            p,
+            (RADIUS_BASE + RADIUS_SPAN * d + DISC_INFLATION) * scale_r,
+        );
+    }
+    for p in &edge {
+        let d = darkness(p);
+        add(
+            p,
+            (EDGE_RADIUS_BASE + EDGE_RADIUS_SPAN * d + DISC_INFLATION) * scale_r,
+        );
+    }
+    drawing.ink = draw_discs(&discs, w, h, workers);
+    drawing
+}
+
+impl Drawing {
+    /// Turns row `y` of the frame into row `y` of the result: the stippled
+    /// grey, blended from the original by Mix.
+    pub fn paint_row(&self, y: usize, row: &mut [[f32; 4]]) {
+        for p in row.iter_mut() {
+            *p = clean(*p);
+        }
+        if self.ink.is_empty() {
+            return;
+        }
+        let m = self.mix;
+        for (p, &ink) in row.iter_mut().zip(&self.ink[y * self.w..]) {
+            let grey = GREYS[ink as usize];
+            for c in &mut p[..3] {
+                *c = grey * m + *c * (1.0 - m);
+            }
+        }
+    }
+
+    /// [`Drawing::paint_row`] of premultiplied BGRA8 pixels.
+    pub fn paint_row_bgra8(&self, y: usize, row: &mut [u8]) {
+        let ink = self.ink.get(y * self.w..).unwrap_or(&[]);
+        let done = kernels::paint_row_bgra8(ink, self.mix, row);
+        for (x, px) in row.chunks_exact_mut(4).enumerate().skip(done) {
+            let mut p = [from_bgra8([px[0], px[1], px[2], px[3]])];
+            if let Some(&ink) = ink.get(x) {
+                let m = self.mix;
+                let grey = GREYS[ink as usize];
+                for c in &mut p[0][..3] {
+                    *c = grey * m + *c * (1.0 - m);
+                }
+            }
+            px.copy_from_slice(&to_bgra8(p[0]));
+        }
+    }
+}
+
+/// Workers for a `w` x `h` frame.
+pub fn default_workers(w: usize, h: usize) -> usize {
+    workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS)
+}
+
 /// The settings applied to `input` (whole frame).
 pub fn render(settings: Settings, input: &Image) -> Image {
-    use ae_plugin_kit::parallel::{workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
-    render_with_workers(
-        settings,
-        input,
-        workers_for(
-            input.pixels.len(),
-            DEFAULT_MIN_ELEMENTS,
-            DEFAULT_MAX_WORKERS,
-        ),
-    )
+    render_with_workers(settings, input, default_workers(input.width, input.height))
 }
 
 /// `region` of the result. The dot layout depends on the whole
@@ -719,84 +1066,845 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
     }
 }
 
-/// Sampling and centroid reductions keep their original order.
+/// [`render`] with up to `workers` threads, whose number changes nothing.
 pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
-    let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
     if w == 0 || h == 0 {
         return input.clone();
     }
-    // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
-    let clean = Image::new(
+    let drawing = draw(settings, Source::Pixels(&input.pixels), w, h, workers);
+    let mut pixels = input.pixels.clone();
+    par_rows(
+        &mut pixels,
         w,
-        h,
-        input
-            .pixels
-            .iter()
-            .map(|p| {
-                [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ]
-            })
-            .collect(),
-    );
-    // Mix at 0% is the identity, exactly.
-    if s.mix <= 0.0 {
-        return clean;
-    }
-    let (iw, ih) = buffer_size(w, h);
-    // The frame's luminance on an intermediate grid (long side
-    // capped), then resampled to the internal resolution with the
-    // triangle kernel (the prototype's path: resize, then darkness
-    // from the resized luminance).
-    let cap = if w.max(h) > MAX_GRID_LONG_SIDE {
-        MAX_GRID_LONG_SIDE as f64 / w.max(h) as f64
-    } else {
-        1.0
-    };
-    let mw = ((w as f64 * cap).round() as usize).max(1);
-    let mh = ((h as f64 * cap).round() as usize).max(1);
-    let mut lum_grid = vec![0.0f64; mw * mh];
-    for j in 0..mh {
-        for i in 0..mw {
-            let px = (i as f64 + 0.5) * w as f64 / mw as f64;
-            let py = (j as f64 + 0.5) * h as f64 / mh as f64;
-            lum_grid[j * mw + i] = luminance(sample_frame(&clean.pixels, w, h, px, py));
-        }
-    }
-    let lum_in = resample_rect(&lum_grid, mw, mh, iw, ih);
-    // Darkness, blurred at the prototype's sigma (scaled from the
-    // reference size to the buffer's long side).
-    let dark_raw: Vec<f64> = lum_in.iter().map(|&l| (1.0 - l).clamp(0.0, 1.0)).collect();
-    let sigma = DARKNESS_BLUR_SIGMA_REF * BUFFER_LONG_SIDE as f64 / REF_LONG_SIDE;
-    let dark = gaussian_blur(&dark_raw, iw, ih, sigma);
-    let (main, edge) = stipple_points(workers, &s, &dark, &lum_in, iw, ih);
-    let grey = draw_dots(
-        &s,
-        &Buffer {
-            dark: &dark,
-            iw,
-            ih,
+        h.div_ceil(workers.max(1)),
+        workers,
+        |y0, rows| {
+            for (y, row) in rows.chunks_exact_mut(w).enumerate() {
+                drawing.paint_row(y0 + y, row);
+            }
         },
-        &main,
-        &edge,
-        w,
-        h,
     );
-    // Composite over the whole frame: the stippled grey, blended
-    // from the original by Mix.
-    let m = s.mix / 100.0;
-    let mut pixels = clean.pixels.clone();
-    for (i, p) in pixels.iter_mut().enumerate() {
-        let gv = grey[i] as f32;
-        for c in 0..3 {
-            p[c] = gv * m + p[c] * (1.0 - m);
+    Image::new(w, h, pixels)
+}
+
+/// The hot loops, designed in `blood/effects/29_stippling/stippling.blood`.
+/// Each has a plain version, which defines the result, and one for AVX2 with
+/// the same bits.
+mod kernels {
+    use super::*;
+
+    macro_rules! on_avx2 {
+        ($call:expr) => {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                #[allow(unused_unsafe)]
+                // SAFETY: AVX2 is present.
+                return unsafe { $call };
+            }
+        };
+    }
+
+    /// Luminance of a row of premultiplied BGRA8 pixels.
+    pub fn luminance_bgra8(bytes: &[u8], row: &mut [f64]) {
+        assert_eq!(bytes.len(), 4 * row.len());
+        on_avx2!(avx2::luminance_bgra8(bytes, row));
+        plain::luminance_bgra8(bytes, row)
+    }
+
+    /// Resamples [`LANES`] rows, one after the other in `lines`, along x into
+    /// `narrow`. `across` is room for the rows side by side.
+    pub fn narrow(lines: &[f64], across: &mut [[f64; LANES]], taps: &Taps, narrow: &mut [f64]) {
+        assert_eq!(lines.len(), LANES * across.len());
+        assert_eq!(narrow.len(), LANES * taps.outputs.len());
+        on_avx2!(avx2::narrow(lines, across, taps, narrow));
+        plain::narrow(lines, across, taps, narrow)
+    }
+
+    /// `row[x] += line[x] * weight`.
+    pub fn add_scaled(row: &mut [f64], line: &[f64], weight: f64) {
+        on_avx2!(avx2::add_scaled(row, line, weight));
+        plain::add_scaled(row, line, weight)
+    }
+
+    /// Sobel magnitude of the middle one of three rows, which have a pixel
+    /// more on both sides.
+    pub fn sobel(lines: &[Vec<f64>; 3], row: &mut [f64]) {
+        on_avx2!(avx2::sobel(lines, row));
+        plain::sobel(lines, row)
+    }
+
+    /// Tests `count` candidates of a rejection sampling, adds the number and
+    /// the position of the accepted ones to `found`.
+    pub fn accept(
+        stream: Stream,
+        count: usize,
+        field: &[f64],
+        iw: usize,
+        ih: usize,
+        found: &mut Vec<(u32, [f64; 2])>,
+    ) {
+        assert!(iw > 0 && ih > 0 && field.len() == iw * ih);
+        on_avx2!(avx2::accept(stream, count, field, iw, ih, found));
+        plain::accept(stream, 0..count, field, iw, ih, found)
+    }
+
+    /// The ranks of the nearest dots of the pixel rows from `y0` on, a
+    /// multiple of [`BLOCK`]; there are at most that many. `stride` is a
+    /// multiple of it too. Gives the range of ranks that were looked at.
+    pub fn assign(
+        dots: &Dots,
+        y0: usize,
+        stride: usize,
+        near: &mut Vec<f32>,
+        owner: &mut [u32],
+    ) -> Range<u32> {
+        assert!(stride % BLOCK == 0 && owner.len() % stride == 0 && owner.len() <= BLOCK * stride);
+        assert!(!dots.id.is_empty());
+        on_avx2!(avx2::assign(dots, y0, stride, near, owner));
+        plain::assign(dots, y0, stride, owner)
+    }
+
+    /// Adds the pixels of row `y` to the sums `[weight, weight * x,
+    /// weight * y, 0]` of their owners, whose ranks start at `first`.
+    pub fn moments(owner: &[u32], weights: &[f64], y: usize, first: usize, sums: &mut [[f64; 4]]) {
+        assert_eq!(owner.len(), weights.len());
+        on_avx2!(avx2::moments(owner, weights, y, first, sums));
+        plain::moments(owner, weights, y, first, sums)
+    }
+
+    /// [`Drawing::paint_row_bgra8`], `ink` being empty if there is none.
+    /// Returns how many pixels are done.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+    pub fn paint_row_bgra8(ink: &[u8], mix: f32, row: &mut [u8]) -> usize {
+        on_avx2!(avx2::paint_row_bgra8(ink, mix, row));
+        0
+    }
+
+    pub mod plain {
+        use super::*;
+
+        pub fn luminance_bgra8(bytes: &[u8], row: &mut [f64]) {
+            for (to, p) in row.iter_mut().zip(bytes.chunks_exact(4)) {
+                let p = from_bgra8([p[0], p[1], p[2], p[3]]);
+                *to = luminance([p[0] as f64, p[1] as f64, p[2] as f64]);
+            }
+        }
+
+        pub fn narrow(lines: &[f64], across: &mut [[f64; LANES]], taps: &Taps, narrow: &mut [f64]) {
+            let (n, out_n) = (across.len(), taps.outputs.len());
+            for (x, v) in across.iter_mut().enumerate() {
+                *v = std::array::from_fn(|i| lines[i * n + x]);
+            }
+            for (x, &(first, at, count)) in taps.outputs.iter().enumerate() {
+                let mut acc = [0.0f64; LANES];
+                for (v, w) in across[first..first + count].iter().zip(&taps.weights[at..]) {
+                    for (a, v) in acc.iter_mut().zip(v) {
+                        *a += w * v;
+                    }
+                }
+                for (i, a) in acc.into_iter().enumerate() {
+                    narrow[i * out_n + x] = a;
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub fn add_scaled(row: &mut [f64], line: &[f64], weight: f64) {
+            for (to, v) in row.iter_mut().zip(line) {
+                *to += weight * v;
+            }
+        }
+
+        #[inline(always)]
+        pub fn sobel(lines: &[Vec<f64>; 3], row: &mut [f64]) {
+            let n = row.len();
+            let [a, b, c] = [0, 1, 2].map(|i| &lines[i][..n + 2]);
+            for x in 0..n {
+                let gx = -a[x] + a[x + 2] - 2.0 * b[x] + 2.0 * b[x + 2] - c[x] + c[x + 2];
+                let gy = -a[x] - 2.0 * a[x + 1] - a[x + 2] + c[x] + 2.0 * c[x + 1] + c[x + 2];
+                row[x] = (gx * gx + gy * gy).sqrt();
+            }
+        }
+
+        pub fn accept(
+            stream: Stream,
+            range: Range<usize>,
+            field: &[f64],
+            iw: usize,
+            ih: usize,
+            found: &mut Vec<(u32, [f64; 2])>,
+        ) {
+            let mut rng = stream.ahead(3 * range.start).numbers();
+            for i in range {
+                let x = rng.next_f64() * iw as f64;
+                let y = rng.next_f64() * ih as f64;
+                let a = rng.next_f64();
+                let px = (x as usize).min(iw - 1);
+                let py = (y as usize).min(ih - 1);
+                if a < field[py * iw + px] {
+                    found.push((i as u32, [x, y]));
+                }
+            }
+        }
+
+        /// Rings of buckets around a pixel expand until every unsearched
+        /// bucket is provably farther than the best distance found.
+        pub fn assign(dots: &Dots, y0: usize, stride: usize, owner: &mut [u32]) -> Range<u32> {
+            let mut ranks = u32::MAX..0;
+            for (y, row) in owner.chunks_exact_mut(stride).enumerate() {
+                for (x, owner) in row.iter_mut().enumerate() {
+                    *owner = nearest(dots, x as f64 + 0.5, (y0 + y) as f64 + 0.5);
+                    ranks = ranks.start.min(*owner)..ranks.end.max(*owner + 1);
+                }
+            }
+            ranks
+        }
+
+        /// A dot of the nearest ring of buckets that has any.
+        pub fn some_near(dots: &Dots, qx: f64, qy: f64) -> usize {
+            let (bx, by) = dots.bucket(qx, qy);
+            for ring in 0.. {
+                let columns = bx.saturating_sub(ring)..(bx + ring + 1).min(dots.bw);
+                for j in by.saturating_sub(ring)..(by + ring + 1).min(dots.bh) {
+                    let row = &dots.start[j * dots.bw..];
+                    if row[columns.start] < row[columns.end] {
+                        return row[columns.start] as usize;
+                    }
+                }
+            }
+            unreachable!("there is a dot")
+        }
+
+        fn nearest(dots: &Dots, qx: f64, qy: f64) -> u32 {
+            let (bw, bh) = (dots.bw as i64, dots.bh as i64);
+            let (bx, by) = dots.bucket(qx, qy);
+            let (bx, by) = (bx as i64, by as i64);
+            let mut best = (f64::INFINITY, u32::MAX, 0);
+            for ring in 0..=bw.max(bh) {
+                for j in (by - ring).max(0)..=(by + ring).min(bh - 1) {
+                    // Whole rows at the top and the bottom of the ring, else
+                    // its two sides.
+                    let step = if (j - by).abs() == ring { 1 } else { 2 * ring };
+                    for i in (bx - ring..=bx + ring).step_by(step.max(1) as usize) {
+                        if (0..bw).contains(&i) {
+                            let b = (j * bw + i) as usize;
+                            for rank in dots.start[b]..dots.start[b + 1] {
+                                let dx = dots.x[rank as usize] - qx;
+                                let dy = dots.y[rank as usize] - qy;
+                                let d2 = dx * dx + dy * dy;
+                                let id = dots.id[rank as usize];
+                                if d2 < best.0 || (d2 == best.0 && id < best.1) {
+                                    best = (d2, id, rank);
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.1 != u32::MAX && ring as f64 * dots.cell > best.0.sqrt() {
+                    break;
+                }
+            }
+            best.2
+        }
+
+        pub fn moments(
+            owner: &[u32],
+            weights: &[f64],
+            y: usize,
+            first: usize,
+            sums: &mut [[f64; 4]],
+        ) {
+            for (x, (&rank, &w)) in owner.iter().zip(weights).enumerate() {
+                let to = &mut sums[rank as usize - first];
+                to[0] += w;
+                to[1] += w * (x as f64 + 0.5);
+                to[2] += w * (y as f64 + 0.5);
+            }
         }
     }
-    Image::new(w, h, pixels)
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use super::*;
+        use std::arch::x86_64::*;
+
+        #[target_feature(enable = "avx2")]
+        pub fn luminance_bgra8(bytes: &[u8], row: &mut [f64]) {
+            use ae_plugin_kit::host_pixels::lanes::decode;
+            let done = row.len() / 8 * 8;
+            for (px, to) in bytes.chunks_exact(32).zip(row.chunks_exact_mut(8)) {
+                let [r, g, b, _] = decode(px);
+                let half = |r: __m128, g: __m128, b: __m128| {
+                    let scaled =
+                        |v: __m128, k: f64| _mm256_mul_pd(_mm256_set1_pd(k), _mm256_cvtps_pd(v));
+                    let v = _mm256_add_pd(scaled(r, 0.299), scaled(g, 0.587));
+                    _mm256_add_pd(v, scaled(b, 0.114))
+                };
+                let low = |v| _mm256_castps256_ps128(v);
+                let high = |v| _mm256_extractf128_ps::<1>(v);
+                // SAFETY: eight values.
+                unsafe {
+                    _mm256_storeu_pd(to.as_mut_ptr(), half(low(r), low(g), low(b)));
+                    _mm256_storeu_pd(to.as_mut_ptr().add(4), half(high(r), high(g), high(b)));
+                }
+            }
+            plain::luminance_bgra8(&bytes[4 * done..], &mut row[done..]);
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn transpose([a, b, c, d]: [__m256d; 4]) -> [__m256d; 4] {
+            let (ab0, ab1) = (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b));
+            let (cd0, cd1) = (_mm256_unpacklo_pd(c, d), _mm256_unpackhi_pd(c, d));
+            [
+                _mm256_permute2f128_pd::<0x20>(ab0, cd0),
+                _mm256_permute2f128_pd::<0x20>(ab1, cd1),
+                _mm256_permute2f128_pd::<0x31>(ab0, cd0),
+                _mm256_permute2f128_pd::<0x31>(ab1, cd1),
+            ]
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn narrow(lines: &[f64], across: &mut [[f64; LANES]], taps: &Taps, narrow: &mut [f64]) {
+            let (n, out_n) = (across.len(), taps.outputs.len());
+            for (x, to) in across.chunks_exact_mut(4).enumerate() {
+                // SAFETY: four values of every line from `4 * x` on.
+                unsafe {
+                    let line = |i: usize| _mm256_loadu_pd(lines.as_ptr().add(i * n + 4 * x));
+                    let v = transpose([line(0), line(1), line(2), line(3)]);
+                    for (to, v) in to.iter_mut().zip(v) {
+                        _mm256_storeu_pd(to.as_mut_ptr(), v);
+                    }
+                }
+            }
+            for x in n / 4 * 4..n {
+                across[x] = std::array::from_fn(|i| lines[i * n + x]);
+            }
+            let sum = |x: usize| {
+                let (first, at, count) = taps.outputs[x];
+                let mut acc = _mm256_setzero_pd();
+                for (v, w) in across[first..first + count]
+                    .iter()
+                    .zip(&taps.weights[at..at + count])
+                {
+                    // SAFETY: four values.
+                    let v = unsafe { _mm256_loadu_pd(v.as_ptr()) };
+                    acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_set1_pd(*w), v));
+                }
+                acc
+            };
+            let whole = out_n / 4 * 4;
+            for x in (0..whole).step_by(4) {
+                let v = transpose([sum(x), sum(x + 1), sum(x + 2), sum(x + 3)]);
+                for (i, v) in v.into_iter().enumerate() {
+                    // SAFETY: four values of line `i` from `x` on.
+                    unsafe { _mm256_storeu_pd(narrow[i * out_n + x..][..4].as_mut_ptr(), v) };
+                }
+            }
+            for x in whole..out_n {
+                let mut v = [0.0f64; 4];
+                // SAFETY: four values.
+                unsafe { _mm256_storeu_pd(v.as_mut_ptr(), sum(x)) };
+                for (i, v) in v.into_iter().enumerate() {
+                    narrow[i * out_n + x] = v;
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn add_scaled(row: &mut [f64], line: &[f64], weight: f64) {
+            plain::add_scaled(row, line, weight)
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn sobel(lines: &[Vec<f64>; 3], row: &mut [f64]) {
+            plain::sobel(lines, row)
+        }
+
+        /// The low halves of the products with `c`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn times(a: __m256i, c: u64) -> __m256i {
+            let low = _mm256_set1_epi64x(c as i64);
+            let high = _mm256_set1_epi64x((c >> 32) as i64);
+            let cross = _mm256_add_epi64(
+                _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), low),
+                _mm256_mul_epu32(a, high),
+            );
+            _mm256_add_epi64(_mm256_mul_epu32(a, low), _mm256_slli_epi64::<32>(cross))
+        }
+
+        /// `SplitMix64::next_f64` for the states after the step.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn uniform(z: __m256i) -> __m256d {
+            let a = _mm256_xor_si256(z, _mm256_srli_epi64::<30>(z));
+            let a = times(a, 0xbf58_476d_1ce4_e5b9);
+            let a = _mm256_xor_si256(a, _mm256_srli_epi64::<27>(a));
+            let a = times(a, 0x94d0_49bb_1331_11eb);
+            let a = _mm256_xor_si256(a, _mm256_srli_epi64::<31>(a));
+            let a = _mm256_srli_epi64::<11>(a);
+            // 2^52 and 2^84: numbers put below their leading bits are exact.
+            let small = _mm256_set1_pd(4_503_599_627_370_496.0);
+            let large = _mm256_set1_pd(19_342_813_113_834_066_795_298_816.0);
+            let low = _mm256_blend_epi32::<0xaa>(a, _mm256_castpd_si256(small));
+            let high = _mm256_or_si256(_mm256_srli_epi64::<32>(a), _mm256_castpd_si256(large));
+            let high = _mm256_sub_pd(_mm256_castsi256_pd(high), _mm256_add_pd(large, small));
+            let a = _mm256_add_pd(high, _mm256_castsi256_pd(low));
+            _mm256_mul_pd(a, _mm256_set1_pd(1.0 / (1u64 << 53) as f64))
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn accept(
+            stream: Stream,
+            count: usize,
+            field: &[f64],
+            iw: usize,
+            ih: usize,
+            found: &mut Vec<(u32, [f64; 2])>,
+        ) {
+            // The numbers 3 i + k of the stream for four candidates i.
+            let ahead = |n: usize| stream.ahead(n + 1).state as i64;
+            let mut z = [0, 1, 2]
+                .map(|k| _mm256_setr_epi64x(ahead(k), ahead(3 + k), ahead(6 + k), ahead(9 + k)));
+            let next = _mm256_set1_epi64x(GOLDEN.wrapping_mul(12) as i64);
+            let (w, h) = (_mm256_set1_pd(iw as f64), _mm256_set1_pd(ih as f64));
+            let last = |n: usize| _mm_set1_epi32(n as i32 - 1);
+            for i in (0..count / 4 * 4).step_by(4) {
+                let x = _mm256_mul_pd(uniform(z[0]), w);
+                let y = _mm256_mul_pd(uniform(z[1]), h);
+                let a = uniform(z[2]);
+                let px = _mm_min_epi32(_mm256_cvttpd_epi32(x), last(iw));
+                let py = _mm_min_epi32(_mm256_cvttpd_epi32(y), last(ih));
+                let at = _mm_add_epi32(_mm_mullo_epi32(py, _mm_set1_epi32(iw as i32)), px);
+                // SAFETY: `at` is a pixel of the field.
+                let limit = unsafe { _mm256_i32gather_pd::<8>(field.as_ptr(), at) };
+                let mut bits = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(a, limit)) as u32;
+                if bits != 0 {
+                    let mut at = [[0.0f64; 4]; 2];
+                    // SAFETY: four values each.
+                    unsafe {
+                        _mm256_storeu_pd(at[0].as_mut_ptr(), x);
+                        _mm256_storeu_pd(at[1].as_mut_ptr(), y);
+                    }
+                    while bits != 0 {
+                        let k = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        found.push(((i + k) as u32, [at[0][k], at[1][k]]));
+                    }
+                }
+                z = z.map(|z| _mm256_add_epi64(z, next));
+            }
+            plain::accept(stream, count / 4 * 4..count, field, iw, ih, found);
+        }
+
+        /// The lanes of a mask in order, moved to the front.
+        const ORDER: [[u8; 8]; 256] = {
+            let mut order = [[0; 8]; 256];
+            let mut bits = 0;
+            while bits < 256 {
+                let (mut lane, mut n) = (0, 0);
+                while lane < 8 {
+                    if bits >> lane & 1 == 1 {
+                        order[bits][n] = lane as u8;
+                        n += 1;
+                    }
+                    lane += 1;
+                }
+                bits += 1;
+            }
+            order
+        };
+
+        /// Dots that may be nearest to some pixels: x and y relative to the
+        /// centre of the pixels, and the ranks. They are read and written
+        /// eight at a time.
+        #[derive(Clone, Copy)]
+        struct List {
+            at: *mut f32,
+            /// Room for x, for y and for the ranks, each.
+            room: usize,
+            len: usize,
+        }
+
+        impl List {
+            /// # Safety
+            /// `i` must be less than `room - 8`.
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn get(&self, i: usize) -> [__m256; 3] {
+                debug_assert!(i + 8 <= self.room);
+                [0, 1, 2].map(|f| _mm256_loadu_ps(self.at.add(f * self.room + i)))
+            }
+            /// Adds the lanes of `v` that are set in `bits`.
+            ///
+            /// # Safety
+            /// `len` must be less than `room - 8`.
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn push(&mut self, v: [__m256; 3], bits: u32) {
+                debug_assert!(self.len + 8 <= self.room);
+                let order = _mm_loadl_epi64(ORDER[bits as usize].as_ptr().cast());
+                let order = _mm256_cvtepu8_epi32(order);
+                for (f, v) in v.into_iter().enumerate() {
+                    let to = self.at.add(f * self.room + self.len);
+                    _mm256_storeu_ps(to, _mm256_permutevar8x32_ps(v, order));
+                }
+                self.len += bits.count_ones() as usize;
+            }
+            fn rank(&self, i: usize) -> u32 {
+                assert!(i < self.len);
+                // SAFETY: in the list.
+                unsafe { self.at.add(2 * self.room + i).read().to_bits() }
+            }
+        }
+
+        /// The first `n` lanes.
+        #[inline(always)]
+        fn front(n: usize) -> u32 {
+            if n >= 8 {
+                255
+            } else {
+                (1 << n) - 1
+            }
+        }
+
+        /// Pixel centres within `(hx, hy)` of a point, and a dot: another dot
+        /// can be nearest to one of them only if it is not farther away than
+        /// this one at all of them. The difference of the two squared
+        /// distances is linear, so its least value is the one at the centre
+        /// minus `2 hx |dx| + 2 hy |dy|`, `dx` and `dy` between the dots.
+        struct Rival {
+            x: __m256,
+            y: __m256,
+            /// Squared distance of the centre, and slack for the rounding of
+            /// everything here.
+            limit: __m256,
+            hx: __m256,
+            hy: __m256,
+        }
+
+        impl Rival {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            fn new(x: f32, y: f32, hx: f32, hy: f32) -> Self {
+                let d = x * x + y * y;
+                Self {
+                    x: _mm256_set1_ps(x),
+                    y: _mm256_set1_ps(y),
+                    limit: _mm256_set1_ps(d + 1.0e-2 + 1.0e-5 * d),
+                    hx: _mm256_set1_ps(2.0 * hx),
+                    hy: _mm256_set1_ps(2.0 * hy),
+                }
+            }
+            /// Which of the dots `(x, y)` can be nearest.
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            fn admits(&self, x: __m256, y: __m256) -> u32 {
+                let abs = |v| _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+                let gain = _mm256_add_ps(
+                    _mm256_mul_ps(self.hx, abs(_mm256_sub_ps(x, self.x))),
+                    _mm256_mul_ps(self.hy, abs(_mm256_sub_ps(y, self.y))),
+                );
+                let d = _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y));
+                let limit = _mm256_add_ps(self.limit, gain);
+                _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, limit)) as u32
+            }
+        }
+
+        /// Which dot of the list is nearest to `(ox, oy)`, about.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn nearest(list: &List, ox: f32, oy: f32) -> usize {
+            let (ox, oy) = (_mm256_set1_ps(ox), _mm256_set1_ps(oy));
+            let mut best = _mm256_set1_ps(f32::INFINITY);
+            let mut place = _mm256_setzero_si256();
+            let mut here = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            let len = _mm256_set1_epi32(list.len as i32);
+            for i in (0..list.len).step_by(8) {
+                // SAFETY: `i` is in the list.
+                let [x, y, _] = unsafe { list.get(i) };
+                let (x, y) = (_mm256_sub_ps(x, ox), _mm256_sub_ps(y, oy));
+                let d = _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y));
+                let less = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(d, best));
+                let less = _mm256_and_si256(less, _mm256_cmpgt_epi32(len, here));
+                best = _mm256_blendv_ps(best, d, _mm256_castsi256_ps(less));
+                place = _mm256_blendv_epi8(place, here, less);
+                here = _mm256_add_epi32(here, _mm256_set1_epi32(8));
+            }
+            let a = _mm256_min_ps(best, _mm256_permute2f128_ps::<1>(best, best));
+            let a = _mm256_min_ps(a, _mm256_permute_ps::<0x4e>(a));
+            let a = _mm256_min_ps(a, _mm256_permute_ps::<0xb1>(a));
+            let lane = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(a, best)).trailing_zeros();
+            let place = _mm256_permutevar8x32_epi32(place, _mm256_set1_epi32(lane as i32));
+            _mm256_cvtsi256_si32(place) as usize
+        }
+
+        /// Every block of pixels gets the list of the dots that can be
+        /// nearest to one of them, and each of its tiles of 4 x 4 the ones of
+        /// this list that can be so there. Those are compared at every pixel
+        /// in f32, and in f64 where two are too close to call.
+        #[target_feature(enable = "avx2")]
+        pub fn assign(
+            dots: &Dots,
+            y0: usize,
+            stride: usize,
+            near: &mut Vec<f32>,
+            owner: &mut [u32],
+        ) -> Range<u32> {
+            let n = dots.id.len();
+            assert!(dots.fx.len() == n + PADDING && dots.fy.len() == n + PADDING);
+            assert_eq!(dots.start.len(), dots.bw * dots.bh + 1);
+            let room = n + 16;
+            if near.len() < 6 * room {
+                near.resize(6 * room, 0.0);
+            }
+            let list = |i: usize, near: &mut [f32]| List {
+                at: near[3 * room * i..].as_mut_ptr(),
+                room,
+                len: 0,
+            };
+            let mut block = list(0, near);
+            let mut tile = list(1, near);
+
+            let rows = owner.len() / stride;
+            let cy = y0 as f64 + rows as f64 * 0.5;
+            let (hx, hy) = (BLOCK as f64 * 0.5 - 0.5, rows as f64 * 0.5 - 0.5);
+            // From a pixel to the centre and back.
+            let around = 2.0 * (hx * hx + hy * hy).sqrt() + 1.0e-2;
+            let unit = _mm256_set1_ps((1.0 / FIXED) as f32);
+            let per_bucket = 1.0 / dots.cell;
+            let bucket = |v: f64, n: usize| ((v.max(0.0) * per_bucket) as usize).min(n - 1);
+            let fixed = |v: f64| _mm256_set1_epi32((v * FIXED) as i32);
+            let mut ranks = u32::MAX..0;
+            for x0 in (0..stride).step_by(BLOCK) {
+                let cx = x0 as f64 + BLOCK as f64 * 0.5;
+                // Any dot nearby will do as the rival: the nearest one of the
+                // last block's.
+                let rival = if block.len > 0 {
+                    block.rank(nearest(&block, BLOCK as f32, 0.0)) as usize
+                } else {
+                    plain::some_near(dots, cx, cy)
+                };
+                let (rx, ry) = (dots.x[rival] - cx, dots.y[rival] - cy);
+                let reach = (rx * rx + ry * ry).sqrt() * (1.0 + 1.0e-5) + around;
+                let rival = Rival::new(rx as f32, ry as f32, hx as f32, hy as f32);
+                let (bx0, bx1) = (bucket(cx - reach, dots.bw), bucket(cx + reach, dots.bw));
+                let (by0, by1) = (bucket(cy - reach, dots.bh), bucket(cy + reach, dots.bh));
+                ranks.start = ranks.start.min(dots.start[by0 * dots.bw + bx0]);
+                ranks.end = ranks.end.max(dots.start[by1 * dots.bw + bx1 + 1]);
+                block.len = 0;
+                let (fcx, fcy) = (fixed(cx), fixed(cy));
+                for by in by0..=by1 {
+                    let row = &dots.start[by * dots.bw..][..dots.bw + 1];
+                    let (from, to) = (row[bx0] as usize, row[bx1 + 1] as usize);
+                    for i in (from..to).step_by(8) {
+                        // SAFETY: `i < n`, and the arrays have a padding of
+                        // eight; no dot is added twice, so the list's room is
+                        // enough.
+                        unsafe {
+                            let offset = |v: &[i32], c: __m256i| {
+                                let v = _mm256_loadu_si256(v.as_ptr().add(i).cast());
+                                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(v, c)), unit)
+                            };
+                            let (x, y) = (offset(&dots.fx, fcx), offset(&dots.fy, fcy));
+                            let bits = rival.admits(x, y) & front(to - i);
+                            let rank = _mm256_add_epi32(
+                                _mm256_set1_epi32(i as i32),
+                                _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+                            );
+                            block.push([x, y, _mm256_castsi256_ps(rank)], bits);
+                        }
+                    }
+                }
+                for ty in (0..rows).step_by(4) {
+                    let high = (rows - ty).min(4);
+                    let oy = (ty as f32 + high as f32 * 0.5) - rows as f32 * 0.5;
+                    let hy = high as f32 * 0.5 - 0.5;
+                    for tx in (0..BLOCK).step_by(4) {
+                        let ox = tx as f32 + 2.0 - BLOCK as f32 * 0.5;
+                        let i = nearest(&block, ox, oy);
+                        tile.len = 0;
+                        let shift = (_mm256_set1_ps(ox), _mm256_set1_ps(oy));
+                        // SAFETY: `i` is in the list; the tile's list has the
+                        // same room.
+                        unsafe {
+                            let (x, y) = (block.at.add(i).read(), block.at.add(room + i).read());
+                            let rival = Rival::new(x - ox, y - oy, 1.5, hy);
+                            for i in (0..block.len).step_by(8) {
+                                let [x, y, rank] = block.get(i);
+                                let x = _mm256_sub_ps(x, shift.0);
+                                let y = _mm256_sub_ps(y, shift.1);
+                                let bits = rival.admits(x, y) & front(block.len - i);
+                                tile.push([x, y, rank], bits);
+                            }
+                        }
+                        let at = ty * stride + x0 + tx;
+                        if !compare(&tile, high, stride, &mut owner[at..]) {
+                            exact(
+                                dots,
+                                &tile,
+                                x0 + tx,
+                                y0 + ty,
+                                high,
+                                stride,
+                                &mut owner[at..],
+                            );
+                        }
+                    }
+                }
+            }
+            ranks
+        }
+
+        /// The nearest dots of a tile of 4 x `high` pixels, unless the
+        /// distances of the first two are nearly the same somewhere. They are
+        /// known to `1.5e-6 d + 5e-7 d^2`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn compare(list: &List, high: usize, stride: usize, owner: &mut [u32]) -> bool {
+            // Two rows in one vector.
+            let far = _mm256_set1_ps(1.0e30);
+            let mut best = [far; 2];
+            let mut second = [far; 2];
+            let mut own = [_mm256_castsi256_ps(_mm256_set1_epi32(list.rank(0) as i32)); 2];
+            if list.len > 1 {
+                let qx = _mm256_setr_ps(-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5);
+                let top = 0.5 - high as f32 * 0.5;
+                let rows = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+                let qy0 = _mm256_add_ps(_mm256_set1_ps(top), rows);
+                let qy = [qy0, _mm256_add_ps(qy0, _mm256_set1_ps(2.0))];
+                for i in 0..list.len {
+                    // SAFETY: `i` is in the list.
+                    let [x, y, rank] = unsafe {
+                        [0, 1, 2].map(|f| _mm256_broadcast_ss(&*list.at.add(f * list.room + i)))
+                    };
+                    let dx = _mm256_sub_ps(x, qx);
+                    let dx2 = _mm256_mul_ps(dx, dx);
+                    for k in 0..2 {
+                        let dy = _mm256_sub_ps(y, qy[k]);
+                        let d = _mm256_add_ps(dx2, _mm256_mul_ps(dy, dy));
+                        let less = _mm256_cmp_ps::<_CMP_LT_OQ>(d, best[k]);
+                        second[k] = _mm256_min_ps(second[k], _mm256_max_ps(d, best[k]));
+                        best[k] = _mm256_min_ps(best[k], d);
+                        own[k] = _mm256_blendv_ps(own[k], rank, less);
+                    }
+                }
+                let close = [0, 1].map(|k| {
+                    let slack = _mm256_add_ps(
+                        _mm256_set1_ps(1.0e-4),
+                        _mm256_mul_ps(second[k], _mm256_set1_ps(8.0e-6)),
+                    );
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_sub_ps(second[k], best[k]), slack)
+                });
+                if _mm256_movemask_ps(_mm256_or_ps(close[0], close[1])) != 0 {
+                    return false;
+                }
+            }
+            for (y, row) in owner.chunks_mut(stride).take(high).enumerate() {
+                let v = if y % 2 == 0 {
+                    _mm256_castps256_ps128(own[y / 2])
+                } else {
+                    _mm256_extractf128_ps::<1>(own[y / 2])
+                };
+                // SAFETY: four values.
+                unsafe { _mm_storeu_si128(row[..4].as_mut_ptr().cast(), _mm_castps_si128(v)) };
+            }
+            true
+        }
+
+        /// [`compare`] for the tile at `(x0, y0)` with the real distances.
+        #[cold]
+        #[inline(never)]
+        fn exact(
+            dots: &Dots,
+            list: &List,
+            x0: usize,
+            y0: usize,
+            high: usize,
+            stride: usize,
+            owner: &mut [u32],
+        ) {
+            for (y, row) in owner.chunks_mut(stride).take(high).enumerate() {
+                for (x, owner) in row[..4].iter_mut().enumerate() {
+                    let (qx, qy) = ((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5);
+                    let mut best = (f64::INFINITY, u32::MAX);
+                    for i in 0..list.len {
+                        let rank = list.rank(i);
+                        let dx = dots.x[rank as usize] - qx;
+                        let dy = dots.y[rank as usize] - qy;
+                        let d = (dx * dx + dy * dy, dots.id[rank as usize]);
+                        if d < best {
+                            best = d;
+                            *owner = rank;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn moments(
+            owner: &[u32],
+            weights: &[f64],
+            y: usize,
+            first: usize,
+            sums: &mut [[f64; 4]],
+        ) {
+            let mut at = _mm256_setr_pd(1.0, 0.5, y as f64 + 0.5, 0.0);
+            let step = _mm256_setr_pd(0.0, 1.0, 0.0, 0.0);
+            for (&rank, w) in owner.iter().zip(weights) {
+                let to = sums[rank as usize - first].as_mut_ptr();
+                // SAFETY: four values.
+                unsafe {
+                    let v = _mm256_mul_pd(_mm256_broadcast_sd(w), at);
+                    _mm256_storeu_pd(to, _mm256_add_pd(_mm256_loadu_pd(to), v));
+                }
+                at = _mm256_add_pd(at, step);
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn paint_row_bgra8(ink: &[u8], mix: f32, row: &mut [u8]) -> usize {
+            use ae_plugin_kit::host_pixels::lanes::{byte, decode, encode};
+            let n = row.len() / 32 * 8;
+            if ink.is_empty() {
+                for px in row.chunks_exact_mut(32) {
+                    let p = decode(px);
+                    encode(px, p);
+                }
+                return n;
+            }
+            let [paper, inked] = GREYS.map(|v| _mm256_set1_ps(v));
+            let (m, rest) = (_mm256_set1_ps(mix), _mm256_set1_ps(1.0 - mix));
+            for (px, ink) in row.chunks_exact_mut(32).zip(ink.chunks_exact(8)) {
+                // SAFETY: eight bytes.
+                let ink = unsafe { _mm_loadl_epi64(ink.as_ptr().cast()) };
+                let ink = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_cvtepu8_epi32(ink));
+                let grey = _mm256_blendv_ps(paper, inked, _mm256_castsi256_ps(ink));
+                if mix == 1.0 {
+                    // Nothing of the colours is left.
+                    // SAFETY: eight pixels.
+                    unsafe {
+                        let v = _mm256_loadu_si256(px.as_ptr().cast());
+                        let alpha = _mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(v));
+                        let alpha = _mm256_div_ps(alpha, _mm256_set1_ps(255.0));
+                        let v = byte(_mm256_mul_ps(grey, alpha));
+                        let v = _mm256_mullo_epi32(v, _mm256_set1_epi32(0x0001_0101));
+                        let a = _mm256_slli_epi32::<24>(byte(alpha));
+                        _mm256_storeu_si256(px.as_mut_ptr().cast(), _mm256_or_si256(v, a));
+                    }
+                    continue;
+                }
+                let [r, g, b, a] = decode(px);
+                let grey = _mm256_mul_ps(grey, m);
+                let mixed = |v| _mm256_add_ps(grey, _mm256_mul_ps(v, rest));
+                encode(px, [mixed(r), mixed(g), mixed(b), a]);
+            }
+            n
+        }
+    }
 }
 
 #[cfg(test)]
@@ -965,41 +2073,180 @@ mod tests {
         assert_eq!(out, img);
     }
 
-    #[test]
-    fn nearest_point_matches_brute_force() {
-        // One Lloyd round on a tiny field: every pixel's assignment
-        // must be the brute-force nearest dot (ties to the lowest
-        // index).
+    /// `n` dots of uneven density; every `twin`-th one lies on a pixel corner
+    /// or on another one, where distances are equal.
+    fn some_dots(n: usize, iw: usize, ih: usize, twin: usize) -> Vec<[f64; 2]> {
         let mut rng = SplitMix64::new(42);
-        let pts: Vec<[f64; 2]> = (0..37)
-            .map(|_| [rng.next_f64() * 24.0, rng.next_f64() * 18.0])
-            .collect();
-        let (iw, ih) = (24usize, 18usize);
-        let cell = ((iw * ih) as f64 / pts.len() as f64)
-            .sqrt()
-            .clamp(2.0, 64.0);
-        let bw = (iw as f64 / cell).ceil() as usize;
-        let bh = (ih as f64 / cell).ceil() as usize;
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); bw * bh];
-        for (i, p) in pts.iter().enumerate() {
-            let bx = ((p[0] / cell) as usize).min(bw - 1);
-            let by = ((p[1] / cell) as usize).min(bh - 1);
-            buckets[by * bw + bx].push(i as u32);
+        let mut dots: Vec<[f64; 2]> = Vec::new();
+        for i in 0..n {
+            let x = rng.next_f64() * iw as f64;
+            let y = rng.next_f64() * rng.next_f64() * ih as f64;
+            dots.push(match i {
+                _ if i % twin != twin - 1 => [x, y],
+                _ if i % 2 == 0 => [x.floor(), y.floor()],
+                _ => dots[i / 2],
+            });
         }
-        for y in 0..ih {
-            for x in 0..iw {
-                let (qx, qy) = (x as f64 + 0.5, y as f64 + 0.5);
-                let got = nearest_point(&buckets, bw, bh, cell, &pts, qx, qy);
-                let mut want = 0usize;
-                let mut want_d2 = f64::INFINITY;
-                for (i, p) in pts.iter().enumerate() {
-                    let d2 = (p[0] - qx).powi(2) + (p[1] - qy).powi(2);
-                    if d2 < want_d2 {
-                        want_d2 = d2;
-                        want = i;
+        dots
+    }
+
+    #[test]
+    fn owners_match_brute_force() {
+        for (n, iw, ih, twin) in [
+            (1, 24, 18, 2),
+            (37, 24, 18, 9),
+            (300, 41, 23, 3),
+            (900, 2, 90, 2),
+            (5, 640, 64, 9),
+        ] {
+            let points = some_dots(n, iw, ih, twin);
+            let ids: Vec<u32> = (0..n as u32).collect();
+            let mut dots = Dots::new(n, iw, ih);
+            dots.sort(&points, &ids, &mut Vec::new());
+            let stride = iw.next_multiple_of(BLOCK);
+            for y0 in (0..ih).step_by(BLOCK) {
+                let rows = BLOCK.min(ih - y0);
+                let mut fast = vec![0; rows * stride];
+                let mut plain = fast.clone();
+                let ranks = kernels::assign(&dots, y0, stride, &mut Vec::new(), &mut fast);
+                kernels::plain::assign(&dots, y0, stride, &mut plain);
+                assert_eq!(fast, plain);
+                assert!(fast.iter().all(|r| ranks.contains(r)));
+                for (i, &rank) in fast.iter().enumerate() {
+                    let (qx, qy) = ((i % stride) as f64 + 0.5, (y0 + i / stride) as f64 + 0.5);
+                    let mut want = (f64::INFINITY, 0);
+                    for (i, p) in points.iter().enumerate() {
+                        let d2 = (p[0] - qx).powi(2) + (p[1] - qy).powi(2);
+                        if d2 < want.0 {
+                            want = (d2, i as u32);
+                        }
                     }
+                    assert_eq!(dots.id[rank as usize], want.1, "pixel ({qx}, {qy})");
                 }
-                assert_eq!(got, want, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_kernels_match_the_plain_ones() {
+        let mut rng = SplitMix64::new(3);
+        let bits = |v: &[f64]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for n in [1, 2, 7, 8, 33, 90] {
+            let bytes: Vec<u8> = (0..4 * n)
+                .map(|i| {
+                    let v = rng.next_u64() as u8;
+                    if i / 32 == 1 && i % 4 == 3 {
+                        255
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let (mut a, mut b) = (vec![0.0; n], vec![0.0; n]);
+            kernels::luminance_bgra8(&bytes, &mut a);
+            kernels::plain::luminance_bgra8(&bytes, &mut b);
+            assert_eq!(bits(&a), bits(&b));
+
+            let lines: Vec<f64> = (0..LANES * n).map(|_| rng.next_f64()).collect();
+            for out_n in [2, 5, 64] {
+                let taps = axis_weights(n, out_n);
+                let mut across = vec![[0.0; LANES]; n];
+                let (mut a, mut b) = (vec![0.0; LANES * out_n], vec![0.0; LANES * out_n]);
+                kernels::narrow(&lines, &mut across, &taps, &mut a);
+                kernels::plain::narrow(&lines, &mut across, &taps, &mut b);
+                assert_eq!(bits(&a), bits(&b));
+            }
+
+            let ink: Vec<u8> = (0..n).map(|_| (rng.next_u64() & 1) as u8).collect();
+            for (ink, mix) in [(&ink[..], 1.0), (&ink[..], 0.3), (&[][..], 0.0)] {
+                let drawing = Drawing {
+                    w: n,
+                    ink: ink.to_vec(),
+                    mix,
+                };
+                let mut fast = bytes.clone();
+                drawing.paint_row_bgra8(0, &mut fast);
+                let mut row = vec![[0.0; 4]; n];
+                decode_row_bgra8(&bytes, &mut row);
+                drawing.paint_row(0, &mut row);
+                let plain: Vec<u8> = row.into_iter().flat_map(to_bgra8).collect();
+                assert_eq!(fast, plain);
+            }
+        }
+
+        let (iw, ih) = (30, 20);
+        let field: Vec<f64> = (0..iw * ih).map(|_| rng.next_f64().powi(4)).collect();
+        let stream = Stream { state: 77 };
+        for count in [0, 3, 4, 1001] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            kernels::accept(stream, count, &field, iw, ih, &mut a);
+            kernels::plain::accept(stream, 0..count, &field, iw, ih, &mut b);
+            assert_eq!(a, b);
+        }
+
+        let owner: Vec<u32> = (0..iw).map(|_| 5 + rng.next_u64() as u32 % 4).collect();
+        let (mut a, mut b) = (vec![[0.0; 4]; 4], vec![[0.0; 4]; 4]);
+        for y in 0..3 {
+            kernels::moments(&owner, &field[..iw], y, 5, &mut a);
+            kernels::plain::moments(&owner, &field[..iw], y, 5, &mut b);
+        }
+        assert_eq!(bits(a.as_flattened()), bits(b.as_flattened()));
+    }
+
+    #[test]
+    fn samples_are_those_of_one_long_draw() {
+        let (iw, ih) = (30, 20);
+        let mut numbers = SplitMix64::new(11);
+        let mut field: Vec<f64> = (0..iw * ih).map(|_| numbers.next_f64() * 0.01).collect();
+        field[77] = 1.0;
+        for n in [0, 1, 500] {
+            let mut stream = Stream { state: 5 };
+            let got = rejection_sample(&mut stream, n, &field, iw, 3);
+            let mut rng = SplitMix64::new(5);
+            let mut want = Vec::new();
+            while want.len() < n {
+                let x = rng.next_f64() * iw as f64;
+                let y = rng.next_f64() * ih as f64;
+                if rng.next_f64() < field[y as usize * iw + x as usize] {
+                    want.push([x, y]);
+                }
+            }
+            assert_eq!(got, want);
+            assert_eq!(stream.numbers().next_u64(), rng.next_u64());
+        }
+    }
+
+    #[test]
+    fn discs_cover_the_pixel_centres_within_their_radius() {
+        let (w, h) = (90, 70);
+        let mut rng = SplitMix64::new(8);
+        let mut discs: Vec<Disc> = (0..300)
+            .map(|_| Disc {
+                x: rng.next_f64() * 100.0 - 5.0,
+                y: rng.next_f64() * 80.0 - 5.0,
+                r: rng.next_f64().powi(3) * 9.0,
+            })
+            .collect();
+        // Pixel centres exactly on the circle.
+        for r in [0.0, 0.5, 1.0, 5.0] {
+            discs.push(Disc {
+                x: 40.5,
+                y: 33.5,
+                r,
+            });
+            discs.push(Disc {
+                x: 20.0,
+                y: 33.0,
+                r,
+            });
+        }
+        for d in &discs {
+            let got = draw_discs(std::slice::from_ref(d), w, h, 1);
+            for (i, &v) in got.iter().enumerate() {
+                let dx = (i % w) as f64 + 0.5 - d.x;
+                let dy = (i / w) as f64 + 0.5 - d.y;
+                let want = d.r > 0.0 && dx * dx + dy * dy <= d.r * d.r;
+                assert_eq!(v == 1, want, "({}, {}) r {}", d.x, d.y, d.r);
             }
         }
     }
