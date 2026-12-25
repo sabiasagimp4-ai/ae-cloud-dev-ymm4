@@ -1,0 +1,439 @@
+namespace stringart
+
+// The greedy thread walk wants the best chord from a pin, thread after thread.
+// The residual darkness is kept in whole steps, too, rounded up, and so are
+// its sums along every chord: a thread changes some hundred pixels, and each
+// of them a few dozen sums (`crossing` lists the chords of every pixel). The
+// sums bound the scores from above so closely that seldom more than one chord
+// is left to score exactly.
+//
+// The table of the chords is made in bands of rows, so that the writes stay
+// in the second-level cache, by several threads:
+//   fx_paths  pixels of some chords, one after the other, cut into bands
+//   fx_count  how many chords cross each pixel of a band
+//   fx_fill   the numbers of these chords
+// Then for every frame fx_sums (several threads) and fx_wind (one). The other
+// kernels resample the frame's luminance to the target and the art back.
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn ld(s: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(s, at) }
+
+const STEP: f64 = 0.75
+/// Adding this rounds to an integer, halves to even, and leaves it in the
+/// lower half of the bits.
+const ROUND: f64 = 6755399441055744.0
+/// Samples this near to a pixel are nearer to it than to any other in spite
+/// of rounding errors.
+const SURE: f64 = 0.499999999
+const SLACK: f64 = 0.000000000001
+const MIN_SCORE: f64 = 0.015
+const NO_CHORD: u64 = 65535
+
+@inline(always)
+fn nearest(v: f64) -> u64 { (v + ROUND).to_bits() & 0xffffffff }
+
+/// The unique pixels of the chord from `a` to `b`, in order: samples 0.75
+/// apart along the longer axis, both ends included, rounded half to even.
+/// Only neighbours can be the same pixel. Twice their number, plus 1 if the
+/// way back surely has the same ones.
+@overflow(wrap)
+fn chord(pins: [f64], a: u64, b: u64, width: u64, mut out: [u32]) -> u64 {
+    let ax = pins[2 * a]
+    let ay = pins[2 * a + 1]
+    let bx = pins[2 * b]
+    let by = pins[2 * b + 1]
+    let dx = bx - ax
+    let dy = by - ay
+    let long: f64 = if dx.abs() > dy.abs() { dx.abs() } else { dy.abs() }
+    let n = (long / STEP).to_u64() + 1
+    let end = nearest(by) * width + nearest(bx)
+    if n == 1 {
+        out[0] = (nearest(ay) * width + nearest(ax)).to_u32()
+        return 2
+    }
+    let sx = d4(dx / (n - 1).to_f64())
+    let sy = d4(dy / (n - 1).to_f64())
+    let x0 = d4(ax)
+    let y0 = d4(ay)
+    let round = d4(ROUND)
+    let worst = d4(0.0)
+    let i = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let count: u64 = 0
+    let before: u64 = 0xffffffff
+    let k: u64 = 0
+    while k < n - 1 {
+        let x = x0 + i * sx
+        let y = y0 + i * sy
+        let rx = x + round
+        let ry = y + round
+        let ex = x - (rx - round)
+        let ey = y - (ry - round)
+        worst = std.simd.f64x4.max(worst, std.simd.f64x4.max(ex * ex, ey * ey))
+        let xs = rx.to_array()
+        let ys = ry.to_array()
+        let left = n - 1 - k
+        let lanes: u64 = if left < 4 { left } else { 4 }
+        for j in 0..lanes {
+            let p = (ys[j].to_bits() & 0xffffffff) * width + (xs[j].to_bits() & 0xffffffff)
+            out[count] = p.to_u32()
+            let new: u64 = if p != before { 1 } else { 0 }
+            count = count + new
+            // A repeated pixel is overwritten by the next one.
+            before = p
+        }
+        i = i + d4(4.0)
+        k = k + 4
+    }
+    if before != end {
+        out[count] = end.to_u32()
+        count = count + 1
+    }
+    let sure: u64 = if (worst < d4(SURE * SURE)).all() { 1 } else { 0 }
+    2 * count + sure
+}
+
+/// The pixels of a chord in either direction, and its bounds.
+@overflow(wrap)
+fn both_ways(pins: [f64], a: u64, b: u64, width: u64, mut path: [u32], mut bounds: [f64], mut spare: [u32]) -> u64 {
+    let there = chord(pins, a, b, width, mut path)
+    let len = there / 2
+    let least = len
+    let lower: f64 = 1.0
+    if there % 2 == 0 {
+        let back = chord(pins, b, a, width, mut spare) / 2
+        let same = back == len
+        if same {
+            for i in 0..len {
+                if path[i] != spare[len - 1 - i] { same = false }
+            }
+        }
+        if !same {
+            lower = 0.0
+            if back < least { least = back }
+            let up = path[0] > path[len - 1]
+            for i in 0..back {
+                let p = spare[i]
+                let known = false
+                for j in 0..len {
+                    if path[j] == p { known = true }
+                }
+                if !known {
+                    // Kept in the order of the rows.
+                    let j = len
+                    while j > 0 && (if up { path[j - 1] < p } else { path[j - 1] > p }) {
+                        path[j] = path[j - 1]
+                        j = j - 1
+                    }
+                    path[j] = p
+                    len = len + 1
+                }
+            }
+        }
+    }
+    bounds[0] = (1.0 + SLACK) / least.to_f64()
+    bounds[1] = lower * (1.0 - SLACK) / least.to_f64()
+    len
+}
+
+/// Start and end, from `at` on, of the part of a path in every band.
+@overflow(wrap)
+fn cut(path: [u32], at: u64, band: u64, mut ranges: [u32]) {
+    for i in 0..ranges.len() { ranges[i] = 0 }
+    let i: u64 = 0
+    while i < path.len() {
+        // The end of the run in this band, by halving.
+        let own = path[i].to_u64() / band
+        let from = i
+        let to = path.len()
+        while from + 1 < to {
+            let mid = (from + to) / 2
+            if path[mid].to_u64() / band == own { from = mid } else { to = mid }
+        }
+        ranges[2 * own] = (at + i).to_u32()
+        ranges[2 * own + 1] = (at + to).to_u32()
+        i = to
+    }
+}
+
+/// The pixels of the chords `pairs` (pin numbers, two each), one after the
+/// other: `ranges` gets start and end for every chord and band of `band`
+/// pixels, `bounds` what turns a sum of whole steps into an upper and, less a
+/// step, a lower bound of the mean. Where rounding makes the way back differ,
+/// a chord has the pixels of both and no lower bound.
+@export("fx_paths")
+@overflow(wrap)
+pub fn paths(pins: [f64], pairs: [u16], width: u64, band: u64, bands: u64, mut pixels: [u32], mut ranges: [u32], mut bounds: [f64], mut spare: [u32]) -> i32 {
+    let at: u64 = 0
+    let room = pixels.len()
+    for c in 0..pairs.len() / 2 {
+        let a = pairs[2 * c].to_u64()
+        let b = pairs[2 * c + 1].to_u64()
+        let len = both_ways(pins, a, b, width, mut pixels[at..room], mut bounds[2 * c..2 * c + 2], mut spare)
+        cut(pixels[at..at + len], at, band, mut ranges[2 * bands * c..2 * bands * (c + 1)])
+        at = at + len
+    }
+    0
+}
+
+/// Adds to `next` how many of the chords cross each pixel of band `own`.
+@export("fx_count")
+@overflow(wrap)
+pub fn count(pixels: [u32], ranges: [u32], bands: u64, own: u64, base: u64, mut next: [u32]) -> i32 {
+    let chords = ranges.len() / (2 * bands)
+    for c in 0..chords {
+        let run = pixels[ranges[2 * (bands * c + own)].to_u64()..ranges[2 * (bands * c + own) + 1].to_u64()]
+        for i in 0..run.len() {
+            let p = run[i].to_u64() - base
+            next[p] = next[p] + 1
+        }
+    }
+    0
+}
+
+/// Puts the chords' numbers, from `first` on, where `next` says.
+@export("fx_fill")
+@overflow(wrap)
+pub fn fill(pixels: [u32], ranges: [u32], bands: u64, own: u64, base: u64, first: u64, mut next: [u32], mut crossing: [u16]) -> i32 {
+    let chords = ranges.len() / (2 * bands)
+    for c in 0..chords {
+        let run = pixels[ranges[2 * (bands * c + own)].to_u64()..ranges[2 * (bands * c + own) + 1].to_u64()]
+        let number = (first + c).to_u16()
+        for i in 0..run.len() {
+            let p = run[i].to_u64() - base
+            let to = next[p]
+            crossing[to.to_u64()] = number
+            next[p] = to + 1
+        }
+    }
+    0
+}
+
+/// `residual` in whole steps, rounded up.
+@inline(always)
+@overflow(wrap)
+fn whole(residual: f64, scale: f64) -> u32 {
+    let v = residual * scale
+    let below = v.to_i32()
+    let more: i32 = if below.to_f64() < v { 1 } else { 0 }
+    (below + more).to_u32()
+}
+
+// A pixel is two words: the bits of its residual darkness, and where its
+// chords start in `crossing` (32 bits), how many there are (16 bits), and how
+// many threads lie on it (16 bits).
+
+/// Adds the pixels from `from` to `to` to the sums of their chords.
+@export("fx_sums")
+@overflow(wrap)
+pub fn sums(pixels: [u64], crossing: [u16], from: u64, to: u64, scale: f64, mut sums: [u32]) -> i32 {
+    for p in from..to {
+        let v = whole(std.f64.from_bits(pixels[2 * p]), scale)
+        if v > 0 {
+            let info = pixels[2 * p + 1]
+            let start = info & 0xffffffff
+            let list = crossing[start..start + ((info >> 32) & 0xffff)]
+            for i in 0..list.len() {
+                let c = list[i].to_u64()
+                sums[c] = sums[c] + v
+            }
+        }
+    }
+    0
+}
+
+/// Lays the threads. `numbers` has the chord for every pair of pins, or
+/// `NO_CHORD`. `upper` is as long as there are pins; `path`, `spare` and
+/// `work` have room for the longest chord. The number of threads.
+@export("fx_wind")
+@overflow(wrap)
+pub fn wind(mut pixels: [u64], crossing: [u16], numbers: [u16], bounds: [f64], pins: [f64], width: u64, lines: u64, opacity: f64, scale: f64, mut sums: [u32], mut upper: [f64], mut path: [u32], mut spare: [u32], mut work: [u64]) -> i32 {
+    let n = pins.len() / 2
+    let step = 1.0 / scale
+    let cur: u64 = 0
+    let laid: i32 = 0
+    let touched: u64 = 0
+    while laid.to_u64() < lines {
+        // The two chords with the highest upper bounds.
+        let row = numbers[cur * n..cur * n + n]
+        let first: f64 = MIN_SCORE
+        let second: f64 = MIN_SCORE
+        let e: u64 = 0
+        for i in 0..n {
+            let c = row[i].to_u64()
+            let bound: f64 = 0.0
+            if c != NO_CHORD { bound = sums[c].to_f64() * bounds[2 * c] * step }
+            upper[i] = bound
+            if bound > second {
+                second = bound
+                if bound > first {
+                    second = first
+                    first = bound
+                    e = i
+                }
+            }
+        }
+        if first <= MIN_SCORE { return laid }
+        let len: u64 = 0
+        let c = row[e].to_u64()
+        if sums[c].to_f64() * bounds[2 * c + 1] * step - step > second {
+            len = chord(pins, cur, e, width, mut path) / 2
+        } else {
+            // Exact scores, for the highest bounds first. On a tie the lowest
+            // pin leads.
+            let best: f64 = MIN_SCORE
+            e = n
+            loop {
+                let next: u64 = 0
+                let most: f64 = 0.0
+                for i in 0..n {
+                    if upper[i] > most {
+                        most = upper[i]
+                        next = i
+                    }
+                }
+                if most < best { break }
+                upper[next] = 0.0
+                let count = chord(pins, cur, next, width, mut spare) / 2
+                let sum: f64 = 0.0
+                for i in 0..count { sum = sum + std.f64.from_bits(pixels[2 * spare[i].to_u64()]) }
+                let score = sum / count.to_f64()
+                if score > best || (score == best && e < n && next < e) {
+                    best = score
+                    e = next
+                    len = count
+                    for i in 0..count { path[i] = spare[i] }
+                }
+            }
+            if e == n { return laid }
+        }
+        // All pixels first, then the ends of their lists, then the sums: the
+        // cache misses of each step are independent of each other.
+        let changes: u64 = 0
+        for i in 0..len {
+            let p = path[i].to_u64()
+            let info = pixels[2 * p + 1]
+            pixels[2 * p + 1] = info + (1u64 << 48)
+            let before = std.f64.from_bits(pixels[2 * p])
+            let less = before - opacity
+            let after: f64 = if less > 0.0 { less } else { 0.0 }
+            pixels[2 * p] = after.to_bits()
+            let change = whole(before, scale) - whole(after, scale)
+            work[2 * changes] = info & 0xffffffffffff
+            work[2 * changes + 1] = change.to_u64()
+            let some: u64 = if change > 0 { 1 } else { 0 }
+            changes = changes + some
+        }
+        for i in 0..changes {
+            let start = work[2 * i] & 0xffffffff
+            touched = touched + crossing[start].to_u64() + crossing[start + (work[2 * i] >> 32) - 1].to_u64()
+        }
+        for i in 0..changes {
+            let start = work[2 * i] & 0xffffffff
+            let change = work[2 * i + 1].to_u32()
+            let list = crossing[start..start + (work[2 * i] >> 32)]
+            for j in 0..list.len() {
+                let c = list[j].to_u64()
+                sums[c] = sums[c] - change
+            }
+        }
+        cur = e
+        laid = laid + 1
+    }
+    // Uses the loads that only fetch.
+    if touched == 1 { work[0] = touched }
+    laid
+}
+
+/// `out[x] = sum kernel[i] * src[i][x]`, in order from 0, the rows `src[i]`
+/// starting at `starts[i]`; `1 - out[x]` if `invert`.
+@export("fx_weigh")
+@overflow(wrap)
+pub fn weigh(src: [f64], starts: [u32], kernel: [f64], invert: bool, mut out: [f64]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 8 <= n {
+        let a = d4(0.0)
+        let b = d4(0.0)
+        for i in 0..kernel.len() {
+            let k = d4(kernel[i])
+            let from = starts[i].to_u64() + x
+            let row = src[from..from + 8]
+            a = a + k * ld(row, 0)
+            b = b + k * ld(row, 4)
+        }
+        if invert {
+            a = d4(1.0) - a
+            b = d4(1.0) - b
+        }
+        std.simd.f64x4.store_slice(a, mut out, x)
+        std.simd.f64x4.store_slice(b, mut out, x + 4)
+        x = x + 8
+    }
+    while x < n {
+        let a: f64 = 0.0
+        for i in 0..kernel.len() { a = a + kernel[i] * src[starts[i].to_u64() + x] }
+        out[x] = if invert { 1.0 - a } else { a }
+        x = x + 1
+    }
+    0
+}
+
+/// The luminance of four rows of pixels of `w` x 4 floats from `starts` on,
+/// weighed down to `out.len() / 4` values each: output `x` has the taps from
+/// `ends[x - 1]` to `ends[x]`. `across` holds 4 values per pixel.
+@export("fx_shrink")
+@overflow(wrap)
+pub fn shrink(src: [f32], starts: [u32], w: u64, ends: [u32], taps: [u32], weights: [f64], mut across: [f64], mut out: [f64]) -> i32 {
+    let r0 = src[starts[0].to_u64()..starts[0].to_u64() + 4 * w]
+    let r1 = src[starts[1].to_u64()..starts[1].to_u64() + 4 * w]
+    let r2 = src[starts[2].to_u64()..starts[2].to_u64() + 4 * w]
+    let r3 = src[starts[3].to_u64()..starts[3].to_u64() + 4 * w]
+    for x in 0..w {
+        let i = 4 * x
+        let r = std.simd.f64x4.from_array([r0[i].to_f64(), r1[i].to_f64(), r2[i].to_f64(), r3[i].to_f64()])
+        let g = std.simd.f64x4.from_array([r0[i + 1].to_f64(), r1[i + 1].to_f64(), r2[i + 1].to_f64(), r3[i + 1].to_f64()])
+        let b = std.simd.f64x4.from_array([r0[i + 2].to_f64(), r1[i + 2].to_f64(), r2[i + 2].to_f64(), r3[i + 2].to_f64()])
+        std.simd.f64x4.store_slice(d4(0.2126) * r + d4(0.7152) * g + d4(0.0722) * b, mut across, i)
+    }
+    let n = out.len() / 4
+    let tap: u64 = 0
+    for x in 0..n {
+        let a = d4(0.0)
+        let end = ends[x].to_u64()
+        while tap < end {
+            a = a + d4(weights[tap]) * ld(across, 4 * taps[tap].to_u64())
+            tap = tap + 1
+        }
+        let v = a.to_array()
+        out[x] = v[0]
+        out[n + x] = v[1]
+        out[2 * n + x] = v[2]
+        out[3 * n + x] = v[3]
+    }
+    0
+}
+
+/// `out[x]` between `row[from[2 x]]` and `row[from[2 x + 1]]`.
+@export("fx_stretch")
+@overflow(wrap)
+pub fn stretch(row: [f64], from: [u32], t: [f64], mut out: [f64]) -> i32 {
+    for x in 0..out.len() {
+        out[x] = row[from[2 * x].to_u64()] * (1.0 - t[x]) + row[from[2 * x + 1].to_u64()] * t[x]
+    }
+    0
+}
+
+/// Gray between two rows, blended towards the straight pixels by `mix`.
+@export("fx_compose")
+@overflow(wrap)
+pub fn compose(above: [f64], below: [f64], t: f64, mix: f32, mut pixels: [f32]) -> i32 {
+    let art = 1.0f32 - mix
+    let up = 1.0 - t
+    for x in 0..above.len() {
+        let g = (above[x] * up + below[x] * t).to_f32() * art
+        pixels[4 * x] = g + pixels[4 * x] * mix
+        pixels[4 * x + 1] = g + pixels[4 * x + 1] * mix
+        pixels[4 * x + 2] = g + pixels[4 * x + 2] * mix
+    }
+    0
+}

@@ -1,0 +1,955 @@
+diff --git a/tracks/26_stringart/crates/stringart_plugin/src/effect.rs b/tracks/26_stringart/crates/stringart_plugin/src/effect.rs
+index 16216ac..93bb370 100644
+--- a/tracks/26_stringart/crates/stringart_plugin/src/effect.rs
++++ b/tracks/26_stringart/crates/stringart_plugin/src/effect.rs
+@@ -65,6 +65,8 @@ pub use ae_plugin_kit::geometry::Region;
+ pub use ae_plugin_kit::image::Image;
+ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+ use ae_plugin_kit::imaging::reflect_index;
++use ae_plugin_kit::parallel::{new_rows, par_map, par_rows, workers_for};
++use std::sync::{Arc, Mutex};
+ 
+ /// Internal working resolution (the prototype's `S`).
+ pub const INTERNAL: usize = 512;
+@@ -110,6 +112,7 @@ const MIN_CHORD_PINS: u32 = 10;
+ 
+ /// A chord must beat this mean residual darkness to be laid (the
+ /// prototype's initial `best_s`).
++#[allow(dead_code)]
+ const MIN_SCORE: f64 = 0.015;
+ 
+ /// Exponent of the target darkness (the prototype's `(1 - lum)^1.25`).
+@@ -121,6 +124,7 @@ const BLUR_SIGMA: f64 = 0.6;
+ 
+ /// Sample spacing along a chord (the prototype divides the longer
+ /// axis delta by this to get the sample count).
++#[allow(dead_code)]
+ const CHORD_STEP: f64 = 0.75;
+ 
+ /// Largest Lines (threads laid).
+@@ -249,22 +253,6 @@ impl Settings {
+ // ---------------------------------------------------------------------------
+ // Small deterministic helpers
+ 
+-/// Round to the nearest integer, halves to even (numpy's `round`,
+-/// which the prototype applies to its chord samples).
+-fn round_half_even(x: f64) -> i64 {
+-    let f = x.floor();
+-    let d = x - f;
+-    if d < 0.5 {
+-        f as i64
+-    } else if d > 0.5 {
+-        f as i64 + 1
+-    } else if (f as i64) % 2 == 0 {
+-        f as i64
+-    } else {
+-        f as i64 + 1
+-    }
+-}
+-
+ /// Rec. 709 luminance (the prototype's weights), f64.
+ fn luminance(p: [f64; 3]) -> f64 {
+     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+@@ -292,41 +280,6 @@ fn sample_frame(pixels: &[[f32; 4]], w: usize, h: usize, px: f64, py: f64) -> [f
+     out
+ }
+ 
+-/// Bilinear sample of a single-channel `iw` x `ih` image (same
+-/// convention as [`sample_frame`]).
+-fn sample_gray_rect(img: &[f64], iw: usize, ih: usize, px: f64, py: f64) -> f64 {
+-    let fx = px - 0.5;
+-    let fy = py - 0.5;
+-    let x0 = fx.floor();
+-    let y0 = fy.floor();
+-    let tx = fx - x0;
+-    let ty = fy - y0;
+-    let clamp_x = |v: f64| (v as i64).clamp(0, iw as i64 - 1) as usize;
+-    let clamp_y = |v: f64| (v as i64).clamp(0, ih as i64 - 1) as usize;
+-    let (xa, xb) = (clamp_x(x0), clamp_x(x0 + 1.0));
+-    let (ya, yb) = (clamp_y(y0), clamp_y(y0 + 1.0));
+-    let top = img[ya * iw + xa] * (1.0 - tx) + img[ya * iw + xb] * tx;
+-    let bot = img[yb * iw + xa] * (1.0 - tx) + img[yb * iw + xb] * tx;
+-    top * (1.0 - ty) + bot * ty
+-}
+-
+-/// Bilinear sample of a single-channel image (same convention as
+-/// [`sample_frame`]).
+-fn sample_gray(img: &[f64], n: usize, px: f64, py: f64) -> f64 {
+-    let fx = px - 0.5;
+-    let fy = py - 0.5;
+-    let x0 = fx.floor();
+-    let y0 = fy.floor();
+-    let tx = fx - x0;
+-    let ty = fy - y0;
+-    let clamp_i = |v: f64| (v as i64).clamp(0, n as i64 - 1) as usize;
+-    let (xa, xb) = (clamp_i(x0), clamp_i(x0 + 1.0));
+-    let (ya, yb) = (clamp_i(y0), clamp_i(y0 + 1.0));
+-    let top = img[ya * n + xa] * (1.0 - tx) + img[ya * n + xb] * tx;
+-    let bot = img[yb * n + xa] * (1.0 - tx) + img[yb * n + xb] * tx;
+-    top * (1.0 - ty) + bot * ty
+-}
+-
+ // ---------------------------------------------------------------------------
+ // PIL-style triangle resampling (Image.resize with BILINEAR)
+ 
+@@ -423,51 +376,6 @@ fn resample_rect(src: &[f64], in_w: usize, in_h: usize, out_w: usize, out_h: usi
+ // ---------------------------------------------------------------------------
+ // The greedy thread walk (internal resolution)
+ 
+-/// Walk the unique pixels of the chord from pin `a` to pin `b` in a
+-/// buffer of row stride `stride`, calling `visit` once per pixel
+-/// index. The samples are the prototype's: `max(|dx|, |dy|) / 0.75
+-/// + 1` points along the segment (endpoints included), rounded
+-/// half-to-even, deduplicated through the stamp array (`stamp` /
+-/// `mark`).
+-fn walk_chord(
+-    pins: &[[f64; 2]],
+-    a: usize,
+-    b: usize,
+-    stride: usize,
+-    stamp: &mut [u32],
+-    mark: u32,
+-    mut visit: impl FnMut(usize),
+-) {
+-    let (x1, y1) = (pins[a][0], pins[a][1]);
+-    let (x2, y2) = (pins[b][0], pins[b][1]);
+-    let dx = x2 - x1;
+-    let dy = y2 - y1;
+-    let n = ((dx.abs().max(dy.abs()) / CHORD_STEP) as usize + 1).max(1);
+-    if n == 1 {
+-        let idx = round_half_even(y1) as usize * stride + round_half_even(x1) as usize;
+-        if stamp[idx] != mark {
+-            stamp[idx] = mark;
+-            visit(idx);
+-        }
+-        return;
+-    }
+-    let step_x = dx / (n - 1) as f64;
+-    let step_y = dy / (n - 1) as f64;
+-    for i in 0..n {
+-        // numpy's linspace pins the last sample to the endpoint.
+-        let (sx, sy) = if i == n - 1 {
+-            (x2, y2)
+-        } else {
+-            (x1 + i as f64 * step_x, y1 + i as f64 * step_y)
+-        };
+-        let idx = round_half_even(sy) as usize * stride + round_half_even(sx) as usize;
+-        if stamp[idx] != mark {
+-            stamp[idx] = mark;
+-            visit(idx);
+-        }
+-    }
+-}
+-
+ /// The Circle layout's pins: `n` pins evenly on the pin circle.
+ fn circle_pins(n: u32) -> Vec<[f64; 2]> {
+     (0..n)
+@@ -514,11 +422,440 @@ fn rect_pins(iw: usize, ih: usize, n: u32) -> Vec<[f64; 2]> {
+         .collect()
+ }
+ 
+-/// Cap on the total pixel indices held by the chord-list cache in
+-/// [`string_canvas`] (u32 indices, so at most ~128 MiB). A source
+-/// pin whose lists would cross the cap is walked on the fly
+-/// instead; both paths are bit-identical.
+-const CHORD_LIST_CACHE_CAP: usize = 32_000_000;
++fn threads_for_all() -> usize {
++    workers_for(usize::MAX, 1, 64)
++}
++
++#[link(name = "blood_stringart")]
++#[allow(clippy::too_many_arguments)]
++extern "C" {
++    fn fx_paths(
++        pins: *const f64,
++        pins_len: usize,
++        pairs: *const u16,
++        pairs_len: usize,
++        width: u64,
++        band: u64,
++        bands: u64,
++        pixels: *mut u32,
++        pixels_len: usize,
++        ranges: *mut u32,
++        ranges_len: usize,
++        bounds: *mut f64,
++        bounds_len: usize,
++        spare: *mut u32,
++        spare_len: usize,
++    ) -> i32;
++    fn fx_count(
++        pixels: *const u32,
++        pixels_len: usize,
++        ranges: *const u32,
++        ranges_len: usize,
++        bands: u64,
++        own: u64,
++        base: u64,
++        next: *mut u32,
++        next_len: usize,
++    ) -> i32;
++    fn fx_fill(
++        pixels: *const u32,
++        pixels_len: usize,
++        ranges: *const u32,
++        ranges_len: usize,
++        bands: u64,
++        own: u64,
++        base: u64,
++        first: u64,
++        next: *mut u32,
++        next_len: usize,
++        crossing: *mut u16,
++        crossing_len: usize,
++    ) -> i32;
++    fn fx_sums(
++        pixels: *const u64,
++        pixels_len: usize,
++        crossing: *const u16,
++        crossing_len: usize,
++        from: u64,
++        to: u64,
++        scale: f64,
++        sums: *mut u32,
++        sums_len: usize,
++    ) -> i32;
++    fn fx_wind(
++        pixels: *mut u64,
++        pixels_len: usize,
++        crossing: *const u16,
++        crossing_len: usize,
++        numbers: *const u16,
++        numbers_len: usize,
++        bounds: *const f64,
++        bounds_len: usize,
++        pins: *const f64,
++        pins_len: usize,
++        width: u64,
++        lines: u64,
++        opacity: f64,
++        scale: f64,
++        sums: *mut u32,
++        sums_len: usize,
++        upper: *mut f64,
++        upper_len: usize,
++        path: *mut u32,
++        path_len: usize,
++        spare: *mut u32,
++        spare_len: usize,
++        work: *mut u64,
++        work_len: usize,
++    ) -> i32;
++    fn fx_weigh(
++        src: *const f64,
++        src_len: usize,
++        starts: *const u32,
++        starts_len: usize,
++        kernel: *const f64,
++        kernel_len: usize,
++        invert: bool,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_shrink(
++        src: *const f32,
++        src_len: usize,
++        starts: *const u32,
++        starts_len: usize,
++        w: u64,
++        ends: *const u32,
++        ends_len: usize,
++        taps: *const u32,
++        taps_len: usize,
++        weights: *const f64,
++        weights_len: usize,
++        across: *mut f64,
++        across_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_stretch(
++        row: *const f64,
++        row_len: usize,
++        from: *const u32,
++        from_len: usize,
++        t: *const f64,
++        t_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_compose(
++        above: *const f64,
++        above_len: usize,
++        below: *const f64,
++        below_len: usize,
++        t: f64,
++        mix: f32,
++        pixels: *mut f32,
++        pixels_len: usize,
++    ) -> i32;
++}
++
++// All calls below pass pointers and lengths of live, separate buffers.
++
++/// The chords of a layout and what they cross, kept between frames.
++struct Chords {
++    width: usize,
++    pins: Vec<f64>,
++    numbers: Vec<u16>,
++    bounds: Vec<f64>,
++    starts: Vec<u32>,
++    crossing: Vec<u16>,
++}
++
++impl Chords {
++    fn of(pins: &[[f64; 2]], width: usize, height: usize) -> Arc<Self> {
++        static LAST: Mutex<Option<Arc<Chords>>> = Mutex::new(None);
++        let pins = pins.as_flattened();
++        let mut last = LAST.lock().unwrap();
++        if let Some(c) = &*last {
++            if c.width == width && c.starts.len() == width * height + 1 && c.pins == pins {
++                return c.clone();
++            }
++        }
++        *last = None;
++        let c = Arc::new(Self::new(pins, width, height));
++        *last = Some(c.clone());
++        c
++    }
++
++    fn new(pins: &[f64], width: usize, height: usize) -> Self {
++        let workers = threads_for_all();
++        let n = pins.len() / 2;
++        let mut numbers = vec![u16::MAX; n * n];
++        let mut pairs: Vec<u16> = Vec::new();
++        for a in 0..n {
++            for b in a + 1..n {
++                if (b - a).min(n - (b - a)) > MIN_CHORD_PINS as usize {
++                    let number = (pairs.len() / 2) as u16;
++                    numbers[a * n + b] = number;
++                    numbers[b * n + a] = number;
++                    pairs.extend([a as u16, b as u16]);
++                }
++            }
++        }
++        let band = 16 * width;
++        let bands = height.div_ceil(16);
++        let longest = 2 * (width.max(height) * 4 / 3 + 16);
++        // Chords per piece of work, as many as have room for sure.
++        let block = 256;
++        let parts = par_map((pairs.len() / 2).div_ceil(block), workers, |i| {
++            let pairs = &pairs[i * block * 2..];
++            let pairs = &pairs[..pairs.len().min(block * 2)];
++            let count = pairs.len() / 2;
++            let mut pixels = vec![0u32; count * longest / 2 + longest];
++            let mut ranges = vec![0u32; count * bands * 2];
++            let mut bounds = vec![0.0f64; count * 2];
++            let mut spare = vec![0u32; longest];
++            unsafe {
++                fx_paths(
++                    pins.as_ptr(),
++                    pins.len(),
++                    pairs.as_ptr(),
++                    pairs.len(),
++                    width as u64,
++                    band as u64,
++                    bands as u64,
++                    pixels.as_mut_ptr(),
++                    pixels.len(),
++                    ranges.as_mut_ptr(),
++                    ranges.len(),
++                    bounds.as_mut_ptr(),
++                    bounds.len(),
++                    spare.as_mut_ptr(),
++                    spare.len(),
++                );
++            }
++            (pixels, ranges, bounds)
++        });
++        let next = par_map(bands, workers, |b| {
++            let base = b * band;
++            let mut next = vec![0u32; band.min(width * height - base)];
++            for (pixels, ranges, _) in &parts {
++                unsafe {
++                    fx_count(
++                        pixels.as_ptr(),
++                        pixels.len(),
++                        ranges.as_ptr(),
++                        ranges.len(),
++                        bands as u64,
++                        b as u64,
++                        base as u64,
++                        next.as_mut_ptr(),
++                        next.len(),
++                    );
++                }
++            }
++            next
++        });
++        let mut at = 0;
++        let mut starts = Vec::with_capacity(width * height + 1);
++        for count in next.iter().flatten() {
++            starts.push(at);
++            at += count;
++        }
++        starts.push(at);
++        let mut crossing = vec![0u16; at as usize];
++        let mut rest = &mut crossing[..];
++        let tasks: Vec<_> = (0..bands)
++            .map(|b| {
++                let (from, to) = (b * band, ((b + 1) * band).min(width * height));
++                let len = (starts[to] - starts[from]) as usize;
++                let (own, after) = std::mem::take(&mut rest).split_at_mut(len);
++                rest = after;
++                Mutex::new((from, to, own))
++            })
++            .collect();
++        par_map(bands, workers, |b| {
++            let mut task = tasks[b].lock().unwrap();
++            let (from, to, own) = &mut *task;
++            let first = starts[*from];
++            let mut next: Vec<u32> = starts[*from..*to].iter().map(|s| s - first).collect();
++            for (i, (pixels, ranges, _)) in parts.iter().enumerate() {
++                unsafe {
++                    fx_fill(
++                        pixels.as_ptr(),
++                        pixels.len(),
++                        ranges.as_ptr(),
++                        ranges.len(),
++                        bands as u64,
++                        b as u64,
++                        *from as u64,
++                        (i * block) as u64,
++                        next.as_mut_ptr(),
++                        next.len(),
++                        own.as_mut_ptr(),
++                        own.len(),
++                    );
++                }
++            }
++        });
++        drop(tasks);
++        Self {
++            width,
++            pins: pins.to_vec(),
++            numbers,
++            bounds: parts.iter().flat_map(|p| &p.2).copied().collect(),
++            starts,
++            crossing,
++        }
++    }
++}
++
++/// Rows of the density under tap after tap, `1 -` their sum if `invert`.
++fn weigh(src: &[f64], starts: &[u32], kernel: &[f64], invert: bool, out: &mut [f64]) {
++    unsafe {
++        fx_weigh(
++            src.as_ptr(),
++            src.len(),
++            starts.as_ptr(),
++            starts.len(),
++            kernel.as_ptr(),
++            kernel.len(),
++            invert,
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++/// The luminance of the `mw` x `mh` pixels from (`x0`, `y0`) on, resampled.
++fn shrink(
++    clean: &Image,
++    x0: usize,
++    y0: usize,
++    mw: usize,
++    mh: usize,
++    iw: usize,
++    ih: usize,
++) -> Vec<f64> {
++    let workers = threads_for_all();
++    let (wx, wy) = (axis_weights(mw, iw), axis_weights(mh, ih));
++    let mut end = 0;
++    let ends: Vec<u32> = wx
++        .iter()
++        .map(|t| {
++            end += t.len() as u32;
++            end
++        })
++        .collect();
++    let taps: Vec<u32> = wx.iter().flatten().map(|t| t.0 as u32).collect();
++    let weights: Vec<f64> = wx.iter().flatten().map(|t| t.1).collect();
++    let src = clean.pixels.as_flattened();
++    let block = ih.div_ceil(workers * 3).max(8);
++    unsafe {
++        new_rows(iw * ih, iw, block, workers, |oy, out| {
++            let wy = &wy[oy..oy + out.len() / iw];
++            let first = wy[0][0].0;
++            let last = wy[wy.len() - 1].last().unwrap().0;
++            let mut narrow = vec![0.0f64; (last + 1 - first).next_multiple_of(4) * iw];
++            let mut across = vec![0.0f64; 4 * mw];
++            for (i, out) in narrow.chunks_exact_mut(4 * iw).enumerate() {
++                let starts: [u32; 4] = std::array::from_fn(|j| {
++                    let y = y0 + (first + 4 * i + j).min(mh - 1);
++                    ((y * clean.width + x0) * 4) as u32
++                });
++                fx_shrink(
++                    src.as_ptr(),
++                    src.len(),
++                    starts.as_ptr(),
++                    4,
++                    mw as u64,
++                    ends.as_ptr(),
++                    ends.len(),
++                    taps.as_ptr(),
++                    taps.len(),
++                    weights.as_ptr(),
++                    weights.len(),
++                    across.as_mut_ptr(),
++                    across.len(),
++                    out.as_mut_ptr(),
++                    out.len(),
++                );
++            }
++            for (out, taps) in out.chunks_exact_mut(iw).zip(wy) {
++                let starts: Vec<u32> = taps.iter().map(|t| ((t.0 - first) * iw) as u32).collect();
++                let kernel: Vec<f64> = taps.iter().map(|t| t.1).collect();
++                weigh(&narrow, &starts, &kernel, false, out);
++            }
++        })
++    }
++}
++
++/// Puts the art over the pixels from (`x0`, `y0`) on; `us` and `vs` are the
++/// positions of the columns and rows on it.
++fn compose(
++    clean: &Image,
++    art: &[f64],
++    iw: usize,
++    ih: usize,
++    (x0, us): (usize, Vec<f64>),
++    (y0, vs): (usize, Vec<f64>),
++    mix: f32,
++) -> Image {
++    let between = |p: f64, n: usize| {
++        let f = p - 0.5;
++        let a = f.floor();
++        let clamp = |v: f64| (v as i64).clamp(0, n as i64 - 1) as u32;
++        ([clamp(a), clamp(a + 1.0)], f - a)
++    };
++    let (from, t): (Vec<_>, Vec<_>) = us.iter().map(|&u| between(u, iw)).unzip();
++    let from = from.as_flattened();
++    let workers = threads_for_all();
++    let (w, h) = (clean.width, clean.height);
++    let mut pixels = vec![[0.0f32; 4]; w * h];
++    par_rows(&mut pixels, w, 32, workers, |first, rows| {
++        rows.copy_from_slice(&clean.pixels[first * w..][..rows.len()]);
++        let mut lines = [0, 1].map(|_| (u32::MAX, vec![0.0f64; us.len()]));
++        for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
++            let Some(&v) = (first + dy).checked_sub(y0).and_then(|y| vs.get(y)) else {
++                continue;
++            };
++            let (ys, ty) = between(v, ih);
++            for y in ys {
++                let (last, line) = &mut lines[y as usize % 2];
++                if *last != y {
++                    *last = y;
++                    let art = &art[y as usize * iw..][..iw];
++                    unsafe {
++                        fx_stretch(
++                            art.as_ptr(),
++                            iw,
++                            from.as_ptr(),
++                            from.len(),
++                            t.as_ptr(),
++                            t.len(),
++                            line.as_mut_ptr(),
++                            line.len(),
++                        );
++                    }
++                }
++            }
++            let [above, below] = ys.map(|y| &lines[y as usize % 2].1);
++            let row = row[x0..][..us.len()].as_flattened_mut();
++            unsafe {
++                fx_compose(
++                    above.as_ptr(),
++                    above.len(),
++                    below.as_ptr(),
++                    below.len(),
++                    ty,
++                    mix,
++                    row.as_mut_ptr(),
++                    row.len(),
++                );
++            }
++        }
++    });
++    Image::new(w, h, pixels)
++}
+ 
+ /// Run the greedy algorithm on the target darkness `target`
+ /// (`iw` x `ih`) with the given pin positions and return the
+@@ -534,112 +871,84 @@ fn string_canvas(
+     lines: u32,
+     opacity: f64,
+ ) -> Vec<f64> {
+-    let pins_n = pins.len() as u32;
+-    let mut residual = target.to_vec();
++    let workers = threads_for_all();
+     let mut canvas = vec![0.0f64; iw * ih];
+-    let mut stamp = vec![0u32; iw * ih];
+-    let mut mark: u32 = 0;
+-    let mut cur: usize = 0;
+-    let mut chord: Vec<usize> = Vec::with_capacity(1024);
+-    // Directed chord pixel lists, built lazily per source pin with
+-    // the very walk the scorer used to re-run on every line, so a
+-    // cached list is exactly the sequence of pixels that walk
+-    // visits and the score sums the residual in the same order:
+-    // bit-identical results, without re-walking (linspace positions,
+-    // half-even rounding, stamp dedup) on every one of the
+-    // up-to-`lines` scans from the same pin. Bounded by
+-    // CHORD_LIST_CACHE_CAP; a source pin whose lists would cross
+-    // the cap is marked in `chord_lists_skip` and walked on the fly.
+-    let mut chord_lists: Vec<Option<Vec<Option<Vec<u32>>>>> =
+-        (0..pins.len()).map(|_| None).collect();
+-    let mut chord_lists_skip = vec![false; pins.len()];
+-    let mut chord_lists_total: usize = 0;
+-    if opacity > 0.0 {
+-        for _ in 0..lines {
+-            // Build the current pin's chord lists on first use.
+-            if chord_lists[cur].is_none() && !chord_lists_skip[cur] {
+-                let mut per_pin: Vec<Option<Vec<u32>>> = (0..pins.len()).map(|_| None).collect();
+-                let mut added: usize = 0;
+-                for e in 0..pins.len() {
+-                    let d = (e as i64 - cur as i64).unsigned_abs() as u32;
+-                    let d = d.min(pins_n - d);
+-                    if d <= MIN_CHORD_PINS {
+-                        continue;
+-                    }
+-                    mark += 1;
+-                    let mut list: Vec<u32> = Vec::new();
+-                    walk_chord(pins, cur, e, iw, &mut stamp, mark, |idx| {
+-                        list.push(idx as u32);
+-                    });
+-                    added += list.len();
+-                    per_pin[e] = Some(list);
+-                }
+-                if chord_lists_total + added <= CHORD_LIST_CACHE_CAP {
+-                    chord_lists_total += added;
+-                    chord_lists[cur] = Some(per_pin);
+-                } else {
+-                    chord_lists_skip[cur] = true;
++    if opacity > 0.0 && lines > 0 {
++        let chords = Chords::of(pins, iw, ih);
++        let mut pixels: Vec<u64> = (0..iw * ih)
++            .flat_map(|i| {
++                let (start, end) = (chords.starts[i] as u64, chords.starts[i + 1] as u64);
++                [target[i].to_bits(), start | (end - start) << 32]
++            })
++            .collect();
++        let most = target.iter().fold(1.0f64, |m, &v| m.max(v));
++        let scale = 65000.0 / most;
++        let block = (iw * ih).div_ceil(workers * 3);
++        let parts = par_map(workers * 3, workers, |i| {
++            let mut sums = vec![0u32; chords.bounds.len() / 2];
++            let (from, to) = (i * block, ((i + 1) * block).min(iw * ih));
++            if from < to {
++                unsafe {
++                    fx_sums(
++                        pixels.as_ptr(),
++                        pixels.len(),
++                        chords.crossing.as_ptr(),
++                        chords.crossing.len(),
++                        from as u64,
++                        to as u64,
++                        scale,
++                        sums.as_mut_ptr(),
++                        sums.len(),
++                    );
+                 }
+             }
+-            let mut best_e: Option<usize> = None;
+-            let mut best_s = MIN_SCORE;
+-            for e in 0..pins_n as usize {
+-                let d = (e as i64 - cur as i64).unsigned_abs() as u32;
+-                let d = d.min(pins_n - d);
+-                if d <= MIN_CHORD_PINS {
+-                    continue;
+-                }
+-                let s = if let Some(per_pin) = &chord_lists[cur] {
+-                    // The list is never empty (a walk visits at
+-                    // least one pixel); the empty case mirrors the
+-                    // on-the-fly path's `count == 0` skip.
+-                    let list = per_pin[e].as_deref().unwrap_or(&[]);
+-                    if list.is_empty() {
+-                        continue;
+-                    }
+-                    let mut sum = 0.0f64;
+-                    for &idx in list {
+-                        sum += residual[idx as usize];
+-                    }
+-                    sum / list.len() as f64
+-                } else {
+-                    mark += 1;
+-                    let (mut sum, mut count) = (0.0f64, 0usize);
+-                    walk_chord(pins, cur, e, iw, &mut stamp, mark, |idx| {
+-                        sum += residual[idx];
+-                        count += 1;
+-                    });
+-                    if count == 0 {
+-                        continue;
+-                    }
+-                    sum / count as f64
+-                };
+-                // Strictly greater: on a tie the lowest pin index
+-                // scanned so far keeps the lead (the prototype's
+-                // tie-break).
+-                if s > best_s {
+-                    best_s = s;
+-                    best_e = Some(e);
+-                }
++            sums
++        });
++        let mut sums = vec![0u32; chords.bounds.len() / 2];
++        for part in parts {
++            for (a, b) in sums.iter_mut().zip(part) {
++                *a += b;
+             }
+-            let Some(e) = best_e else { break };
+-            if let Some(per_pin) = &chord_lists[cur] {
+-                let list = per_pin[e].as_deref().unwrap_or(&[]);
+-                for &idx in list {
+-                    let idx = idx as usize;
+-                    residual[idx] = (residual[idx] - opacity).max(0.0);
+-                    canvas[idx] += opacity;
+-                }
+-            } else {
+-                mark += 1;
+-                chord.clear();
+-                walk_chord(pins, cur, e, iw, &mut stamp, mark, |idx| chord.push(idx));
+-                for &idx in &chord {
+-                    residual[idx] = (residual[idx] - opacity).max(0.0);
+-                    canvas[idx] += opacity;
+-                }
++        }
++        let mut upper = vec![0.0f64; pins.len()];
++        let room = iw.max(ih) * 4 / 3 + 16;
++        let (mut path, mut spare, mut work) =
++            (vec![0u32; room], vec![0u32; room], vec![0u64; 2 * room]);
++        unsafe {
++            fx_wind(
++                pixels.as_mut_ptr(),
++                pixels.len(),
++                chords.crossing.as_ptr(),
++                chords.crossing.len(),
++                chords.numbers.as_ptr(),
++                chords.numbers.len(),
++                chords.bounds.as_ptr(),
++                chords.bounds.len(),
++                chords.pins.as_ptr(),
++                chords.pins.len(),
++                iw as u64,
++                lines as u64,
++                opacity,
++                scale,
++                sums.as_mut_ptr(),
++                sums.len(),
++                upper.as_mut_ptr(),
++                upper.len(),
++                path.as_mut_ptr(),
++                path.len(),
++                spare.as_mut_ptr(),
++                spare.len(),
++                work.as_mut_ptr(),
++                work.len(),
++            );
++        }
++        let mut density = vec![0.0f64];
++        for (to, p) in canvas.iter_mut().zip(pixels.chunks_exact(2)) {
++            let threads = (p[1] >> 48) as usize;
++            while density.len() <= threads {
++                density.push(density[density.len() - 1] + opacity);
+             }
+-            cur = e;
++            *to = density[threads];
+         }
+     }
+     // Clip, blur (sigma 0.6, scipy's kernel and reflect boundary),
+@@ -659,29 +968,29 @@ fn string_canvas(
+         }
+         k
+     };
+-    let mut tmp = vec![0.0f64; iw * ih];
+-    for y in 0..ih {
+-        for x in 0..iw {
+-            let mut acc = 0.0f64;
+-            for (i, &k) in kernel.iter().enumerate() {
+-                let sx = reflect_index(x as isize + i as isize - radius as isize, iw);
+-                acc += k * dark[y * iw + sx];
++    let tmp = unsafe {
++        new_rows(iw * ih, iw, 32, workers, |y0, rows| {
++            for (dy, out) in rows.chunks_exact_mut(iw).enumerate() {
++                let from = &dark[(y0 + dy) * iw..][..iw];
++                let padded: Vec<f64> = (0..iw + 2 * radius)
++                    .map(|x| from[reflect_index(x as isize - radius as isize, iw)])
++                    .collect();
++                let starts: Vec<u32> = (0..kernel.len() as u32).collect();
++                weigh(&padded, &starts, &kernel, false, out);
+             }
+-            tmp[y * iw + x] = acc;
+-        }
+-    }
+-    let mut out = vec![0.0f64; iw * ih];
+-    for y in 0..ih {
+-        for x in 0..iw {
+-            let mut acc = 0.0f64;
+-            for (i, &k) in kernel.iter().enumerate() {
+-                let sy = reflect_index(y as isize + i as isize - radius as isize, ih);
+-                acc += k * tmp[sy * iw + x];
++        })
++    };
++    unsafe {
++        new_rows(iw * ih, iw, 32, workers, |y0, rows| {
++            for (dy, out) in rows.chunks_exact_mut(iw).enumerate() {
++                let y = (y0 + dy) as isize - radius as isize;
++                let starts: Vec<u32> = (0..kernel.len())
++                    .map(|i| (reflect_index(y + i as isize, ih) * iw) as u32)
++                    .collect();
++                weigh(&tmp, &starts, &kernel, true, out);
+             }
+-            out[y * iw + x] = 1.0 - acc;
+-        }
++        })
+     }
+-    out
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -759,15 +1068,21 @@ fn render_circle(s: &Settings, clean: &Image) -> Image {
+     // resampled to the internal resolution (the prototype's path:
+     // crop, resize to 512, darkness from the resized luminance).
+     let m = (side.round() as usize).clamp(1, MAX_SQUARE_SIDE);
+-    let mut lum_sq = vec![0.0f64; m * m];
+-    for j in 0..m {
+-        for i in 0..m {
+-            let px = x0 + (i as f64 + 0.5) * side / m as f64;
+-            let py = y0 + (j as f64 + 0.5) * side / m as f64;
+-            lum_sq[j * m + i] = luminance(sample_frame(&clean.pixels, w, h, px, py));
++    let whole = |v: f64| v >= 0.0 && v.fract() == 0.0;
++    let on_pixels = m as f64 == side && whole(x0) && whole(y0);
++    let lum_in = if on_pixels && x0 as usize + m <= w && y0 as usize + m <= h {
++        shrink(clean, x0 as usize, y0 as usize, m, m, INTERNAL, INTERNAL)
++    } else {
++        let mut lum_sq = vec![0.0f64; m * m];
++        for j in 0..m {
++            for i in 0..m {
++                let px = x0 + (i as f64 + 0.5) * side / m as f64;
++                let py = y0 + (j as f64 + 0.5) * side / m as f64;
++                lum_sq[j * m + i] = luminance(sample_frame(&clean.pixels, w, h, px, py));
++            }
+         }
+-    }
+-    let lum_in = resample_square(&lum_sq, m, INTERNAL);
++        resample_square(&lum_sq, m, INTERNAL)
++    };
+     // Target darkness, zeroed outside the pin circle.
+     let mut target = vec![0.0f64; INTERNAL * INTERNAL];
+     for y in 0..INTERNAL {
+@@ -793,24 +1108,29 @@ fn render_circle(s: &Settings, clean: &Image) -> Image {
+     // the prototype's PIL resize back), blended toward the original
+     // by Mix; outside the square the frame is untouched.
+     let mix = s.mix as f64 / 100.0;
+-    let mut pixels = clean.pixels.clone();
+     // Pixels whose centre falls inside the square.
+     let xa = ((x0 - 0.5).ceil() as i64).max(0);
+     let xb = ((x0 + side - 0.5).ceil() as i64 - 1).min(w as i64 - 1);
+     let ya = ((y0 - 0.5).ceil() as i64).max(0);
+     let yb = ((y0 + side - 0.5).ceil() as i64 - 1).min(h as i64 - 1);
+-    for y in ya..=yb {
+-        for x in xa..=xb {
+-            let u = (x as f64 + 0.5 - x0) / side * INTERNAL as f64;
+-            let v = (y as f64 + 0.5 - y0) / side * INTERNAL as f64;
+-            let g = sample_gray(&art, INTERNAL, u, v) as f32;
+-            let p = &mut pixels[y as usize * w + x as usize];
+-            for c in 0..3 {
+-                p[c] = g * (1.0 - mix as f32) + p[c] * mix as f32;
+-            }
+-        }
++    if xa > xb || ya > yb {
++        return clean.clone();
+     }
+-    Image::new(w, h, pixels)
++    let us = (xa..=xb)
++        .map(|x| (x as f64 + 0.5 - x0) / side * INTERNAL as f64)
++        .collect();
++    let vs = (ya..=yb)
++        .map(|y| (y as f64 + 0.5 - y0) / side * INTERNAL as f64)
++        .collect();
++    compose(
++        clean,
++        &art,
++        INTERNAL,
++        INTERNAL,
++        (xa as usize, us),
++        (ya as usize, vs),
++        mix as f32,
++    )
+ }
+ 
+ /// Internal buffer size for Full Frame: the frame's aspect ratio
+@@ -838,15 +1158,19 @@ fn render_full_frame(s: &Settings, clean: &Image) -> Image {
+     };
+     let mw = ((w as f64 * cap).round() as usize).max(1);
+     let mh = ((h as f64 * cap).round() as usize).max(1);
+-    let mut lum_grid = vec![0.0f64; mw * mh];
+-    for j in 0..mh {
+-        for i in 0..mw {
+-            let px = (i as f64 + 0.5) * w as f64 / mw as f64;
+-            let py = (j as f64 + 0.5) * h as f64 / mh as f64;
+-            lum_grid[j * mw + i] = luminance(sample_frame(&clean.pixels, w, h, px, py));
++    let lum_in = if (mw, mh) == (w, h) {
++        shrink(clean, 0, 0, w, h, iw, ih)
++    } else {
++        let mut lum_grid = vec![0.0f64; mw * mh];
++        for j in 0..mh {
++            for i in 0..mw {
++                let px = (i as f64 + 0.5) * w as f64 / mw as f64;
++                let py = (j as f64 + 0.5) * h as f64 / mh as f64;
++                lum_grid[j * mw + i] = luminance(sample_frame(&clean.pixels, w, h, px, py));
++            }
+         }
+-    }
+-    let lum_in = resample_rect(&lum_grid, mw, mh, iw, ih);
++        resample_rect(&lum_grid, mw, mh, iw, ih)
++    };
+     // Target darkness over the whole frame (no circle mask), with
+     // the Full Frame contrast curve described at
+     // [`FULL_FRAME_DARKNESS_EXPONENT`]: a stronger exponent plus a
+@@ -867,19 +1191,13 @@ fn render_full_frame(s: &Settings, clean: &Image) -> Image {
+     // frame resolution by bilinear sampling), blended toward the
+     // original by Mix.
+     let mix = s.mix as f64 / 100.0;
+-    let mut pixels = clean.pixels.clone();
+-    for y in 0..h {
+-        for x in 0..w {
+-            let u = (x as f64 + 0.5) / w as f64 * iw as f64;
+-            let v = (y as f64 + 0.5) / h as f64 * ih as f64;
+-            let g = sample_gray_rect(&art, iw, ih, u, v) as f32;
+-            let p = &mut pixels[y * w + x];
+-            for c in 0..3 {
+-                p[c] = g * (1.0 - mix as f32) + p[c] * mix as f32;
+-            }
+-        }
+-    }
+-    Image::new(w, h, pixels)
++    let us = (0..w)
++        .map(|x| (x as f64 + 0.5) / w as f64 * iw as f64)
++        .collect();
++    let vs = (0..h)
++        .map(|y| (y as f64 + 0.5) / h as f64 * ih as f64)
++        .collect();
++    compose(clean, &art, iw, ih, (0, us), (0, vs), mix as f32)
+ }
+ 
+ #[cfg(test)]
