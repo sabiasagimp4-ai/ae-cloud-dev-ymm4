@@ -115,6 +115,20 @@ pub(crate) unsafe fn convolve(src: &[f32], weights: &[f32], out: &mut [f32]) -> 
     use std::arch::x86_64::*;
     assert!(src.len() >= out.len() + weights.len() - 1);
     let mut x = 0;
+    while x + 96 <= out.len() {
+        let mut sums = [_mm256_setzero_ps(); 12];
+        for (i, &k) in weights.iter().enumerate() {
+            let weight = _mm256_set1_ps(k);
+            for (j, sum) in sums.iter_mut().enumerate() {
+                let v = unsafe { _mm256_loadu_ps(src.as_ptr().add(x + i + 8 * j)) };
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weight, v));
+            }
+        }
+        for (j, v) in sums.into_iter().enumerate() {
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(x + 8 * j), v) };
+        }
+        x += 96;
+    }
     // Four independent vectors hide latency without regrouping taps.
     while x + 32 <= out.len() {
         let mut sums = [_mm256_setzero_ps(); 4];

@@ -1,0 +1,28 @@
+diff --git a/tracks/49_xdog/crates/xdog_ffi/src/rows.rs b/tracks/49_xdog/crates/xdog_ffi/src/rows.rs
+index a7753fa..f2b3e45 100644
+--- a/tracks/49_xdog/crates/xdog_ffi/src/rows.rs
++++ b/tracks/49_xdog/crates/xdog_ffi/src/rows.rs
+@@ -26,20 +26,10 @@ impl<'a> Blur<'a> {
+     fn push(&mut self, y: usize, src: &[f32]) {
+         let w = self.row.len();
+         let dst = &mut self.ring[y % self.slots * (w + 16)..][..w];
+-        #[cfg(target_arch = "x86_64")]
+-        let start = if std::is_x86_feature_detected!("avx2") {
+-            unsafe { effect::convolve(src, self.k, dst) }
+-        } else {
+-            0
+-        };
+-        #[cfg(not(target_arch = "x86_64"))]
+-        let start = 0;
+-        for (x, v) in dst.iter_mut().enumerate().skip(start) {
+-            *v = 0.;
+-            for (i, &weight) in self.k.iter().enumerate() {
+-                *v += weight * src[x + i];
+-            }
++        extern "C" {
++            fn fx_wide(src: *const f32, n: usize, k: *const f32, m: usize, dst: *mut f32, w: usize) -> i32;
+         }
++        unsafe { assert_eq!(fx_wide(src.as_ptr(),src.len(),self.k.as_ptr(),self.k.len(),dst.as_mut_ptr(),w),0); }
+     }
+     fn vertical(&mut self, y: usize, h: usize) {
+         let w = self.row.len();
