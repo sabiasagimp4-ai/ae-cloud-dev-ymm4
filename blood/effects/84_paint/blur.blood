@@ -1,0 +1,175 @@
+namespace paint
+
+// Blurs with clamped edges. Every sample is `((0 + s0 k0) + s1 k1) + ...` in
+// f32, so a tap costs one multiplication and one addition, and the best that
+// can be done is to keep both units busy: twelve sums at a time.
+
+/// Twelve sums at once: `R` rows of `V` vectors, `from` apart, into rows `to`
+/// apart.
+@inline(always) @overflow(wrap) fn block(src: [f32], at: u64, step: u64, kernel: [f32], mut out: [f32], into: u64, from: u64, to: u64, V: u64, R: u64) {
+    let acc = [f8(0.0); 12]
+    let base = at
+    for k in 0..kernel.len() {
+        let w = f8(kernel[k])
+        for j in 0..R {
+            // One look at the length for all vectors of the row.
+            let line = src[(base + j * from)..]
+            if line.len() < 8 * V { break }
+            for i in 0..V { acc[j * V + i] = acc[j * V + i] + load(line, 8 * i) * w }
+        }
+        base = base + step
+    }
+    for j in 0..R { for i in 0..V { acc[j * V + i].store_slice(mut out, into + j * to + 8 * i) } }
+}
+
+/// Four numbers in each of eight rows.
+@inline(always) @overflow(wrap) fn fours(src: [f32], at: u64, step: u64, kernel: [f32], mut out: [f32], into: u64, from: u64, to: u64) {
+    let acc = [f8(0.0); 4]
+    let base = at
+    for k in 0..kernel.len() {
+        let w = f8(kernel[k])
+        for j in 0..4 {
+            let a = std.simd.f32x4.load_slice(src, base + 2 * j * from).to_array()
+            let b = std.simd.f32x4.load_slice(src, base + (2 * j + 1) * from).to_array()
+            let v = std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+            acc[j] = acc[j] + v * w
+        }
+        base = base + step
+    }
+    for j in 0..4 {
+        let a = acc[j].to_array()
+        std.simd.f32x4.from_array([a[0], a[1], a[2], a[3]]).store_slice(mut out, into + 2 * j * to)
+        std.simd.f32x4.from_array([a[4], a[5], a[6], a[7]]).store_slice(mut out, into + (2 * j + 1) * to)
+    }
+}
+
+/// `out[j to + i] = sum over k of src[j from + i + k step] kernel[k]` for `i`
+/// below `across` and `j` below `rows`. `shape`: across, rows, from, to.
+@export("fx_weigh") pub fn weigh(src: [f32], step: u64, kernel: [f32], mut out: [f32], shape: [u64]) -> i32 {
+    weigh_at(src, 0, step, kernel, mut out, 0, shape[0], shape[1], shape[2], shape[3])
+    0
+}
+
+@overflow(wrap) fn weigh_at(src: [f32], at: u64, step: u64, kernel: [f32], mut out: [f32], into: u64, across: u64, rows: u64, from: u64, to: u64) {
+    let j: u64 = 0
+    while across == 4 && j + 8 <= rows {
+        fours(src, at + j * from, step, kernel, mut out, into + j * to, from, to)
+        j = j + 8
+    }
+    while j < rows {
+        let (s, o) = (at + j * from, into + j * to)
+        let i: u64 = 0
+        let n: u64 = 1
+        if rows - j >= 4 && across < 96 {
+            n = 4
+            while i + 24 <= across {
+                block(src, s + i, step, kernel, mut out, o + i, from, to, 3, 4)
+                i = i + 24
+            }
+            while i + 8 <= across {
+                block(src, s + i, step, kernel, mut out, o + i, from, to, 1, 4)
+                i = i + 8
+            }
+        } else {
+            while i + 96 <= across {
+                block(src, s + i, step, kernel, mut out, o + i, from, to, 12, 1)
+                i = i + 96
+            }
+            while i + 24 <= across {
+                block(src, s + i, step, kernel, mut out, o + i, from, to, 3, 1)
+                i = i + 24
+            }
+            while i + 8 <= across {
+                block(src, s + i, step, kernel, mut out, o + i, from, to, 1, 1)
+                i = i + 8
+            }
+        }
+        for r in 0..n {
+            for x in i..across {
+                let a: f32 = 0.0
+                for k in 0..kernel.len() { a = a + src[s + r * from + x + k * step] * kernel[k] }
+                out[o + r * to + x] = a
+            }
+        }
+        j = j + n
+    }
+}
+
+/// Numbers in a row of a strip: eight pixels.
+const ROW: u64 = 24
+
+/// The colours of a strip after the pass along x, blurred along y with a wide
+/// kernel and packed. Only the steps of 1/255 are asked for, so an
+/// approximation with a known bound tells nearly all of them: the kernel as a
+/// cubic spline with a knot every `every` rows plus a plain sum. Where the
+/// steps at both ends of the bound differ, the kernel itself decides.
+///
+/// `plan`: every, margin, reach; `bounds`: end, bound, drift; `lines`, `a`
+/// and `b`: working memory for the rows with their margins and two passes of
+/// sums.
+@export("fx_steps") @overflow(wrap) pub fn steps(
+    rows: [f32], kernel: [f32], plan: [u64], bounds: [f32], near: [f32], far: [f32], spline: [f32],
+    mut lines: [f32], mut a: [f32], mut b: [f32], mut px: [u32]
+) -> i32 {
+    let h = rows.len() / ROW
+    let (d, margin, reach) = (plan[0], plan[1], plan[2])
+    let r = kernel.len() / 2
+    let tall = h + 2 * margin
+    let knots = (h - 1) / d + 4
+    let sums = knots + 2 * reach
+
+    let most = f8(0.0)
+    let odd = w8(0)
+    for k in 0..tall {
+        let y = if k > margin { std.num.min(k - margin, h - 1) } else { 0 }
+        for i in 0..3 {
+            let v = load(rows, y * ROW + 8 * i)
+            v.store_slice(mut lines, k * ROW + 8 * i)
+            let v = v.abs()
+            odd = odd | std.simd.u32x8.select(v == v, w8(0), w8(1))
+            most = std.simd.f32x8.select(v > most, v, most)
+        }
+    }
+    let m = most.reduce_max()
+    // With something that is not a number, all are in doubt.
+    if odd.reduce_max() != 0 { m = 1.0 / 0.0 }
+    let slack = f8(m * (bounds[1] + tall.to_f32() * bounds[2]))
+
+    weigh_at(lines, (margin - (reach + 1) * d - (2 * d - 1)) * ROW, ROW, near, mut a, 0, ROW, sums, d * ROW, ROW)
+    weigh_at(a, 0, ROW, far, mut b, 0, ROW, knots, ROW, ROW)
+
+    // The plain sum over the kernel's length.
+    let sum = [f8(0.0); 3]
+    for k in (margin - r)..(margin + r) {
+        for i in 0..3 { sum[i] = sum[i] + load(lines, k * ROW + 8 * i) }
+    }
+    let end = f8(bounds[0])
+    let from = (margin - r) * ROW
+    for y in 0..h {
+        let knot = y / d * ROW
+        let s = 4 * (y % d)
+        let (w0, w1, w2, w3) = (f8(spline[s]), f8(spline[s + 1]), f8(spline[s + 2]), f8(spline[s + 3]))
+        let found = [w8(0); 3]
+        for i in 0..3 {
+            sum[i] = sum[i] + load(lines, (y + margin + r) * ROW + 8 * i)
+            let at = knot + 8 * i
+            let v = (w0 * load(b, at) + w1 * load(b, at + ROW)) + (w2 * load(b, at + 2 * ROW) + w3 * load(b, at + 3 * ROW))
+            let v = v + sum[i] * end
+            sum[i] = sum[i] - load(lines, (y + margin - r) * ROW + 8 * i)
+            let (lo, hi) = (steps8(v - slack), steps8(v + slack))
+            // Not a number is in doubt, too.
+            let sure = std.simd.u32x8.select(v == v, lo ^ hi, w8(1)) | std.simd.u32x8.select(slack == slack, w8(0), w8(1))
+            found[i] = lo
+            if (sure == w8(0)).bitmask() != 255 {
+                block(lines, from + y * ROW + 8 * i, ROW, kernel, mut a, 0, 0, 0, 1, 1)
+                found[i] = steps8(load(a, 0))
+            }
+        }
+        let (p, q, s) = (found[0].to_array(), found[1].to_array(), found[2].to_array())
+        let red = std.simd.u32x8.from_array([p[0], p[3], p[6], q[1], q[4], q[7], s[2], s[5]])
+        let green = std.simd.u32x8.from_array([p[1], p[4], p[7], q[2], q[5], s[0], s[3], s[6]])
+        let blue = std.simd.u32x8.from_array([p[2], p[5], q[0], q[3], q[6], s[1], s[4], s[7]])
+        (red | (green << w8(8)) | (blue << w8(16))).store_slice(mut px, 8 * y)
+    }
+    0
+}

@@ -1,0 +1,158 @@
+namespace paint
+
+// How deep the pixels are inside their regions, and the ridges of that.
+
+/// A column without a pixel of another region.
+const NONE: u32 = 65535
+const FAR: i32 = 1073741824
+/// Columns further away than this are left to the parabolas.
+const NEAR: u64 = 32
+
+@inline(always) fn i8s(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline(always) fn ints(v: [i32], at: u64) -> simd<i32, 8> { std.simd.i32x8.load_slice(v, at) }
+
+/// The depths of the runs (start, end, label) of some rows from the first
+/// one's pixel `base` on. `heights`: distances up or down to another region;
+/// `columns`: first and last one of every region; the rest is working memory
+/// of a row's length and a few more.
+@export("fx_depths") @overflow(wrap) pub fn depths(
+    heights: [u16], runs: [u32], columns: [u32], base: u64, w: u64, mut out: [f32],
+    mut squares: [i32], mut found: [i32], mut stack: [i32]
+) -> i32 {
+    let ramp = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    for i in 0..runs.len() / 3 {
+        let (a, b) = (runs[3 * i].to_u64(), runs[3 * i + 1].to_u64())
+        let label = runs[3 * i + 2].to_u64()
+        let left = a % w > columns[2 * label].to_u64()
+        let right = (b - 1) % w < columns[2 * label + 1].to_u64()
+        let n = b - a
+        let to = a - base
+        // Whole vectors, the rest is not looked at.
+        let groups = (n + 7) / 8
+        if left {
+            // Look at the columns around, nearest first, while that helps.
+            // (Not for the first column: there the parabolas are what they
+            // are.)
+            for g in 0..groups + 9 { i8s(FAR).store_slice(mut squares, 8 * g) }
+            for x in 0..n {
+                let v = heights[a + x].to_u32()
+                if v != NONE { squares[NEAR + x] = (v * v).to_i32() }
+            }
+            let most = i8s(0)
+            for g in 0..groups {
+                let x = i8s((8 * g + 1).to_i32()) + ramp
+                let e = x
+                if right { e = std.simd.i32x8.min(x, i8s(n.to_i32() + 1) - x) } else { e = std.simd.i32x8.min(x, i8s(32768)) }
+                let d = std.simd.i32x8.min(ints(squares, NEAR + 8 * g), e * e)
+                // Nothing beyond the run counts.
+                let d = std.simd.i32x8.select(x > i8s(n.to_i32()), i8s(0), d)
+                d.store_slice(mut found, 8 * g)
+                most = std.simd.i32x8.max(most, d)
+            }
+            if (most > i8s(1024)).bitmask() == 0 {
+                let k: u64 = 1
+                while (most > i8s((k * k).to_i32())).bitmask() != 0 {
+                    most = i8s(0)
+                    for g in 0..groups {
+                        let two = std.simd.i32x8.min(ints(squares, NEAR + 8 * g - k), ints(squares, NEAR + 8 * g + k))
+                        let d = std.simd.i32x8.min(ints(found, 8 * g), two + i8s((k * k).to_i32()))
+                        d.store_slice(mut found, 8 * g)
+                        most = std.simd.i32x8.max(most, d)
+                    }
+                    k += 1
+                }
+                for g in 0..groups {
+                    let v = std.simd.i32x8.to_f32(ints(found, 8 * g)).sqrt()
+                    if to + 8 * g + 8 <= out.len() && 8 * g + 8 <= n {
+                        v.store_slice(mut out, to + 8 * g)
+                    } else {
+                        let v = v.to_array()
+                        for x in 8 * g..n { out[to + x] = v[x - 8 * g] }
+                    }
+                }
+                continue
+            }
+        }
+        // The lower envelope of parabolas (Meijster et al. 2000), one per
+        // column. With `left`, column 0 is the one beside the run. Column,
+        // square of the height, and where it begins to be the nearest.
+        let first: i32 = if left { 1 } else { 0 }
+        let depth: u64 = 0
+        if left {
+            stack[0] = 0
+            stack[1] = 0
+            stack[2] = -FAR
+            depth = 1
+        }
+        for j in 0..(if right { n + 1 } else { n }) {
+            let v: u32 = if j < n { heights[a + j].to_u32() } else { 0 }
+            if v == NONE { continue }
+            let (x, g) = (j.to_i32() + first, (v * v).to_i32())
+            let start = -FAR
+            while depth > 0 {
+                let top = 3 * (depth - 1)
+                let (sx, gs) = (stack[top], stack[top + 1])
+                let over = (x * x + g) - (sx * sx + gs)
+                // Such small whole numbers never round up to the next one.
+                let sep = (over.to_f64() / (2 * (x - sx)).to_f64()).to_i32()
+                if sep >= stack[top + 2] {
+                    start = sep + 1
+                    break
+                }
+                depth -= 1
+            }
+            stack[3 * depth] = x
+            stack[3 * depth + 1] = g
+            stack[3 * depth + 2] = start
+            depth += 1
+        }
+        if depth == 0 {
+            for x in 0..n { out[to + x] = 46340.950001051984 }
+            continue
+        }
+        let end = n.to_i32() + first
+        while depth > 0 {
+            depth -= 1
+            let (sx, gs) = (stack[3 * depth], stack[3 * depth + 1])
+            let from = std.num.max(stack[3 * depth + 2], first)
+            let x = from
+            while x + 8 <= end {
+                let d = i8s(x - sx) + ramp
+                std.simd.i32x8.to_f32(d * d + i8s(gs)).sqrt().store_slice(mut out, to + (x - first).to_u64())
+                x += 8
+            }
+            while x < end {
+                out[to + (x - first).to_u64()] = ((x - sx) * (x - sx) + gs).to_f32().sqrt()
+                x += 1
+            }
+            end = std.num.min(end, from)
+        }
+    }
+    0
+}
+
+/// The pixels of a row that no neighbour with their label is deeper than,
+/// 8 at a time from the second one on; returns how many. `above`, `here` and
+/// `below`: where the three rows start.
+@export("fx_tops") @overflow(wrap) pub fn tops(labels: [i32], depths: [f32], above: u64, here: u64, below: u64, n: u64, mut out: [u32]) -> i32 {
+    let count: u64 = 0
+    for g in 0..n / 8 {
+        let at = 1 + 8 * g
+        let own = ints(labels, here + at)
+        let deep = load(depths, here + at)
+        let any = f8(0.0) > f8(0.0)
+        for row in [above, here, below] {
+            for x in 0..3 {
+                let i = row + at + x - 1
+                any = any | ((ints(labels, i) == own) & (load(depths, i) > deep))
+            }
+        }
+        let bits = any.bitmask() ^ 255
+        while bits != 0 {
+            out[count] = (here + at).to_u32() + bits.trailing_zeros()
+            count += 1
+            bits = bits & (bits - 1)
+        }
+    }
+    count.to_i32()
+}

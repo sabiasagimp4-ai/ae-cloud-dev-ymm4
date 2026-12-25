@@ -1,0 +1,114 @@
+namespace paint
+
+// Rows of the frame in and out, a multiple of eight pixels.
+
+/// BGRA bytes to (r g b); with `alpha` (of any length but 0) premultiplied,
+/// straight first as the host decodes it.
+@export("fx_row_in") @overflow(wrap) pub fn row_in(px: [u32], mut out: [f32], mut alpha: [f32]) -> i32 {
+    for g in 0..px.len() / 8 {
+        let v = std.simd.u32x8.load_slice(px, 8 * g)
+        let (r, g8, b) = (part(v, 2), part(v, 1), part(v, 0))
+        if alpha.len() != 0 {
+            let a = part(v, 3)
+            let some = a > f8(0.0)
+            let c = [r, g8, b]
+            for i in 0..3 { c[i] = std.simd.f32x8.select(some, c[i] / a, f8(0.0)) * a }
+            r = c[0]
+            g8 = c[1]
+            b = c[2]
+            a.store_slice(mut alpha, 8 * g)
+        }
+        together(r, g8, b, mut out, 24 * g)
+    }
+    0
+}
+
+/// Rec.709 luma.
+@export("fx_lumas") pub fn lumas(px: [f32], mut out: [f32]) -> i32 {
+    for g in 0..out.len() / 8 {
+        let c = colours(px, 24 * g)
+        (c[0] * f8(0.2126) + c[1] * f8(0.7152) + c[2] * f8(0.0722)).store_slice(mut out, 8 * g)
+    }
+    0
+}
+
+/// Colours in steps of 1/255, a byte each.
+@export("fx_packs") pub fn packs(px: [f32], mut out: [u32]) -> i32 {
+    for g in 0..out.len() / 8 {
+        let c = colours(px, 24 * g)
+        let v = steps8(c[0]) | (steps8(c[1]) << w8(8)) | (steps8(c[2]) << w8(16))
+        v.store_slice(mut out, 8 * g)
+    }
+    0
+}
+
+/// The sums of the channels; 1 if all numbers are whole multiples of 2^-31
+/// from 0 to 1. Then up to 2^22 of them add up exactly, in any order.
+@export("fx_sums") pub fn sums(px: [f32], mut out: [f64]) -> i32 {
+    let one = f8(2147483648.0)
+    let whole: u32 = 255
+    let acc = [d4(0.0); 6]
+    for g in 0..px.len() / 24 {
+        for k in 0..3 {
+            let v = load(px, 24 * g + 8 * k)
+            let u = v * one
+            // From 2^23 on every number is whole; below, adding it and taking
+            // it away again rounds.
+            let m = f8(8388608.0)
+            let even = (u >= m) | (((u + m) - m) == u)
+            whole = whole & (even & (u >= f8(0.0)) & (u <= one)).bitmask()
+            let a = v.to_array()
+            acc[2 * k] = acc[2 * k] + std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+            acc[2 * k + 1] = acc[2 * k + 1] + std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()])
+        }
+    }
+    for c in 0..3 { out[c] = 0.0 }
+    let i: u64 = 0
+    for k in 0..6 {
+        let a = acc[k].to_array()
+        for l in 0..4 {
+            out[i % 3] = out[i % 3] + a[l]
+            i += 1
+        }
+    }
+    if whole == 255 { 1 } else { 0 }
+}
+
+/// The painting (`flat`: packed, else `shaded`: numbers) mixed with the
+/// source, as BGRA bytes; without `alpha` it is 1 everywhere.
+@export("fx_row_out") @overflow(wrap) pub fn row_out(src: [f32], flat: [u32], shaded: [f32], mix: f32, alpha: [f32], mut out: [u32]) -> i32 {
+    let one = f8(1.0)
+    let m = f8(mix)
+    for g in 0..out.len() / 8 {
+        let from = colours(src, 24 * g)
+        let to = [one; 3]
+        if flat.len() != 0 {
+            let v = std.simd.u32x8.load_slice(flat, 8 * g)
+            to = [part(v, 0), part(v, 1), part(v, 2)]
+        } else {
+            to = colours(shaded, 24 * g)
+        }
+        let c = [one; 3]
+        for i in 0..3 { c[i] = from[i] + (to[i] - from[i]) * m }
+        let a = one
+        if alpha.len() != 0 {
+            a = load(alpha, 8 * g)
+            let k = one / a
+            let few = a <= f8(1.0e-6)
+            for i in 0..3 {
+                let v = std.simd.f32x8.select(a == one, c[i], c[i] * k)
+                c[i] = std.simd.f32x8.select(few, f8(0.0), v) * a
+            }
+        }
+        let v = byte8(c[2]) | (byte8(c[1]) << w8(8)) | (byte8(c[0]) << w8(16)) | (byte8(a) << w8(24))
+        v.store_slice(mut out, 8 * g)
+    }
+    0
+}
+
+/// The nearest byte; 0 for what is not a number.
+@inline(always) fn byte8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let v = std.simd.f32x8.select(v > f8(0.0), v, f8(0.0))
+    let v = std.simd.f32x8.select(v < f8(1.0), v, f8(1.0))
+    std.simd.f32x8.to_u32(v * f8(255.0) + f8(0.5))
+}

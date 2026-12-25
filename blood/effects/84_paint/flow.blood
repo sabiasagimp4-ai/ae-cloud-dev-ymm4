@@ -1,0 +1,120 @@
+namespace paint
+
+// Gradients, and the directions across them.
+
+/// (xx, xy, yy) of the central differences around the numbers of the middle
+/// one of three rows, which have one more number on either side.
+@export("fx_products") pub fn products(up: [f32], here: [f32], down: [f32], mut out: [f32]) -> i32 {
+    for g in 0..out.len() / 24 {
+        let at = 8 * g + 1
+        let x = (load(here, at + 1) - load(here, at - 1)) * f8(0.5)
+        let y = (load(down, at) - load(up, at)) * f8(0.5)
+        together(x * x, x * y, y * y, mut out, 24 * g)
+    }
+    0
+}
+
+const PI_2: f64 = 1.5707963267948966
+const PI: f64 = 3.141592653589793
+
+@inline(always) fn horner(c: [f64], x: simd<f64, 4>) -> simd<f64, 4> {
+    let i = c.len() - 1
+    let v = d4(c[i])
+    while i > 0 {
+        i -= 1
+        v = v * x + d4(c[i])
+    }
+    v
+}
+
+@inline(always) fn negate(v: simd<f64, 4>, where: simd<bool, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.select(where, v.neg(), v)
+}
+
+/// x halved twice before the series.
+@inline(always) fn atan_unit(x: simd<f64, 4>) -> simd<f64, 4> {
+    let one = d4(1.0)
+    let x = x / (one + (one + x * x).sqrt())
+    let x = x / (one + (one + x * x).sqrt())
+    let c: [f64; 13] = [1.0, -1.0 / 3.0, 1.0 / 5.0, -1.0 / 7.0, 1.0 / 9.0, -1.0 / 11.0, 1.0 / 13.0, -1.0 / 15.0, 1.0 / 17.0, -1.0 / 19.0, 1.0 / 21.0, -1.0 / 23.0, 1.0 / 25.0]
+    d4(4.0) * x * horner(c, x * x)
+}
+
+/// The angle of (x, y); both finite.
+@inline(always) fn atan2(y: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = d4(0.0)
+    let (ax, ay) = (x.abs(), y.abs())
+    let flat = ay <= ax
+    let num = std.simd.f64x4.select(flat, y, x)
+    let den = std.simd.f64x4.select(flat, x, y)
+    // The quotient is within [-1, 1]; 0/0 is replaced at the end.
+    let a = atan_unit(num / den)
+    let a = std.simd.f64x4.select(flat, a, a.neg())
+    // flat: 0 if x > 0 else +-pi; steep: +-pi/2.
+    let turn = std.simd.f64x4.select(flat, d4(PI), d4(PI_2))
+    let up = (flat & (y >= zero)) | (y > zero)
+    let turned = a + std.simd.f64x4.select(up, turn, turn.neg())
+    let v = std.simd.f64x4.select(flat & (x > zero), a, turned)
+    std.simd.f64x4.select(ax + ay == zero, zero, v)
+}
+
+const MAGIC: f64 = 6755399441055744.0
+
+/// Of angles up to 10^9.
+@inline(always) @overflow(wrap) fn sin_cos(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    // To the nearest quadrant, half away from zero.
+    let t = x * d4(0.6366197723675814)
+    let below = t.to_array()
+    let minus = std.simd.boolx4.from_array([
+        below[0].to_bits() >> 63 != 0, below[1].to_bits() >> 63 != 0, below[2].to_bits() >> 63 != 0, below[3].to_bits() >> 63 != 0])
+    let v = t.abs() + d4(0.49999999999999994)
+    let k = (v + d4(MAGIC)) - d4(MAGIC)
+    let k = negate(std.simd.f64x4.select(k > v, k - d4(1.0), k), minus)
+    let r = (x - k * d4(PI_2)) - k * d4(6.123233995736766e-17)
+    let r2 = r * r
+    let S: [f64; 6] = [1.0, -1.0 / 6.0, 1.0 / 120.0, -1.0 / 5040.0, 1.0 / 362880.0, -1.0 / 39916800.0]
+    let C: [f64; 7] = [1.0, -0.5, 1.0 / 24.0, -1.0 / 720.0, 1.0 / 40320.0, -1.0 / 3628800.0, 1.0 / 479001600.0]
+    let s = r * horner(S, r2)
+    let c = horner(C, r2)
+    let q = (k + d4(MAGIC)).to_array()
+    let odd = [false; 4]
+    let (sa, sb) = ([false; 4], [false; 4])
+    for i in 0..4 {
+        let n = q[i].to_bits()
+        odd[i] = n & 1 != 0
+        sa[i] = n & 2 != 0
+        sb[i] = (n + 1) & 2 != 0
+    }
+    let odd = std.simd.boolx4.from_array(odd)
+    (negate(std.simd.f64x4.select(odd, c, s), std.simd.boolx4.from_array(sa)),
+     negate(std.simd.f64x4.select(odd, s, c), std.simd.boolx4.from_array(sb)))
+}
+
+@inline(always) fn row(j: [f32], c: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([j[c], j[3 + c], j[6 + c], j[9 + c]])
+}
+
+/// The unit vectors across the gradients that four tensors (xx, xy, yy) stand
+/// for, turned by the angles `phi` if there are any. 1 if something is out of
+/// the range for this.
+@export("fx_directions") pub fn directions(j: [f32], phi: [f64], mut out: [f32]) -> i32 {
+    let b = d4(2.0) * wide4(row(j, 1))
+    let a = wide4(row(j, 0) - row(j, 2))
+    if (((b - b) + (a - a)) == d4(0.0)).bitmask() != 15 { return 1 }
+    let (sin, cos) = sin_cos(d4(0.5) * atan2(b, a) + d4(PI_2))
+    let (x, y) = (narrow4(cos), narrow4(sin))
+    if phi.len() != 0 {
+        let p = std.simd.f64x4.load_slice(phi, 0)
+        if (p.abs() <= d4(1.0e9)).bitmask() != 15 { return 1 }
+        let (sin, cos) = sin_cos(p)
+        let (dx, dy) = (wide4(x), wide4(y))
+        x = narrow4(dx * cos - dy * sin)
+        y = narrow4(dx * sin + dy * cos)
+    }
+    let (x, y) = (x.to_array(), y.to_array())
+    for i in 0..4 {
+        out[2 * i] = x[i]
+        out[2 * i + 1] = y[i]
+    }
+    0
+}
