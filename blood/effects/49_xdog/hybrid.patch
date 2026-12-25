@@ -1,0 +1,39 @@
+diff --git a/tracks/49_xdog/crates/xdog_plugin/src/effect.rs b/tracks/49_xdog/crates/xdog_plugin/src/effect.rs
+index eed13ba..e078edb 100644
+--- a/tracks/49_xdog/crates/xdog_plugin/src/effect.rs
++++ b/tracks/49_xdog/crates/xdog_plugin/src/effect.rs
+@@ -126,12 +126,28 @@ fn blur_h(src: &[f32], width: usize, height: usize, weights: &[f32], workers: us
+             for (slot, &sx) in padded.iter_mut().zip(&clamp_indices) {
+                 *slot = src_row[sx];
+             }
+-            // Keep tap-major accumulation and a zero-initialized destination.
+-            // Each output pixel therefore sees exactly the legacy tap order.
+-            for (tap, &weight) in weights.iter().enumerate() {
+-                for (x, out) in out_row.iter_mut().enumerate() {
+-                    *out += weight * padded[x + tap];
+-                }
++            extern "C" {
++                fn fx_convolve(
++                    src: *const f32,
++                    n: usize,
++                    weights: *const f32,
++                    k: usize,
++                    dst: *mut f32,
++                    m: usize,
++                ) -> i32;
++            }
++            unsafe {
++                assert_eq!(
++                    fx_convolve(
++                        padded.as_ptr(),
++                        padded.len(),
++                        weights.as_ptr(),
++                        weights.len(),
++                        out_row.as_mut_ptr(),
++                        width
++                    ),
++                    0
++                );
+             }
+         }
+     });

@@ -1,0 +1,21 @@
+namespace xdog
+
+// Independent columns share the same tap order.
+@export("fx_convolve") pub fn convolve(src: [f32], weights: [f32], mut dst: [f32]) -> i32 {
+    let x: u64 = 0
+    while x + 8 <= dst.len() {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..weights.len() {
+            sum += std.simd.f32x8.splat(weights[i]) * std.simd.f32x8.load_slice(src, x+i)
+        }
+        sum.store_slice(mut dst, x)
+        x += 8
+    }
+    while x < dst.len() {
+        let v: f32 = 0.0
+        for i in 0..weights.len() { v += weights[i] * src[x+i] }
+        dst[x] = v
+        x += 1
+    }
+    0
+}

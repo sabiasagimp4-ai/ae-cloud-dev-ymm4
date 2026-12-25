@@ -1,0 +1,4 @@
+Package {
+    name: "xdog"
+    ffi: Ffi { symbols: ["fx_*"] }
+}
