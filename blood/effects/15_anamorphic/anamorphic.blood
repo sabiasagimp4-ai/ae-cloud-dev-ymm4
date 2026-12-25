@@ -25,3 +25,58 @@ namespace anamorphic
     }
     0
 }
+
+// Sums a row over pairs of taps, 64 neighbouring values at a time: the first
+// weight times src[from + x], every other one times the two values at its
+// distance. With `grow` the sums start from `out`. The caller handles what is
+// left beside whole groups of 64.
+@export("fx_pairs") pub fn pairs(src: [f32], from: u64, at: [u64], weights: [f32], grow: bool, mut out: [f32]) -> i32 {
+    let n = weights.len()
+    let x: u64 = 0
+    while x + 64 <= out.len() {
+        let k = std.simd.f32x8.splat(weights[0])
+        let own = src[from + x..from + x + 64]
+        let a = k * std.simd.f32x8.load_slice(own, 0)
+        let b = k * std.simd.f32x8.load_slice(own, 8)
+        let c = k * std.simd.f32x8.load_slice(own, 16)
+        let d = k * std.simd.f32x8.load_slice(own, 24)
+        let e = k * std.simd.f32x8.load_slice(own, 32)
+        let f = k * std.simd.f32x8.load_slice(own, 40)
+        let g = k * std.simd.f32x8.load_slice(own, 48)
+        let h = k * std.simd.f32x8.load_slice(own, 56)
+        if grow {
+            let start = out[x..x + 64]
+            a = std.simd.f32x8.load_slice(start, 0) + a
+            b = std.simd.f32x8.load_slice(start, 8) + b
+            c = std.simd.f32x8.load_slice(start, 16) + c
+            d = std.simd.f32x8.load_slice(start, 24) + d
+            e = std.simd.f32x8.load_slice(start, 32) + e
+            f = std.simd.f32x8.load_slice(start, 40) + f
+            g = std.simd.f32x8.load_slice(start, 48) + g
+            h = std.simd.f32x8.load_slice(start, 56) + h
+        }
+        for i in 1..n {
+            let k = std.simd.f32x8.splat(weights[i])
+            let left = src[from + x - at[i]..from + x - at[i] + 64]
+            let right = src[from + x + at[i]..from + x + at[i] + 64]
+            a = a + k * (std.simd.f32x8.load_slice(left, 0) + std.simd.f32x8.load_slice(right, 0))
+            b = b + k * (std.simd.f32x8.load_slice(left, 8) + std.simd.f32x8.load_slice(right, 8))
+            c = c + k * (std.simd.f32x8.load_slice(left, 16) + std.simd.f32x8.load_slice(right, 16))
+            d = d + k * (std.simd.f32x8.load_slice(left, 24) + std.simd.f32x8.load_slice(right, 24))
+            e = e + k * (std.simd.f32x8.load_slice(left, 32) + std.simd.f32x8.load_slice(right, 32))
+            f = f + k * (std.simd.f32x8.load_slice(left, 40) + std.simd.f32x8.load_slice(right, 40))
+            g = g + k * (std.simd.f32x8.load_slice(left, 48) + std.simd.f32x8.load_slice(right, 48))
+            h = h + k * (std.simd.f32x8.load_slice(left, 56) + std.simd.f32x8.load_slice(right, 56))
+        }
+        a.store_slice(mut out, x + 0)
+        b.store_slice(mut out, x + 8)
+        c.store_slice(mut out, x + 16)
+        d.store_slice(mut out, x + 24)
+        e.store_slice(mut out, x + 32)
+        f.store_slice(mut out, x + 40)
+        g.store_slice(mut out, x + 48)
+        h.store_slice(mut out, x + 56)
+        x += 64
+    }
+    0
+}

@@ -1,10 +1,10 @@
 diff --git a/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs b/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
-index 66c3db6..7b37a01 100644
+index 5d56723..f1765fd 100644
 --- a/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
 +++ b/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
-@@ -84,14 +84,11 @@ impl Blur {
+@@ -88,14 +88,11 @@ impl Blur {
  }
-
+ 
  fn accum(dst: &mut [f32], src: &[f32], scale: f32) {
 -    #[cfg(target_arch = "x86_64")]
 -    if std::is_x86_feature_detected!("avx2") {
@@ -19,5 +19,83 @@ index 66c3db6..7b37a01 100644
 +    assert_eq!(src.len(),dst.len());
 +    unsafe {assert_eq!(fx_light(src.as_ptr(),src.len(),dst.as_mut_ptr(),dst.len(),scale),0);}
  }
-
+ 
  #[cfg(target_arch = "x86_64")]
+diff --git a/tracks/15_anamorphic/crates/anamorphic_ffi/src/streak.rs b/tracks/15_anamorphic/crates/anamorphic_ffi/src/streak.rs
+index f32ce01..ccb0b5a 100644
+--- a/tracks/15_anamorphic/crates/anamorphic_ffi/src/streak.rs
++++ b/tracks/15_anamorphic/crates/anamorphic_ffi/src/streak.rs
+@@ -253,45 +253,36 @@ fn ordered(
+ #[cfg(target_arch = "x86_64")]
+ #[target_feature(enable = "avx2")]
+ fn sum_pairs<const ADD: bool>(src: &[f32], from: usize, taps: &[(usize, f32)], out: &mut [f32]) {
+-    use std::arch::x86_64::*;
+-    const N: usize = BLOCK / 8;
++    extern "C" {
++        fn fx_pairs(
++            src: *const f32,
++            src_len: usize,
++            from: u64,
++            at: *const u64,
++            at_len: usize,
++            weights: *const f32,
++            weights_len: usize,
++            grow: bool,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++    }
++    let (at, weights): (Vec<u64>, Vec<f32>) = taps.iter().map(|t| (t.0 as u64, t.1)).unzip();
++    // The kernel checks its indices.
++    let run = |from: usize, out: &mut [f32]| unsafe {
++        let (src, from) = ((src.as_ptr(), src.len()), from as u64);
++        let (at, weights) = ((at.as_ptr(), at.len()), (weights.as_ptr(), weights.len()));
++        let (to, n) = (out.as_mut_ptr(), out.len());
++        let code = fx_pairs(src.0, src.1, from, at.0, at.1, weights.0, weights.1, ADD, to, n);
++        assert_eq!(code, 0);
++    };
+     let w = out.len();
+-    let far = taps.iter().map(|t| t.0).max().unwrap_or(0);
+-    assert!(w >= BLOCK && from >= far && from + w + far <= src.len() && taps[0].0 == 0);
+     // What the last block shares with the one before it must be read first.
+-    let last: [f32; BLOCK] = std::array::from_fn(|i| out[w - BLOCK + i]);
+-    let mut x = 0;
+-    while x < w {
+-        let at = x.min(w - BLOCK);
+-        // SAFETY: every index is within the bounds checked above.
+-        unsafe {
+-            let p = src.as_ptr().add(from + at);
+-            let k = _mm256_set1_ps(taps[0].1);
+-            let start = if at < x {
+-                last.as_ptr()
+-            } else {
+-                out.as_ptr().add(at)
+-            };
+-            let mut sums = [_mm256_setzero_ps(); N];
+-            for (j, sum) in sums.iter_mut().enumerate() {
+-                *sum = _mm256_mul_ps(k, _mm256_loadu_ps(p.add(8 * j)));
+-                if ADD {
+-                    *sum = _mm256_add_ps(_mm256_loadu_ps(start.add(8 * j)), *sum);
+-                }
+-            }
+-            for &(d, k) in &taps[1..] {
+-                let k = _mm256_set1_ps(k);
+-                for (j, sum) in sums.iter_mut().enumerate() {
+-                    let a = _mm256_loadu_ps(p.sub(d).add(8 * j));
+-                    let v = _mm256_add_ps(a, _mm256_loadu_ps(p.add(d + 8 * j)));
+-                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(k, v));
+-                }
+-            }
+-            for (j, sum) in sums.into_iter().enumerate() {
+-                _mm256_storeu_ps(out.as_mut_ptr().add(at + 8 * j), sum);
+-            }
+-        }
+-        x += BLOCK;
++    let mut last: [f32; BLOCK] = std::array::from_fn(|i| out[w - BLOCK + i]);
++    run(from, out);
++    if w % BLOCK != 0 {
++        run(from + w - BLOCK, &mut last);
++        out[w - BLOCK..].copy_from_slice(&last);
+     }
+ }
+ 
