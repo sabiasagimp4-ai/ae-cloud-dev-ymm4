@@ -63,10 +63,45 @@ pub unsafe fn convolve_map<const C: usize, T: Copy + Send>(
     get: impl Fn(usize) -> [f32; C] + Sync,
     put: impl Fn([f32; C]) -> T + Sync,
 ) -> Vec<T> {
+    let mut out: Vec<T> = Vec::with_capacity(w * h);
+    let to = Shared(out.as_mut_ptr());
+    convolve_spans(
+        w,
+        h,
+        kernel,
+        workers,
+        |y, x, span| {
+            for (i, v) in span.iter_mut().enumerate() {
+                *v = get(y * w + x + i);
+            }
+        },
+        |y, x, span| {
+            for (i, v) in span.iter().enumerate() {
+                // SAFETY: inside the image; every pixel comes once.
+                unsafe { to.at(y * w + x + i).write(put(*v)) };
+            }
+        },
+    );
+    out.set_len(w * h);
+    out
+}
+
+/// [`convolve_clamped`] of an image that `fill(y, x, pixels)` computes from
+/// (x, y) on, `pixels.len()` at a time. `emit(y, x, results)` receives the
+/// result in pieces of up to `24 / C` pixels, each pixel once and from any
+/// thread. `fill` may be asked for a pixel more than once.
+pub fn convolve_spans<const C: usize>(
+    w: usize,
+    h: usize,
+    kernel: &[f32],
+    workers: usize,
+    fill: impl Fn(usize, usize, &mut [[f32; C]]) + Sync,
+    emit: impl Fn(usize, usize, &[[f32; C]]) + Sync,
+) {
     assert_eq!(kernel.len() % 2, 1, "the kernel needs a centre");
     assert!(C > 0 && LANES.is_multiple_of(C));
     if w == 0 || h == 0 {
-        return Vec::new();
+        return;
     }
     let r = kernel.len() / 2;
     // Pixels side by side in a line.
@@ -76,15 +111,13 @@ pub unsafe fn convolve_map<const C: usize, T: Copy + Send>(
     // second pass reads, in order.
     let strips = w.div_ceil(per);
     if r <= TILE_RADIUS {
-        return convolve_tiles(w, h, kernel, workers.max(1), get, put);
+        return convolve_tiles(w, h, kernel, workers.max(1), fill, emit);
     }
     let tall = h + 2 * r;
     let workers = workers.max(1);
-    let mut tmp = along_x(w, h, kernel, r, workers, get);
+    let mut tmp = along_x(w, h, kernel, r, workers, fill);
     let mid = Shared(tmp.as_mut_ptr());
     // Along y: every strip in one go.
-    let mut out: Vec<T> = Vec::with_capacity(w * h);
-    let to = Shared(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
     pool::run(workers.min(strips), &|_| loop {
         let strip = next.fetch_add(1, Ordering::Relaxed);
@@ -93,24 +126,22 @@ pub unsafe fn convolve_map<const C: usize, T: Copy + Send>(
         }
         let x0 = strip * per;
         let n = per.min(w - x0);
-        // SAFETY: this thread's strip, whose rows are written; then its
-        // columns of `out`.
+        // SAFETY: this thread's strip, whose rows are written.
         unsafe {
             for y in 0..r {
                 *mid.at(strip * tall + y) = *mid.at(strip * tall + r);
                 *mid.at(strip * tall + r + h + y) = *mid.at(strip * tall + r + h - 1);
             }
             let lines = std::slice::from_raw_parts(mid.at(strip * tall), tall);
-            weigh(lines, kernel, |y, line| {
-                for (x, v) in line.chunks_exact(C).take(n).enumerate() {
-                    to.at(y * w + x0 + x)
-                        .write(put(std::array::from_fn(|c| v[c])));
-                }
-            });
+            weigh(lines, kernel, |y, line| emit(y, x0, &pixels(line)[..n]));
         }
     });
-    out.set_len(w * h);
-    out
+}
+
+/// The pixels of a line of numbers.
+#[inline(always)]
+fn pixels<const C: usize>(line: &[f32; LANES]) -> &[[f32; C]] {
+    line.as_chunks().0
 }
 
 /// The first pass: strips of `LANES / C` columns, one line per row with
@@ -122,7 +153,7 @@ fn along_x<const C: usize>(
     kernel: &[f32],
     pad: usize,
     workers: usize,
-    get: impl Fn(usize) -> [f32; C] + Sync,
+    fill: impl Fn(usize, usize, &mut [[f32; C]]) + Sync,
 ) -> Vec<Line> {
     let (r, per, tall) = (kernel.len() / 2, LANES / C, h + 2 * pad);
     let strips = w.div_ceil(per);
@@ -131,6 +162,7 @@ fn along_x<const C: usize>(
     let next = AtomicUsize::new(0);
     // `per` rows at a time, one line per column.
     pool::run(workers.min(h.div_ceil(per)), &|_| {
+        let mut row = vec![[0.0f32; C]; w];
         with_lines(w + 2 * r, |lines| {
             loop {
                 let y0 = next.fetch_add(per, Ordering::Relaxed);
@@ -139,8 +171,9 @@ fn along_x<const C: usize>(
                 }
                 let count = per.min(h - y0);
                 for y in 0..count {
-                    for (x, line) in lines[r..r + w].iter_mut().enumerate() {
-                        line.0[y * C..][..C].copy_from_slice(&get((y0 + y) * w + x));
+                    fill(y0 + y, 0, &mut row);
+                    for (line, v) in lines[r..r + w].iter_mut().zip(&row) {
+                        line.0[y * C..][..C].copy_from_slice(v);
                     }
                 }
                 let (first, last) = (lines[r], lines[r + w - 1]);
@@ -201,7 +234,11 @@ impl<const C: usize> Sampled<C> {
         let lines = if w * h == 0 {
             Vec::new()
         } else {
-            along_x(w, h, &kernel, 0, workers.max(1), get)
+            along_x(w, h, &kernel, 0, workers.max(1), |y, x, span| {
+                for (i, v) in span.iter_mut().enumerate() {
+                    *v = get(y * w + x + i);
+                }
+            })
         };
         Self {
             lines,
@@ -229,26 +266,25 @@ impl<const C: usize> Sampled<C> {
 /// Largest radius for which [`convolve_tiles`] is worth its overlap.
 const TILE_RADIUS: usize = 24;
 
-/// [`convolve_map`] for short kernels: both passes of a tile run in the
+/// [`convolve_spans`] for short kernels: both passes of a tile run in the
 /// second-level cache, so that memory only sees the input and the output.
 /// The rows shared by two tiles are computed twice.
-unsafe fn convolve_tiles<const C: usize, T: Copy + Send>(
+fn convolve_tiles<const C: usize>(
     w: usize,
     h: usize,
     kernel: &[f32],
     workers: usize,
-    get: impl Fn(usize) -> [f32; C] + Sync,
-    put: impl Fn([f32; C]) -> T + Sync,
-) -> Vec<T> {
+    fill: impl Fn(usize, usize, &mut [[f32; C]]) + Sync,
+    emit: impl Fn(usize, usize, &[[f32; C]]) + Sync,
+) {
     let r = kernel.len() / 2;
     let per = LANES / C;
     let (tw, th) = (40 * per, (4 * r).clamp(64, 160));
     let (across, down) = (w.div_ceil(tw), h.div_ceil(th));
-    let mut out: Vec<T> = Vec::with_capacity(w * h);
-    let to = Shared(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let tall = th + 2 * r;
     pool::run(workers.min(across * down), &|_| {
+        let mut row = vec![[0.0f32; C]; tw + 2 * r];
         with_lines(tw + 2 * r + tall * 40, |lines| {
             let (lines, mid) = lines.split_at_mut(tw + 2 * r);
             loop {
@@ -258,19 +294,27 @@ unsafe fn convolve_tiles<const C: usize, T: Copy + Send>(
                 }
                 let (x0, y0) = (i % across * tw, i / across * th);
                 let (cw, ch) = (tw.min(w - x0), th.min(h - y0));
+                // The columns read, and how many lie beyond the image.
+                let (left, right) = (x0.saturating_sub(r), (x0 + cw + r).min(w));
+                let before = left + r - x0;
                 // Line k of `mid` is row y0 - r + k, repeated beyond the image.
                 let (top, end) = (y0.saturating_sub(r), (y0 + ch + r).min(h));
                 let line_of = |y: usize| y + r - y0;
                 for y1 in (top..end).step_by(per) {
                     let count = per.min(end - y1);
+                    let lines = &mut lines[..cw + 2 * r];
                     for y in 0..count {
-                        let row = (y1 + y) * w;
-                        for (k, line) in lines[..cw + 2 * r].iter_mut().enumerate() {
-                            let x = (x0 + k).saturating_sub(r).min(w - 1);
-                            line.0[y * C..][..C].copy_from_slice(&get(row + x));
+                        let row = &mut row[..right - left];
+                        fill(y1 + y, left, row);
+                        for (line, v) in lines[before..].iter_mut().zip(&*row) {
+                            line.0[y * C..][..C].copy_from_slice(v);
                         }
                     }
-                    weigh(&lines[..cw + 2 * r], kernel, |x, line| {
+                    let last = before + right - left;
+                    let (a, b) = (lines[before], lines[last - 1]);
+                    lines[..before].fill(a);
+                    lines[last..].fill(b);
+                    weigh(lines, kernel, |x, line| {
                         let strip = &mut mid[x / per * tall + line_of(y1)..][..count];
                         for (y, o) in strip.iter_mut().enumerate() {
                             o.0[x % per * C..][..C].copy_from_slice(&line[y * C..][..C]);
@@ -289,20 +333,12 @@ unsafe fn convolve_tiles<const C: usize, T: Copy + Send>(
                     let x1 = x0 + s * per;
                     let n = per.min(w - x1);
                     weigh(&strip[..ch + 2 * r], kernel, |y, line| {
-                        for (x, v) in line.chunks_exact(C).take(n).enumerate() {
-                            // SAFETY: this tile's pixels.
-                            unsafe {
-                                to.at((y0 + y) * w + x1 + x)
-                                    .write(put(std::array::from_fn(|c| v[c])))
-                            };
-                        }
+                        emit(y0 + y, x1, &pixels(line)[..n])
                     });
                 }
             }
         })
     });
-    out.set_len(w * h);
-    out
 }
 
 /// A buffer whose parts are written by different threads.

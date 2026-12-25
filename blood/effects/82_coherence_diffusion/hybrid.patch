@@ -1,0 +1,290 @@
+diff --git a/tracks/82_coherence_diffusion/crates/cohdiffusion_plugin/src/effect.rs b/tracks/82_coherence_diffusion/crates/cohdiffusion_plugin/src/effect.rs
+index 5c3efb0..3422092 100644
+--- a/tracks/82_coherence_diffusion/crates/cohdiffusion_plugin/src/effect.rs
++++ b/tracks/82_coherence_diffusion/crates/cohdiffusion_plugin/src/effect.rs
+@@ -373,164 +373,99 @@ fn diffusion_tensor(
+     d
+ }
+ 
+-/// One explicit step of the prototype's scheme on every
+-/// active plane at once, written into `out`: forward
+-/// differences put the flux on half-grid points, backward
+-/// differences take its divergence; the "flux from outside
+-/// the frame" is zero, exactly as the prototype's
+-/// zero-initialised difference arrays make it. The result
+-/// is clamped to [0, 1], the prototype's per-iteration
+-/// clamp.
+-///
+-/// The four planes share one sweep because they share the
+-/// diffusion tensor: stepping the planes in separate sweeps
+-/// would re-stream the tensor from memory once per plane
+-/// per iteration. Within the sweep each plane's row work is
+-/// split into unit-stride passes (forward differences, flux,
+-/// divergence + update) so the compiler can vectorise them;
+-/// splitting the passes changes no arithmetic — each output
+-/// element is the same expression in the same order the
+-/// fused scalar form computed — so the result is
+-/// bit-identical to it.
+-///
+-/// The flux is evaluated row by row (only the previous
+-/// row's vertical flux is kept per plane), so no full-frame
+-/// flux buffer is allocated per step.
+-fn ced_step_all(
+-    src: &[Vec<f32>; 4],
++#[link(name = "blood_cohdiffusion")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_ced_tile(
++        u: *mut f32, u_len: usize, d0: *const f32, d0_len: usize, d1: *const f32, d1_len: usize,
++        d2: *const f32, d2_len: usize, top: *mut f32, top_len: usize, bottom: *const f32, bottom_len: usize,
++        fy: *mut f32, fy_len: usize,
++        w: u64, steps: u64, lo: i64, hi: i64, dlo: i64, dhi: i64, dt: f32,
++    ) -> i32;
++}
++
++/// Memory whose parts are used by different threads.
++struct Shared(*mut f32);
++unsafe impl Sync for Shared {}
++
++/// `iterations` explicit steps of every active plane, in place, in
++/// blocks of up to 16 steps: first every tile of rows runs all steps of the
++/// block, losing one row per step at each end shared with another tile,
++/// then the gaps between the tiles are filled. Every value is the same
++/// expression of the same values of the step before as in a plain sweep.
++fn diffuse(
++    planes: &mut [Vec<f32>; 4],
+     active: &[bool; 4],
+     d: &[Vec<f32>; 3],
+     w: usize,
+     h: usize,
+     dt: f32,
++    iterations: usize,
+     workers: usize,
+-    out: &mut [Vec<f32>; 4],
+ ) {
+-    // The flux of one row of one plane, in unit-stride
+-    // passes over row slices so the compiler can vectorise
+-    // them: forward differences first (`ux` toward x + 1,
+-    // `uy` toward y + 1, both zero past the frame edge),
+-    // then the tensor applied component by component. Every
+-    // output element is the same expression in the same
+-    // order the fused scalar form computed, so the result
+-    // is bit-identical to it.
+-    let flux_row = |u: &[f32],
+-                    d: &[Vec<f32>; 3],
+-                    y: usize,
+-                    ux: &mut [f32],
+-                    uy: &mut [f32],
+-                    fx: &mut [f32],
+-                    fy: &mut [f32]| {
+-        let row = &u[y * w..(y + 1) * w];
+-        if w > 1 {
+-            for (o, (a, b)) in ux[..w - 1]
+-                .iter_mut()
+-                .zip(row[1..].iter().zip(row[..w - 1].iter()))
+-            {
+-                *o = a - b;
+-            }
+-        }
+-        ux[w - 1] = 0.0;
+-        if y + 1 < h {
+-            let below = &u[(y + 1) * w..(y + 2) * w];
+-            for (o, (a, b)) in uy.iter_mut().zip(below.iter().zip(row.iter())) {
+-                *o = a - b;
+-            }
+-        } else {
+-            uy.fill(0.0);
+-        }
+-        let dxx = &d[0][y * w..(y + 1) * w];
+-        let dxy = &d[1][y * w..(y + 1) * w];
+-        let dyy = &d[2][y * w..(y + 1) * w];
+-        for (o, (a, (b, (x, yv)))) in fx
+-            .iter_mut()
+-            .zip(dxx.iter().zip(dxy.iter().zip(ux.iter().zip(uy.iter()))))
+-        {
+-            *o = a * x + b * yv;
+-        }
+-        for (o, (b, (c, (x, yv)))) in fy
+-            .iter_mut()
+-            .zip(dxy.iter().zip(dyy.iter().zip(ux.iter().zip(uy.iter()))))
+-        {
+-            *o = b * x + c * yv;
+-        }
+-    };
+-    let run_chunk = |y0: usize, chunk: &mut [&mut [f32]; 4]| {
+-        // Vertical flux of the row above this chunk (zero
+-        // for the frame's first row, where the divergence
+-        // subtracts the zero-initialised buffer instead —
+-        // `fy - 0.0 == fy` in IEEE arithmetic, so the update
+-        // below needs no first-row case).
+-        let mut prev_fy: [Vec<f32>; 4] = [vec![0.0; w], vec![0.0; w], vec![0.0; w], vec![0.0; w]];
+-        let mut ux = vec![0.0f32; w];
+-        let mut uy = vec![0.0f32; w];
+-        let mut fx = vec![0.0f32; w];
+-        let mut fy = vec![0.0f32; w];
+-        if y0 > 0 {
+-            for p in 0..4 {
+-                if active[p] {
+-                    flux_row(
+-                        &src[p],
+-                        d,
+-                        y0 - 1,
+-                        &mut ux,
+-                        &mut uy,
+-                        &mut fx,
+-                        &mut prev_fy[p],
+-                    );
++    const BLOCK: usize = 16;
++    // Two gaps must fit into a tile.
++    let block = BLOCK.min((h.div_ceil(workers).saturating_sub(2) / 2).max(1));
++    let tiles = if workers == 1 { 1 } else { (h / (2 * block + 2)).clamp(1, workers * 2) };
++    let which: Vec<usize> = (0..4).filter(|&p| active[p]).collect();
++    let n = which.len();
++    let edge = |i: usize| h * i / tiles;
++    let u: Vec<Shared> = planes.iter_mut().map(|p| Shared(p.as_mut_ptr())).collect();
++    let mut keep = vec![0.0f32; tiles * n * block * w * 2];
++    let size = block * w;
++    let keep = Shared(keep.as_mut_ptr());
++    let mut done = 0;
++    while done < iterations && n > 0 {
++        let steps = block.min(iterations - done);
++        done += steps;
++        let run = |i: usize, k: usize, grow: bool| {
++            let p = which[k];
++            let (keep, u) = (&keep, &u[p]);
++            let at = |i: usize| (i * n + k) * size;
++            let tops = tiles * n * size;
++            let (a, b, lo, hi, dlo, dhi) = if grow {
++                let e = edge(i + 1);
++                (e - steps - 1, (e + steps + 1).min(h), steps as i64, steps as i64 + 2, -1, 1)
++            } else {
++                let (a, b) = (edge(i), edge(i + 1));
++                let (first, last) = (i == 0, i + 1 == tiles);
++                let rows = (b - a) as i64;
++                (a, b, if first { 0 } else { 1 }, if last { rows } else { rows - 1 }, !first as i64, -(!last as i64))
++            };
++            // SAFETY: the tiles of a phase share no rows, and `keep` has
++            // separate parts for every tile and plane.
++            unsafe {
++                let fy = keep.0.add(at(i));
++                if !grow {
++                    std::ptr::write_bytes(fy, 0, size);
+                 }
++                let (top, bottom) = if grow {
++                    ((std::ptr::NonNull::dangling().as_ptr(), 0), (keep.0.add(tops + at(i + 1)) as *const f32, size))
++                } else {
++                    ((keep.0.add(tops + at(i)), size), (std::ptr::NonNull::dangling().as_ptr() as *const f32, 0))
++                };
++                let len = (b - a) * w;
++                let t = |c: usize| d[c][a * w..b * w].as_ptr();
++                fx_ced_tile(
++                    u.0.add(a * w), len, t(0), len, t(1), len, t(2), len, top.0, top.1, bottom.0, bottom.1,
++                    fy, size, w as u64, steps as u64, lo, hi, dlo, dhi, dt,
++                );
+             }
+-        }
+-        let rows = chunk[0].len() / w;
+-        for dy in 0..rows {
+-            let y = y0 + dy;
+-            for p in 0..4 {
+-                if !active[p] {
+-                    continue;
+-                }
+-                let u = &src[p];
+-                flux_row(u, d, y, &mut ux, &mut uy, &mut fx, &mut fy);
+-                let row = &u[y * w..(y + 1) * w];
+-                let out_row = &mut chunk[p][dy * w..(dy + 1) * w];
+-                // x = 0: the divergence uses the flux itself
+-                // (the flux from outside the frame is zero).
+-                out_row[0] = (row[0] + dt * (fx[0] + (fy[0] - prev_fy[p][0]))).clamp(0.0, 1.0);
+-                for (o, (uv, (fxc, (fxp, (fyc, fyp))))) in out_row[1..].iter_mut().zip(
+-                    row[1..].iter().zip(
+-                        fx[1..].iter().zip(
+-                            fx[..w - 1]
+-                                .iter()
+-                                .zip(fy[1..].iter().zip(prev_fy[p][1..].iter())),
+-                        ),
+-                    ),
+-                ) {
+-                    *o = (uv + dt * ((fxc - fxp) + (fyc - fyp))).clamp(0.0, 1.0);
++        };
++        let next = std::sync::atomic::AtomicUsize::new(0);
++        let all = |count: usize, grow: bool| {
++            next.store(0, std::sync::atomic::Ordering::Relaxed);
++            ae_plugin_kit::pool::run(workers.min(count * n), &|_| loop {
++                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                if i >= count * n {
++                    break;
+                 }
+-                std::mem::swap(&mut prev_fy[p], &mut fy);
+-            }
+-        }
+-    };
+-    let workers = workers.clamp(1, h.max(1));
+-    let rows_per_chunk = h.div_ceil(workers);
+-    let mut split: [Vec<&mut [f32]>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+-    for (p, plane) in out.iter_mut().enumerate() {
+-        split[p] = plane.chunks_mut(rows_per_chunk * w).collect();
+-    }
+-    let [mut i0, mut i1, mut i2, mut i3] = split.map(|v| v.into_iter());
+-    let mut chunks: Vec<[&mut [f32]; 4]> = Vec::new();
+-    while let (Some(a), Some(b), Some(c), Some(e)) = (i0.next(), i1.next(), i2.next(), i3.next()) {
+-        chunks.push([a, b, c, e]);
+-    }
+-    if chunks.len() == 1 {
+-        run_chunk(0, &mut chunks.into_iter().next().unwrap());
+-        return;
++                run(i / n, i % n, grow);
++            });
++        };
++        all(tiles, false);
++        all(tiles - 1, true);
+     }
+-    ae_plugin_kit::scoped::scope(|scope| {
+-        for (ci, mut chunk) in chunks.into_iter().enumerate() {
+-            let run_chunk = &run_chunk;
+-            scope.spawn(move || run_chunk(ci * rows_per_chunk, &mut chunk));
+-        }
+-    });
+ }
+ 
+ /// The full render: diffuse, un-premultiply, mix with the
+@@ -629,13 +564,6 @@ fn render_inner(settings: Settings, input: &Image, workers: usize) -> Image {
+         planes[2][i] = (p[2] as f32 * a).clamp(0.0, 1.0);
+         planes[3][i] = a;
+     }
+-    // Ping-pong buffers, allocated once for all iterations.
+-    let mut scratch: [Vec<f32>; 4] = [
+-        vec![0.0; w * h],
+-        vec![0.0; w * h],
+-        vec![0.0; w * h],
+-        vec![0.0; w * h],
+-    ];
+     // A plane whose every value is equal has zero flux
+     // everywhere — forward differences of equal neighbours
+     // are exactly zero — so every step maps it to itself,
+@@ -645,23 +573,7 @@ fn render_inner(settings: Settings, input: &Image, workers: usize) -> Image {
+     // times, with a bit-identical result. The common case
+     // is the alpha plane of opaque input (a constant 1).
+     let active: [bool; 4] = std::array::from_fn(|p| planes[p].iter().any(|&v| v != planes[p][0]));
+-    for _ in 0..s.iterations {
+-        ced_step_all(
+-            &planes,
+-            &active,
+-            &dplanes,
+-            w,
+-            h,
+-            s.dt as f32,
+-            workers,
+-            &mut scratch,
+-        );
+-        for p in 0..4 {
+-            if active[p] {
+-                std::mem::swap(&mut planes[p], &mut scratch[p]);
+-            }
+-        }
+-    }
++    diffuse(&mut planes, &active, &dplanes, w, h, s.dt as f32, s.iterations as usize, workers);
+     // Un-premultiply and mix with the input, in straight
+     // space, alpha included.
+     let m = s.mix;

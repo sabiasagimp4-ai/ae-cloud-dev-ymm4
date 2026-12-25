@@ -1,0 +1,115 @@
+namespace cohdiffusion
+
+@inline(always) fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+/// Lanes 7 of `a` and 0..6 of `b`.
+@inline(always) fn before(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[7], q[0], q[1], q[2], q[3], q[4], q[5], q[6]])
+}
+
+/// One time step of a row in place: in `u` a step reads only the row and the
+/// one below, so no second buffer is needed. `fy` holds the vertical flux of
+/// the row above and receives this row's. The row below is in `u` (`below`
+/// 1), in `keep` (2), or outside the frame (0).
+@inline(always) fn step_row(
+    mut u: [f32], d0: [f32], d1: [f32], d2: [f32], keep: [f32], mut fy: [f32],
+    w: u64, dt: f32, below: u64
+) {
+    let x: u64 = 0
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let vdt = splat(dt)
+    let last = zero
+    while x + 9 <= w {
+        let c = load(u, x)
+        let ux = load(u, x + 1) - c
+        let uy = if below == 1 { load(u, x + w) - c } else if below == 2 { load(keep, x) - c } else { zero }
+        let xy = load(d1, x)
+        let fx = load(d0, x) * ux + xy * uy
+        let f = xy * ux + load(d2, x) * uy
+        let o = c + vdt * ((fx - before(last, fx)) + (f - load(fy, x)))
+        f.store_slice(mut fy, x)
+        let lo = std.simd.f32x8.select(o < zero, zero, o)
+        std.simd.f32x8.select(lo > one, one, lo).store_slice(mut u, x)
+        last = fx
+        x += 8
+    }
+    let l = last.to_array()[7]
+    while x < w {
+        let c = u[x]
+        let ux = if x + 1 < w { u[x + 1] - c } else { 0.0 }
+        let uy = if below == 1 { u[x + w] - c } else if below == 2 { keep[x] - c } else { 0.0 }
+        let fx = d0[x] * ux + d1[x] * uy
+        let f = d1[x] * ux + d2[x] * uy
+        let o = c + dt * ((fx - l) + (f - fy[x]))
+        fy[x] = f
+        u[x] = if o < 0.0 { 0.0 } else if o > 1.0 { 1.0 } else { o }
+        l = fx
+        x += 1
+    }
+}
+
+/// The vertical flux of a row whose row below is in `u`.
+fn flux_down(u: [f32], d1: [f32], d2: [f32], mut fy: [f32], w: u64) {
+    let x: u64 = 0
+    while x + 9 <= w {
+        let c = load(u, x)
+        (load(d1, x) * (load(u, x + 1) - c) + load(d2, x) * (load(u, x + w) - c)).store_slice(mut fy, x)
+        x += 8
+    }
+    while x < w {
+        let ux = if x + 1 < w { u[x + 1] - u[x] } else { 0.0 }
+        fy[x] = d1[x] * ux + d2[x] * (u[x + w] - u[x])
+        x += 1
+    }
+}
+
+/// `steps` time steps of one plane in place, for a tile that shrinks or grows by a
+/// row per step at its upper and lower end: step s covers the rows
+/// `lo + s * dlo .. hi + s * dhi` (relative to `u` and the tensor planes).
+///
+/// The rows run as a wave, one row further up per step, so that only about
+/// `steps` rows are in use at a time and stay in the second-level cache.
+/// (Tiles of columns on top of that, to stay in the first-level cache, were
+/// slower: the arithmetic is the limit, not the loads.)
+///
+/// `fy` (steps x w) ends with the vertical flux of each step's last row. A
+/// tile that shrinks at its top (`dlo` 1) starts it from the row above and
+/// leaves in `top` its first row as it was before each step; a growing tile
+/// finds these rows in `bottom`, and `fy` from the tile above.
+@export("fx_ced_tile") pub fn ced_tile(
+    mut u: [f32], d0: [f32], d1: [f32], d2: [f32], mut top: [f32], bottom: [f32], mut fy: [f32],
+    w: u64, steps: u64, lo: i64, hi: i64, dlo: i64, dhi: i64, dt: f32
+) -> i32 {
+    let rows = (u.len() / w).to_i64()
+    let n = steps.to_i64()
+    let wave = lo
+    while wave < hi + n - 1 + std.num.max(dhi, 0) * n {
+        for step in 0..steps {
+            let s = step.to_i64()
+            let y = wave - s
+            let first = lo + s * dlo
+            if y < first || y >= hi + s * dhi { continue }
+            let at = y.to_u64() * w
+            let end = at + w
+            let f0 = step * w
+            let f1 = f0 + w
+            if y == first && dlo > 0 {
+                for x in 0..w { top[f0 + x] = u[at + x] }
+                flux_down(u[at - w..end], d1[at - w..at], d2[at - w..at], mut fy[f0..f1], w)
+            }
+            if dhi > 0 && y + 1 == hi + s * dhi {
+                step_row(mut u[at..end], d0[at..end], d1[at..end], d2[at..end], bottom[f0..f1], mut fy[f0..f1], w, dt, 2)
+            } else if y + 1 == rows {
+                step_row(mut u[at..end], d0[at..end], d1[at..end], d2[at..end], bottom, mut fy[f0..f1], w, dt, 0)
+            } else {
+                step_row(mut u[at..end + w], d0[at..end], d1[at..end], d2[at..end], bottom, mut fy[f0..f1], w, dt, 1)
+            }
+        }
+        wave += 1
+    }
+    0
+}
