@@ -4,4 +4,3 @@
 
 - `84_paint_blood.patch`: 84 の Blood 版（作成途中）
 - `29_stippling_blood.patch`: 29 の Blood 版の作り直し（作成途中）
-- `26_27.patch`: 26 と 27 の Rust の小さな手直し（未検証）
