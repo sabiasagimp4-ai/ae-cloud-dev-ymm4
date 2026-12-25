@@ -38,8 +38,15 @@ class Lib:
         self.window = effect == "stepprint"
         self.fn = getattr(lib, f"onmk_{effect}_process" + ("_window" if self.window else ""))
         self.fn.restype = ctypes.c_int32
+        if self.window:
+            self.single = getattr(lib, f"onmk_{effect}_process")
+            self.single.restype = ctypes.c_int32
 
-    def run(self, frames, out, params, fmt=0):
+    def run(self, frames, out, params, fmt=0, case=""):
+        """`case` is the pattern's name. Of the effect with a window, "In place"
+        calls the single-frame entry with one buffer for input and output (the
+        host's way without a cached base frame), "Missing past" leaves out every
+        second past frame."""
         img = frames[0]
         h, w = img.shape[:2]
         stride = w * img.shape[2] * img.itemsize
@@ -47,12 +54,18 @@ class Lib:
         size = ctypes.c_size_t(len(params))
         ptr = lambda a: a.ctypes.data_as(ctypes.c_void_p)
         head = [ptr(img), stride]
-        if self.window:
+        fn = self.fn
+        if self.window and case.startswith("In place"):
+            np.copyto(out, img)
+            fn, head = self.single, [ptr(out), stride]
+        elif self.window:
             past = (ctypes.c_void_p * PAST)(*[frames[1 + i % (len(frames) - 1)].ctypes.data for i in range(PAST)])
+            if case.startswith("Missing past"):
+                past[1::2] = [None] * len(past[1::2])
             strides = (ctypes.c_int32 * PAST)(*[stride] * PAST)
             head += [past, strides]
         t = time.perf_counter()
-        code = self.fn(*head, ptr(out), stride, w, h, fmt, p, size)
+        code = fn(*head, ptr(out), stride, w, h, fmt, p, size)
         t = time.perf_counter() - t
         if code != 0:
             raise RuntimeError(f"error {code}")
@@ -119,8 +132,8 @@ def verify(args):
                     continue
                 p = center_params(track, params, img.shape[1], img.shape[0])
                 a, b = np.zeros_like(img), np.zeros_like(img)
-                old.run(frames, a, p, fmt)
-                new.run(frames, b, p, fmt)
+                old.run(frames, a, p, fmt, name)
+                new.run(frames, b, p, fmt, name)
                 total += 1
                 if a.tobytes() != b.tobytes():
                     if fmt == 1 and np.array_equal(a, b, equal_nan=True):
@@ -157,7 +170,7 @@ def bench(args):
                     break
                 order = list(libs)[n % len(libs):] + list(libs)[:n % len(libs)]
                 for k in order:
-                    t = libs[k].run(frames, out, params)
+                    t = libs[k].run(frames, out, params, case=name)
                     times[k].append(t)
                     spent += t
             # the first call also starts threads and faults memory in

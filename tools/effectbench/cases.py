@@ -339,7 +339,14 @@ EFFECTS = {
         + one(12, "ShakePosition", 20)
         + one(13, "ShakeRotation", 10)
         + one(14, "ShakeZoom", 10)
-        + combo("Shake all,Shutter=12", s1=12, s12=20, s13=10, s14=10),
+        + combo("Shake all,Shutter=12", s1=12, s12=20, s13=10, s14=10)
+        # How the host calls it besides the full window (see bench.py).
+        + combo("Missing past,Shutter=12", s1=12)
+        + combo("In place")
+        + combo("In place,AbsDifference", s2=3)
+        + combo("In place,Threshold=50", s9=50)
+        + combo("In place,Shake all", s12=20, s13=10, s14=10)
+        + combo("In place,not held", s15=1),
     ),
     "38_sikiiti": (
         "sikiiti",
