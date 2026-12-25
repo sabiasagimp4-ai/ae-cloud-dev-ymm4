@@ -1,0 +1,539 @@
+namespace lic
+
+// The per-pixel convolution of Track 12: every output pixel follows the
+// streamline through its centre both ways. Four pixels share a `Lanes`
+// (positions, directions and arc lengths in f64) and `GROUPS` of them are
+// stepped alternately, so the long divide and square root chain of one group
+// is filled with the work of the others.
+//
+// `convolve` is the general walk: lanes that ended are frozen. Pixels further
+// than the kernel from the edges take `interior`: their streamlines never
+// leave the image and every step is 0.5 within a few ulp, so all of them take
+// the same number of samples with the same weights (`steps`, made by the
+// caller, who proved that the ulps do not change them) and only the
+// positions, the directions and the weighted texture are left to compute.
+//
+// `tan` is the tangent field with a border of one repeated pixel: the four
+// pixels of a bilinear sample are then two loads of two neighbours, and no
+// index needs clamping.
+
+const GROUPS: u64 = 4
+const EPSILON: f32 = 1.0 / 65536.0
+const FLT_MAX: f32 = 340282346638528859811704183484516925440.0
+/// 2^52: adding it to a whole number puts the number into the low bits.
+const MAGIC: f64 = 4503599627370496.0
+const MAGIC_BITS: u64 = 0x4330000000000000
+const ONE_BITS: u64 = 0x3ff0000000000000
+
+
+@derive(Copy) struct Lanes {
+    px: simd<f64, 4>
+    py: simd<f64, 4>
+    s: simd<f64, 4>
+    dx: simd<f64, 4>
+    dy: simd<f64, 4>
+    live: simd<bool, 4>
+}
+
+@derive(Copy) struct Sums {
+    acc: [simd<f32, 4>; 3]
+    acc_a: [simd<f32, 4>; 3]
+    wsum: [simd<f32, 4>; 3]
+    w2sum: [simd<f32, 4>; 3]
+}
+
+/// What every pixel shares.
+@derive(Copy) struct Ctx {
+    w: simd<f64, 4>
+    h: simd<f64, 4>
+    stride: simd<f64, 4>
+    len: [f64; 3]
+    inv: [f64; 3]
+    reach: simd<f64, 4>
+    step_lo: simd<f64, 4>
+    image: bool
+}
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn f4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always) fn sel(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+
+/// Whole, non-negative lanes as integers.
+@inline(always) @overflow(wrap) fn index4(v: simd<f64, 4>) -> [u64; 4] {
+    let a = (v + s4(MAGIC)).to_array()
+    [a[0].to_bits() - MAGIC_BITS, a[1].to_bits() - MAGIC_BITS, a[2].to_bits() - MAGIC_BITS, a[3].to_bits() - MAGIC_BITS]
+}
+
+@inline(always) fn narrow(v: simd<f64, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()])
+}
+
+@inline(always) fn widen(v: simd<f32, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+/// The square root of lanes within 2^-32 of 1, exactly rounded: the root of
+/// 1 + k ulp is 1 + floor(k / 2) ulp on both sides of 1.
+@inline(always) @overflow(wrap) fn sqrt_near_1(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([
+        std.f64.from_bits((a[0].to_bits() + ONE_BITS) >> 1), std.f64.from_bits((a[1].to_bits() + ONE_BITS) >> 1),
+        std.f64.from_bits((a[2].to_bits() + ONE_BITS) >> 1), std.f64.from_bits((a[3].to_bits() + ONE_BITS) >> 1)])
+}
+
+@inline(always) fn unit_length(dx: simd<f64, 4>, dy: simd<f64, 4>) -> simd<f64, 4> {
+    let n2 = dx * dx + dy * dy
+    let near = (n2 > s4(1.0 - 2.3283064365386963e-10)) & (n2 < s4(1.0 + 2.3283064365386963e-10))
+    // NaN ends a lane that has no direction.
+    if near.all() { sqrt_near_1(n2) } else { sel(n2 > s4(0.0), n2.sqrt(), s4(0.0 / 0.0)) }
+}
+
+/// The pixels (first of two neighbours, padded index) in the rows above and
+/// below a position, and its fractions.
+@derive(Copy) struct Cell {
+    top: [u64; 4]
+    bottom: [u64; 4]
+    ax: simd<f64, 4>
+    ay: simd<f64, 4>
+}
+
+@inline(always) fn cell_at(c: Ctx, px: simd<f64, 4>, py: simd<f64, 4>) -> Cell {
+    let fx = px - s4(0.5)
+    let fy = py - s4(0.5)
+    let x0 = floor4(fx)
+    let y0 = floor4(fy)
+    let first = (y0 + s4(1.0)) * c.stride + (x0 + s4(1.0))
+    Cell {
+        top: index4(first)
+        bottom: index4(first + c.stride)
+        ax: fx - x0
+        ay: fy - y0
+    }
+}
+
+/// Two neighbouring tangents of four lanes: [x of the left ones, y, x of the
+/// right ones, y].
+@inline(always) @overflow(wrap) fn tangents(tan: [f64], at: [u64; 4]) -> [simd<f64, 4>; 4] {
+    let a = std.simd.f64x4.load_slice(tan, 2 * at[0]).to_array()
+    let b = std.simd.f64x4.load_slice(tan, 2 * at[1]).to_array()
+    let c = std.simd.f64x4.load_slice(tan, 2 * at[2]).to_array()
+    let d = std.simd.f64x4.load_slice(tan, 2 * at[3]).to_array()
+    [std.simd.f64x4.from_array([a[0], b[0], c[0], d[0]]),
+     std.simd.f64x4.from_array([a[1], b[1], c[1], d[1]]),
+     std.simd.f64x4.from_array([a[2], b[2], c[2], d[2]]),
+     std.simd.f64x4.from_array([a[3], b[3], c[3], d[3]])]
+}
+
+/// The interpolated tangent, each pixel's turned towards the old direction.
+/// (Signs of zeros differ from the scalar code; nothing reads them.)
+@inline(always) fn direction(tan: [f64], c: Ctx, at: Cell, l: Lanes) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let zero = s4(0.0)
+    let bx = s4(1.0) - at.ax
+    let by = s4(1.0) - at.ay
+    let t = tangents(tan, at.top)
+    let b = tangents(tan, at.bottom)
+    let w00 = bx * by
+    let w10 = at.ax * by
+    let w01 = bx * at.ay
+    let w11 = at.ax * at.ay
+    // Turning the tangent and turning its weight give the same product.
+    let k00 = sel(t[0] * l.dx + t[1] * l.dy < zero, -w00, w00)
+    let k10 = sel(t[2] * l.dx + t[3] * l.dy < zero, -w10, w10)
+    let k01 = sel(b[0] * l.dx + b[1] * l.dy < zero, -w01, w01)
+    let k11 = sel(b[2] * l.dx + b[3] * l.dy < zero, -w11, w11)
+    let u = k00 * t[0] + k10 * t[2] + k01 * b[0] + k11 * b[2]
+    let v = k00 * t[1] + k10 * t[3] + k01 * b[1] + k11 * b[3]
+    let len = (u * u + v * v).sqrt()
+    if (len > zero).all() { (u / len, v / len, len) } else { vanished(tan, c, l, u, v, len) }
+}
+
+/// Lanes whose mix vanished take the tangent of the pixel they are in.
+@inline(never) fn vanished(tan: [f64], c: Ctx, l: Lanes, u: simd<f64, 4>, v: simd<f64, 4>, len: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let zero = s4(0.0)
+    let at = index4((floor4(l.py) + s4(1.0)) * c.stride + (floor4(l.px) + s4(1.0)))
+    let t = tangents(tan, at)
+    let flip = t[0] * l.dx + t[1] * l.dy < zero
+    let ok = len > zero
+    (sel(ok, u / len, sel(flip, -t[0], t[0])), sel(ok, v / len, sel(flip, -t[1], t[1])), len)
+}
+
+/// The arc length weights of one sample, 0 where it does not count (`on`).
+@inline(always) fn weight(on: simd<bool, 4>, s: simd<f64, 4>, inv: f64) -> simd<f32, 4> {
+    let u = s * s4(inv)
+    let q = s4(1.0) - u * u
+    narrow(sel(on, q * q, s4(0.0)))
+}
+
+/// One step of four lanes; false when all of them have ended.
+@inline(always) fn step(tan: [f64], tex: [f32], c: Ctx, mut l: Lanes, mut a: Sums) -> bool {
+    let s = l.s + s4(0.5) * unit_length(l.dx, l.dy)
+    let px = l.px + s4(0.5) * l.dx
+    let py = l.py + s4(0.5) * l.dy
+    let zero = s4(0.0)
+    let live = l.live & (s < c.reach) & (px >= zero) & (py >= zero) & (px < c.w) & (py < c.h)
+    if live.any() { } else { return false }
+    l.s = s
+    l.px = sel(live, px, l.px)
+    l.py = sel(live, py, l.py)
+    let at = cell_at(c, l.px, l.py)
+    if c.image {
+        let t = blend(tex, at)
+        for ch in 0..3 {
+            let on = live & (s < s4(c.len[ch]))
+            let k = weight(on, s, c.inv[ch])
+            // -0 is what leaves every sum as it is.
+            a.acc[ch] = a.acc[ch] + std.simd.f32x4.select(on, k * t[ch], f4(-0.0))
+            a.acc_a[ch] = a.acc_a[ch] + std.simd.f32x4.select(on, k * t[3], f4(-0.0))
+        }
+    } else {
+        let i = index4((floor4(l.py) + s4(1.0)) * c.stride + (floor4(l.px) + s4(1.0)))
+        let t = std.simd.f32x4.from_array([tex[i[0]], tex[i[1]], tex[i[2]], tex[i[3]]])
+        // The noise is not negative, so adding 0 changes no sum.
+        for ch in 0..3 {
+            let k = weight(live & (s < s4(c.len[ch])), s, c.inv[ch])
+            a.acc[ch] = a.acc[ch] + k * t
+            a.wsum[ch] = a.wsum[ch] + k
+            a.w2sum[ch] = a.w2sum[ch] + k * k
+        }
+    }
+    // When even the shortest next step reaches the end, the direction is
+    // not needed any more.
+    l.live = live & (s + c.step_lo < c.reach)
+    if l.live.any() { } else { return false }
+    let d = direction(tan, c, at, l)
+    l.dx = d.0
+    l.dy = d.1
+    true
+}
+
+/// The bilinear sample of the image: four lanes of each channel.
+@inline(always) @overflow(wrap) fn blend(tex: [f32], at: Cell) -> [simd<f32, 4>; 4] {
+    let one = s4(1.0)
+    let w00 = narrow((one - at.ax) * (one - at.ay)).to_array()
+    let w10 = narrow(at.ax * (one - at.ay)).to_array()
+    let w01 = narrow((one - at.ax) * at.ay).to_array()
+    let w11 = narrow(at.ax * at.ay).to_array()
+    let q: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    for k in 0..4 {
+        let t = std.simd.f32x8.load_slice(tex, 4 * at.top[k]).to_array()
+        let b = std.simd.f32x8.load_slice(tex, 4 * at.bottom[k]).to_array()
+        q[k] = (f4(0.0) + f4(w00[k]) * std.simd.f32x4.from_array([t[0], t[1], t[2], t[3]])
+            + f4(w10[k]) * std.simd.f32x4.from_array([t[4], t[5], t[6], t[7]])
+            + f4(w01[k]) * std.simd.f32x4.from_array([b[0], b[1], b[2], b[3]])
+            + f4(w11[k]) * std.simd.f32x4.from_array([b[4], b[5], b[6], b[7]])).to_array()
+    }
+    let t: [simd<f32, 4>; 4] = [f4(0.0); 4]
+    for ch in 0..4 { t[ch] = std.simd.f32x4.from_array([q[0][ch], q[1][ch], q[2][ch], q[3][ch]]) }
+    t
+}
+
+/// What turns the sums into pixels.
+@derive(Copy) struct Finish {
+    texture: u64
+    per_cell: f64
+    contrast: f64
+    mix: f32
+}
+
+@inline(always) fn finite(v: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.select((v <= f4(FLT_MAX)) & (v >= f4(-FLT_MAX)), v, f4(0.0))
+}
+
+/// `rescale` of `effect.rs`.
+@inline(always) fn rescale(a: Sums, ch: u64, f: Finish) -> simd<f32, 4> {
+    let one = s4(1.0)
+    let wsum = widen(a.wsum[ch])
+    let n = wsum * wsum / widen(a.w2sum[ch]) / s4(f.per_cell)
+    let r = s4(0.5) + s4(f.contrast) * (widen(a.acc[ch]) / wsum - s4(0.5)) * sel(n > one, n, one).sqrt()
+    let r = sel(r < s4(0.0), s4(0.0), r)
+    narrow(sel(r > one, one, r))
+}
+
+/// Four finished pixels; `rgba` holds their inputs, `on` the visible ones.
+@inline(always) fn finish(a: Sums, c: Ctx, f: Finish, rgba: [f32], at: u64, on: simd<bool, 4>, mut out: [f32], to: u64, n: u64) {
+    let p: [simd<f32, 4>; 3] = [f4(0.0); 3]
+    for ch in 0..3 {
+        p[ch] = finite(std.simd.f32x4.from_array([rgba[at + ch], rgba[at + 4 + ch], rgba[at + 8 + ch], rgba[at + 12 + ch]]))
+    }
+    let alpha = finite(std.simd.f32x4.from_array([rgba[at + 3], rgba[at + 7], rgba[at + 11], rgba[at + 15]])).to_array()
+    let o: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for ch in 0..3 {
+        let e = f4(0.0)
+        if f.texture == 2 {
+            if c.len[ch] == 0.0 { e = p[ch] } else {
+                e = std.simd.f32x4.select(a.acc_a[ch] > f4(EPSILON), a.acc[ch] / a.acc_a[ch], f4(0.0))
+            }
+        } else {
+            e = rescale(a, ch, f)
+            if f.texture == 3 {
+                let one = f4(1.0)
+                let two = f4(2.0)
+                e = std.simd.f32x4.select(p[ch] < f4(0.5), two * p[ch] * e, one - two * (one - p[ch]) * (one - e))
+            }
+        }
+        e = finite(e)
+        if f.mix < 1.0 { e = finite(p[ch] + f4(f.mix) * (e - p[ch])) }
+        o[ch] = std.simd.f32x4.select(on, e, f4(0.0)).to_array()
+    }
+    for k in 0..n {
+        out[to + 4 * k] = o[0][k]
+        out[to + 4 * k + 1] = o[1][k]
+        out[to + 4 * k + 2] = o[2][k]
+        out[to + 4 * k + 3] = alpha[k]
+    }
+}
+
+/// The parameters: w, h, x0, y, lengths, their reciprocals, reach (0: `tan` is
+/// not read), step_lo, texture, per_cell, contrast, mix, margin (pixels nearer
+/// to an edge are not interior; < 0: none is), interior sums of the weights
+/// and of their squares.
+@inline(always) fn context(par: [f64]) -> Ctx {
+    Ctx {
+        w: s4(par[0])
+        h: s4(par[1])
+        stride: s4(par[0] + 2.0)
+        len: [par[4], par[5], par[6]]
+        inv: [par[7], par[8], par[9]]
+        reach: s4(par[10])
+        step_lo: s4(par[11])
+        image: par[12] == 2.0
+    }
+}
+
+@inline(always) fn finishing(par: [f64]) -> Finish {
+    Finish { texture: par[12].to_u64(), per_cell: par[13], contrast: par[14], mix: par[15].to_f32() }
+}
+
+/// Four lanes at the centres of pixels `x ..` (`n` of them exist).
+@inline(always) fn start(tan: [f64], tex: [f32], par: [f64], x0: u64, n: u64, on: simd<bool, 4>, mut l: Lanes, mut a: Sums) {
+    let stride = par[0].to_u64() + 2
+    let y = par[3].to_u64()
+    let x: [f64; 4] = [0.5; 4]
+    let dx: [f64; 4] = [1.0; 4]
+    let dy: [f64; 4] = [0.0; 4]
+    let centre: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    for k in 0..std.num.min(4u64, n) {
+        let i = (y + 1) * stride + x0 + k + 1
+        x[k] = (x0 + k).to_f64() + 0.5
+        // Without a kernel there is no field.
+        if par[10] > 0.0 {
+            dx[k] = tan[2 * i]
+            dy[k] = tan[2 * i + 1]
+        }
+        if par[12] == 2.0 {
+            for ch in 0..4 { centre[ch][k] = tex[4 * i + ch] }
+        } else {
+            let v = tex[i]
+            for ch in 0..3 { centre[ch][k] = v }
+        }
+    }
+    l = Lanes {
+        px: std.simd.f64x4.from_array(x)
+        py: s4(y.to_f64() + 0.5)
+        s: s4(0.0)
+        dx: std.simd.f64x4.from_array(dx)
+        dy: std.simd.f64x4.from_array(dy)
+        live: on
+    }
+    for ch in 0..3 {
+        a.acc[ch] = std.simd.f32x4.from_array(centre[ch])
+        a.acc_a[ch] = std.simd.f32x4.from_array(centre[3])
+        a.wsum[ch] = f4(1.0)
+        a.w2sum[ch] = f4(1.0)
+    }
+}
+
+/// Which of four input pixels are visible.
+@inline(always) fn visible(rgba: [f32], at: u64) -> simd<bool, 4> {
+    finite(std.simd.f32x4.from_array([rgba[at + 3], rgba[at + 7], rgba[at + 11], rgba[at + 15]])) > f4(EPSILON)
+}
+
+@inline(always) fn still() -> Lanes {
+    Lanes { px: s4(0.5), py: s4(0.5), s: s4(0.0), dx: s4(1.0), dy: s4(0.0), live: std.simd.boolx4.splat(false) }
+}
+
+@inline(always) fn nothing() -> Sums {
+    Sums { acc: [f4(0.0); 3], acc_a: [f4(0.0); 3], wsum: [f4(1.0); 3], w2sum: [f4(1.0); 3] }
+}
+
+/// Output pixels `from .. to` of the row, wherever they are.
+@inline(never) fn convolve(tan: [f64], tex: [f32], rgba: [f32], par: [f64], mut out: [f32], from: u64, to: u64) {
+    let x0 = par[2].to_u64()
+    let c = context(par)
+    let f = finishing(par)
+    let fwd: [Lanes; 4] = [still(); 4]
+    let bwd: [Lanes; 4] = [still(); 4]
+    let sums: [Sums; 4] = [nothing(); 4]
+    let on: [simd<bool, 4>; 4] = [still().live; 4]
+    // The first pixel of each group, whether it still has to turn round.
+    let first: [u64; 4] = [0; 4]
+    let ahead: [bool; 4] = [true; 4]
+    let busy: [bool; 4] = [false; 4]
+    let next = from
+    let running: u64 = 0
+    while true {
+        for g in 0..GROUPS {
+            if !busy[g] && next < to {
+                let at = next
+                next += 4
+                running += 1
+                busy[g] = true
+                ahead[g] = true
+                first[g] = at
+                on[g] = visible(rgba, 4 * at)
+                start(tan, tex, par, x0 + at, to - at, on[g], mut fwd[g], mut sums[g])
+                bwd[g] = Lanes { dx: -fwd[g].dx, dy: -fwd[g].dy, ..fwd[g] }
+            }
+            if busy[g] {
+                if step(tan, tex, c, mut fwd[g], mut sums[g]) { continue }
+                if ahead[g] {
+                    ahead[g] = false
+                    fwd[g] = bwd[g]
+                } else {
+                    let at = first[g]
+                    finish(sums[g], c, f, rgba, 4 * at, on[g], mut out, 4 * at, std.num.min(4u64, to - at))
+                    busy[g] = false
+                    running -= 1
+                }
+            }
+        }
+        if running == 0 && next >= to { break }
+    }
+}
+
+@inline(always) fn same(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let x = a.to_array()
+    let y = b.to_array()
+    ((x[0].to_bits() ^ y[0].to_bits()) | (x[1].to_bits() ^ y[1].to_bits())
+        | (x[2].to_bits() ^ y[2].to_bits()) | (x[3].to_bits() ^ y[3].to_bits())) == 0
+}
+
+/// Sixteen interior pixels, `at ..` of the row. A group for which the shared
+/// weights turn out not to be exact goes to `convolve`.
+@inline(always) @overflow(wrap) fn interior(tan: [f64], tex: [f32], rgba: [f32], par: [f64], steps: [f32], mut out: [f32], at: u64) {
+    let x0 = par[2].to_u64()
+    let c = context(par)
+    let f = finishing(par)
+    let stride = par[0].to_u64() + 2
+    let l: [Lanes; 4] = [still(); 4]
+    let a: [Sums; 4] = [nothing(); 4]
+    let d0: [(simd<f64, 4>, simd<f64, 4>); 4] = [(s4(0.0), s4(0.0)); 4]
+    let on: [simd<bool, 4>; 4] = [still().live; 4]
+    let exact: [bool; 4] = [true; 4]
+    let zero = s4(0.0)
+    let half = s4(0.5)
+    let tiny = s4(3.872591914849318e-121)
+    for g in 0..GROUPS {
+        on[g] = visible(rgba, 4 * (at + 4 * g))
+        start(tan, tex, par, x0 + at + 4 * g, 4, on[g], mut l[g], mut a[g])
+        d0[g] = (l[g].dx, l[g].dy)
+    }
+    let n = steps.len() / 6
+    for back in 0..2 {
+        for i in 0..n {
+            let ks = steps[6 * i .. 6 * i + 6]
+            for g in 0..GROUPS {
+                l[g].px = l[g].px + half * l[g].dx
+                l[g].py = l[g].py + half * l[g].dy
+                let cell = cell_at(c, l[g].px, l[g].py)
+                if c.image {
+                    let t = blend(tex, cell)
+                    for ch in 0..3 {
+                        let k = ks[ch]
+                        if k > 0.0 {
+                            a[g].acc[ch] = a[g].acc[ch] + f4(k) * t[ch]
+                            a[g].acc_a[ch] = a[g].acc_a[ch] + f4(k) * t[3]
+                        } else if ks[ch + 3] > 0.0 {
+                            let k = f4(ks[ch + 3])
+                            if !same(a[g].acc[ch] + k * t[ch], a[g].acc[ch]) { exact[g] = false }
+                            if !same(a[g].acc_a[ch] + k * t[3], a[g].acc_a[ch]) { exact[g] = false }
+                        }
+                    }
+                } else {
+                    // The pixel under the sample is the nearest of the four.
+                    let ax = cell.ax.to_array()
+                    let ay = cell.ay.to_array()
+                    let q: [f32; 4] = [0.0; 4]
+                    for k in 0..4 {
+                        q[k] = tex[cell.top[k] + (if ax[k] >= 0.5 { 1 } else { 0 }) + (if ay[k] >= 0.5 { stride } else { 0 })]
+                    }
+                    let t = std.simd.f32x4.from_array(q)
+                    for ch in 0..3 {
+                        let k = ks[ch]
+                        if k > 0.0 {
+                            a[g].acc[ch] = a[g].acc[ch] + f4(k) * t
+                        } else if ks[ch + 3] > 0.0 {
+                            if !same(a[g].acc[ch] + f4(ks[ch + 3]) * t, a[g].acc[ch]) { exact[g] = false }
+                        }
+                    }
+                }
+                if i + 1 < n {
+                    let d = direction(tan, c, cell, l[g])
+                    // Far from underflow the length of a direction is 1
+                    // within a few ulp.
+                    if (d.2 > tiny).all() { } else { exact[g] = false }
+                    l[g].dx = d.0
+                    l[g].dy = d.1
+                }
+            }
+        }
+        if back == 0 {
+            for g in 0..GROUPS {
+                l[g].px = s4((x0 + at + 4 * g).to_f64()) + std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5])
+                l[g].py = s4(par[3] + 0.5)
+                l[g].dx = -d0[g].0
+                l[g].dy = -d0[g].1
+            }
+        }
+    }
+    for g in 0..GROUPS {
+        let from = at + 4 * g
+        if exact[g] {
+            for ch in 0..3 {
+                a[g].wsum[ch] = f4(par[17 + ch].to_f32())
+                a[g].w2sum[ch] = f4(par[20 + ch].to_f32())
+            }
+            finish(a[g], c, f, rgba, 4 * from, on[g], mut out, 4 * from, 4)
+        } else {
+            convolve(tan, tex, rgba, par, mut out, from, from + 4)
+        }
+    }
+}
+
+/// One output row (pixels `x0 ..` of input row `y`). `tex` is the noise or the
+/// premultiplied image, with the border of `tan`; `rgba` the input pixels,
+/// padded with three transparent ones; `steps` the weights of the three
+/// channels for every interior sample, then a bound of them where only the
+/// ulps decide whether the sample counts; `par` as in `context`.
+@export("fx_lic_row") pub fn row(tan: [f64], tex: [f32], rgba: [f32], par: [f64], steps: [f32], mut out: [f32]) -> i32 {
+    let n = out.len() / 4
+    let x0 = par[2].to_u64()
+    let w = par[0].to_u64()
+    let h = par[1].to_u64()
+    let y = par[3].to_u64()
+    let x: u64 = 0
+    if par[16] >= 0.0 {
+        let m = par[16].to_u64()
+        if y >= m && y + m < h && w > 2 * m {
+            let from = std.num.max(m, x0) - x0
+            let to = std.num.min(w - m, x0 + n)
+            if to >= x0 + from + 16 {
+                convolve(tan, tex, rgba, par, mut out, 0, from)
+                x = from
+                while x0 + x + 16 <= to {
+                    interior(tan, tex, rgba, par, steps, mut out, x)
+                    x += 16
+                }
+            }
+        }
+    }
+    if x < n { convolve(tan, tex, rgba, par, mut out, x, n) }
+    0
+}

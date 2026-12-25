@@ -1,0 +1,4 @@
+Package {
+    name: "lic"
+    ffi: Ffi { symbols: ["fx_*"] }
+}
