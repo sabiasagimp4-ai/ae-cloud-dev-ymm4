@@ -151,7 +151,7 @@ namespace color_kuwahara
     0
 }
 
-@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
-    channel_kuwahara.smooth_strip(w, h, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
+@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, planes: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+    channel_kuwahara.smooth_strip(w, h, planes, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
     0
 }

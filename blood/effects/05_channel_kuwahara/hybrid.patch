@@ -25,10 +25,10 @@ index 4d6421c..e92c36a 100644
      const S: f64 = 0.098_017_140_329_560_6;
 diff --git a/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs b/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs
 new file mode 100644
-index 0000000..e6e9cd9
+index 0000000..5857b1b
 --- /dev/null
 +++ b/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,947 @@
 +//! The kernels of `blood/effects/05_channel_kuwahara`, plugged into the
 +//! program as it was before the rewrite: only the work is shared out here.
 +#![allow(clippy::too_many_arguments)]
@@ -169,10 +169,10 @@ index 0000000..e6e9cd9
 +    /// Means over the box of `r` pixels around every pixel, or the windows'
 +    /// numbers.
 +    fn smooth(&self, r: usize) -> Vec<f64> {
-+        let (w, h) = (self.w, self.h);
++        let (w, len) = (self.w, self.data.len());
 +        // SAFETY: the strips write every element.
 +        unsafe {
-+            new_rows(3 * w * h, 3 * w * h, 1, 1, |_, out| {
++            new_rows(len, len, 1, 1, |_, out| {
 +                let out = Pieces(out.as_mut_ptr(), out.len());
 +                self.smooth_strips(r, false, |x, n, means: &[f64], _: &[u16]| {
 +                    let lanes = n.next_multiple_of(4);
@@ -214,11 +214,12 @@ index 0000000..e6e9cd9
 +            let mut table = vec![0.0; (2 * r + 2) * 4 * stride];
 +            let mut row = vec![0.0; 4 * stride];
 +            let mut across = vec![0.0; lanes];
-+            let mut means = vec![0.0; 3 * lanes * if bins { 1 } else { self.h }];
++            let mut means = vec![0.0; self.values as usize * lanes * if bins { 1 } else { self.h }];
 +            let mut numbers = vec![0u16; if bins { n * self.h } else { 0 }];
 +            smooth(
 +                self.w as u64,
 +                self.h as u64,
++                self.values,
 +                &self.data,
 +                x as u64,
 +                n as u64,
@@ -430,16 +431,21 @@ index 0000000..e6e9cd9
 +    }
 +}
 +
++/// Without an early exit, so that it runs in vectors.
++fn all(pixels: &[[f32; 4]], test: impl Fn(&[f32; 4]) -> bool) -> bool {
++    pixels
++        .chunks(4096)
++        .all(|c| c.iter().fold(true, |a, p| a & test(p)))
++}
++
 +/// `None` for values that are not finite or very large, for which taps of
 +/// weight 0 count, and for parts of a picture.
 +pub fn render(s: &Settings, input: &Image, region: Region, workers: usize) -> Option<Image> {
 +    let (w, h) = (input.width, input.height);
 +    let whole = (region.x, region.y, region.width, region.height) == (0, 0, w, h);
-+    let tame = |p: &[f32; 4]| p.iter().all(|v| v.abs() < 1e15);
-+    if !whole || region.is_empty() || !input.pixels.iter().all(tame) {
++    if !whole || region.is_empty() {
 +        return None;
 +    }
-+    let opaque = input.pixels.iter().all(|p| p[3] == 1.0);
 +    let ds = s.stretch();
 +    let shown = |c: usize| s.view == View::Result || s.view as usize - 2 == c;
 +    let circle = |c: usize| Shape::circle(s.size(c), ds);
@@ -451,6 +457,11 @@ index 0000000..e6e9cd9
 +        // The program copies the pixels.
 +        return None;
 +    }
++    let tame = |p: &[f32; 4]| p.iter().fold(true, |a, v| a & (v.abs() < 1e15));
++    if !all(&input.pixels, tame) {
++        return None;
++    }
++    let opaque = all(&input.pixels, |p| p[3] == 1.0);
 +    let space = s.space as u32;
 +    // SAFETY: every pixel is written.
 +    let pixels = unsafe {
@@ -627,6 +638,7 @@ index 0000000..e6e9cd9
 +    fn fx_smooth(
 +        w: u64,
 +        h: u64,
++        planes: u64,
 +        frame: *const f64,
 +        frame_len: usize,
 +        x0: u64,
@@ -875,6 +887,7 @@ index 0000000..e6e9cd9
 +fn smooth(
 +    w: u64,
 +    h: u64,
++    planes: u64,
 +    frame: &[f64],
 +    x0: u64,
 +    n: u64,
@@ -893,6 +906,7 @@ index 0000000..e6e9cd9
 +        fx_smooth(
 +            w,
 +            h,
++            planes,
 +            frame.as_ptr(),
 +            frame.len(),
 +            x0,

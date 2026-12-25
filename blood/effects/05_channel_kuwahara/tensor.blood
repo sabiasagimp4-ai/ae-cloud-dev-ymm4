@@ -121,15 +121,15 @@ namespace channel_kuwahara
     o
 }
 
-/// Columns x0..x0 + n of all rows: the means of a frame of three planes over
+/// Columns x0..x0 + n of all rows: the means of a frame of `planes` planes over
 /// the box of `r` pixels around every pixel. If `bins` is not empty it
-/// receives the windows' numbers, else `out` the means (n rounded up to 4
+/// receives the windows' numbers for tensors, else `out` the means (n rounded up to 4
 /// values a plane).
-@overflow(wrap) pub fn smooth_strip(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) {
-    let p = Picture { w: w, h: h, values: 3, squared: 3, opaque: true }
+@overflow(wrap) pub fn smooth_strip(w: u64, h: u64, planes: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) {
+    let p = Picture { w: w, h: h, values: planes, squared: planes, opaque: true }
     let s = strip_of(w, x0, n, r, 2 * r + 2)
     let lanes = (n + 3) & ~3
-    let len = 4 * s.stride
+    let len = ((planes + 3) & ~3) * s.stride
     std.slice.fill(mut table[0..len], 0.0)
     std.slice.fill(mut row, 0.0)
     for i in 0..lanes {
@@ -142,12 +142,12 @@ namespace channel_kuwahara
         let top = if y < r { 0 } else { y - r }
         let end = std.num.min(y + r + 1, h)
         while built < end {
-            let from = (built * strips + number) * 3
-            if sums.len == 0 { grow(p, frame, s, built, zero[0..3], mut row, mut table) } else { grow(p, frame, s, built, sums[from..from + 3], mut row, mut table) }
+            let from = (built * strips + number) * planes
+            if sums.len == 0 { grow(p, frame, s, built, zero[0..planes], mut row, mut table) } else { grow(p, frame, s, built, sums[from..from + planes], mut row, mut table) }
             built += 1
         }
-        let to = if bins.len == 0 { y * 3 * lanes } else { 0 }
-        for c in 0..3 {
+        let to = if bins.len == 0 { y * planes * lanes } else { 0 }
+        for c in 0..planes {
             means(table, (top % s.ring) * len + c * s.stride, (end % s.ring) * len + c * s.stride, 0, 2 * r + 1, across, (end - top).to_f64(), mut out, to + c * lanes, lanes)
         }
         if bins.len == 0 { continue }
@@ -160,7 +160,7 @@ namespace channel_kuwahara
     }
 }
 
-@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
-    smooth_strip(w, h, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
+@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, planes: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+    smooth_strip(w, h, planes, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
     0
 }

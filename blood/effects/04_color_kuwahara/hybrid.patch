@@ -44,10 +44,10 @@ index 4d6421c..9f016f2 100644
              (r * Self::FINE).round() as usize
 diff --git a/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs
 new file mode 100644
-index 0000000..456afe5
+index 0000000..5515de5
 --- /dev/null
 +++ b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs
-@@ -0,0 +1,1219 @@
+@@ -0,0 +1,1224 @@
 +//! The kernels of `blood/effects/04_color_kuwahara`, plugged into the
 +//! program as it was before the rewrite: only the work is shared out here.
 +#![allow(clippy::too_many_arguments)]
@@ -186,10 +186,10 @@ index 0000000..456afe5
 +    /// Means over the box of `r` pixels around every pixel, or the windows'
 +    /// numbers.
 +    fn smooth(&self, r: usize) -> Vec<f64> {
-+        let (w, h) = (self.w, self.h);
++        let (w, len) = (self.w, self.data.len());
 +        // SAFETY: the strips write every element.
 +        unsafe {
-+            new_rows(3 * w * h, 3 * w * h, 1, 1, |_, out| {
++            new_rows(len, len, 1, 1, |_, out| {
 +                let out = Pieces(out.as_mut_ptr(), out.len());
 +                self.smooth_strips(r, false, |x, n, means: &[f64], _: &[u16]| {
 +                    let lanes = n.next_multiple_of(4);
@@ -216,11 +216,12 @@ index 0000000..456afe5
 +            let mut table = vec![0.0; (2 * r + 2) * 4 * stride];
 +            let mut row = vec![0.0; 4 * stride];
 +            let mut across = vec![0.0; lanes];
-+            let mut means = vec![0.0; 3 * lanes * if bins { 1 } else { self.h }];
++            let mut means = vec![0.0; self.values as usize * lanes * if bins { 1 } else { self.h }];
 +            let mut numbers = vec![0u16; if bins { n * self.h } else { 0 }];
 +            smooth(
 +                self.w as u64,
 +                self.h as u64,
++                self.values,
 +                &self.data,
 +                x as u64,
 +                n as u64,
@@ -395,17 +396,15 @@ index 0000000..456afe5
 +    }
 +}
 +
-+/// Premultiplied R, G and B, with `luma` that too, or three planes that
-+/// `fill` writes.
++/// The planes that `fill` writes: the first three have no squares.
 +fn planes(
 +    input: &Image,
-+    luma: bool,
++    values: usize,
 +    opaque: bool,
 +    workers: usize,
 +    fill: impl Fn(&[f32], &mut [f64]) + Sync,
 +) -> Frame {
 +    let (w, h) = (input.width, input.height);
-+    let values = if luma { 4 } else { 3 };
 +    let row = w * (values + usize::from(!opaque));
 +    // SAFETY: every row is written.
 +    let data = unsafe {
@@ -418,7 +417,7 @@ index 0000000..456afe5
 +        w,
 +        h,
 +        values: values as u64,
-+        squared: 3,
++        squared: values.min(3) as u64,
 +        opaque,
 +        data,
 +        workers,
@@ -441,12 +440,8 @@ index 0000000..456afe5
 +        s.scale,
 +        MAX_SIZE,
 +    ];
-+    let raw = planes(input, false, true, workers, |pixels, out| {
-+        for (pixels, out) in pixels.chunks_exact(4 * w).zip(out.chunks_exact_mut(3 * w)) {
-+            let (of, rest) = out.split_at_mut(w);
-+            sizes(pixels, &table, of);
-+            rest.fill(0.0);
-+        }
++    let raw = planes(input, 1, true, workers, |pixels, out| {
++        sizes(pixels, &table, out);
 +    });
 +    let means = if radius == 0 {
 +        raw.data
@@ -457,7 +452,7 @@ index 0000000..456afe5
 +    unsafe {
 +        new_rows(w * input.height, w, 16, workers, |y, out: &mut [f32]| {
 +            for (y, out) in (y..).zip(out.chunks_exact_mut(w)) {
-+                for (o, v) in out.iter_mut().zip(&means[3 * y * w..]) {
++                for (o, v) in out.iter_mut().zip(&means[y * w..]) {
 +                    *o = *v as f32;
 +                }
 +            }
@@ -465,22 +460,27 @@ index 0000000..456afe5
 +    }
 +}
 +
++/// Without an early exit, so that it runs in vectors.
++fn all(pixels: &[[f32; 4]], test: impl Fn(&[f32; 4]) -> bool) -> bool {
++    pixels
++        .chunks(4096)
++        .all(|c| c.iter().fold(true, |a, p| a & test(p)))
++}
++
 +/// `None` for values that are not finite or very large, for which taps of
 +/// weight 0 count, and for parts of a picture.
 +pub fn render(s: &Settings, input: &Image, region: Region, workers: usize) -> Option<Image> {
 +    let (w, h) = (input.width, input.height);
 +    let whole = (region.x, region.y, region.width, region.height) == (0, 0, w, h);
-+    let tame = |p: &[f32; 4]| p.iter().all(|v| v.abs() < 1e15);
++    let tame = |p: &[f32; 4]| p.iter().fold(true, |a, v| a & (v.abs() < 1e15));
 +    let radius = s.smoothing_radius();
-+    if !whole || region.is_empty() || radius.0 != radius.1 || !input.pixels.iter().all(tame) {
++    if !whole || region.is_empty() || radius.0 != radius.1 || !all(&input.pixels, tame) {
 +        return None;
 +    }
 +    let map = size_map(s, input, radius.0 as usize, workers);
 +    let ds = s.stretch();
-+    let opaque = input.pixels.iter().all(|p| p[3] == 1.0);
++    let opaque = all(&input.pixels, |p| p[3] == 1.0);
 +    let clear = u32::from(opaque);
-+    let largest = map.iter().fold(0.0f32, |m, v| m.max(*v));
-+    let same = map.iter().all(|v| *v == largest);
 +    // SAFETY: every pixel is written.
 +    let pixels = unsafe {
 +        new_rows(w * h, w * h, 1, 1, |_, out| {
@@ -495,6 +495,8 @@ index 0000000..456afe5
 +                });
 +                return;
 +            }
++            let largest = map.iter().fold(0.0f32, |m, v| m.max(*v));
++            let same = map.iter().all(|v| *v == largest);
 +            if largest <= 0.0 {
 +                par_map(h, workers, |y| {
 +                    out.get(y * w, w)
@@ -512,7 +514,7 @@ index 0000000..456afe5
 +                );
 +            };
 +            let square = s.window == Window::Square;
-+            let picture = planes(input, true, opaque, workers, |pixels, out| {
++            let picture = planes(input, 4, opaque, workers, |pixels, out| {
 +                frame(4, u32::from(!square), clear, w as u64, pixels, out);
 +            });
 +            let size = f64::from(largest);
@@ -526,7 +528,7 @@ index 0000000..456afe5
 +            let reach = window_margin(s.window, size, ds);
 +            let reach = (reach.0 as usize, reach.1 as usize);
 +            if s.window == Window::Anisotropic {
-+                let colours = planes(input, false, opaque, workers, |pixels, out| {
++                let colours = planes(input, 3, opaque, workers, |pixels, out| {
 +                    frame(3, 0, clear, w as u64, pixels, out);
 +                });
 +                let r = tensor_radius(s.downsample.max());
@@ -786,6 +788,7 @@ index 0000000..456afe5
 +    fn fx_smooth(
 +        w: u64,
 +        h: u64,
++        planes: u64,
 +        frame: *const f64,
 +        frame_len: usize,
 +        x0: u64,
@@ -1117,6 +1120,7 @@ index 0000000..456afe5
 +fn smooth(
 +    w: u64,
 +    h: u64,
++    planes: u64,
 +    frame: &[f64],
 +    x0: u64,
 +    n: u64,
@@ -1135,6 +1139,7 @@ index 0000000..456afe5
 +        fx_smooth(
 +            w,
 +            h,
++            planes,
 +            frame.as_ptr(),
 +            frame.len(),
 +            x0,

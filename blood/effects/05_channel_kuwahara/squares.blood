@@ -145,6 +145,18 @@ pub const EPS: f64 = 1e-5
     planes_row(p, frame, y, s.from, s.count, mut values, s.left, s.stride)
     let planes = (p.sums() + 3) & ~3
     let row = planes * s.stride
+    if p.sums() == 1 {
+        let v = values[0..s.columns]
+        let from = (y % s.ring) * row
+        let to = ((y + 1) % s.ring) * row
+        let acc = sums[0]
+        table[to] = table[from] + acc
+        for i in 0..s.columns {
+            acc = acc + v[i]
+            table[to + i + 1] = table[from + i + 1] + acc
+        }
+        return
+    }
     let g: u64 = 0
     while g < planes {
         let acc: [f64; 4] = [0.0; 4]
