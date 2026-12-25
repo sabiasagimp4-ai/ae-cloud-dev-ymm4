@@ -518,6 +518,9 @@ mod x86 {
         let max = _mm_set1_ps(f32::MAX);
         let (mut l, mut h) = (_mm_loadu_ps(lo.as_ptr()), _mm_loadu_ps(hi.as_ptr()));
         for x in (0..whole).step_by(4) {
+            // Rows are read once and long; asking early saves the wait at
+            // every page. Past the end it does nothing.
+            _mm_prefetch::<_MM_HINT_T0>(src.as_ptr().wrapping_add(x + 64).cast());
             let p = [0, 1, 2, 3].map(|k| {
                 let v = _mm_loadu_ps(src[x + k].as_ptr());
                 // Infinities and NaN become 0.
