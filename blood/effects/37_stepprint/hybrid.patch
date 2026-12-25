@@ -42,10 +42,10 @@ index 1685fba..22e1f8a 100644
      // alias the base frame's buffer).
      let base = decode_frame(base_ptr, base_stride, w, h, format, bytes_per_pixel);
 diff --git a/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs b/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
-index 79b76e2..3298301 100644
+index 79b76e2..f9243ab 100644
 --- a/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
 +++ b/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
-@@ -866,6 +866,254 @@ pub fn render_window(
+@@ -866,6 +866,283 @@ pub fn render_window(
  // Tests
  // ---------------------------------------------------------------------
  
@@ -162,19 +162,45 @@ index 79b76e2..3298301 100644
 +impl Plan {
 +    /// Composites pixels starting at `rows` (offsets into `mem`).
 +    unsafe fn bytes(&self, dst: &mut [u8], mem: (*const u8, usize), rows: &[u64]) {
-+        fx_step_bytes(
++        let done = fx_step_bytes(
 +            dst.as_mut_ptr(), dst.len(), mem.0, mem.1, rows.as_ptr(), rows.len(), self.kind, self.mode,
 +            self.fac.as_ptr(), self.fac.len(), self.order.as_ptr(), self.order.len(), self.con.as_ptr(), self.con.len(),
 +            self.solid, self.alpha, self.masked, self.dark, self.lo, self.soft,
 +        );
++        assert_eq!(done, 1);
 +    }
 +    unsafe fn floats(&self, dst: &mut [f32], mem: (*const u8, usize), rows: &[u64]) {
-+        fx_step_floats(
++        let done = fx_step_floats(
 +            dst.as_mut_ptr(), dst.len(), mem.0, mem.1, rows.as_ptr(), rows.len(), self.kind, self.mode,
 +            self.fac.as_ptr(), self.fac.len(), self.order.as_ptr(), self.order.len(), self.con.as_ptr(), self.con.len(),
 +            self.solid, self.alpha, self.masked, self.dark, self.lo, self.soft,
 +        );
++        assert_eq!(done, 1);
 +    }
++}
++
++/// The rows `at` (offsets into `mem`) of a call that writes to `dst`. The
++/// output may lie between two frames, inside the slice that spans them, which
++/// the kernels refuse: then the rows are gathered in `apart`.
++fn rows_apart(
++    dst: std::ops::Range<usize>, mem: (*const u8, usize), at: Vec<u64>, len: usize, apart: &mut Vec<u8>,
++) -> ((*const u8, usize), Vec<u64>) {
++    let start = mem.0 as usize;
++    if dst.end <= start || start + mem.1 <= dst.start {
++        return (mem, at);
++    }
++    apart.clear();
++    for at in &at {
++        // SAFETY: a row of a frame inside `mem`.
++        apart.extend_from_slice(unsafe { std::slice::from_raw_parts(mem.0.add(*at as usize), len) });
++    }
++    let at = (0..at.len()).map(|i| (i * len) as u64).collect();
++    ((apart.as_ptr(), apart.len()), at)
++}
++
++fn span<T>(v: &[T]) -> std::ops::Range<usize> {
++    let r = v.as_ptr_range();
++    r.start as usize..r.end as usize
 +}
 +
 +/// `frames`: (bytes, stride, age), the base first.
@@ -211,10 +237,11 @@ index 79b76e2..3298301 100644
 +    let shake = s.shake_enabled();
 +    if !shake {
 +        ae_plugin_kit::parallel::par_rows(out, stride, 16, workers, |y0, rows| {
++            let mut apart = vec![];
 +            for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
-+                let at = rows_at(y);
 +                let mem = (mem_at.0 as *const u8, mem_at.1);
 +                let row = &mut row[..w * 4];
++                let (mem, at) = rows_apart(span(row), mem, rows_at(y), w * 4, &mut apart);
 +                // SAFETY: lengths as passed.
 +                unsafe {
 +                    if let Some((mode, order)) = &plan.whole {
@@ -224,7 +251,7 @@ index 79b76e2..3298301 100644
 +                            let n = at.len() as u32;
 +                            let shift = (2 * n).ilog2();
 +                            let magic = ((1u32 << (16 + shift)) + 2 * n - 1) / (2 * n);
-+                            fx_step_mean(row.as_mut_ptr(), whole, mem.0, mem.1, at.as_ptr(), at.len(), magic, shift);
++                            assert_eq!(fx_step_mean(row.as_mut_ptr(), whole, mem.0, mem.1, at.as_ptr(), at.len(), magic, shift), 1);
 +                            if whole < w * 4 {
 +                                let mut end = [0u8; 32];
 +                                plan.bytes(&mut end, (tail(y).as_ptr(), 32 * at.len()), &tails);
@@ -236,9 +263,9 @@ index 79b76e2..3298301 100644
 +                            let order = if *mode == 1 { &order[order.len() - 1..] } else { &order[..] };
 +                            row.copy_from_slice(src(order[0]));
 +                            for &i in &order[1..] {
-+                                fx_step_over(row.as_mut_ptr(), w * 4, src(i).as_ptr(), w * 4, *mode);
++                                assert_eq!(fx_step_over(row.as_mut_ptr(), w * 4, src(i).as_ptr(), w * 4, *mode), 1);
 +                            }
-+                            fx_step_over(row.as_mut_ptr(), w * 4, src(0).as_ptr(), w * 4, 0);
++                            assert_eq!(fx_step_over(row.as_mut_ptr(), w * 4, src(0).as_ptr(), w * 4, 0), 1);
 +                            continue;
 +                        }
 +                    }
@@ -257,6 +284,7 @@ index 79b76e2..3298301 100644
 +    // SAFETY: every row is written.
 +    let tile: Vec<f32> = unsafe {
 +        ae_plugin_kit::parallel::new_rows(tw * th * 4, tw * 4, 16, workers, |y0, rows| {
++            let mut apart = vec![];
 +            for (y, row) in (y0..th).zip(rows.chunks_mut(tw * 4)) {
 +                if y < 2 || y >= h + 2 {
 +                    row.fill(0.0);
@@ -266,7 +294,8 @@ index 79b76e2..3298301 100644
 +                row[..8].fill(0.0);
 +                row[tw * 4 - 8..].fill(0.0);
 +                let row = &mut row[8..tw * 4 - 8];
-+                plan.floats(&mut row[..whole], mem, &rows_at(y - 2));
++                let (mem, at) = rows_apart(span(row), mem, rows_at(y - 2), w * 4, &mut apart);
++                plan.floats(&mut row[..whole], mem, &at);
 +                if whole < w * 4 {
 +                    let mut end = [0f32; 32];
 +                    plan.floats(&mut end, (tail(y - 2).as_ptr(), 32 * frames.len()), &tails);
@@ -285,7 +314,7 @@ index 79b76e2..3298301 100644
 +        for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
 +            let ry = y as f64 + 0.5 - cy - dy;
 +            let go = |dst: &mut [u8], ox: f64| unsafe {
-+                fx_step_shake(dst.as_mut_ptr(), dst.len(), tile.as_ptr(), tile.len(), -2.0, -2.0, tw as f64, th as f64, ox, dx, ry, cx, cy, cos, sin, inv);
++                assert_eq!(fx_step_shake(dst.as_mut_ptr(), dst.len(), tile.as_ptr(), tile.len(), -2.0, -2.0, tw as f64, th as f64, ox, dx, ry, cx, cy, cos, sin, inv), 1);
 +            };
 +            go(&mut row[..whole], 0.5);
 +            if whole < w * 4 {

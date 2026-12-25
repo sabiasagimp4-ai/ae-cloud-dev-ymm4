@@ -338,6 +338,10 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
     }
 }
 
+// Every kernel that writes returns 1. A call whose output overlaps an input
+// slice does nothing and does not: with `mem` spanning several frames that
+// depends on where the output lies in memory, so callers check it.
+
 /// Composites whole groups of eight pixels of a row to bytes.
 @export("fx_step_bytes") pub fn step_bytes(mut dst: [u8], mem: [u8], rows: [u64], kind: i32, mode: i32, fac: [f32], order: [i32], con: [f32], solid: bool, alpha: f32, masked: bool, dark: bool, lo: f64, soft: f64) -> i32 {
     let job = Job { mem: mem, rows: rows, kind: kind, fac: fac, order: order, con: con, solid: solid, alpha: alpha, masked: masked, dark: dark, lo: lo, soft: soft }
@@ -375,7 +379,7 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
         (3, _) => bytes(3, 1, job, mut dst),
         _ => bytes(0, 1, job, mut dst),
     }
-    0
+    1
 }
 
 /// The same to premultiplied floats, for the shake.
@@ -415,7 +419,7 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
         (3, _) => floats(3, 1, job, mut dst),
         _ => floats(0, 1, job, mut dst),
     }
-    0
+    1
 }
 
 /// Whole-number average of `n` rows of any alpha (a colour without alpha
@@ -443,7 +447,7 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
         (q0 | (q1 << u8s(8)) | (q2 << u8s(16)) | (q3 << u8s(24))).store(mut dst, i)
         i += 32
     }
-    0
+    1
 }
 
 /// One opaque row over `dst` in place, on bytes: 3 subtract, 6 lighten,
@@ -464,7 +468,7 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
         }
         _ => { for i in 0..n { dst[i] = src[i] } }
     }
-    0
+    1
 }
 
 /// Whether a row is opaque.
@@ -524,5 +528,5 @@ fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
         finish([std.simd.f32x8.from_array(ch[0]), std.simd.f32x8.from_array(ch[1]), std.simd.f32x8.from_array(ch[2]), std.simd.f32x8.from_array(ch[3])]).store(mut dst, i)
         i += 32
     }
-    0
+    1
 }
