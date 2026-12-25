@@ -1,0 +1,832 @@
+namespace fieldline
+
+// The hot loops of the effect: the blurs of the field build, the walks along
+// the field with the samples taken on the way, and the stretch propagation.
+// Every value is computed by the operations of `effect.rs`, in the same
+// order; what is new is what runs side by side.
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn s8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+// ---- Convolution
+
+@inline(always) fn columns8(src: [f64], stride: u64, k: [f64], x: u64, mut out: [f64]) {
+    let z = d4(0.0)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let a4 = z
+    let a5 = z
+    let a6 = z
+    let a7 = z
+    let at = x
+    for i in 0..k.len() {
+        let s = src[at..at + 32]
+        let kv = d4(k[i])
+        a0 = a0 + kv * std.simd.f64x4.load_slice(s, 0)
+        a1 = a1 + kv * std.simd.f64x4.load_slice(s, 4)
+        a2 = a2 + kv * std.simd.f64x4.load_slice(s, 8)
+        a3 = a3 + kv * std.simd.f64x4.load_slice(s, 12)
+        a4 = a4 + kv * std.simd.f64x4.load_slice(s, 16)
+        a5 = a5 + kv * std.simd.f64x4.load_slice(s, 20)
+        a6 = a6 + kv * std.simd.f64x4.load_slice(s, 24)
+        a7 = a7 + kv * std.simd.f64x4.load_slice(s, 28)
+        at += stride
+    }
+    std.simd.f64x4.store_slice(a0, mut out, x)
+    std.simd.f64x4.store_slice(a1, mut out, x + 4)
+    std.simd.f64x4.store_slice(a2, mut out, x + 8)
+    std.simd.f64x4.store_slice(a3, mut out, x + 12)
+    std.simd.f64x4.store_slice(a4, mut out, x + 16)
+    std.simd.f64x4.store_slice(a5, mut out, x + 20)
+    std.simd.f64x4.store_slice(a6, mut out, x + 24)
+    std.simd.f64x4.store_slice(a7, mut out, x + 28)
+}
+
+/// out[x] = 0.0 + k[0] * src[x] + k[1] * src[stride + x] + .., in that order:
+/// the running sums stay in registers.
+@inline(always) fn convolve(src: [f64], stride: u64, k: [f64], mut out: [f64]) {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        columns8(src, stride, k, x, mut out)
+        x += 32
+    }
+    while x + 4 <= n {
+        let a = d4(0.0)
+        for i in 0..k.len() { a = a + d4(k[i]) * std.simd.f64x4.load_slice(src, i * stride + x) }
+        std.simd.f64x4.store_slice(a, mut out, x)
+        x += 4
+    }
+    while x < n {
+        let a: f64 = 0.0
+        for i in 0..k.len() { a += k[i] * src[i * stride + x] }
+        out[x] = a
+        x += 1
+    }
+}
+
+/// The horizontal pass over whole rows of `src`; `line` is scratch for a row
+/// with its replicated ends.
+@export("fx_fieldline_blur_rows") pub fn blur_rows(src: [f64], w: u64, k: [f64], mut line: [f64], mut out: [f64]) -> i32 {
+    let r = k.len() / 2
+    for y in 0..out.len() / w {
+        let row = src[y * w..(y + 1) * w]
+        for i in 0..r { line[i] = row[0] }
+        for i in 0..w { line[r + i] = row[i] }
+        for i in 0..r { line[r + w + i] = row[w - 1] }
+        convolve(line, 1, k, mut out[y * w..(y + 1) * w])
+    }
+    0
+}
+
+/// The vertical pass for the rows from `y0` on, 32 columns at a time through
+/// all of them: `strip` receives those columns of every source row a window
+/// touches, one after the other.
+@export("fx_fieldline_blur_columns") pub fn blur_columns(src: [f64], w: u64, y0: u64, k: [f64], mut strip: [f64], mut out: [f64]) -> i32 {
+    let r = k.len() / 2
+    let h = src.len() / w
+    let n = out.len() / w
+    let x: u64 = 0
+    while x < w {
+        let cols = std.num.min(32u64, w - x)
+        for i in 0..n + 2 * r {
+            let y = std.num.min(if y0 + i > r { y0 + i - r } else { 0 }, h - 1)
+            let from = src[y * w + x..y * w + x + cols]
+            for c in 0..cols { strip[i * 32 + c] = from[c] }
+        }
+        for i in 0..n {
+            convolve(strip[i * 32..], 32, k, mut out[i * w + x..i * w + x + cols])
+        }
+        x += 32
+    }
+    0
+}
+
+// ---- Textures: four f32 per texel, the last column and row stored twice
+
+struct Wide { lo: simd<f64, 4>, hi: simd<f64, 4> }
+
+struct Size { stride: simd<f64, 4>, right: simd<f64, 4>, bottom: simd<f64, 4>, row: u64 }
+
+@inline(always) fn size_of(w: i64, h: i64) -> Size {
+    Size { stride: d4((w + 1).to_f64()), right: d4((w - 1).to_f64()), bottom: d4((h - 1).to_f64()), row: (4 * (w + 1).to_u64()) & 0xffffffff }
+}
+
+/// Room for the taps of four groups of lanes, and for a vector to be widened.
+/// They pass through memory: a load costs none of the ports the arithmetic
+/// needs, the shuffles between registers all do. They go in at an offset that
+/// is 0, which the compiler must not know, or it would find the way back to
+/// the registers.
+///
+/// Group g has, for each half of its lanes, the four weights (from float
+/// 32 g on) and the first floats of the upper left texels (from f64 8 g on).
+struct Spill { f: [f32; 140], d: [f64; 36] }
+
+@inline(always) fn zero() -> u64 { std.u64.black_box(0) & 3 }
+
+/// 2^50: beside it the low mantissa bits of a f64 count quarters.
+const QUARTERS: f64 = 1125899906842624.0
+const INDEX: u64 = 0xffffffffffff
+
+@inline(always) fn narrow4(v: simd<f64, 4>) -> [f32; 4] {
+    let a = v.to_array()
+    [a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()]
+}
+
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+
+@inline(always) fn half_taps(z: Size, x: simd<f64, 4>, y: simd<f64, 4>, mut s: Spill, o: u64, g: u64, half: u64) {
+    let zero = d4(0.0)
+    let cx = std.simd.f64x4.select(x > zero, x, zero)
+    let cy = std.simd.f64x4.select(y > zero, y, zero)
+    cx = std.simd.f64x4.select(cx < z.right, cx, z.right)
+    cy = std.simd.f64x4.select(cy < z.bottom, cy, z.bottom)
+    let fx = floor4(cx)
+    let fy = floor4(cy)
+    let tx = cx - fx
+    let ty = cy - fy
+    let ux = d4(1.0) - tx
+    let uy = d4(1.0) - ty
+    std.simd.f64x4.store_slice((fy * z.stride + fx) + d4(QUARTERS), mut s.d, o + 8 * g + 4 * half)
+    let to = o + 32 * g + 16 * half
+    put_narrow(ux * uy, mut s.f, to)
+    put_narrow(tx * uy, mut s.f, to + 4)
+    put_narrow(ux * ty, mut s.f, to + 8)
+    put_narrow(tx * ty, mut s.f, to + 12)
+}
+
+@inline(always) fn put_narrow(v: simd<f64, 4>, mut out: [f32], at: u64) {
+    let a = v.to_array()
+    out[at] = a[0].to_f32()
+    out[at + 1] = a[1].to_f32()
+    out[at + 2] = a[2].to_f32()
+    out[at + 3] = a[3].to_f32()
+}
+
+@inline(always) fn join(a: [f32; 4], b: [f32; 4]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always) fn taps(z: Size, x: Wide, y: Wide, mut s: Spill, o: u64, g: u64) {
+    half_taps(z, x.lo, y.lo, mut s, o, g, 0)
+    half_taps(z, x.hi, y.hi, mut s, o, g, 1)
+}
+
+/// The floats from the upper left texel of a lane to its lower right one.
+@inline(always) fn cell(tex: [f32], row: u64, s: Spill, g: u64, lane: u64) -> [f32] {
+    let p = s.d[8 * g + lane].to_bits() & INDEX
+    tex[p..p + row + 8]
+}
+
+struct Cells { c0: [f32], c1: [f32], c2: [f32], c3: [f32], c4: [f32], c5: [f32], c6: [f32], c7: [f32] }
+
+/// All bounds checks of a fetch. They come before the arithmetic of all four
+/// groups: a check in between makes the compiler keep loads ahead of it.
+@inline(always) fn cells(tex: [f32], row: u64, s: Spill, g: u64) -> Cells {
+    Cells {
+        c0: cell(tex, row, s, g, 0), c1: cell(tex, row, s, g, 1), c2: cell(tex, row, s, g, 2), c3: cell(tex, row, s, g, 3),
+        c4: cell(tex, row, s, g, 4), c5: cell(tex, row, s, g, 5), c6: cell(tex, row, s, g, 6), c7: cell(tex, row, s, g, 7),
+    }
+}
+
+/// The four weights of all lanes.
+@inline(always) fn weight(s: Spill, g: u64, corner: u64) -> simd<f32, 8> {
+    let i = 32 * g + 4 * corner
+    two(s.f[i..i + 4], s.f[i + 16..i + 20], 0)
+}
+
+struct Texels { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
+
+/// One weight of lanes i and i + 4 each, four times.
+@inline(always) fn both(s: Spill, g: u64, corner: u64, i: u64) -> simd<f32, 8> {
+    let a = s.f[32 * g + 4 * corner + i]
+    let b = s.f[32 * g + 4 * corner + 16 + i]
+    std.simd.f32x8.from_array([a, a, a, a, b, b, b, b])
+}
+
+@inline(always) fn two(a: [f32], b: [f32], at: u64) -> simd<f32, 8> {
+    join(std.simd.f32x4.load_slice(a, at).to_array(), std.simd.f32x4.load_slice(b, at).to_array())
+}
+
+/// The channels of lanes i (first half) and i + 4 (second half), whose cells
+/// are p and q.
+@inline(always) fn blend_two(p: [f32], q: [f32], row: u64, s: Spill, g: u64, i: u64) -> simd<f32, 8> {
+    ((two(p, q, 0) * both(s, g, 0, i) + two(p, q, 4) * both(s, g, 1, i))
+        + two(p, q, row) * both(s, g, 2, i)) + two(p, q, row + 4) * both(s, g, 3, i)
+}
+
+@inline(always) fn low_pairs(r: simd<f32, 8>, q: simd<f32, 8>) -> simd<f32, 8> {
+    let a = r.to_array()
+    let b = q.to_array()
+    std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always) fn high_pairs(r: simd<f32, 8>, q: simd<f32, 8>) -> simd<f32, 8> {
+    let a = r.to_array()
+    let b = q.to_array()
+    std.simd.f32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always) fn low_halves(r: simd<f32, 8>, q: simd<f32, 8>) -> simd<f32, 8> {
+    let a = r.to_array()
+    let b = q.to_array()
+    std.simd.f32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always) fn high_halves(r: simd<f32, 8>, q: simd<f32, 8>) -> simd<f32, 8> {
+    let a = r.to_array()
+    let b = q.to_array()
+    std.simd.f32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+/// Rows and columns of the two 4 x 4 matrices. In between through `t`: seen
+/// at once, the two steps become more shuffles.
+@inline(always) fn transpose(r0: simd<f32, 8>, r1: simd<f32, 8>, r2: simd<f32, 8>, r3: simd<f32, 8>, mut t: [f32], o: u64) -> Texels {
+    std.simd.f32x8.store_slice(low_pairs(r0, r1), mut t, o + 128)
+    std.simd.f32x8.store_slice(high_pairs(r0, r1), mut t, o + 136)
+    std.simd.f32x8.store_slice(low_pairs(r2, r3), mut t, o + 144)
+    std.simd.f32x8.store_slice(high_pairs(r2, r3), mut t, o + 152)
+    let a = std.simd.f32x8.load_slice(t, 128)
+    let b = std.simd.f32x8.load_slice(t, 136)
+    let c = std.simd.f32x8.load_slice(t, 144)
+    let d = std.simd.f32x8.load_slice(t, 152)
+    Texels { a: low_halves(a, c), b: high_halves(a, c), c: low_halves(b, d), d: high_halves(b, d) }
+}
+
+/// The channels at the taps of group g, into `t` from 32 g on: arithmetic whose result
+/// is only used behind a later branch would move there, away from its loads.
+@inline(always) fn fetch(c: Cells, row: u64, s: Spill, mut t: [f32], o: u64, g: u64) {
+    let v = transpose(blend_two(c.c0, c.c4, row, s, g, 0), blend_two(c.c1, c.c5, row, s, g, 1), blend_two(c.c2, c.c6, row, s, g, 2), blend_two(c.c3, c.c7, row, s, g, 3), mut t, o)
+    let to = o + 32 * g
+    std.simd.f32x8.store_slice(v.a, mut t, to)
+    std.simd.f32x8.store_slice(v.b, mut t, to + 8)
+    std.simd.f32x8.store_slice(v.c, mut t, to + 16)
+    std.simd.f32x8.store_slice(v.d, mut t, to + 24)
+}
+
+@inline(always) fn fetched(t: [f32; 164], g: u64) -> Texels {
+    Texels {
+        a: std.simd.f32x8.load_slice(t, 32 * g), b: std.simd.f32x8.load_slice(t, 32 * g + 8),
+        c: std.simd.f32x8.load_slice(t, 32 * g + 16), d: std.simd.f32x8.load_slice(t, 32 * g + 24),
+    }
+}
+
+// ---- Walks
+
+/// Eight walks: half the positions, twice the directions. Scaled by powers of
+/// two everything rounds as unscaled, and factors of 2 and 1/2 disappear.
+struct Walk { x: Wide, y: Wide, dx: simd<f32, 8>, dy: simd<f32, 8> }
+
+struct Pace { length: f64, length32: f32, curvature: f32, sign: f32, careful: bool }
+
+/// Half a position to field texels.
+@inline(always) fn texels(v: Wide) -> Wide { Wide { lo: (v.lo + d4(0.25)) - d4(0.5), hi: (v.hi + d4(0.25)) - d4(0.5) } }
+
+@inline(always) fn field_taps(z: Size, w: Walk, mut s: Spill, o: u64, g: u64) {
+    taps(z, texels(w.x), texels(w.y), mut s, o, g)
+}
+
+@inline(always) fn sel8(m: simd<bool, 8>, t: simd<f32, 8>, f: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, t, f) }
+
+const FRAC_PI_2: f32 = 1.5707964
+const ALIGN: f32 = 0.65
+
+fn atan_reduced(z: f32) -> f32 {
+    let u = z * z
+    let p: f32 = 1.0 / 13.0
+    p = -1.0 / 11.0 + u * p
+    p = 1.0 / 9.0 + u * p
+    p = -1.0 / 7.0 + u * p
+    p = 1.0 / 5.0 + u * p
+    p = -1.0 / 3.0 + u * p
+    p = 1.0 + u * p
+    2.0 * z * p
+}
+
+/// `turn_dir32` for a lane whose |turn| is at most 1.6 (the caller sees to
+/// it), all of whose other branches are here.
+@inline(never) fn turn_lane(d0: f32, d1: f32, g0: f32, g1: f32, bend: f32) -> [f32; 2] {
+    let back = g0 * d0 + g1 * d1 < 0.0
+    let f0 = if back { -g0 } else { g0 }
+    let f1 = if back { -g1 } else { g1 }
+    let cross = d0 * f1 - d1 * f0
+    let dot = d0 * f0 + d1 * f1
+    let ang: f32 = 0.0
+    if dot > 0.000001 {
+        let t = (cross / dot).abs()
+        let s = (1.0 + t * t).sqrt()
+        let a = if t > 1.0 { FRAC_PI_2 - atan_reduced(1.0 / (t + s)) } else { atan_reduced(t / (1.0 + s)) }
+        ang = if cross / dot < 0.0 { -a } else { a }
+    } else if cross > 0.0 {
+        ang = FRAC_PI_2
+    } else if cross < 0.0 {
+        ang = -FRAC_PI_2
+    }
+    let x = ALIGN * ang + bend
+    let u = x * x
+    let s: f32 = 1.0 / 362880.0 - u * (1.0 / 39916800.0)
+    s = -1.0 / 5040.0 + u * s
+    s = 1.0 / 120.0 + u * s
+    s = -1.0 / 6.0 + u * s
+    s = x * (1.0 + u * s)
+    let c: f32 = -1.0 / 3628800.0 + u * (1.0 / 479001600.0)
+    c = 1.0 / 40320.0 + u * c
+    c = -1.0 / 720.0 + u * c
+    c = 1.0 / 24.0 + u * c
+    c = -0.5 + u * c
+    c = 1.0 + u * c
+    let n0 = d0 * c - d1 * s
+    let n1 = d0 * s + d1 * c
+    let len2 = n0 * n0 + n1 * n1
+    let dev = len2 - 1.0
+    if dev.abs() <= 0.01 {
+        let r = 1.0 - 0.5 * dev
+        return [n0 * r, n1 * r]
+    }
+    let len = len2.sqrt()
+    if len > 0.00000001 { [n0 / len, n1 / len] } else { [1.0, 0.0] }
+}
+
+@inline(never) fn repair(good: u32, mut w: Walk, d0: simd<f32, 8>, d1: simd<f32, 8>, f: Texels, bend: simd<f32, 8>, p: Pace) {
+    let (n0, n1) = (w.dx.to_array(), w.dy.to_array())
+    let (a0, a1) = (d0.to_array(), d1.to_array())
+    let (f0, f1, b) = (f.a.to_array(), f.b.to_array(), bend.to_array())
+    for l in 0..8 {
+        if (good >> l.to_u32()) & 1 == 0 {
+            let n = turn_lane(0.5 * a0[l], 0.5 * a1[l], p.sign * f0[l], p.sign * f1[l], b[l])
+            n0[l] = 2.0 * n[0]
+            n1[l] = 2.0 * n[1]
+        }
+    }
+    w.dx = std.simd.f32x8.from_array(n0)
+    w.dy = std.simd.f32x8.from_array(n1)
+}
+
+@inline(always) fn widen(v: simd<f32, 8>, mut s: Spill, o: u64) -> Wide {
+    std.simd.f32x8.store_slice(v, mut s.f, o + 128)
+    Wide {
+        lo: std.simd.f64x4.from_array([s.f[128].to_f64(), s.f[129].to_f64(), s.f[130].to_f64(), s.f[131].to_f64()]),
+        hi: std.simd.f64x4.from_array([s.f[132].to_f64(), s.f[133].to_f64(), s.f[134].to_f64(), s.f[135].to_f64()]),
+    }
+}
+
+/// `turn_dir32` of eight lanes and the step along the new direction. Returns
+/// quarters of the step lengths.
+@inline(always) fn step(mut w: Walk, f: Texels, p: Pace, mut sp: Spill, o: u64) -> Wide {
+    let d0 = w.dx
+    let d1 = w.dy
+    let one = s8(1.0)
+    // The field turned to agree with the travel direction, whichever way it
+    // (or the walk) points, only changes the sign of the quotient.
+    let along = f.a * d0 + f.b * d1
+    let across = d0 * f.b - d1 * f.a
+    let tan = across / along
+    let t = tan.abs()
+    let s = (one + t * t).sqrt()
+    let big = t > one
+    // The two cases of the angle reduction are a minimum and a maximum.
+    let z = sel8(t < one, t, one) / (sel8(big, t, one) + s)
+    let u = z * z
+    let q = s8(-1.0 / 11.0) + u * s8(1.0 / 13.0)
+    q = s8(1.0 / 9.0) + u * q
+    q = s8(-1.0 / 7.0) + u * q
+    q = s8(1.0 / 5.0) + u * q
+    q = s8(-1.0 / 3.0) + u * q
+    q = one + u * q
+    // Half the angle: r, or beyond 1 pi / 4 - r.
+    let r = z * q
+    let a = (r - sel8(big, s8(0.5 * FRAC_PI_2), s8(0.0))).abs()
+    let angle = sel8(tan < s8(0.0), -a, a)
+    let bend = ((s8(p.curvature) * f.d) * s8(p.length32)) * s8(0.09)
+    let turn = s8(2.0 * ALIGN) * angle + bend
+    // Half the sine and cosine: d0 and d1 are twice what they should be.
+    let v = turn * turn
+    let sn = s8(0.5 / 362880.0) - v * s8(0.5 / 39916800.0)
+    sn = s8(-0.5 / 5040.0) + v * sn
+    sn = s8(0.5 / 120.0) + v * sn
+    sn = s8(-0.5 / 6.0) + v * sn
+    sn = turn * (s8(0.5) + v * sn)
+    let cs = s8(-0.5 / 3628800.0) + v * s8(0.5 / 479001600.0)
+    cs = s8(0.5 / 40320.0) + v * cs
+    cs = s8(-0.5 / 720.0) + v * cs
+    cs = s8(0.5 / 24.0) + v * cs
+    cs = s8(-0.25) + v * cs
+    cs = s8(0.5) + v * cs
+    let n0 = d0 * cs - d1 * sn
+    let n1 = d0 * sn + d1 * cs
+    let dev = (n0 * n0 + n1 * n1) - one
+    let k = s8(2.0) - dev
+    w.dx = n0 * k
+    w.dy = n1 * k
+    // Lanes for the other branches; after the first step the directions are
+    // of unit length and only the angle's can still be needed.
+    let good = (along.abs() > s8(0.000002)).bitmask()
+    if p.careful { good = good & (dev.abs() <= s8(0.01)).bitmask() }
+    if good != 0xff { repair(good, mut w, d0, d1, f, bend, p) }
+
+    let l = widen(f.c, mut sp, o)
+    let ll = l.lo * d4(p.length)
+    let lh = l.hi * d4(p.length)
+    let dx = widen(w.dx, mut sp, o)
+    let dy = widen(w.dy, mut sp, o)
+    w.x = Wide { lo: w.x.lo + dx.lo * ll, hi: w.x.hi + dx.hi * lh }
+    w.y = Wide { lo: w.y.lo + dy.lo * ll, hi: w.y.hi + dy.hi * lh }
+    Wide { lo: ll, hi: lh }
+}
+
+/// Walks from pixels xs[8 g..] of row y, along signed field directions.
+@inline(always) fn start(xs: [f64], y: f64, dir: [f32], g: u64) -> Walk {
+    let half = d4(0.5)
+    let yy = d4(0.5 * y)
+    Walk {
+        x: Wide { lo: half * std.simd.f64x4.load_slice(xs, 8 * g), hi: half * std.simd.f64x4.load_slice(xs, 8 * g + 4) },
+        y: Wide { lo: yy, hi: yy },
+        dx: s8(2.0) * std.simd.f32x8.load_slice(dir, 8 * g),
+        dy: s8(2.0) * std.simd.f32x8.load_slice(dir, 32 + 8 * g),
+    }
+}
+
+@inline(always) fn doubled(w: Walk, mut out: [f64], at: u64) {
+    std.simd.f64x4.store_slice(w.x.lo + w.x.lo, mut out, at)
+    std.simd.f64x4.store_slice(w.x.hi + w.x.hi, mut out, at + 4)
+    std.simd.f64x4.store_slice(w.y.lo + w.y.lo, mut out, at + 32)
+    std.simd.f64x4.store_slice(w.y.hi + w.y.hi, mut out, at + 36)
+}
+
+/// 32 walks from `xs` in row `y`: a step is one long dependency chain, the
+/// four groups fill each other's waits. `ends` receives the 32 x and the 32 y
+/// after each of the ascending step counts in `steps`. m: width and height of
+/// the field; dir: 32 x, 32 y.
+@export("fx_fieldline_walk") pub fn walk(
+    field: [f32], xs: [f64], y: f64, dir: [f32], hstep: f64, curvature: f64, m: [i64], steps: [i64], mut ends: [f64]) -> i32 {
+    let z = size_of(m[0], m[1])
+    let p = Pace { length: 0.25 * hstep, length32: hstep.to_f32(), curvature: curvature.to_f32(), sign: -1.0, careful: true }
+    let s = Spill { f: [0.0; 140], d: [0.0; 36] }
+    let t: [f32; 164] = [0.0; 164]
+    let o = zero()
+    let a = start(xs, y, dir, 0)
+    let b = start(xs, y, dir, 1)
+    let c = start(xs, y, dir, 2)
+    let d = start(xs, y, dir, 3)
+    let done: i64 = 0
+    for e in 0..steps.len() {
+        while done < steps[e] {
+            field_taps(z, a, mut s, o, 0)
+            field_taps(z, b, mut s, o, 1)
+            field_taps(z, c, mut s, o, 2)
+            field_taps(z, d, mut s, o, 3)
+            let ca = cells(field, z.row, s, 0)
+            let cb = cells(field, z.row, s, 1)
+            let cc = cells(field, z.row, s, 2)
+            let cd = cells(field, z.row, s, 3)
+            fetch(ca, z.row, s, mut t, o, 0)
+            fetch(cb, z.row, s, mut t, o, 1)
+            fetch(cc, z.row, s, mut t, o, 2)
+            fetch(cd, z.row, s, mut t, o, 3)
+            let _ = step(mut a, fetched(t, 0), p, mut s, o)
+            let _ = step(mut b, fetched(t, 1), p, mut s, o)
+            let _ = step(mut c, fetched(t, 2), p, mut s, o)
+            let _ = step(mut d, fetched(t, 3), p, mut s, o)
+            p.careful = false
+            done += 1
+        }
+        let at = 64 * e
+        doubled(a, mut ends, at)
+        doubled(b, mut ends, at + 8)
+        doubled(c, mut ends, at + 16)
+        doubled(d, mut ends, at + 24)
+    }
+    0
+}
+
+struct Sum3 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+
+@inline(always) fn image_taps(z: Size, w: Walk, mut s: Spill, o: u64, g: u64) {
+    taps(z, Wide { lo: w.x.lo + w.x.lo, hi: w.x.hi + w.x.hi }, Wide { lo: w.y.lo + w.y.lo, hi: w.y.hi + w.y.hi }, mut s, o, g)
+}
+
+@inline(always) fn light(c: Texels, weight: f32, mut sum: Sum3) {
+    let lum = (s8(0.2126) * c.a + s8(0.7152) * c.b) + s8(0.0722) * c.c
+    let v = (lum - s8(0.55)) / s8(0.45)
+    let k = unit(v)
+    sum.r = sum.r + (k * c.a) * s8(weight)
+    sum.g = sum.g + (k * c.b) * s8(weight)
+    sum.b = sum.b + (k * c.c) * s8(weight)
+}
+
+@inline(always) fn unit(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = sel8(v > s8(0.0), v, s8(0.0))
+    sel8(a < s8(1.0), a, s8(1.0))
+}
+
+@inline(always) fn put3(s: Sum3, mut out: [f32], at: u64) {
+    std.simd.f32x8.store_slice(s.r, mut out, at)
+    std.simd.f32x8.store_slice(s.g, mut out, at + 32)
+    std.simd.f32x8.store_slice(s.b, mut out, at + 64)
+}
+
+/// `glow_group`: xs are 16 pixels twice, dir their directions and the
+/// opposite ones, `weights` those of all samples, the first included. m:
+/// width and height of the field and of `img`. `out`: 32 sums per channel.
+@export("fx_fieldline_glow") pub fn glow(
+    field: [f32], img: [f32], xs: [f64], y: f64, dir: [f32], weights: [f32], hstep: f64, curvature: f64, m: [i64], mut out: [f32]) -> i32 {
+    let z = size_of(m[0], m[1])
+    let zi = size_of(m[2], m[3])
+    let p = Pace { length: 0.25 * hstep, length32: hstep.to_f32(), curvature: curvature.to_f32(), sign: 1.0, careful: true }
+    let q = Pace { length: p.length, length32: p.length32, curvature: p.curvature, sign: -1.0, careful: true }
+    let s = Spill { f: [0.0; 140], d: [0.0; 36] }
+    let t: [f32; 164] = [0.0; 164]
+    let o = zero()
+    let a = start(xs, y, dir, 0)
+    let b = start(xs, y, dir, 1)
+    let c = start(xs, y, dir, 2)
+    let d = start(xs, y, dir, 3)
+    let none = s8(0.0)
+    let sa = Sum3 { r: none, g: none, b: none }
+    let sb = Sum3 { r: none, g: none, b: none }
+    let sc = Sum3 { r: none, g: none, b: none }
+    let sd = Sum3 { r: none, g: none, b: none }
+    for i in 0..weights.len() {
+        let wi = weights[i]
+        image_taps(zi, a, mut s, o, 0)
+        image_taps(zi, b, mut s, o, 1)
+        image_taps(zi, c, mut s, o, 2)
+        image_taps(zi, d, mut s, o, 3)
+        let ca = cells(img, zi.row, s, 0)
+        let cb = cells(img, zi.row, s, 1)
+        let cc = cells(img, zi.row, s, 2)
+        let cd = cells(img, zi.row, s, 3)
+        fetch(ca, zi.row, s, mut t, o, 0)
+        light(fetched(t, 0), wi, mut sa)
+        fetch(cb, zi.row, s, mut t, o, 1)
+        light(fetched(t, 1), wi, mut sb)
+        fetch(cc, zi.row, s, mut t, o, 2)
+        light(fetched(t, 2), wi, mut sc)
+        fetch(cd, zi.row, s, mut t, o, 3)
+        light(fetched(t, 3), wi, mut sd)
+        if i + 1 < weights.len() {
+            field_taps(z, a, mut s, o, 0)
+            field_taps(z, b, mut s, o, 1)
+            field_taps(z, c, mut s, o, 2)
+            field_taps(z, d, mut s, o, 3)
+            let ca = cells(field, z.row, s, 0)
+            let cb = cells(field, z.row, s, 1)
+            let cc = cells(field, z.row, s, 2)
+            let cd = cells(field, z.row, s, 3)
+            fetch(ca, z.row, s, mut t, o, 0)
+            fetch(cb, z.row, s, mut t, o, 1)
+            fetch(cc, z.row, s, mut t, o, 2)
+            fetch(cd, z.row, s, mut t, o, 3)
+            let _ = step(mut a, fetched(t, 0), p, mut s, o)
+            let _ = step(mut b, fetched(t, 1), p, mut s, o)
+            let _ = step(mut c, fetched(t, 2), q, mut s, o)
+            let _ = step(mut d, fetched(t, 3), q, mut s, o)
+            p.careful = false
+            q.careful = false
+        }
+    }
+    put3(sa, mut out, 0)
+    put3(sb, mut out, 8)
+    put3(sc, mut out, 16)
+    put3(sd, mut out, 24)
+    0
+}
+
+@inline(always) fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor(), a[4].floor(), a[5].floor(), a[6].floor(), a[7].floor()])
+}
+
+@inline(always) fn frac(v: simd<f32, 8>) -> simd<f32, 8> { v - floor8(v) }
+
+struct Hashed { v: simd<f32, 8>, s: simd<f32, 8> }
+
+@inline(always) fn hashed(c: simd<f32, 8>, k: f32) -> Hashed {
+    let v = frac(c * s8(k))
+    Hashed { v, s: v + s8(33.33) }
+}
+
+/// The rest of `hash21`; its first half depends on one coordinate each.
+@inline(always) fn corner(x: Hashed, y: Hashed) -> simd<f32, 8> {
+    let d = x.v * y.s + y.v * x.s
+    let a = x.v + d
+    let b = y.v + d
+    frac((a + b) * a)
+}
+
+@inline(always) fn value_noise(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let one = s8(1.0)
+    let ix = floor8(x)
+    let iy = floor8(y)
+    let fx = x - ix
+    let fy = y - iy
+    let ux = (fx * fx) * (s8(3.0) - s8(2.0) * fx)
+    let uy = (fy * fy) * (s8(3.0) - s8(2.0) * fy)
+    let x0 = hashed(ix, 0.1031)
+    let x1 = hashed(ix + one, 0.1031)
+    let y0 = hashed(iy, 0.1030)
+    let y1 = hashed(iy + one, 0.1030)
+    let a = corner(x0, y0)
+    let b = corner(x1, y0)
+    let c = corner(x0, y1)
+    let d = corner(x1, y1)
+    ((a + (b - a) * ux) + (c - a) * uy) + (((a - b) - c) + d) * ux * uy
+}
+
+/// `pow07_walk32`
+@inline(always) @overflow(wrap) fn pow07(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = s8(1.0)
+    let v = sel8(x > s8(1.0e-20), x, s8(1.0e-20)).to_array()
+    let ea: [f32; 8] = [0.0; 8]
+    let ma: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let b = v[i].to_bits()
+        // Beside 1.5 * 2^23 the low bits of a f32 are an integer.
+        ea[i] = std.f32.from_bits((b >> 23) + 0x4b400000)
+        ma[i] = std.f32.from_bits((b & 0x7fffff) | 0x3f800000)
+    }
+    let e = std.simd.f32x8.from_array(ea) - s8(12582912.0 + 127.0)
+    let m = std.simd.f32x8.from_array(ma)
+    let big = m > s8(1.4142135)
+    m = sel8(big, m * s8(0.5), m)
+    e = e + sel8(big, one, s8(0.0))
+    let sr = (m - one) / (m + one)
+    let s2 = sr * sr
+    let p = s8(1.0 / 7.0) + s2 * s8(1.0 / 9.0)
+    p = s8(1.0 / 5.0) + s2 * p
+    p = s8(1.0 / 3.0) + s2 * p
+    p = one + s2 * p
+    let ln_m = (s8(2.0) * sr) * p
+    let hi = s8(0.69314575)
+    let lo = s8(0.0000014286068)
+    let y = s8(0.7) * (e * hi + (e * lo + ln_m))
+    let sum = floor8(y * s8(1.442695) + s8(0.5))
+    let r = (y - sum * hi) - sum * lo
+    let q = s8(1.0 / 120.0) + r * s8(1.0 / 720.0)
+    q = s8(1.0 / 24.0) + r * q
+    q = s8(1.0 / 6.0) + r * q
+    q = s8(0.5) + r * q
+    q = one + r * q
+    q = one + r * q
+    let k = (sum + s8(12582912.0 + 127.0)).to_array()
+    let sc: [f32; 8] = [0.0; 8]
+    for i in 0..8 { sc[i] = std.f32.from_bits(k[i].to_bits() << 23) }
+    sel8(x > s8(0.0), q * std.simd.f32x8.from_array(sc), s8(0.0))
+}
+
+@inline(always) fn narrow8(v: Wide) -> simd<f32, 8> { join(narrow4(v.lo), narrow4(v.hi)) }
+
+/// phi_n where group g of `s` taps the field: `phi` has the four texels of a cell where
+/// the field has the channels of its first one.
+@inline(always) fn fetch_phi(c: Cells, s: Spill, mut t: [f32], o: u64, g: u64) -> simd<f32, 8> {
+    let v = transpose(two(c.c0, c.c4, 0), two(c.c1, c.c5, 0), two(c.c2, c.c6, 0), two(c.c3, c.c7, 0), mut t, o)
+    ((v.a * weight(s, g, 0) + v.b * weight(s, g, 1)) + v.c * weight(s, g, 2)) + v.d * weight(s, g, 3)
+}
+
+/// `line_noise32`; `cell` is halved like the positions.
+@inline(always) fn noise(phi: Cells, s: Spill, mut t: [f32], o: u64, g: u64, w: Walk, cell: f32) -> simd<f32, 8> {
+    let n = value_noise(narrow8(w.x) / s8(cell), narrow8(w.y) / s8(cell))
+    let z = (n - s8(0.5)) / s8(0.19)
+    let seed = pow07(unit(fetch_phi(phi, s, mut t, o, g)))
+    (z * (s8(1.0 - SEED_EDGE) + s8(SEED_EDGE) * (s8(0.25) + s8(0.75) * seed))) * s8(0.5) + s8(0.5)
+}
+
+const SEED_EDGE: f32 = 0.7
+
+/// `line_group`: as `fx_fieldline_glow`, with 32 sums and in `lengths` the 32
+/// lengths walked.
+@export("fx_fieldline_line") pub fn line(
+    field: [f32], phi: [f32], xs: [f64], y: f64, dir: [f32], weights: [f32], hstep: f64, curvature: f64, cell: f64, m: [i64],
+    mut out: [f32], mut lengths: [f64]) -> i32 {
+    let z = size_of(m[0], m[1])
+    let p = Pace { length: 0.25 * hstep, length32: hstep.to_f32(), curvature: curvature.to_f32(), sign: 1.0, careful: true }
+    let q = Pace { length: p.length, length32: p.length32, curvature: p.curvature, sign: -1.0, careful: true }
+    let half_cell = 0.5 * cell.to_f32()
+    let s = Spill { f: [0.0; 140], d: [0.0; 36] }
+    let t: [f32; 164] = [0.0; 164]
+    let o = zero()
+    let a = start(xs, y, dir, 0)
+    let b = start(xs, y, dir, 1)
+    let c = start(xs, y, dir, 2)
+    let d = start(xs, y, dir, 3)
+    let none = s8(0.0)
+    let sum = [none, none, none, none]
+    let len: [simd<f64, 4>; 8] = [d4(0.0); 8]
+    for i in 0..weights.len() {
+        let wi = s8(weights[i])
+        field_taps(z, a, mut s, o, 0)
+        field_taps(z, b, mut s, o, 1)
+        field_taps(z, c, mut s, o, 2)
+        field_taps(z, d, mut s, o, 3)
+        let pa = cells(phi, z.row, s, 0)
+        let pb = cells(phi, z.row, s, 1)
+        let pc = cells(phi, z.row, s, 2)
+        let pd = cells(phi, z.row, s, 3)
+        let ca = cells(field, z.row, s, 0)
+        let cb = cells(field, z.row, s, 1)
+        let cc = cells(field, z.row, s, 2)
+        let cd = cells(field, z.row, s, 3)
+        sum[0] = sum[0] + noise(pa, s, mut t, o, 0, a, half_cell) * wi
+        sum[1] = sum[1] + noise(pb, s, mut t, o, 1, b, half_cell) * wi
+        sum[2] = sum[2] + noise(pc, s, mut t, o, 2, c, half_cell) * wi
+        sum[3] = sum[3] + noise(pd, s, mut t, o, 3, d, half_cell) * wi
+        if i + 1 < weights.len() {
+            fetch(ca, z.row, s, mut t, o, 0)
+            fetch(cb, z.row, s, mut t, o, 1)
+            fetch(cc, z.row, s, mut t, o, 2)
+            fetch(cd, z.row, s, mut t, o, 3)
+            let la = step(mut a, fetched(t, 0), p, mut s, o)
+            let lb = step(mut b, fetched(t, 1), p, mut s, o)
+            let lc = step(mut c, fetched(t, 2), q, mut s, o)
+            let ld = step(mut d, fetched(t, 3), q, mut s, o)
+            len[0] = len[0] + la.lo
+            len[1] = len[1] + la.hi
+            len[2] = len[2] + lb.lo
+            len[3] = len[3] + lb.hi
+            len[4] = len[4] + lc.lo
+            len[5] = len[5] + lc.hi
+            len[6] = len[6] + ld.lo
+            len[7] = len[7] + ld.hi
+            p.careful = false
+            q.careful = false
+        }
+    }
+    for g in 0..4 { std.simd.f32x8.store_slice(sum[g], mut out, 8 * g) }
+    for g in 0..8 { std.simd.f64x4.store_slice(d4(4.0) * len[g], mut lengths, 4 * g) }
+    0
+}
+
+// ---- Stretch
+
+@inline(always) fn pixel(cur: [f64], i: u32) -> simd<f64, 4> { std.simd.f64x4.load_slice(cur, 4 * i.to_u64()) }
+
+/// The score of corner `e` of pixels k to k + 3.
+@inline(always) fn corner_scores(score: [f64], at: [u32], e: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([score[at[e].to_u64()], score[at[4 + e].to_u64()], score[at[8 + e].to_u64()], score[at[12 + e].to_u64()]])
+}
+
+/// One pixel of `pull`; `up` is the score blended from upstream.
+@inline(always) fn settle(cur: [f64], s: f64, up: f64, at: [u32], tx: f64, ty: f64, own: u64, mut out: [f64], mut out_score: f64) -> i32 {
+    if up > s {
+        let (x, y, one) = (d4(tx), d4(ty), d4(1.0))
+        let v = (pixel(cur, at[0]) * (one - x) + pixel(cur, at[1]) * x) * (one - y) + (pixel(cur, at[2]) * (one - x) + pixel(cur, at[3]) * x) * y
+        std.simd.f64x4.store_slice(v, mut out, 0)
+        out[3] = up
+        out_score = up
+        return 1
+    }
+    if out_score != s {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(cur, own), mut out, 0)
+        out_score = s
+    }
+    0
+}
+
+/// One propagation pass over the pixels of `out` (from pixel `base` on):
+/// `cur` is colour and score per pixel, `score` the scores once more, `at` the
+/// four texels each pixel pulls from and `t` its two fractions. The blend of
+/// the scores decides, and only a pixel that is beaten needs that of the
+/// colours. `out` is `cur` of the pass before: scores only ever rise, so where
+/// `out_score` is still the same so is the colour. (Before the first pass it is
+/// NaN.) Returns how many pixels were beaten.
+@export("fx_fieldline_pull") pub fn pull(
+    cur: [f64], score: [f64], at: [u32], tx: [f64], ty: [f64], base: u64, tie: f64, mut out: [f64], mut out_score: [f64]) -> i32 {
+    let n = out_score.len()
+    let count: i32 = 0
+    let one = d4(1.0)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let k = base + j
+        let a = at[4 * k..4 * k + 16]
+        let vx = std.simd.f64x4.load_slice(tx, k)
+        let vy = std.simd.f64x4.load_slice(ty, k)
+        let own = std.simd.f64x4.load_slice(score, k)
+        let ux = one - vx
+        let top = corner_scores(score, a, 0) * ux + corner_scores(score, a, 1) * vx
+        let low = corner_scores(score, a, 2) * ux + corner_scores(score, a, 3) * vx
+        let up = (top * (one - vy) + low * vy) - d4(tie)
+        let same = std.simd.f64x4.load_slice(out_score, j) == own
+        if (up > own).bitmask() != 0 || same.bitmask() != 0xf {
+            let (u, s) = (up.to_array(), own.to_array())
+            for i in 0..4 {
+                count += settle(cur, s[i], u[i], a[4 * i..4 * i + 4], tx[k + i], ty[k + i], 4 * (k + i), mut out[4 * (j + i)..4 * (j + i) + 4], mut out_score[j + i])
+            }
+        }
+        j += 4
+    }
+    while j < n {
+        let k = base + j
+        let a = at[4 * k..4 * k + 4]
+        let (x, y) = (tx[k], ty[k])
+        let top = score[a[0].to_u64()] * (1.0 - x) + score[a[1].to_u64()] * x
+        let low = score[a[2].to_u64()] * (1.0 - x) + score[a[3].to_u64()] * x
+        count += settle(cur, score[k], (top * (1.0 - y) + low * y) - tie, a, x, y, 4 * k, mut out[4 * j..4 * j + 4], mut out_score[j])
+        j += 1
+    }
+    count
+}
