@@ -118,6 +118,8 @@ mod raster;
 mod segment;
 #[path = "steps.rs"]
 mod steps;
+#[path = "windows.rs"]
+mod windows;
 
 use axes::Framed;
 use blur::{blurred, Blur, SIDE};
@@ -621,7 +623,20 @@ fn gauss_plane(plane: &[f32], w: usize, h: usize, sigma: f32, workers: usize) ->
 /// channel axis untouched (the prototypes' `gauss` helper
 /// pins the channel sigma to 0).
 fn gauss_rgb(img: &[Rgb], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<Rgb> {
-    gauss_map(w, h, sigma, workers, |i| img[i], |v| v)
+    let kernel = gaussian_kernel(sigma);
+    if kernel.len() > 49 {
+        return gauss_map(w, h, sigma, workers, |i| img[i], |v| v);
+    }
+    // SAFETY: numbers, all written.
+    unsafe {
+        blurred::<3, Rgb>(
+            (w, h),
+            &kernel,
+            workers,
+            |y, x, out| out.copy_from_slice(img[y * w + x..][..out.len() / 3].as_flattened()),
+            |_, _, sums, out| out.as_flattened_mut().copy_from_slice(sums),
+        )
+    }
 }
 
 /// The blur of the image `get(pixel)`, as `put(blurred)` per pixel.
@@ -1188,21 +1203,6 @@ struct MomentStroke {
     colour: Rgb,
 }
 
-/// numpy `pad(mode="reflect")` index mapping (mirror about
-/// the edge sample, edge not repeated): the generalised
-/// reflection for any pad width.
-fn reflect_index(i: i64, n: i64) -> usize {
-    if n <= 1 {
-        return 0;
-    }
-    let period = 2 * n - 2;
-    let mut m = i.rem_euclid(period);
-    if m >= n {
-        m = period - m;
-    }
-    m as usize
-}
-
 /// Fit one pass of moment strokes (the prototype's
 /// `_moment_strokes`): at each jittered grid point, form the
 /// colour-difference image of the window against the sampled
@@ -1219,7 +1219,7 @@ fn moment_strokes(
     seed: u64,
     workers: usize,
 ) -> Vec<MomentStroke> {
-    let r = (win / 2) as i64;
+    let r = (win / 2) as usize;
     let d0f = d0 as f32;
     let mut rng = Rng::new(seed);
     let mut spots = Vec::new();
@@ -1237,50 +1237,11 @@ fn moment_strokes(
         }
         cy += spacing;
     }
-    let fit = |k: usize| -> Option<MomentStroke> {
-        let (jx, jy) = spots[k];
+    let fit = |&(jx, jy): &(i32, i32), sums: windows::Sums| -> Option<MomentStroke> {
         let c = src_blur[jy as usize * w + jx as usize];
         // Raw moment sums of I over the window (coords
         // relative to the window centre).
-        let (mut s0, mut sx, mut sy, mut sxx, mut syy, mut sxy) =
-            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let xs: Vec<usize> = (-r..=r)
-            .map(|wx| reflect_index(jx as i64 + wx, w as i64))
-            .collect();
-        let mut weights = vec![0.0f32; xs.len()];
-        for wy in -r..=r {
-            let row = reflect_index(jy as i64 + wy, h as i64) * w;
-            let row = &src_blur[row..row + w];
-            with_avx2(|| {
-                for (iv, &x) in weights.iter_mut().zip(&xs) {
-                    let p = row[x];
-                    let d2 = ((p[0] - c[0]) * (p[0] - c[0])
-                        + (p[1] - c[1]) * (p[1] - c[1])
-                        + (p[2] - c[2]) * (p[2] - c[2]))
-                        / 3.0;
-                    let d = d2.sqrt();
-                    let t = d / d0f;
-                    *iv = if d < d0f {
-                        (1.0 - t * t) * (1.0 - t * t)
-                    } else {
-                        0.0
-                    };
-                }
-            });
-            let yf = wy as f64;
-            for (k, &iv) in weights.iter().enumerate() {
-                if iv > 0.0 {
-                    let iv = iv as f64;
-                    let xf = (k as i64 - r) as f64;
-                    s0 += iv;
-                    sx += iv * xf;
-                    sy += iv * yf;
-                    sxx += iv * xf * xf;
-                    syy += iv * yf * yf;
-                    sxy += iv * xf * yf;
-                }
-            }
-        }
+        let [s0, sx, sy, sxx, syy, sxy] = sums;
         if s0 < 1e-3 {
             return None;
         }
@@ -1307,10 +1268,17 @@ fn moment_strokes(
             colour: c,
         })
     };
-    par_map(spots.len(), workers, fit)
-        .into_iter()
-        .flatten()
-        .collect()
+    const PIECE: usize = 16;
+    par_map(spots.len().div_ceil(PIECE), workers, |k| {
+        let some = &spots[k * PIECE..((k + 1) * PIECE).min(spots.len())];
+        let sums = windows::sums(src_blur, w, h, some, r, d0f);
+        let fits = some.iter().zip(sums).map(|(at, sums)| fit(at, sums));
+        fits.collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect()
 }
 
 /// Mode::Moments — rotated flat tiles fitted to local
@@ -2146,9 +2114,9 @@ mod tests {
         // to c b | a b c | b a.
         let want = [2, 1, 0, 1, 2, 1, 0];
         for (k, i) in (-2..=4).enumerate() {
-            assert_eq!(reflect_index(i, 3), want[k], "index {i}");
+            assert_eq!(windows::reflect_index(i, 3), want[k], "index {i}");
         }
-        assert_eq!(reflect_index(-5, 1), 0);
+        assert_eq!(windows::reflect_index(-5, 1), 0);
     }
 
     #[test]
