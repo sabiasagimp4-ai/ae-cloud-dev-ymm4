@@ -1,0 +1,177 @@
+namespace centroidblur
+
+// The hot loops of CentroidBlur: the blur of the moments, the walk of the
+// sampling positions through the centroid field, and the final bilinear
+// sample.
+//
+// A pixel's steps depend on each other, its neighbours' do not: up to 64
+// pixels advance together, one step after the other, so the latencies of
+// eight vectors overlap. Vectors whose positions stopped are done.
+
+@inline(always) fn sp(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn ld(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+/// clamp(v, 0, hi) that keeps NaN.
+@inline(always) fn limit(v: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = sp(0.0)
+    let a = std.simd.f32x8.select(v < zero, zero, v)
+    std.simd.f32x8.select(a > hi, hi, a)
+}
+
+/// The integer part of 0 <= v < 2^22; 0 for NaN.
+@inline(always) fn whole(v: simd<f32, 8>) -> simd<f32, 8> {
+    let magic = sp(8388608.0)
+    let v = std.simd.f32x8.select(v > sp(0.0), v, sp(0.0))
+    let r = (v + magic) - magic
+    std.simd.f32x8.select(r > v, r - sp(1.0), r)
+}
+
+/// `iterations` steps of the positions (px, py), a multiple of eight and at
+/// most 64 of them. `cells` holds (fw + 1) * (fh + 1) pairs, the last column
+/// and row repeated.
+@export("fx_walk") pub fn walk(mut px: [f32], mut py: [f32], pin: [f32], cells: [f32], fw: u64, fh: u64,
+    x_max: f32, y_max: f32, cap: f32, iterations: u32) -> i32 {
+    let n = px.len() / 8
+    let half = sp(0.5)
+    let one = sp(1.0)
+    let zero = sp(0.0)
+    let cap2 = sp(cap * cap)
+    let u_max = sp((fw - 1).to_f32())
+    let v_max = sp((fh - 1).to_f32())
+    let magic = sp(8388608.0)
+    let done: [bool; 8] = [false; 8]
+    let left = n
+    let step: u32 = 0
+    while step < iterations && left > 0 {
+        step += 1
+        for g in 0..n {
+            if done[g] { continue }
+            let x = ld(px, 8 * g)
+            let y = ld(py, 8 * g)
+            let p = ld(pin, 8 * g)
+            let u = limit((x - half) * half, u_max)
+            let v = limit((y - half) * half, v_max)
+            let x0 = whole(u)
+            let y0 = whole(v)
+            let fx = u - x0
+            let fy = v - y0
+            let gx = one - fx
+            let gy = one - fy
+            // Beside 2^23 the mantissa is the integer.
+            let xi = (x0 + magic).to_array()
+            let yi = (y0 + magic).to_array()
+            let t: [[f32; 8]; 4] = [[0.0; 8]; 4]
+            let b: [[f32; 8]; 4] = [[0.0; 8]; 4]
+            for i in 0..8 {
+                let cell = (yi[i].to_bits() & 0x7fffff).to_u64() * (fw + 1) + (xi[i].to_bits() & 0x7fffff).to_u64()
+                let top = cells[2 * cell..2 * cell + 4]
+                let low = cells[2 * (cell + fw + 1)..2 * (cell + fw + 1) + 4]
+                for c in 0..4 {
+                    t[c][i] = top[c]
+                    b[c][i] = low[c]
+                }
+            }
+            let cx = (ld(t[0], 0) * gx + ld(t[2], 0) * fx) * gy + (ld(b[0], 0) * gx + ld(b[2], 0) * fx) * fy
+            let cy = (ld(t[1], 0) * gx + ld(t[3], 0) * fx) * gy + (ld(b[1], 0) * gx + ld(b[3], 0) * fx) * fy
+            let dx = cx - x
+            let dy = cy - y
+            let len2 = dx * dx + dy * dy
+            let scale = std.simd.f32x8.select(len2 > cap2, sp(cap) / len2.sqrt(), one)
+            let pinned = p == zero
+            let nx = std.simd.f32x8.select(pinned, x, limit(x + p * dx * scale, sp(x_max)))
+            let ny = std.simd.f32x8.select(pinned, y, limit(y + p * dy * scale, sp(y_max)))
+            if (nx == x).all() && (ny == y).all() {
+                done[g] = true
+                left -= 1
+            } else {
+                nx.store_slice(mut px, 8 * g)
+                ny.store_slice(mut py, 8 * g)
+            }
+        }
+    }
+    0
+}
+
+/// The RGBA frame `src` (rows of 4 * stride floats, at least 2x2) at the
+/// positions px, py: a row of r, g, b planes of px.len() values each. Whole
+/// groups of eight only.
+@export("fx_sample") pub fn sample(src: [f32], stride: u64, x_last: f32, y_last: f32, px: [f32], py: [f32], mut out: [f32]) -> i32 {
+    let w = px.len()
+    let one = sp(1.0)
+    let magic = sp(8388608.0)
+    // Corner by channel by lane.
+    let c: [[f32; 8]; 12] = [[0.0; 8]; 12]
+    let x: u64 = 0
+    while x + 8 <= w {
+        let sx = ld(px, x)
+        let sy = ld(py, x)
+        let x0 = std.simd.f32x8.min(whole(sx), sp(x_last))
+        let y0 = std.simd.f32x8.min(whole(sy), sp(y_last))
+        let fx = sx - x0
+        let fy = sy - y0
+        let gx = one - fx
+        let gy = one - fy
+        let xi = (x0 + magic).to_array()
+        let yi = (y0 + magic).to_array()
+        for i in 0..8 {
+            let at = 4 * ((yi[i].to_bits() & 0x7fffff).to_u64() * stride + (xi[i].to_bits() & 0x7fffff).to_u64())
+            let top = src[at..at + 7]
+            let low = src[at + 4 * stride..at + 4 * stride + 7]
+            for k in 0..3 {
+                c[k][i] = top[k]
+                c[3 + k][i] = top[4 + k]
+                c[6 + k][i] = low[k]
+                c[9 + k][i] = low[4 + k]
+            }
+        }
+        for k in 0..3 {
+            let top = ld(c[k], 0) * gx + ld(c[3 + k], 0) * fx
+            let low = ld(c[6 + k], 0) * gx + ld(c[9 + k], 0) * fx
+            (top * gy + low * fy).store_slice(mut out, k * w + x)
+        }
+        x += 8
+    }
+    0
+}
+
+/// sRGB to linear light, whole groups of eight.
+@export("fx_linear") pub fn linear(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        shared.srgb_to_linear8(ld(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Row y of `out` (`w` values, a multiple of 32) is the sum of
+/// kernel[i] * rows[starts[y + i]..], added in order.
+@export("fx_blur") pub fn blur(rows: [f32], starts: [u64], kernel: [f32], w: u64, mut out: [f32]) -> i32 {
+    let n = kernel.len()
+    let h = out.len() / w
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let a = sp(0.0)
+            let b = a
+            let c = a
+            let d = a
+            for i in 0..n {
+                let k = sp(kernel[i])
+                let at = starts[y + i] + x
+                let row = rows[at..at + 32]
+                a = a + k * ld(row, 0)
+                b = b + k * ld(row, 8)
+                c = c + k * ld(row, 16)
+                d = d + k * ld(row, 24)
+            }
+            let to = y * w + x
+            a.store_slice(mut out, to)
+            b.store_slice(mut out, to + 8)
+            c.store_slice(mut out, to + 16)
+            d.store_slice(mut out, to + 24)
+            x += 32
+        }
+    }
+    0
+}
