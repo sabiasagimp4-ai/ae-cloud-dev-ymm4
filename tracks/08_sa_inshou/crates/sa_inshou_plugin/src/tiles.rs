@@ -3,8 +3,11 @@
 //! Strokes pile up some twenty deep and nearly all of that is hidden. A
 //! stroke blends as `o += k (v - o)`; with `k = 1` and `v / 2 <= o <= 2 v` the
 //! subtraction is exact (Sterbenz), so the pixel becomes `v` whatever `o` was.
-//! One pass from the top finds the uppermost stroke of every pixel for which
-//! that holds, and the painting starts there: not a bit changes.
+//! One pass from the top finds, for every pixel, the uppermost stroke for which
+//! that is certain: what lies between it and the next one with `k = 1` below
+//! (or the picture) bounds `o`. Painting starts there, and only the pixels at
+//! the edges of strokes need the distance in double precision: not a bit
+//! changes.
 //!
 //! Designed in `blood/effects/08_sa_inshou/tile.blood`.
 
@@ -37,23 +40,55 @@ pub struct Tile {
     pub h: usize,
     picture: Vec<Eight>,
     canvas: Vec<Eight>,
-    /// For every pixel the first stroke that shows there (counted from 1).
-    first: Vec<Ranks>,
-    blocks: Vec<Block>,
+    hiding: Vec<Hiding>,
+    /// What the strokes have to paint, uppermost stroke first, and where the
+    /// pieces of a stroke (its place in the order) start.
+    pieces: Vec<Piece>,
+    spans: Vec<(u32, u32)>,
+    brush: Box<Brush>,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
 struct Ranks([u32; 8]);
 
-/// What is known about 8 x 8 pixels, per channel.
+/// What is known about eight pixels while going through the strokes from the
+/// top. Strokes are counted from 1.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Hiding {
+    /// The stroke that hides all below it.
+    first: Ranks,
+    /// The stroke that does if what comes stays inside `range` (least and most,
+    /// a byte per channel) down to the next one with k = 1.
+    next: Ranks,
+    range: [Ranks; 2],
+}
+
+/// Eight pixels of a stroke that may show.
+#[derive(Clone, Copy)]
+struct Piece {
+    at: u16,
+    /// Bits: the stroke may change the pixel.
+    live: u8,
+    /// The pixel is well inside the stroke, whatever its edge does.
+    inside: u8,
+    /// The picture is so close to the stroke's colour that it stops nothing.
+    same: u8,
+}
+
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
-struct Block {
-    /// The picture's smallest and largest values.
-    picture: [Rgba; 2],
-    /// Bounds of anything the canvas can hold at any time.
-    canvas: [Rgba; 2],
+struct Lanes([f32; 8]);
+
+/// The stroke being painted, group by group.
+struct Brush {
+    at: [u16; ACROSS * TILE],
+    k: [Lanes; ACROSS * TILE],
+    shade: [Lanes; ACROSS * TILE],
+    /// Pixels at the edge of the stroke, and inside.
+    pixels: [[u32; TILE * TILE + 8]; 2],
+    counts: [usize; 2],
 }
 
 impl Default for Tile {
@@ -65,14 +100,23 @@ impl Default for Tile {
             h: 0,
             picture: vec![Eight([[0.0; 8]; 4]); ACROSS * TILE],
             canvas: vec![Eight([[0.0; 8]; 4]); ACROSS * TILE],
-            first: vec![Ranks([0; 8]); ACROSS * TILE],
-            blocks: vec![
-                Block {
-                    picture: [[0.0; 4]; 2],
-                    canvas: [[0.0; 4]; 2],
+            hiding: vec![
+                Hiding {
+                    first: Ranks([0; 8]),
+                    next: Ranks([0; 8]),
+                    range: [Ranks([0; 8]); 2],
                 };
-                ACROSS * TILE.div_ceil(8)
+                ACROSS * TILE
             ],
+            pieces: Vec::new(),
+            spans: Vec::new(),
+            brush: Box::new(Brush {
+                at: [0; ACROSS * TILE],
+                k: [Lanes([0.0; 8]); ACROSS * TILE],
+                shade: [Lanes([0.0; 8]); ACROSS * TILE],
+                pixels: [[0; TILE * TILE + 8]; 2],
+                counts: [0; 2],
+            }),
         }
     }
 }
@@ -398,9 +442,10 @@ mod avx2 {
     const LO2: f32 = BOUND_LO2 as f32;
     const HI2: f32 = BOUND_HI2 as f32;
     const _: () = assert!(LO2 as f64 > BOUND_LO2 && HI2 as f64 > BOUND_HI2);
-    /// No channel of a colour within `HI2` is further away than this.
-    const FAR: f32 = 0.1405;
-    const _: () = assert!(FAR * FAR > HI2 * 1.001);
+
+    /// Bits of a pixel's column (and row) in the tile, and of both.
+    const SIDE: u32 = TILE.trailing_zeros();
+    const _: () = assert!(TILE == 1 << SIDE && 4 * SIDE < 31);
 
     /// Points of a noise along one axis, as pairs (value, next - value).
     struct Lattice {
@@ -471,101 +516,124 @@ mod avx2 {
         }
     }
 
-    /// The columns `lo..=hi` of a row that `fx` in `[a, b]` (relative to the
-    /// stroke's centre) can touch, a pixel more on both sides, inside `0..=last`.
-    #[inline(always)]
-    fn columns(a: f64, b: f64, base: f64, sx: f64, last: i32) -> (i32, i32) {
-        // fx = base + x / sx. Conversions saturate.
-        let lo = ((a - base) * sx) as i32;
-        let hi = ((b - base) * sx) as i32;
-        (lo.saturating_sub(1).max(0), hi.saturating_add(1).min(last))
+    /// Coarse logarithms of colours, 16 steps an octave, a byte each. Zero is
+    /// anything too small to be compared (or negative).
+    struct Codes {
+        zero: i32,
+        /// False if a colour is not finite.
+        usable: bool,
     }
 
-    /// Where `|across| <= rr` and `|along| <= ll` in a row.
-    struct Band {
-        /// 1 / direction, or infinite where it limits nothing.
-        along: Option<(f64, f64, f64)>,
-        across: Option<(f64, f64, f64)>,
-    }
-
-    impl Band {
-        #[inline(always)]
-        fn new(dir: (f64, f64), rr: f64, ll: f64) -> Self {
-            // across = fy d0 - fx d1; along = fx d0 + fy d1.
-            let limit = |a: f64, m: f64, e: f64| {
-                (a.abs() > 1e-6).then(|| {
-                    let r = 1.0 / a;
-                    (m * r, (e * r).abs(), 0.0)
-                })
-            };
+    impl Codes {
+        #[target_feature(enable = "avx2")]
+        fn new(tile: &Tile, strokes: &[Stroke]) -> Self {
+            let sign = _mm256_set1_ps(-0.0);
+            let mut top = _mm256_set1_ps(1e-20);
+            for q in &tile.picture[..tile.h * ACROSS] {
+                for q in &q.0 {
+                    // SAFETY: eight aligned floats.
+                    let v = _mm256_andnot_ps(sign, unsafe { _mm256_load_ps(q.as_ptr()) });
+                    top = _mm256_max_ps(v, top);
+                }
+            }
+            for s in strokes {
+                // SAFETY: four floats.
+                let v = _mm256_castps128_ps256(unsafe { _mm_loadu_ps(s.paint.as_ptr()) });
+                top = _mm256_max_ps(_mm256_blend_ps::<0x0f>(top, _mm256_andnot_ps(sign, v)), top);
+            }
+            // SAFETY: as large as each other.
+            let top: [f32; 8] = unsafe { std::mem::transmute(top) };
+            // The shade of the bristles is below 2.
+            let top = top.into_iter().fold(0.0f32, f32::max) * 2.0;
             Self {
-                across: limit(dir.1, dir.0, rr),
-                along: limit(dir.0, -dir.1, ll),
+                // The largest value gets 200, so rounding in a blend (some
+                // 2^-23 of it) is far less than a step wherever the code is
+                // not zero.
+                zero: (top.to_bits() >> 19) as i32 - 200,
+                usable: top < 1e30,
             }
         }
 
-        #[inline(always)]
-        fn row(&self, fy: f64, e: f64) -> (f64, f64) {
-            let (mut lo, mut hi) = (-e, e);
-            for (m, w, _) in [self.across, self.along].into_iter().flatten() {
-                lo = lo.max(fy * m - w);
-                hi = hi.min(fy * m + w);
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn raw(&self, v: __m128) -> __m128i {
+            _mm_sub_epi32(
+                _mm_srai_epi32::<19>(_mm_castps_si128(v)),
+                _mm_set1_epi32(self.zero),
+            )
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn bytes(v: __m128i) -> __m256i {
+            let v = _mm_packs_epi32(v, v);
+            _mm256_set1_epi32(_mm_cvtsi128_si32(_mm_packus_epi16(v, v)))
+        }
+
+        /// Codes of the least and the most in a stroke's paint, and the codes
+        /// between which a canvas `o` is replaced exactly by the paint `v`
+        /// where k = 1: `v / 2 <= o <= 2 v`, or v = 0.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn of(&self, s: &Stroke, tex: f64) -> [__m256i; 4] {
+            let (all, none) = (_mm256_set1_epi32(-1), _mm256_setzero_si256());
+            if !self.usable {
+                return [none, all, all, none];
             }
-            (lo, hi)
+            // SAFETY: four floats.
+            let v = unsafe { _mm_loadu_ps(s.paint.as_ptr()) };
+            let e = (tex * 0.175 + 1e-6) as f32;
+            let a = self.raw(_mm_mul_ps(v, _mm_setr_ps(1.0 - e, 1.0 - e, 1.0 - e, 1.0)));
+            let b = self.raw(_mm_mul_ps(v, _mm_setr_ps(1.0 + e, 1.0 + e, 1.0 + e, 1.0)));
+            // 16 steps are a factor of 2; two less for rounding.
+            let near = _mm_set1_epi32(14);
+            let zero = _mm_castps_si128(_mm_cmp_ps::<_CMP_EQ_OQ>(v, _mm_setzero_ps()));
+            let least = _mm_max_epi32(_mm_sub_epi32(b, near), _mm_set1_epi32(1));
+            let most = _mm_min_epi32(_mm_add_epi32(a, near), _mm_set1_epi32(254));
+            [
+                Self::bytes(a),
+                Self::bytes(b),
+                Self::bytes(_mm_andnot_si128(zero, least)),
+                Self::bytes(_mm_blendv_epi8(most, _mm_set1_epi32(254), zero)),
+            ]
+        }
+
+        /// The codes of eight pixels.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn pixels(&self, q: &Eight) -> __m256i {
+            // SAFETY: eight aligned floats.
+            let code = |c: usize| unsafe {
+                let v = _mm256_castps_si256(_mm256_load_ps(q.0[c].as_ptr()));
+                let v = _mm256_sub_epi32(_mm256_srai_epi32::<19>(v), _mm256_set1_epi32(self.zero));
+                let v = _mm256_max_epi32(v, _mm256_setzero_si256());
+                _mm256_min_epi32(v, _mm256_set1_epi32(255))
+            };
+            _mm256_or_si256(
+                _mm256_or_si256(code(0), _mm256_slli_epi32::<8>(code(1))),
+                _mm256_or_si256(
+                    _mm256_slli_epi32::<16>(code(2)),
+                    _mm256_slli_epi32::<24>(code(3)),
+                ),
+            )
         }
     }
 
-    /// What a stroke can leave on the canvas: its paint under any shade.
+    /// Lanes where all of `[lo, hi]` is inside the range of codes.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn paints(s: &Stroke, tex: f64) -> (__m128, __m128) {
-        // SAFETY: four floats.
-        let v = unsafe { _mm_loadu_ps(s.paint.as_ptr()) };
-        let e = (tex * 0.175 + 1e-6) as f32;
-        let a = _mm_mul_ps(v, _mm_setr_ps(1.0 - e, 1.0 - e, 1.0 - e, 1.0));
-        let b = _mm_mul_ps(v, _mm_setr_ps(1.0 + e, 1.0 + e, 1.0 + e, 1.0));
-        // A number that is not finite must not count as known.
-        let known =
-            _mm_cmp_ps::<_CMP_LT_OQ>(_mm_andnot_ps(_mm_set1_ps(-0.0), v), _mm_set1_ps(1e30));
-        (
-            _mm_blendv_ps(_mm_set1_ps(f32::MIN), _mm_min_ps(a, b), known),
-            _mm_blendv_ps(_mm_set1_ps(f32::MAX), _mm_max_ps(a, b), known),
-        )
-    }
-
-    /// Whether any paint in `[v0, v1]` with k = 1 on any canvas in `[lo, hi]`
-    /// gives exactly the paint: `v / 2 <= o <= 2 v`, or v = 0.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn hides((v0, v1): (__m128, __m128), b: &Block) -> bool {
-        // SAFETY: four floats each.
-        let (lo, hi) = unsafe {
+    fn within(lo: __m256i, hi: __m256i, range: &[Ranks; 2]) -> __m256i {
+        // SAFETY: aligned vectors.
+        let (least, most) = unsafe {
             (
-                _mm_loadu_ps(b.canvas[0].as_ptr()),
-                _mm_loadu_ps(b.canvas[1].as_ptr()),
+                _mm256_load_si256(range[0].0.as_ptr().cast()),
+                _mm256_load_si256(range[1].0.as_ptr().cast()),
             )
         };
-        // Blending rounds: the canvas may be a little outside.
-        let slack = _mm_mul_ps(hi, _mm_set1_ps(1e-5));
-        let (lo1, hi1) = (_mm_sub_ps(lo, slack), _mm_add_ps(hi, slack));
-        let near = _mm_and_ps(
-            _mm_and_ps(
-                _mm_cmp_ps::<_CMP_GT_OQ>(v0, _mm_mul_ps(hi1, _mm_set1_ps(0.5))),
-                _mm_cmp_ps::<_CMP_LT_OQ>(v1, _mm_mul_ps(lo1, _mm_set1_ps(2.0))),
-            ),
-            _mm_cmp_ps::<_CMP_GT_OQ>(lo1, _mm_setzero_ps()),
-        );
-        let zero = _mm_and_ps(
-            _mm_and_ps(
-                _mm_cmp_ps::<_CMP_EQ_OQ>(v0, _mm_setzero_ps()),
-                _mm_cmp_ps::<_CMP_EQ_OQ>(v1, _mm_setzero_ps()),
-            ),
-            _mm_and_ps(
-                _mm_cmp_ps::<_CMP_GT_OQ>(lo, _mm_set1_ps(-1e30)),
-                _mm_cmp_ps::<_CMP_LT_OQ>(hi, _mm_set1_ps(1e30)),
-            ),
-        );
-        _mm_movemask_ps(_mm_or_ps(near, zero)) == 15
+        _mm256_and_si256(
+            _mm256_cmpeq_epi32(_mm256_max_epu8(lo, least), lo),
+            _mm256_cmpeq_epi32(_mm256_min_epu8(hi, most), hi),
+        )
     }
 
     /// Squared distance of the picture's colours to `s`.
@@ -617,419 +685,504 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub fn paint(tile: &mut Tile, p: &Plan, strokes: &[Stroke], order: &[u32]) {
         assert!(tile.w <= TILE && tile.h <= TILE && order.len() < i32::MAX as usize);
-        let across = tile.w.div_ceil(8);
-        bound_blocks(tile, across);
-        for &i in order {
-            widen_blocks(tile, p, &strokes[i as usize]);
-        }
-        tile.first[..tile.h * ACROSS].fill(Ranks([0; 8]));
-        for (k, &i) in order.iter().enumerate().rev() {
-            mark(tile, p, &strokes[i as usize], k as i32 + 1);
-        }
-        // From here on: the lowest stroke wanted anywhere in the block.
-        let mut low = [[0i32; ACROSS]; TILE.div_ceil(8)];
-        for (by, low) in low[..tile.h.div_ceil(8)].iter_mut().enumerate() {
-            for (g, low) in low[..across].iter_mut().enumerate() {
-                let mut m = _mm256_set1_epi32(i32::MAX);
-                for y in 8 * by..(8 * by + 8).min(tile.h) {
-                    // SAFETY: eight aligned integers.
-                    m = _mm256_min_epi32(m, unsafe {
-                        _mm256_load_si256(tile.first[y * ACROSS + g].0.as_ptr().cast())
-                    });
-                }
-                let m = _mm_min_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256::<1>(m));
-                let m = _mm_min_epi32(m, _mm_shuffle_epi32::<0b01_00_11_10>(m));
-                let m = _mm_min_epi32(m, _mm_shuffle_epi32::<0b10_11_00_01>(m));
-                *low = _mm_cvtsi128_si32(m);
-            }
-        }
+        find(tile, p, strokes, order);
         let (mut edge, mut bristle) = (Lattice::EMPTY, Lattice::EMPTY);
-        for (k, &i) in order.iter().enumerate() {
-            let s = &strokes[i as usize];
-            let rank = k as i32 + 1;
-            let Some((xs, ys)) = tile.covered(s) else {
-                continue;
-            };
-            let shows = low[ys.0 / 8..=ys.1 / 8]
-                .iter()
-                .any(|l| l[xs.0 / 8..=xs.1 / 8].iter().any(|&l| l <= rank));
-            if !shows {
+        let mut end = tile.pieces.len();
+        for i in (0..tile.spans.len()).rev() {
+            let (k, start) = tile.spans[i];
+            let (range, rank) = (start as usize..end, k as i32 + 1);
+            end = start as usize;
+            let s = &strokes[order[k as usize] as usize];
+            let n = collect(tile, s, rank, range);
+            if n == 0 {
                 continue;
             }
             let tex = texture(p, s);
-            let reach = Edge::new(p, s, tex);
             if tex > 0.0 {
+                let reach = Edge::new(p, s, tex);
                 let e = reach.ll / reach.len * 3.0;
                 let b = reach.rr / s.radius * 3.5;
                 if !(edge.fill(s.grain, 0, -e, e) && bristle.fill(s.grain, 1, 4.0 - b, 4.0 + b)) {
                     tile.paint_one(p, s);
                     continue;
                 }
-                stroke::<true>(
-                    tile,
-                    p,
-                    s,
-                    rank,
-                    &low,
-                    tex,
-                    &reach,
-                    (&edge, &bristle),
-                    xs,
-                    ys,
-                );
+                stroke::<true>(tile, p, s, tex, (&edge, &bristle), n);
             } else {
-                stroke::<false>(
-                    tile,
-                    p,
-                    s,
-                    rank,
-                    &low,
-                    tex,
-                    &reach,
-                    (&edge, &bristle),
-                    xs,
-                    ys,
-                );
+                stroke::<false>(tile, p, s, tex, (&edge, &bristle), n);
             }
         }
     }
 
-    #[target_feature(enable = "avx2")]
-    fn bound_blocks(tile: &mut Tile, across: usize) {
-        for by in 0..tile.h.div_ceil(8) {
-            for g in 0..across {
-                let b = &mut tile.blocks[by * ACROSS + g];
-                for c in 0..4 {
-                    let mut lo = _mm256_set1_ps(f32::MAX);
-                    let mut hi = _mm256_set1_ps(f32::MIN);
-                    for y in 8 * by..(8 * by + 8).min(tile.h) {
-                        // SAFETY: eight aligned floats.
-                        let v =
-                            unsafe { _mm256_load_ps(tile.picture[y * ACROSS + g].0[c].as_ptr()) };
-                        lo = _mm256_min_ps(v, lo);
-                        hi = _mm256_max_ps(v, hi);
-                    }
-                    let lo = _mm_min_ps(_mm256_castps256_ps128(lo), _mm256_extractf128_ps::<1>(lo));
-                    let hi = _mm_max_ps(_mm256_castps256_ps128(hi), _mm256_extractf128_ps::<1>(hi));
-                    let lo = _mm_min_ps(lo, _mm_movehl_ps(lo, lo));
-                    let hi = _mm_max_ps(hi, _mm_movehl_ps(hi, hi));
-                    b.picture[0][c] = _mm_cvtss_f32(_mm_min_ss(lo, _mm_shuffle_ps::<1>(lo, lo)));
-                    b.picture[1][c] = _mm_cvtss_f32(_mm_max_ss(hi, _mm_shuffle_ps::<1>(hi, hi)));
+    /// First and last column of the rows `y0..` that a stroke can touch
+    /// (eight rows at a time) and the rows' share of the distances.
+    struct Rows {
+        lo: [i32; TILE + 8],
+        hi: [i32; TILE + 8],
+        y0: [f32; TILE + 8],
+        y1: [f32; TILE + 8],
+    }
+
+    impl Rows {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn fill(
+            &mut self,
+            p: &Plan,
+            s: &Stroke,
+            base: (f64, f64),
+            (rr, ll): (f64, f64),
+            xs: (usize, usize),
+            ys: (usize, usize),
+        ) {
+            let set = |v: f64| _mm256_set1_ps(v as f32);
+            let iota = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+            let (d0, d1) = s.dir;
+            // |across| <= rr and |along| <= ll, solved for the column; a
+            // direction that hardly limits it is left out.
+            let band = |a: f64, m: f64, e: f64| {
+                if a.abs() > 1e-2 {
+                    let r = p.sx / a;
+                    (set(m * r), set((e * r).abs()))
+                } else {
+                    (set(0.0), set(1e6))
                 }
-                b.canvas = b.picture;
+            };
+            let (m0, w0) = band(d1, d0, rr);
+            let (m1, w1) = band(d0, -d1, ll);
+            let left = set(-base.0 * p.sx);
+            let inv_y = 1.0 / p.sy;
+            let step = _mm256_mul_ps(iota, set(inv_y));
+            let (x0, x1) = (_mm256_set1_ps(xs.0 as f32), _mm256_set1_ps(xs.1 as f32));
+            let near = _mm256_set1_ps(0.02);
+            for i in (0..=ys.1 - ys.0).step_by(8) {
+                let fy = _mm256_add_ps(set(base.1 + (ys.0 + i) as f64 * inv_y), step);
+                let (c0, c1) = (_mm256_mul_ps(fy, m0), _mm256_mul_ps(fy, m1));
+                let lo = _mm256_max_ps(_mm256_sub_ps(c0, w0), _mm256_sub_ps(c1, w1));
+                let hi = _mm256_min_ps(_mm256_add_ps(c0, w0), _mm256_add_ps(c1, w1));
+                let lo = _mm256_ceil_ps(_mm256_sub_ps(_mm256_add_ps(lo, left), near));
+                let hi = _mm256_floor_ps(_mm256_add_ps(_mm256_add_ps(hi, left), near));
+                // Bounded on both sides, so they fit integers.
+                let lo = _mm256_min_ps(_mm256_max_ps(lo, x0), _mm256_set1_ps(TILE as f32));
+                let hi = _mm256_max_ps(_mm256_min_ps(hi, x1), _mm256_set1_ps(-1.0));
+                // SAFETY: i <= TILE - 1, and there is room for eight more.
+                unsafe {
+                    _mm256_storeu_si256(
+                        self.lo.as_mut_ptr().add(i).cast(),
+                        _mm256_cvttps_epi32(lo),
+                    );
+                    _mm256_storeu_si256(
+                        self.hi.as_mut_ptr().add(i).cast(),
+                        _mm256_cvttps_epi32(hi),
+                    );
+                    _mm256_storeu_ps(self.y0.as_mut_ptr().add(i), _mm256_mul_ps(fy, set(d0)));
+                    _mm256_storeu_ps(self.y1.as_mut_ptr().add(i), _mm256_mul_ps(fy, set(d1)));
+                }
             }
         }
     }
 
-    /// Adds what the stroke can leave to the bounds of the blocks it touches.
-    #[inline]
+    /// Goes through the strokes from the top. Notes which groups of pixels
+    /// each has something to paint in, down to the stroke that hides the rest.
+    ///
+    /// Distances are in single precision here and only decide clear cases.
     #[target_feature(enable = "avx2")]
-    fn widen_blocks(tile: &mut Tile, p: &Plan, s: &Stroke) {
-        let Some((xs, ys)) = tile.covered(s) else {
-            return;
+    fn find(tile: &mut Tile, p: &Plan, strokes: &[Stroke], order: &[u32]) {
+        tile.pieces.clear();
+        tile.spans.clear();
+        let none = _mm256_setzero_si256();
+        let all = _mm256_set1_epi32(-1);
+        // Groups that are finished, a bit per row of a block.
+        let mut done = [[0u8; ACROSS]; TILE.div_ceil(8)];
+        if tile.h % 8 != 0 {
+            done[tile.h / 8] = [255 << (tile.h % 8); ACROSS];
+        }
+        let nothing = Hiding {
+            first: Ranks([0; 8]),
+            next: Ranks([0; 8]),
+            range: [Ranks([u32::MAX; 8]), Ranks([0; 8])],
         };
-        let (v0, v1) = paints(s, texture(p, s));
-        let far = _mm_set1_ps(FAR);
-        // SAFETY: four floats each, inside the block.
-        unsafe {
-            let sampled = _mm_loadu_ps(s.sampled.as_ptr());
-            for by in ys.0 / 8..=ys.1 / 8 {
-                for b in &mut tile.blocks[by * ACROSS..][xs.0 / 8..=xs.1 / 8] {
-                    let q0 = _mm_loadu_ps(b.picture[0].as_ptr());
-                    let q1 = _mm_loadu_ps(b.picture[1].as_ptr());
-                    // The stroke stops where the picture is far from its colour.
-                    let away = _mm_or_ps(
-                        _mm_cmp_ps::<_CMP_GT_OQ>(_mm_sub_ps(sampled, q1), far),
-                        _mm_cmp_ps::<_CMP_GT_OQ>(_mm_sub_ps(q0, sampled), far),
-                    );
-                    if _mm_movemask_ps(away) != 0 {
+        tile.hiding[..tile.h * ACROSS].fill(nothing);
+        if tile.w % 8 != 0 {
+            for y in 0..tile.h {
+                tile.hiding[y * ACROSS + tile.w / 8].first.0[tile.w % 8..].fill(u32::MAX);
+            }
+        }
+        let codes = Codes::new(tile, strokes);
+        let inv = (1.0 / p.sx, 1.0 / p.sy);
+        let iota = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+        let step = _mm256_mul_ps(iota, _mm256_set1_ps(inv.0 as f32));
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        let mut rows = Rows {
+            lo: [0; TILE + 8],
+            hi: [0; TILE + 8],
+            y0: [0.0; TILE + 8],
+            y1: [0.0; TILE + 8],
+        };
+        for (k, &i) in order.iter().enumerate().rev() {
+            let s = &strokes[i as usize];
+            let Some((xs, ys)) = tile.covered(s) else {
+                continue;
+            };
+            if (ys.0 / 8..=ys.1 / 8).all(|b| done[b][xs.0 / 8..=xs.1 / 8].iter().all(|&d| d == 255))
+            {
+                continue;
+            }
+            let start = tile.pieces.len();
+            // At most a piece per group.
+            tile.pieces.reserve(ACROSS * TILE);
+            let mut to = tile.pieces.as_mut_ptr().wrapping_add(start);
+            let tex = texture(p, s);
+            let reach = Edge::new(p, s, tex);
+            let base = (
+                (tile.x as f64 + 0.5) * inv.0 - s.cx,
+                (tile.y as f64 + 0.5) * inv.1 - s.cy,
+            );
+            rows.fill(p, s, base, (reach.rr, reach.ll), xs, ys);
+            let [paint0, paint1, range0, range1] = codes.of(s, tex);
+            let sampled = splat(&s.sampled);
+            let rank = _mm256_set1_epi32(k as i32 + 1);
+            let set = |v: f64| _mm256_set1_ps(v as f32);
+            // More than the error of the distances.
+            let rough = 1e-3 * p.aa + 1e-5 * (s.half + s.radius);
+            // The radius is r0 - r1 along, +- the wobble.
+            let (r0, r1) = (
+                s.radius * (1.0 - tex * 0.125),
+                s.radius * (tex * 0.125) / reach.len,
+            );
+            let (thin, wide) = (1.0 - tex * EDGE_WOBBLE, 1.0 + tex * EDGE_WOBBLE);
+            let margin = 0.5 * p.aa + rough;
+            let (in0, in1) = (set(r0 * thin - margin), set(-r1 * thin));
+            let (out0, out1) = (set(r0 * wide + margin), set(-r1 * wide));
+            let (d0, d1, half) = (set(s.dir.0), set(s.dir.1), set(s.half));
+            let zero = _mm256_setzero_ps();
+            for y in ys.0..=ys.1 {
+                let i = y - ys.0;
+                let (lo, hi) = (rows.lo[i], rows.hi[i]);
+                if lo > hi {
+                    continue;
+                }
+                let (y0, y1) = (_mm256_set1_ps(rows.y0[i]), _mm256_set1_ps(rows.y1[i]));
+                for g in (lo as usize / 8)..=(hi as usize / 8) {
+                    let done = &mut done[y / 8][g % ACROSS];
+                    if *done >> (y % 8) & 1 != 0 {
                         continue;
                     }
-                    let [lo, hi] = &mut b.canvas;
-                    _mm_storeu_ps(lo.as_mut_ptr(), _mm_min_ps(v0, _mm_loadu_ps(lo.as_ptr())));
-                    _mm_storeu_ps(hi.as_mut_ptr(), _mm_max_ps(v1, _mm_loadu_ps(hi.as_ptr())));
+                    let fx = _mm256_add_ps(set(base.0 + (8 * g) as f64 * inv.0), step);
+                    let along = _mm256_add_ps(_mm256_mul_ps(fx, d0), y1);
+                    let across = _mm256_sub_ps(y0, _mm256_mul_ps(fx, d1));
+                    let da = _mm256_max_ps(_mm256_sub_ps(_mm256_and_ps(along, abs), half), zero);
+                    let d2 = _mm256_add_ps(_mm256_mul_ps(da, da), _mm256_mul_ps(across, across));
+                    // d2 < (a + b along)^2 if that is a radius at all.
+                    let closer = |a: __m256, b: __m256| {
+                        let r = _mm256_max_ps(_mm256_add_ps(a, _mm256_mul_ps(b, along)), zero);
+                        _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_mul_ps(r, r)))
+                    };
+                    let at = y * ACROSS + g;
+                    let h = &mut tile.hiding[at];
+                    // SAFETY: aligned vectors.
+                    let first = unsafe { _mm256_load_si256(h.first.0.as_ptr().cast()) };
+                    let touched =
+                        _mm256_and_si256(closer(out0, out1), _mm256_cmpeq_epi32(first, none));
+                    if _mm256_testz_si256(touched, touched) == 1 {
+                        continue;
+                    }
+                    let far = colour_distance(&tile.picture[at], &sampled);
+                    let known = |limit| {
+                        _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(far, _mm256_set1_ps(limit)))
+                    };
+                    // `far >= HI2` leaves the pixel alone; a distance that is
+                    // not a number does not.
+                    let touched = _mm256_andnot_si256(
+                        _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(far, _mm256_set1_ps(HI2))),
+                        touched,
+                    );
+                    if _mm256_testz_si256(touched, touched) == 1 {
+                        continue;
+                    }
+                    let (inside, same) = (closer(in0, in1), known(LO2));
+                    let full = _mm256_and_si256(_mm256_and_si256(inside, same), touched);
+                    // The stroke above that hides all of this one's paint, if
+                    // everything since was close to its paint too.
+                    let fits = within(paint0, paint1, &h.range);
+                    let hidden = _mm256_and_si256(full, fits);
+                    let lost = _mm256_andnot_si256(fits, touched);
+                    // SAFETY: aligned vectors.
+                    unsafe {
+                        let next = _mm256_load_si256(h.next.0.as_ptr().cast());
+                        let first = _mm256_or_si256(first, _mm256_and_si256(next, hidden));
+                        _mm256_store_si256(h.first.0.as_mut_ptr().cast(), first);
+                        let open = _mm256_cmpeq_epi32(first, none);
+                        if _mm256_testz_si256(open, open) == 1 {
+                            *done |= 1 << (y % 8);
+                        }
+                        // This one is the next candidate if it was not.
+                        let put = |to: &mut Ranks, new: __m256i, none: __m256i| {
+                            let was = _mm256_load_si256(to.0.as_ptr().cast());
+                            let new = _mm256_blendv_epi8(none, new, full);
+                            _mm256_store_si256(
+                                to.0.as_mut_ptr().cast(),
+                                _mm256_blendv_epi8(was, new, lost),
+                            );
+                        };
+                        put(&mut h.next, rank, none);
+                        put(&mut h.range[0], range0, all);
+                        put(&mut h.range[1], range1, none);
+                    }
+                    let mask = |v: __m256i| _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u8;
+                    let live = mask(_mm256_andnot_si256(hidden, touched));
+                    // SAFETY: there is room for a piece per group.
+                    unsafe {
+                        *to = Piece {
+                            at: at as u16,
+                            live,
+                            inside: mask(inside),
+                            same: mask(same),
+                        };
+                        to = to.add((live != 0) as usize);
+                    }
                 }
             }
-        }
-    }
-
-    /// Multiples of a pixel's width, and whatever else a row of a stroke needs
-    /// in single precision: only good for clear cases.
-    struct Rough {
-        d0: __m256,
-        d1: __m256,
-        half: __m256,
-        base: __m256,
-        step: __m256,
-        eight: __m256,
-    }
-
-    impl Rough {
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn new(s: &Stroke, base: f64, inv_x: f64) -> Self {
-            let eight = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-            let step = _mm256_set1_ps(inv_x as f32);
-            Self {
-                d0: _mm256_set1_ps(s.dir.0 as f32),
-                d1: _mm256_set1_ps(s.dir.1 as f32),
-                half: _mm256_set1_ps(s.half as f32),
-                base: _mm256_add_ps(_mm256_set1_ps(base as f32), _mm256_mul_ps(eight, step)),
-                step: _mm256_mul_ps(_mm256_set1_ps(8.0), step),
-                eight,
+            // SAFETY: that many were written.
+            unsafe {
+                tile.pieces
+                    .set_len(to.offset_from(tile.pieces.as_ptr()) as usize)
+            };
+            if tile.pieces.len() > start {
+                tile.spans.push((k as u32, start as u32));
             }
         }
-
-        /// Squared distance to the stroke's straight part.
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn distance(&self, g: usize, (y0, y1): (__m256, __m256)) -> __m256 {
-            let _ = self.eight;
-            let fx = _mm256_add_ps(
-                self.base,
-                _mm256_mul_ps(_mm256_set1_ps(g as f32), self.step),
-            );
-            let along = _mm256_add_ps(_mm256_mul_ps(fx, self.d0), y1);
-            let across = _mm256_sub_ps(y0, _mm256_mul_ps(fx, self.d1));
-            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), along);
-            let da = _mm256_max_ps(_mm256_sub_ps(abs, self.half), _mm256_setzero_ps());
-            _mm256_add_ps(_mm256_mul_ps(da, da), _mm256_mul_ps(across, across))
-        }
-    }
-
-    /// Up to this distance from the axis k is 1 whatever the texture does.
-    #[inline(always)]
-    fn solid(p: &Plan, s: &Stroke, tex: f64) -> f64 {
-        s.radius * (1.0 - tex * 0.25) * (1.0 - tex * EDGE_WOBBLE) - 0.5 * p.aa - rough(p, s)
-    }
-
-    /// More than the error of [`Rough`] distances.
-    #[inline(always)]
-    fn rough(p: &Plan, s: &Stroke) -> f64 {
-        1e-3 * p.aa + 1e-5 * (s.half + s.radius)
-    }
-
-    /// Notes `rank` where the stroke hides all below it and nothing above
-    /// has been found to do so.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn mark(tile: &mut Tile, p: &Plan, s: &Stroke, rank: i32) {
-        let tex = texture(p, s);
-        let solid = solid(p, s, tex);
-        if !(solid > 0.0) {
-            return;
-        }
-        let Some((xs, ys)) = tile.covered(s) else {
-            return;
-        };
-        let paints = paints(s, tex);
-        let sampled = splat(&s.sampled);
-        let (inv_x, inv_y) = (1.0 / p.sx, 1.0 / p.sy);
-        let base = (tile.x as f64 + 0.5) * inv_x - s.cx;
-        let r = Rough::new(s, base, inv_x);
-        let limit = _mm256_set1_ps((solid * solid) as f32);
-        let band = Band::new(s.dir, solid, s.half + solid);
-        let ex = s.half * s.dir.0.abs() + solid;
-        let ey = s.half * s.dir.1.abs() + solid;
-        let mut open = [false; ACROSS];
-        let mut block = usize::MAX;
-        let mut any = false;
-        for y in ys.0..=ys.1 {
-            let fy = ((tile.y + y as i64) as f64 + 0.5) * inv_y - s.cy;
-            if fy.abs() > ey {
-                continue;
-            }
-            if y / 8 != block {
-                block = y / 8;
-                any = false;
-                for g in xs.0 / 8..=xs.1 / 8 {
-                    open[g] = hides(paints, &tile.blocks[block * ACROSS + g]);
-                    any |= open[g];
-                }
-            }
-            if !any {
-                continue;
-            }
-            let (a, b) = band.row(fy, ex);
-            let (a, b) = columns(a, b, base, p.sx, tile.w as i32 - 1);
-            if a > b {
-                continue;
-            }
-            let fy = (
-                _mm256_set1_ps((fy * s.dir.0) as f32),
-                _mm256_set1_ps((fy * s.dir.1) as f32),
-            );
-            for g in a as usize / 8..=b as usize / 8 {
-                if !open[g] {
+        // Below the last stroke is the picture.
+        for (y, done) in (0..tile.h).map(|y| (y, &done[y / 8])) {
+            for g in 0..tile.w.div_ceil(8) {
+                if done[g] >> (y % 8) & 1 != 0 {
                     continue;
                 }
                 let at = y * ACROSS + g;
-                let first = tile.first[at].0.as_mut_ptr().cast::<__m256i>();
-                // SAFETY: eight aligned integers.
-                let was = unsafe { _mm256_load_si256(first) };
-                let bare = _mm256_cmpeq_epi32(was, _mm256_setzero_si256());
-                if _mm256_testz_si256(bare, bare) == 1 {
-                    continue;
+                let h = &mut tile.hiding[at];
+                let q = codes.pixels(&tile.picture[at]);
+                let fits = within(q, q, &h.range);
+                // SAFETY: aligned vectors.
+                unsafe {
+                    let first = _mm256_load_si256(h.first.0.as_ptr().cast());
+                    let next = _mm256_load_si256(h.next.0.as_ptr().cast());
+                    let found = _mm256_and_si256(
+                        _mm256_and_si256(next, fits),
+                        _mm256_cmpeq_epi32(first, none),
+                    );
+                    _mm256_store_si256(
+                        h.first.0.as_mut_ptr().cast(),
+                        _mm256_or_si256(first, found),
+                    );
                 }
-                let inside = _mm256_cmp_ps::<_CMP_LT_OQ>(r.distance(g, fy), limit);
-                let same = _mm256_cmp_ps::<_CMP_LT_OQ>(
-                    colour_distance(&tile.picture[at], &sampled),
-                    _mm256_set1_ps(LO2),
-                );
-                let hides =
-                    _mm256_and_si256(_mm256_castps_si256(_mm256_and_ps(inside, same)), bare);
-                let now = _mm256_or_si256(was, _mm256_and_si256(hides, _mm256_set1_epi32(rank)));
-                // SAFETY: as above.
-                unsafe { _mm256_store_si256(first, now) };
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// For every mask the lanes that are set, in front.
+    static PACK: [[u32; 8]; 256] = {
+        let mut t = [[0; 8]; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut n, mut i) = (0, 0);
+            while i < 8 {
+                if m >> i & 1 == 1 {
+                    t[m][n] = i;
+                    n += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        t
+    };
+
+    /// Gathers what is still to be seen of a stroke's pieces: the groups, how
+    /// strongly the picture's colours let it paint, and the pixels at its edge
+    /// and inside. Returns the number of groups.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn collect(tile: &mut Tile, s: &Stroke, rank: i32, range: std::ops::Range<usize>) -> usize {
+        let Tile {
+            picture,
+            hiding,
+            pieces,
+            brush,
+            ..
+        } = tile;
+        let sampled = splat(&s.sampled);
+        let rank = _mm256_set1_epi32(rank);
+        let bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        let each = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let each = _mm256_or_si256(each, _mm256_slli_epi32::<{ 2 * SIDE as i32 }>(each));
+        let one = _mm256_set1_ps(1.0);
+        let mut n = 0;
+        let mut counts = [0; 2];
+        for piece in &pieces[range] {
+            let at = piece.at as usize;
+            // SAFETY: eight aligned integers.
+            let first = unsafe { _mm256_load_si256(hiding[at].first.0.as_ptr().cast()) };
+            let hidden =
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(first, rank))) as u8;
+            let live = piece.live & !hidden;
+            if live == 0 {
+                continue;
+            }
+            let lanes = _mm256_and_si256(_mm256_set1_epi32(live as i32), bits);
+            let lanes = _mm256_castsi256_ps(_mm256_cmpeq_epi32(lanes, bits));
+            let mut k = _mm256_and_ps(one, lanes);
+            if live & !piece.same != 0 {
+                k = _mm256_and_ps(bound(colour_distance(&picture[at], &sampled)), lanes);
+            }
+            brush.at[n] = piece.at;
+            // SAFETY: eight aligned floats.
+            unsafe { _mm256_store_ps(brush.k[n].0.as_mut_ptr(), k) };
+            // A pixel: its number in the brush, then its place in the tile.
+            let ids =
+                _mm256_add_epi32(_mm256_set1_epi32(((n << (2 * SIDE)) | at) as i32 * 8), each);
+            for (i, m) in [live & !piece.inside, live & piece.inside]
+                .into_iter()
+                .enumerate()
+            {
+                // SAFETY: at most eight pixels a group, and room for more.
+                unsafe {
+                    let pack = _mm256_loadu_si256(PACK[m as usize].as_ptr().cast());
+                    _mm256_storeu_si256(
+                        brush.pixels[i].as_mut_ptr().add(counts[i]).cast(),
+                        _mm256_permutevar8x32_epi32(ids, pack),
+                    );
+                }
+                counts[i] += m.count_ones() as usize;
+            }
+            n += 1;
+        }
+        // Whole fours: the last pixel again.
+        for (pixels, &count) in brush.pixels.iter_mut().zip(&counts) {
+            if count > 0 {
+                let last = pixels[count - 1];
+                pixels[count..count + 3].fill(last);
+            }
+        }
+        brush.counts = counts;
+        n
+    }
+
+    /// Paints the `n` groups of [`collect`].
     #[inline]
     #[target_feature(enable = "avx2")]
     fn stroke<const TEXTURE: bool>(
         tile: &mut Tile,
         p: &Plan,
         s: &Stroke,
-        rank: i32,
-        low: &[[i32; ACROSS]; TILE.div_ceil(8)],
         tex: f64,
-        reach: &Edge,
         (edge, bristle): (&Lattice, &Lattice),
-        xs: (usize, usize),
-        ys: (usize, usize),
+        n: usize,
     ) {
         let d = |v: f64| _mm256_set1_pd(v);
-        let (inv_x, inv_y) = (1.0 / p.sx, 1.0 / p.sy);
-        let base = (tile.x as f64 + 0.5) * inv_x - s.cx;
-        let r = Rough::new(s, base, inv_x);
-        let solid = solid(p, s, tex).max(0.0);
-        let solid = _mm256_set1_ps((solid * solid) as f32);
-        let outer = reach.rr + rough(p, s);
-        let outer = _mm256_set1_ps((outer * outer) as f32);
-        let band = Band::new(s.dir, reach.rr, reach.ll);
-        let (sampled, paint) = (splat(&s.sampled), splat(&s.paint));
-        let rank8 = _mm256_set1_epi32(rank);
-        let (d0, d1) = (d(s.dir.0), d(s.dir.1));
         let half = d(0.5);
-        let one = _mm256_set1_ps(1.0);
-        for y in ys.0..=ys.1 {
-            let fy = ((tile.y + y as i64) as f64 + 0.5) * inv_y - s.cy;
-            let (a, b) = band.row(fy, f64::INFINITY);
-            let (a, b) = columns(a, b, base, p.sx, xs.1 as i32);
-            let a = a.max(xs.0 as i32);
-            if a > b {
-                continue;
+        let (left, top) = (d(tile.x as f64), d(tile.y as f64));
+        let brush = &mut *tile.brush;
+        let len = s.half + s.radius;
+        for (i, &count) in brush.counts.iter().enumerate() {
+            let at_edge = i == 0;
+            if !TEXTURE && !at_edge {
+                break;
             }
-            let rows = (
-                _mm256_set1_ps((fy * s.dir.0) as f32),
-                _mm256_set1_ps((fy * s.dir.1) as f32),
-            );
-            let (y0, y1) = (d(fy * s.dir.0), d(fy * s.dir.1));
-            let low = &low[y / 8];
-            for g in a as usize / 8..=b as usize / 8 {
-                if low[g] > rank {
-                    continue;
-                }
-                let at = y * ACROSS + g;
-                // SAFETY: eight aligned integers.
-                let first = unsafe { _mm256_load_si256(tile.first[at].0.as_ptr().cast()) };
-                let hidden = _mm256_castsi256_ps(_mm256_cmpgt_epi32(first, rank8));
-                let dist = r.distance(g, rows);
-                let out = _mm256_or_ps(hidden, _mm256_cmp_ps::<_CMP_GT_OQ>(dist, outer));
-                if _mm256_movemask_ps(out) == 255 {
-                    continue;
-                }
-                let d2 = colour_distance(&tile.picture[at], &sampled);
-                let out = _mm256_or_ps(out, _mm256_cmp_ps::<_CMP_GE_OQ>(d2, _mm256_set1_ps(HI2)));
-                let live = !_mm256_movemask_ps(out) & 255;
-                if live == 0 {
-                    continue;
-                }
-                let inside = _mm256_cmp_ps::<_CMP_LT_OQ>(dist, solid);
-                let edges = live & !_mm256_movemask_ps(inside);
-                let mut k = [_mm_set1_ps(1.0); 2];
-                let mut shade = [_mm_set1_ps(1.0); 2];
-                for part in 0..2 {
-                    if (live >> (4 * part)) & 15 == 0 || !TEXTURE && (edges >> (4 * part)) & 15 == 0
-                    {
-                        continue;
-                    }
-                    let lx = d((tile.x + (8 * g + 4 * part) as i64) as f64);
-                    let lx = _mm256_add_pd(lx, _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
-                    let fx =
-                        _mm256_sub_pd(_mm256_mul_pd(_mm256_add_pd(lx, half), d(inv_x)), d(s.cx));
-                    let across = _mm256_sub_pd(y0, _mm256_mul_pd(fx, d1));
-                    if (edges >> (4 * part)) & 15 != 0 {
-                        let along = _mm256_add_pd(_mm256_mul_pd(fx, d0), y1);
-                        let t = _mm256_min_pd(_mm256_max_pd(along, d(-s.half)), d(s.half));
-                        let da = _mm256_sub_pd(along, t);
-                        let dist = _mm256_sqrt_pd(_mm256_add_pd(
-                            _mm256_mul_pd(da, da),
-                            _mm256_mul_pd(across, across),
-                        ));
-                        let mut radius = d(s.radius);
-                        if TEXTURE {
-                            // Taper towards the end and a wobbly edge.
-                            let u = _mm256_div_pd(along, d(reach.len));
-                            let taper = _mm256_sub_pd(
-                                d(1.0),
-                                _mm256_mul_pd(
-                                    _mm256_mul_pd(d(tex * 0.25), _mm256_add_pd(u, d(1.0))),
-                                    half,
-                                ),
-                            );
-                            let noise = edge.at(_mm256_mul_pd(u, d(3.0)));
-                            let wobble = _mm256_add_pd(
-                                d(1.0),
-                                _mm256_mul_pd(
-                                    d(tex * 2.0 * EDGE_WOBBLE),
-                                    _mm256_sub_pd(noise, half),
-                                ),
-                            );
-                            radius = _mm256_mul_pd(_mm256_mul_pd(radius, taper), wobble);
-                        }
-                        let v = _mm256_add_pd(
-                            _mm256_mul_pd(_mm256_sub_pd(radius, dist), d(1.0 / p.aa)),
-                            half,
-                        );
-                        let v = _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), d(1.0));
-                        k[part] = _mm256_cvtpd_ps(v);
-                    }
-                    if TEXTURE {
-                        // Bristle streaks.
-                        let x = _mm256_mul_pd(_mm256_div_pd(across, d(s.radius)), d(3.5));
-                        let streak = bristle.at(_mm256_add_pd(x, d(4.0)));
-                        shade[part] = _mm256_cvtpd_ps(_mm256_add_pd(
-                            d(1.0),
-                            _mm256_mul_pd(d(tex * 0.35), _mm256_sub_pd(streak, half)),
-                        ));
-                    }
-                }
-                let mut k = _mm256_set_m128(k[1], k[0]);
-                let same = _mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_set1_ps(LO2));
-                if live & !_mm256_movemask_ps(same) != 0 {
-                    k = _mm256_mul_ps(k, bound(d2));
-                }
-                let on = _mm256_andnot_ps(out, _mm256_cmp_ps::<_CMP_GT_OQ>(k, _mm256_setzero_ps()));
-                let shade = if TEXTURE {
-                    _mm256_set_m128(shade[1], shade[0])
-                } else {
-                    one
+            for ids in brush.pixels[i][..count.next_multiple_of(4)].chunks_exact(4) {
+                // SAFETY: four integers.
+                let at = unsafe { _mm_loadu_si128(ids.as_ptr().cast()) };
+                let side = _mm_set1_epi32(TILE as i32 - 1);
+                let x = _mm256_cvtepi32_pd(_mm_and_si128(at, side));
+                let y =
+                    _mm256_cvtepi32_pd(_mm_and_si128(_mm_srli_epi32::<{ SIDE as i32 }>(at), side));
+                let centre = |v, first, inv: f64, c: f64| {
+                    _mm256_sub_pd(
+                        _mm256_mul_pd(_mm256_add_pd(_mm256_add_pd(first, v), half), d(inv)),
+                        d(c),
+                    )
                 };
-                for (c, o) in tile.canvas[at].0.iter_mut().enumerate() {
-                    let v = if c < 3 {
+                let fx = centre(x, left, 1.0 / p.sx, s.cx);
+                let fy = centre(y, top, 1.0 / p.sy, s.cy);
+                let (d0, d1) = (d(s.dir.0), d(s.dir.1));
+                let across = _mm256_sub_pd(_mm256_mul_pd(fy, d0), _mm256_mul_pd(fx, d1));
+                if at_edge {
+                    let along = _mm256_add_pd(_mm256_mul_pd(fx, d0), _mm256_mul_pd(fy, d1));
+                    let t = _mm256_min_pd(_mm256_max_pd(along, d(-s.half)), d(s.half));
+                    let da = _mm256_sub_pd(along, t);
+                    let dist = _mm256_sqrt_pd(_mm256_add_pd(
+                        _mm256_mul_pd(da, da),
+                        _mm256_mul_pd(across, across),
+                    ));
+                    let mut radius = d(s.radius);
+                    if TEXTURE {
+                        // Taper towards the end and a wobbly edge.
+                        let u = _mm256_div_pd(along, d(len));
+                        let taper = _mm256_sub_pd(
+                            d(1.0),
+                            _mm256_mul_pd(
+                                _mm256_mul_pd(d(tex * 0.25), _mm256_add_pd(u, d(1.0))),
+                                half,
+                            ),
+                        );
+                        let noise = edge.at(_mm256_mul_pd(u, d(3.0)));
+                        let wobble = _mm256_add_pd(
+                            d(1.0),
+                            _mm256_mul_pd(d(tex * 2.0 * EDGE_WOBBLE), _mm256_sub_pd(noise, half)),
+                        );
+                        radius = _mm256_mul_pd(_mm256_mul_pd(radius, taper), wobble);
+                    }
+                    let v = _mm256_add_pd(
+                        _mm256_mul_pd(_mm256_sub_pd(radius, dist), d(1.0 / p.aa)),
+                        half,
+                    );
+                    let v = _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), d(1.0));
+                    let k = brush.k.as_mut_ptr().cast::<f32>();
+                    // SAFETY: the pixels of `collect`; all are read before
+                    // any is written, since the last one may be repeated.
+                    unsafe {
+                        let at = |i: usize| k.add((ids[i] >> (2 * SIDE)) as usize);
+                        let was = _mm_setr_ps(*at(0), *at(1), *at(2), *at(3));
+                        let new = _mm_mul_ps(_mm256_cvtpd_ps(v), was);
+                        let new: [f32; 4] = std::mem::transmute(new);
+                        for (i, v) in new.into_iter().enumerate() {
+                            *at(i) = v;
+                        }
+                    }
+                }
+                if TEXTURE {
+                    // Bristle streaks.
+                    let x = _mm256_mul_pd(_mm256_div_pd(across, d(s.radius)), d(3.5));
+                    let streak = bristle.at(_mm256_add_pd(x, d(4.0)));
+                    let shade = _mm256_cvtpd_ps(_mm256_add_pd(
+                        d(1.0),
+                        _mm256_mul_pd(d(tex * 0.35), _mm256_sub_pd(streak, half)),
+                    ));
+                    let to = brush.shade.as_mut_ptr().cast::<f32>();
+                    // SAFETY: the pixels of `collect`.
+                    unsafe {
+                        let shade: [f32; 4] = std::mem::transmute(shade);
+                        for (id, v) in ids.iter().zip(shade) {
+                            *to.add((id >> (2 * SIDE)) as usize) = v;
+                        }
+                    }
+                }
+            }
+        }
+        let paint = splat(&s.paint);
+        for i in 0..n {
+            // SAFETY: eight aligned floats each.
+            unsafe {
+                let k = _mm256_load_ps(brush.k[i].0.as_ptr());
+                let on = _mm256_cmp_ps::<_CMP_GT_OQ>(k, _mm256_setzero_ps());
+                let shade = _mm256_load_ps(brush.shade[i].0.as_ptr());
+                for (c, o) in tile.canvas[brush.at[i] as usize].0.iter_mut().enumerate() {
+                    let v = if TEXTURE && c < 3 {
                         _mm256_mul_ps(paint[c], shade)
                     } else {
                         paint[c]
                     };
-                    // SAFETY: eight aligned floats.
-                    unsafe {
-                        let was = _mm256_load_ps(o.as_ptr());
-                        let now = _mm256_add_ps(was, _mm256_mul_ps(k, _mm256_sub_ps(v, was)));
-                        _mm256_store_ps(o.as_mut_ptr(), _mm256_blendv_ps(was, now, on));
-                    }
+                    let was = _mm256_load_ps(o.as_ptr());
+                    let now = _mm256_add_ps(was, _mm256_mul_ps(k, _mm256_sub_ps(v, was)));
+                    _mm256_store_ps(o.as_mut_ptr(), _mm256_blendv_ps(was, now, on));
                 }
             }
         }
