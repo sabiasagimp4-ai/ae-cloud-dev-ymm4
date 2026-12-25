@@ -157,7 +157,7 @@ impl<'a> Stream<'a> {
                 for y in 0..h {
                     let src = &self.input.pixels[y * w + x0..][..n];
                     let planes = &mut planes[..4 * n];
-                    premultiply(src, planes);
+                    premultiply(src, planes, None);
                     for (m, c0, source) in self.blocks() {
                         // SAFETY: each band has its own columns.
                         let sums = unsafe { shared.slice(m, c0 + x0, n) };
@@ -228,10 +228,7 @@ impl<'a> Stream<'a> {
                 let (y0, y1) = (g * f, ((g + 1) * f).min(h));
                 for y in y0..y1 {
                     let src = &self.input.pixels[y * w..][..w];
-                    premultiply(src, &mut planes);
-                    if self.s.view == View::Result {
-                        widen(src, &mut lo, &mut hi);
-                    }
+                    premultiply(src, &mut planes, Some((&mut lo, &mut hi)));
                     for (m, c0, source) in self.blocks() {
                         // SAFETY: each group has its own row.
                         let sums = unsafe { shared.slice(m, g * cols + c0, w) };
@@ -278,7 +275,7 @@ impl<'a> Stream<'a> {
                     let src = &self.input.pixels[y0 * w..][..rows.len()];
                     for (r, src) in src.chunks_exact(w).enumerate() {
                         let planes = &mut planes[4 * w * r..][..4 * w];
-                        premultiply(src, planes);
+                        premultiply(src, planes, None);
                         for (m, c0, source) in self.blocks() {
                             let to = &mut own[(m * Projector::ROWS + r) * cols + c0..][..w];
                             if self.s.center {
@@ -381,52 +378,36 @@ fn each(
     });
 }
 
-/// `premul` of the four channels of a row, one plane after the other.
-fn premultiply(src: &[[f32; 4]], planes: &mut [f64]) {
+/// `premul` of the four channels of a row, one plane after the other. Also
+/// widens a range `lo ..= hi` to the finite values of the channels.
+pub(super) fn premultiply(
+    src: &[[f32; 4]],
+    planes: &mut [f64],
+    range: Option<(&mut [f32; 4], &mut [f32; 4])>,
+) {
     let n = src.len();
     assert_eq!(planes.len(), 4 * n);
+    let (mut l, mut h) = Default::default();
+    let (lo, hi) = range.unwrap_or((&mut l, &mut h));
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut from = 0;
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was just checked, the length above.
-        from = unsafe { x86::premultiply(src, planes) };
+        from = unsafe { x86::premultiply(src, planes, lo, hi) };
     }
     let (rgb, a) = planes.split_at_mut(3 * n);
     for x in from..n {
-        let p = &src[x];
+        let p = src[x].map(finite_or_zero);
         a[x] = sanitize(p[3], 0.0, 1.0, 0.0) as f64;
         for c in 0..3 {
-            rgb[c * n + x] = finite_or_zero(p[c]) as f64 * a[x];
+            rgb[c * n + x] = p[c] as f64 * a[x];
+        }
+        for c in 0..4 {
+            lo[c] = lo[c].min(p[c]);
+            hi[c] = hi[c].max(p[c]);
         }
     }
-}
-
-/// Widens the ranges `lo ..= hi` to the finite values of `src`.
-fn widen(src: &[[f32; 4]], lo: &mut [f32; 4], hi: &mut [f32; 4]) {
-    ae_plugin_kit::simd::with_avx2(|| {
-        // Eight values at a time.
-        let (mut los, mut his) = ([0.0f32; 8], [1.0f32; 8]);
-        let mut pairs = src.chunks_exact(2);
-        for p in &mut pairs {
-            let p = p.as_flattened();
-            for l in 0..8 {
-                let v = finite_or_zero(p[l]);
-                los[l] = los[l].min(v);
-                his[l] = his[l].max(v);
-            }
-        }
-        for l in 0..8 {
-            lo[l % 4] = lo[l % 4].min(los[l]);
-            hi[l % 4] = hi[l % 4].max(his[l]);
-        }
-        for p in pairs.remainder() {
-            for c in 0..4 {
-                let v = finite_or_zero(p[c]);
-                lo[c] = lo[c].min(v);
-                hi[c] = hi[c].max(v);
-            }
-        }
-    });
 }
 
 /// What the output pixels of a row are made of; the values of the matrices
@@ -449,6 +430,7 @@ impl Row<'_> {
     /// up the approximation error.
     fn result(&self, luma: bool, range: ([f64; 3], [f64; 3]), m: f64, out: &mut [[f32; 4]]) {
         let n = out.len();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut from = 0;
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -524,18 +506,28 @@ mod x86 {
     /// # Safety
     /// `planes` must have four values per pixel.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn premultiply(src: &[[f32; 4]], planes: &mut [f64]) -> usize {
+    pub(super) unsafe fn premultiply(
+        src: &[[f32; 4]],
+        planes: &mut [f64],
+        lo: &mut [f32; 4],
+        hi: &mut [f32; 4],
+    ) -> usize {
         let n = src.len();
         let whole = n / 4 * 4;
         let to = planes.as_mut_ptr();
         let max = _mm_set1_ps(f32::MAX);
+        let (mut l, mut h) = (_mm_loadu_ps(lo.as_ptr()), _mm_loadu_ps(hi.as_ptr()));
         for x in (0..whole).step_by(4) {
-            let p = [0, 1, 2, 3].map(|k| _mm_loadu_ps(src[x + k].as_ptr()));
-            // Infinities and NaN become 0.
-            let p = transpose(p).map(|v| {
+            let p = [0, 1, 2, 3].map(|k| {
+                let v = _mm_loadu_ps(src[x + k].as_ptr());
+                // Infinities and NaN become 0.
                 let size = _mm_andnot_ps(_mm_set1_ps(-0.0), v);
                 _mm_and_ps(v, _mm_cmple_ps(size, max))
             });
+            for v in p {
+                (l, h) = (_mm_min_ps(v, l), _mm_max_ps(v, h));
+            }
+            let p = transpose(p);
             // The second operand wins ties, so -0 stays.
             let a = _mm_max_ps(_mm_setzero_ps(), p[3]);
             let a = _mm256_cvtps_pd(_mm_min_ps(_mm_set1_ps(1.0), a));
@@ -545,6 +537,8 @@ mod x86 {
             }
             _mm256_storeu_pd(to.add(3 * n + x), a);
         }
+        _mm_storeu_ps(lo.as_mut_ptr(), l);
+        _mm_storeu_ps(hi.as_mut_ptr(), h);
         whole
     }
 

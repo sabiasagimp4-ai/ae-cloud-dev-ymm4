@@ -12,6 +12,7 @@
 //! where there is no AVX.
 
 use crate::{Mat, LANES};
+use ae_plugin_kit::parallel::for_each_row_range;
 
 /// Four f64 values.
 trait Lanes: Copy {
@@ -158,6 +159,7 @@ unsafe fn dots<L: Lanes, const R: usize, const J: usize>(
 
 /// Continues the lanes (`k` vectors x `R` rows x 4) of all dot products over
 /// a panel of columns.
+#[inline(always)]
 unsafe fn dots_panel<L: Lanes, const R: usize>(
     a: *const f64,
     vs: *const f64,
@@ -185,6 +187,7 @@ const GROUP: usize = 12;
 ///
 /// # Safety
 /// `out` must have [`GROUP`] columns in `R` rows, `stride` apart.
+#[inline(always)]
 unsafe fn sums<L: Lanes, const R: usize>(
     pack: *const f64,
     c: *const f64,
@@ -348,56 +351,145 @@ unsafe fn sums_any<const R: usize>(
     }
 }
 
-/// `y += Σ_j k[j] x_j` in the order of j, eight vectors per pass over `y`;
-/// `x_j` is row j of `xs`, as wide as `y`.
-pub(crate) fn add_rows(y: &mut [f64], k: &[f64], xs: &[f64]) {
+/// Columns that one turn of [`combine`] packs: whole groups whose rows fit
+/// the L2 cache.
+const BLOCK: usize = 4 * GROUP;
+
+/// Pointer to an output whose columns are split between threads.
+struct Columns(*mut f64);
+// SAFETY: `combine` gives every column to one thread.
+unsafe impl Sync for Columns {}
+
+/// `scale[j] * Σ_r c(j, r) a_r` for each j, back to back, in the order of
+/// r; `a_r` is row r of the `rows` rows of `a`.
+pub(crate) fn combine(
+    a: &[f64],
+    rows: usize,
+    c: impl Fn(usize, usize) -> f64,
+    scale: &[f64],
+    workers: usize,
+) -> Vec<f64> {
+    let k = scale.len();
+    if rows == 0 || k == 0 {
+        return Vec::new();
+    }
+    assert_eq!(a.len() % rows, 0);
+    let cols = a.len() / rows;
+    // The factors as `sums` reads them: four j next to each other, the last
+    // ones alone.
+    let fours = k / 4 * 4;
+    let mut factors = Vec::with_capacity(rows * k);
+    for j in (0..fours).step_by(4) {
+        for r in 0..rows {
+            factors.extend([0, 1, 2, 3].map(|i| c(j + i, r)));
+        }
+    }
+    for j in fours..k {
+        factors.extend((0..rows).map(|r| c(j, r)));
+    }
+    let mut out = vec![0.0; k * cols];
+    let to = Columns(out.as_mut_ptr());
+    let to = &to;
+    for_each_row_range(cols.div_ceil(BLOCK), workers, |blocks| {
+        let mut pack = vec![0.0; BLOCK * rows];
+        let mut sum = [0.0; 4 * GROUP];
+        for x0 in blocks.map(|b| b * BLOCK) {
+            let n = (cols - x0).min(BLOCK);
+            for (r, row) in a.chunks_exact(cols).enumerate() {
+                for (g, v) in row[x0..x0 + n].chunks(GROUP).enumerate() {
+                    let to = &mut pack[(g * rows + r) * GROUP..][..GROUP];
+                    match <&[f64; GROUP]>::try_from(v) {
+                        Ok(v) => to.copy_from_slice(v),
+                        Err(_) => to[..v.len()].copy_from_slice(v),
+                    }
+                }
+            }
+            let mut j = 0;
+            while j < k {
+                let count = if j < fours { 4 } else { 1 };
+                let c = &factors[j * rows..][..count * rows];
+                for (g, x) in (x0..x0 + n).step_by(GROUP).enumerate() {
+                    let pack = &pack[g * rows * GROUP..][..rows * GROUP];
+                    let (pack, c, sum) = (pack.as_ptr(), c.as_ptr(), sum.as_mut_ptr());
+                    // SAFETY: `sum` has four rows of a group.
+                    unsafe {
+                        if count == 4 {
+                            sums_any::<4>(pack, c, rows, sum, GROUP);
+                        } else {
+                            sums_any::<1>(pack, c, rows, sum, GROUP);
+                        }
+                    }
+                    let n = (cols - x).min(GROUP);
+                    for i in 0..count {
+                        // SAFETY: columns of this thread, inside row j + i.
+                        let to = unsafe {
+                            std::slice::from_raw_parts_mut(to.0.add((j + i) * cols + x), n)
+                        };
+                        let from = unsafe { std::slice::from_raw_parts(sum.add(i * GROUP), n) };
+                        for (to, v) in to.iter_mut().zip(from) {
+                            *to = v * scale[j + i];
+                        }
+                    }
+                }
+                j += count;
+            }
+        }
+    });
+    out
+}
+
+/// `y -= (p . y) p` for each of the vectors `ps` (back to back) in turn.
+pub(crate) fn orthogonalise(y: &mut [f64], ps: &[f64]) {
     let n = y.len();
-    assert_eq!(xs.len(), k.len() * n);
     if n == 0 {
         return;
     }
-    let (y, len) = (y.as_mut_ptr(), k.len());
-    // SAFETY: rows j .. j + 8 (or row j) of `xs` have n values, as `y` has.
-    unsafe {
-        let mut j = 0;
-        while j < len {
-            let (k, xs) = (k.as_ptr().add(j), xs.as_ptr().add(j * n));
-            if j + 8 <= len {
-                add8(y, k, xs, n);
-                j += 8;
-            } else {
-                add1(y, k, xs, n);
-                j += 1;
+    assert_eq!(ps.len() % n, 0);
+    let count = ps.len() / n;
+    // SAFETY: `ps` has `count` vectors of n values.
+    unsafe { orthogonalise_any(y.as_mut_ptr(), ps.as_ptr(), count, n) }
+}
+
+unsafe fn orthogonalise_any(y: *mut f64, ps: *const f64, count: usize, n: usize) {
+    dispatch!(orthogonalise_all[](y: *mut f64, ps: *const f64, count: usize, n: usize))
+}
+
+/// The pass that subtracts one vector also computes the dot product with the
+/// next one.
+#[inline(always)]
+unsafe fn orthogonalise_all<L: Lanes>(y: *mut f64, ps: *const f64, count: usize, n: usize) {
+    let whole = n / LANES * LANES;
+    let mut s = 0.0;
+    for j in 0..=count {
+        // Vector j - 1 is subtracted, j multiplied.
+        let p = ps.wrapping_add(j.wrapping_sub(1).wrapping_mul(n));
+        let next = ps.wrapping_add(j * n);
+        let w = L::splat(-s);
+        let mut acc = L::splat(0.0);
+        let mut x = 0;
+        while x < whole {
+            let mut v = L::load(y.add(x));
+            if j > 0 {
+                v = v.add(w.mul(L::load(p.add(x))));
+                v.store(y.add(x));
+            }
+            if j < count {
+                acc = acc.add(L::load(next.add(x)).mul(v));
+            }
+            x += LANES;
+        }
+        let mut lanes = [0.0; LANES];
+        acc.store(lanes.as_mut_ptr());
+        let mut t = reduce(&lanes);
+        for x in whole..n {
+            if j > 0 {
+                *y.add(x) += -s * *p.add(x);
+            }
+            if j < count {
+                t += *next.add(x) * *y.add(x);
             }
         }
-    }
-}
-
-unsafe fn add8(y: *mut f64, k: *const f64, xs: *const f64, n: usize) {
-    dispatch!(add_some[8](y: *mut f64, k: *const f64, xs: *const f64, n: usize))
-}
-
-unsafe fn add1(y: *mut f64, k: *const f64, xs: *const f64, n: usize) {
-    dispatch!(add_some[1](y: *mut f64, k: *const f64, xs: *const f64, n: usize))
-}
-
-#[inline(always)]
-unsafe fn add_some<L: Lanes, const J: usize>(y: *mut f64, k: *const f64, xs: *const f64, n: usize) {
-    let w: [L; J] = std::array::from_fn(|j| L::splat(*k.add(j)));
-    let whole = n / LANES * LANES;
-    let mut x = 0;
-    while x < whole {
-        let mut v = L::load(y.add(x));
-        for j in 0..J {
-            v = v.add(w[j].mul(L::load(xs.add(j * n + x))));
-        }
-        v.store(y.add(x));
-        x += LANES;
-    }
-    for x in whole..n {
-        for j in 0..J {
-            *y.add(x) += *k.add(j) * *xs.add(j * n + x);
-        }
+        s = t;
     }
 }
 

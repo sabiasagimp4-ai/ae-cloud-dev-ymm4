@@ -696,13 +696,19 @@ fn spectrum(input: &Image, dec: &[(&[f64], usize)], s: &Settings, workers: usize
     // SAFETY: every pixel is written.
     let out = unsafe {
         new_rows(w * h, w, 8, workers, |first, rows| {
+            let mut planes = vec![0.0; 4 * w];
             for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
                 let y = first + dy;
                 let src = &input.pixels[y * w..][..w];
-                for (o, p) in row.iter_mut().zip(src) {
-                    let q = |c| (premul(p, c) * 0.25) as f32;
-                    *o = [q(0), q(1), q(2), 1.0];
-                }
+                stream::premultiply(src, &mut planes, None);
+                let (rg, b) = planes.split_at(2 * w);
+                let (r, g) = rg.split_at(w);
+                ae_plugin_kit::simd::with_avx2(|| {
+                    for (((o, r), g), b) in row.iter_mut().zip(r).zip(g).zip(b) {
+                        let q = |v: &f64| (v * 0.25) as f32;
+                        *o = [q(r), q(g), q(b), 1.0];
+                    }
+                });
                 if shown {
                     // The axis; rows beyond the image land on the last one.
                     for _ in (0..thick).filter(|t| (y_bot + t).min(h - 1) == y) {
@@ -712,13 +718,19 @@ fn spectrum(input: &Image, dec: &[(&[f64], usize)], s: &Settings, workers: usize
                     }
                 }
                 for c in &curves {
-                    for (p, [under, curve]) in row[x0..x1].iter_mut().zip(&c.columns) {
-                        if under.contains(&y) {
+                    // The columns descend from left to right, so the ones that
+                    // a row crosses are neighbours.
+                    let plot = &mut row[x0..x1];
+                    if y < y_bot {
+                        let end = c.columns.partition_point(|[under, _]| under.start <= y);
+                        for p in &mut plot[..end] {
                             add(p, c.color, 0.12);
                         }
-                        if curve.contains(&y) {
-                            add(p, c.color, 0.9);
-                        }
+                    }
+                    let from = c.columns.partition_point(|[_, curve]| curve.end <= y);
+                    let to = c.columns.partition_point(|[_, curve]| curve.start <= y);
+                    for p in &mut plot[from.min(to)..to] {
+                        add(p, c.color, 0.9);
                     }
                     if (y_top..y_bot).contains(&y) {
                         let [r, g, b] = c.color;
@@ -1115,7 +1127,6 @@ mod tests {
 
     #[test]
     fn bit_identical_for_every_worker_count() {
-        // 120 rows: the parallel tridiagonalization path runs.
         let img = pattern(150, 120);
         for ch in [Channels::Separate, Channels::SideBySide] {
             let s = with(|s| {
@@ -1192,6 +1203,63 @@ mod tests {
         assert!(sq_err(&out, &img) < 1e-7);
         let out4 = render_with_workers(s, &img, 4);
         assert_eq!(out, out4);
+    }
+
+    /// The streamed render gives the bits of the one with whole matrices.
+    #[test]
+    fn streamed_render_matches_the_matrices() {
+        let same = |s: Settings, img: &Image, must: bool| {
+            let s = s.sanitized();
+            let layout = matrix_layout(&s);
+            let Some(a) = stream::render(&s, &layout, img, 3) else {
+                assert!(!must);
+                return;
+            };
+            let b = render_matrices(&s, &layout, img, 2);
+            let bits = |i: &Image| -> Vec<u32> {
+                i.pixels.iter().flatten().map(|v| v.to_bits()).collect()
+            };
+            assert!(bits(&a) == bits(&b), "{s:?}");
+        };
+        // More than MAX_SIDE rows (groups of 2, the last one short), and a
+        // width that leaves rests for every kernel.
+        let mut wide = pattern(383, 367);
+        wide.pixels[5] = [f32::NAN, f32::INFINITY, -4.0, 1.0];
+        wide.pixels[700] = [-0.0, 3.0, 0.5, f32::NAN];
+        wide.pixels[701] = [-0.0, 0.25, 7.5, 0.0];
+        let tall = Image::new(
+            367,
+            383,
+            (0..367 * 383)
+                .map(|i| wide.pixels[(i % 367) * 383 + i / 367])
+                .collect(),
+        );
+        for view in [
+            View::Result,
+            View::Residual,
+            View::Component,
+            View::Spectrum,
+        ] {
+            for channels in [Channels::Separate, Channels::Luma, Channels::SideBySide] {
+                for (center, mix, alpha) in [
+                    (false, 1.0, AlphaMode::Keep),
+                    (true, 0.3, AlphaMode::Decompose),
+                ] {
+                    let s = with(|s| {
+                        s.view = view;
+                        s.channels = channels;
+                        s.center = center;
+                        s.mix = mix;
+                        s.alpha = alpha;
+                        s.rank = 7;
+                    });
+                    same(s, &wide, true);
+                    same(s, &tall, false);
+                }
+            }
+        }
+        // Everything kept: the matrices themselves are shown.
+        same(with(|s| s.rank = 400), &wide, true);
     }
 
     #[test]
