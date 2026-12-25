@@ -1,6 +1,6 @@
 //! The f32 twin of [`crate::fft`]: the same deterministic mixed-radix /
-//! Bluestein FFT and the same real-plane 2-D wrapper, in single
-//! precision. It exists for the L0 solver's filter step under the
+//! Bluestein FFT in single precision (the 2-D transform is in
+//! [`crate::lanes`], which runs eight of these at a time). It exists for the L0 solver's filter step under the
 //! programme's ~1 % approximation policy (2026-11-28): the transform is
 //! the solver's dominant cost and f32 halves its memory traffic, while
 //! the solver state, gradients and thresholds stay in f64 (see
@@ -14,10 +14,12 @@
 use std::ops::{Add, Mul, Neg, Sub};
 
 use ae_detmath::sin_cos_precise;
+#[cfg(test)]
 use ae_plugin_kit::parallel::for_each_row_chunk;
 
 /// A complex number in f32.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Complex32 {
     pub re: f32,
     pub im: f32,
@@ -92,9 +94,9 @@ pub fn root(k: usize, n: usize) -> Complex32 {
 
 /// Largest prime handled by the generic butterfly; lengths with a larger
 /// prime factor go through Bluestein.
-const MAX_RADIX: usize = 31;
+pub(crate) const MAX_RADIX: usize = 31;
 
-enum Kind {
+pub(crate) enum Kind {
     /// Mixed-radix Stockham: one pass per radix.
     Stockham { passes: Vec<Pass> },
     /// Bluestein: a power-of-two FFT of length `m >= 2n - 1`, the chirp
@@ -109,7 +111,7 @@ enum Kind {
 /// An FFT plan for one length.
 pub struct Fft32 {
     n: usize,
-    kind: Kind,
+    pub(crate) kind: Kind,
 }
 
 impl Fft32 {
@@ -171,6 +173,14 @@ impl Fft32 {
 
     pub fn is_empty(&self) -> bool {
         self.n == 0
+    }
+
+    /// Elements a transform works on: more than the length for Bluestein.
+    pub(crate) fn work_len(&self) -> usize {
+        match &self.kind {
+            Kind::Stockham { .. } => self.n,
+            Kind::Bluestein { inner, .. } => inner.len(),
+        }
     }
 
     /// In-place forward transform `X[k] = sum_j x[j] exp(-2 pi i j k / n)`.
@@ -273,14 +283,14 @@ fn radices(mut n: usize) -> Option<Vec<usize>> {
 }
 
 /// One Stockham pass: radix `r` after sub-transforms of length `ns`.
-struct Pass {
-    r: usize,
-    ns: usize,
+pub(crate) struct Pass {
+    pub(crate) r: usize,
+    pub(crate) ns: usize,
     /// `exp(-2 pi i k q / (ns r))` at `k * (r - 1) + q - 1`, for k in
     /// `0..ns` and q in `1..r`.
-    twiddles: Vec<Complex32>,
+    pub(crate) twiddles: Vec<Complex32>,
     /// `exp(-2 pi i q / r)` for q in `0..r` (generic butterfly).
-    dft: Vec<Complex32>,
+    pub(crate) dft: Vec<Complex32>,
 }
 
 impl Pass {
@@ -466,11 +476,13 @@ fn butterfly(
     }
 }
 
-/// 2-D FFT of a real `w x h` plane (row-major) with periodic boundaries.
+/// 2-D FFT of a real `w x h` plane (row-major) with periodic boundaries: the
+/// scalar reference of the stages in [`crate::lanes`].
 ///
 /// The spectrum is kept for `kx` in `0..=w/2` (the other half is its complex
 /// conjugate) and stored column by column: `spectrum[kx * h + ky]`.
-pub struct RealFft2F32 {
+#[cfg(test)]
+pub(crate) struct RealFft2F32 {
     w: usize,
     h: usize,
     row: Fft32,
@@ -483,6 +495,7 @@ pub struct RealFft2F32 {
     out: Vec<f32>,
 }
 
+#[cfg(test)]
 impl RealFft2F32 {
     pub fn new(w: usize, h: usize) -> Self {
         let hw = w / 2 + 1;
@@ -496,17 +509,6 @@ impl RealFft2F32 {
             spectrum: vec![Complex32::ZERO; hw * h],
             out: vec![0.0; h2 * w],
         }
-    }
-
-    /// Number of stored columns, `w / 2 + 1`.
-    pub fn half_width(&self) -> usize {
-        self.w / 2 + 1
-    }
-
-    /// The half spectrum of `plane` (`spectrum[kx * h + ky]`, unnormalized).
-    pub fn forward(&mut self, plane: &[f32], workers: usize) -> Vec<Complex32> {
-        self.transform(plane, workers, None::<fn(usize, usize) -> f32>);
-        self.spectrum.clone()
     }
 
     /// Replaces `plane` by `IFFT2(m(kx, ky) * FFT2(plane))` for a real

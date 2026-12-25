@@ -7,6 +7,8 @@
 //!   real plane ([`RealFft2`]).
 //! - [`fft32`]: the f32 twin of [`fft`], used only for the solver's filter
 //!   step under the ~1 % approximation policy (2026-11-28).
+//! - [`lanes`]: eight [`fft32`] transforms side by side (AVX2 when the CPU has
+//!   it) and the stages of the solver's 2-D filter.
 //! - [`l0`]: the solver for one real plane ([`smooth`]) or several planes
 //!   sharing their edges ([`smooth_planes`], the paper's colour version),
 //!   with periodic boundaries; the forward differences [`gradient`] and
@@ -22,9 +24,10 @@
 pub mod fft;
 pub mod fft32;
 pub mod l0;
+pub mod lanes;
 
 pub use fft::{Complex, Fft, RealFft2};
-pub use fft32::{Complex32, Fft32, RealFft2F32};
+pub use fft32::{Complex32, Fft32};
 pub use l0::{
     adjoint, gradient, smooth, smooth_planes, smooth_planes_with_workers, smooth_with_workers,
     Schedule,
