@@ -1,0 +1,12 @@
+namespace anamorphic
+
+// Process full vectors only. Rust handles the final partial vector.
+@export("fx_decode_rgb") pub fn decode(mut rgb: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= rgb.len() {
+        let x = std.simd.f32x8.load_slice(rgb, i)
+        shared.srgb_to_linear8(x).store_slice(mut rgb, i)
+        i += 8
+    }
+    0
+}

@@ -52,9 +52,7 @@
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::imaging::{
-    blur_channels_v, gaussian_kernel, linear_to_srgb, luma709, smoothstep32, srgb_to_linear, Edge,
-};
+use ae_plugin_kit::imaging::{blur_channels_v, gaussian_kernel, luma709, smoothstep32, Edge};
 use ae_plugin_kit::parallel::{for_each_row_chunk, workers_for, DEFAULT_MIN_ELEMENTS};
 
 /// Largest Threshold (linear luminance where the bright pass opens).
@@ -245,14 +243,12 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if s.streak_intensity == 0.0 && s.bokeh_intensity == 0.0 {
         return clean;
     }
-    // To linear light.
-    let lin: Vec<[f32; 3]> = par_map(w * h, w, workers, |i| {
-        let p = clean.pixels[i];
-        [
-            srgb_to_linear(p[0]),
-            srgb_to_linear(p[1]),
-            srgb_to_linear(p[2]),
-        ]
+    let mut lin = vec![[0.0f32; 3]; w * h];
+    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
+        for (dst, p) in rows.iter_mut().zip(&clean.pixels[first * w..]) {
+            *dst = [p[0], p[1], p[2]];
+        }
+        ae_plugin_kit::imaging::srgb_to_linear_slice(rows.as_flattened_mut());
     });
     // Bright pass: the linear colour scaled by the luminance mask.
     let bp: Vec<[f32; 3]> = par_map(w * h, w, workers, |i| {
@@ -302,14 +298,17 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
             }
         });
     }
-    let pixels: Vec<[f32; 4]> = par_map(w * h, w, workers, |i| {
-        let (p, a, src) = (&lin[i], &add[i], &clean.pixels[i]);
-        [
-            linear_to_srgb(p[0] + a[0]),
-            linear_to_srgb(p[1] + a[1]),
-            linear_to_srgb(p[2] + a[2]),
-            src[3],
-        ]
+    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
+        for (p, delta) in rows.iter_mut().zip(&add[first * w..]) {
+            for c in 0..3 {
+                p[c] += delta[c];
+            }
+        }
+        ae_plugin_kit::imaging::linear_to_srgb_slice(rows.as_flattened_mut());
+    });
+    let pixels = par_map(w * h, w, workers, |i| {
+        let [r, g, b] = lin[i];
+        [r, g, b, clean.pixels[i][3]]
     });
     Image::new(w, h, pixels)
 }
