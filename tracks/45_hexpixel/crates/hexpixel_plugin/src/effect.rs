@@ -680,21 +680,25 @@ mod avx2 {
             let row = &mut row[..w * 4];
             let own = &src[y * stride..][..w * 4];
             // At Amount 0 only the original is left.
-            if amount > 0.0 {
-                match plan {
-                    Plan::Square(xs, ys) => {
-                        pal[0].load(&frame, ys[y], xs);
-                        cells.copy_from_slice(&pal[0].px);
-                    }
-                    Plan::Tri(xs) => tri(g, &frame, xs, y, &mut cells),
-                    Plan::Hex(x, l) => {
-                        pal[0].load(&frame, l[0].source[y], &x[0].source);
-                        pal[1].load(&frame, l[1].source[y], &x[1].source);
-                        if g.mode == Mode::Hex {
-                            hex(x, l, y, &pal, &mut cells);
-                        } else {
-                            ngon(g, &frame, x, l, y, &pal, &mut cells);
-                        }
+            if amount == 0.0 {
+                for (x, d) in row.chunks_exact_mut(4).enumerate() {
+                    d.copy_from_slice(&frame.pixel(x as u32, y as u32).to_le_bytes());
+                }
+                continue;
+            }
+            match plan {
+                Plan::Square(xs, ys) => {
+                    pal[0].load(&frame, ys[y], xs);
+                    cells.copy_from_slice(&pal[0].px);
+                }
+                Plan::Tri(xs) => tri(g, &frame, xs, y, &mut cells),
+                Plan::Hex(x, l) => {
+                    pal[0].load(&frame, l[0].source[y], &x[0].source);
+                    pal[1].load(&frame, l[1].source[y], &x[1].source);
+                    if g.mode == Mode::Hex {
+                        hex(x, l, y, &pal, &mut cells);
+                    } else {
+                        ngon(g, &frame, x, l, y, &pal, &mut cells);
                     }
                 }
             }
