@@ -85,7 +85,7 @@ impl<'a, T> Pieces<'a, T> {
 }
 
 /// Values after the last one a row is read or written, for whole lanes.
-const SLACK: usize = 8;
+pub(crate) const SLACK: usize = 8;
 
 /// `out[i] = a[i] + (b[i] - a[i]) * t`.
 struct Lerp<'a> {
@@ -412,10 +412,10 @@ struct Filter<'a> {
 }
 
 /// Which strips an area is cut into, and what their tables start with.
-struct Strips {
+pub(crate) struct Strips {
     /// First column of every strip, and the end of the last.
-    bounds: Vec<usize>,
-    planes: usize,
+    pub bounds: Vec<usize>,
+    pub planes: usize,
     /// The running sums of every row where the strips' tables begin, for
     /// every strip; empty when all of them begin at the image's edge.
     sums: Vec<f64>,
@@ -424,7 +424,7 @@ struct Strips {
 impl Strips {
     /// Strips over columns `x..x + n` of the image that read `reach` columns
     /// on both sides and the first `height` rows.
-    fn new<R: Rows>(
+    pub fn new<R: Rows>(
         rows: &R,
         height: usize,
         (x, n): (usize, usize),
@@ -475,12 +475,12 @@ impl Strips {
         }
     }
 
-    fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.bounds.len() - 1
     }
 
     /// The sums of row `y` before strip `i`'s table.
-    fn sums(&self, i: usize, y: usize) -> &[f64] {
+    pub fn sums(&self, i: usize, y: usize) -> &[f64] {
         if self.sums.is_empty() {
             return &[0.0; MOST_PLANES][..self.planes];
         }

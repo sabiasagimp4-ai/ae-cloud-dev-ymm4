@@ -346,6 +346,27 @@ impl CircleKernels {
         }
     }
 
+    /// Number of different kernels, see [`Self::number`].
+    pub fn count(&self) -> usize {
+        self.bins.len()
+    }
+
+    /// The number of the kernel for radius `size`; 0, whose window reaches no
+    /// neighbour, for sizes that are not above 0.
+    #[inline]
+    pub fn number(&self, size: f64) -> usize {
+        if size > 0.0 {
+            Self::bin(size).min(self.bins.len() - 1)
+        } else {
+            0
+        }
+    }
+
+    /// The window of a kernel.
+    pub fn shape(&self, number: usize) -> Option<Shape> {
+        Shape::circle(Self::radius(number), self.ds)
+    }
+
     fn bin(r: f64) -> usize {
         if r <= Self::FINE_UP_TO {
             (r * Self::FINE).round() as usize

@@ -38,6 +38,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 use ae_kuwahara::kuwahara::{interpolate_size2, quadrants, Sat};
+use ae_kuwahara::pixels::{Bytes, Sink, Source};
 use ae_kuwahara::rounds::{self, Rounds};
 pub use ae_kuwahara::sector::Window;
 use ae_kuwahara::sector::{
@@ -182,8 +183,7 @@ impl Settings {
 
 #[path = "effect_lanes.rs"]
 mod lanes;
-pub use lanes::Source;
-use lanes::{Planes, Sink};
+use lanes::Planes;
 
 // ---------------------------------------------------------------------------
 // Colour spaces (ae_color: f64, no libm)
@@ -296,7 +296,7 @@ pub unsafe fn render_bgra8(
     );
     let source = Source::Bgra8(source.0, source.1, w, h);
     // SAFETY: the caller's.
-    let out = unsafe { lanes::Bytes::new(out.0, out.1, w, h) };
+    let out = unsafe { Bytes::new(out.0, out.1, w, h) };
     render_rows(settings, source, opaque, Region::full(w, h), workers, &out);
 }
 

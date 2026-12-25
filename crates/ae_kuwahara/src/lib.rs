@@ -10,16 +10,19 @@
 //! powers are used, so results are bit-identical on every platform and for
 //! every worker count. ColorKuwahara, ChannelKuwahara and Sa_inshou use it.
 
+pub mod fitted;
 #[cfg(feature = "gpu")]
 pub mod frame_gpu;
 pub mod kuwahara;
 pub mod lane;
+pub mod pixels;
 pub mod rounds;
 pub mod sector;
 #[cfg(feature = "gpu")]
 pub mod sector_gpu;
 pub mod squares;
 pub mod tensor;
+pub mod varied;
 
 // The re-exports mirror the de-facto API: everything the tracks import
 // through the `kuwahara::` / `sector::` module paths is also available at

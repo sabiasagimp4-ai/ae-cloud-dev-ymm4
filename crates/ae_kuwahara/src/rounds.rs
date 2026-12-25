@@ -109,21 +109,21 @@ impl Lists {
 
 /// How the sums of a group of pixels become its results.
 #[derive(Clone, Copy)]
-struct Finish<'a> {
+pub(crate) struct Finish<'a> {
     /// Planes: the wanted means, the value if it is none of them, the square,
     /// alpha if `alpha`, 1 inside the image if `border`.
-    means: usize,
-    alpha: bool,
-    border: bool,
-    totals: &'a [f64; 8],
-    sharpness: u32,
+    pub means: usize,
+    pub alpha: bool,
+    pub border: bool,
+    pub totals: &'a [f64; 8],
+    pub sharpness: u32,
 }
 
 impl Finish<'_> {
     /// Results of four pixels from the sums of `K` planes in 8 sectors: the
     /// wanted means, then alpha.
     #[inline(always)]
-    fn run<L: Lane, const K: usize>(&self, sums: &[[L; K]; 8]) -> [L; 4] {
+    pub fn run<L: Lane, const K: usize>(&self, sums: &[[L; K]; 8]) -> [L; 4] {
         let mut means = *sums;
         let mut vars = [L::splat(0.0); 8];
         let alpha = K - 1 - usize::from(self.border);
@@ -322,11 +322,38 @@ impl<const K: usize, const G: usize> Kernel for Scattered<'_, K, G> {
 }
 
 /// A tile: the pixels `x..x + w`, `y..y + h` to compute and what they read.
-struct Tile {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
+pub(crate) struct Tile {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Tile {
+    /// The planes of the pixels a tile reads, `reach` around it, in rows of
+    /// `stride` values, and the length of a plane. Outside the image they are
+    /// 0; one more plane is 1 inside it.
+    pub fn read<R: Rows>(
+        &self,
+        rows: &R,
+        (w, h): (usize, usize),
+        reach: (usize, usize),
+        stride: usize,
+    ) -> (Vec<f64>, usize) {
+        let planes = rows.planes();
+        // A line more than the rows so that the planes do not meet in the
+        // same sets of the cache.
+        let area = (stride * (self.h + 2 * reach.1) + 24).next_multiple_of(4);
+        let mut data = vec![0.0f64; (planes + 1) * area];
+        let x0 = self.x.saturating_sub(reach.0);
+        let x1 = (self.x + self.w + reach.0).min(w);
+        for y in self.y.saturating_sub(reach.1)..(self.y + self.h + reach.1).min(h) {
+            let at = (y + reach.1 - self.y) * stride + x0 + reach.0 - self.x;
+            rows.row(y, x0, x1 - x0, &mut data[at..], area);
+            data[planes * area + at..][..x1 - x0].fill(1.0);
+        }
+        (data, area)
+    }
 }
 
 impl<R: Rows> Rounds<'_, R> {
@@ -387,19 +414,7 @@ impl<R: Rows> Rounds<'_, R> {
     ) {
         let (w, h) = (self.width, self.height);
         let planes = self.rows.planes();
-        // Planes of (tile.h + 2 reach) rows, plus a line so that they do not
-        // meet in the same sets of the cache.
-        let area = (stride * (tile.h + 2 * reach.1) + 24).next_multiple_of(4);
-        let mut data = vec![0.0f64; (planes + 1) * area];
-        let x0 = tile.x.saturating_sub(reach.0);
-        let x1 = (tile.x + tile.w + reach.0).min(w);
-        let y0 = tile.y.saturating_sub(reach.1);
-        let y1 = (tile.y + tile.h + reach.1).min(h);
-        for y in y0..y1 {
-            let at = (y + reach.1 - tile.y) * stride + x0 + reach.0 - tile.x;
-            self.rows.row(y, x0, x1 - x0, &mut data[at..], area);
-            data[planes * area + at..][..x1 - x0].fill(1.0);
-        }
+        let (data, area) = tile.read(self.rows, (w, h), reach, stride);
         let plane = |p: usize| &data[p * area..][..area];
 
         let kinds = |job: &Job| job.means.len() + usize::from(self.alpha.is_some());

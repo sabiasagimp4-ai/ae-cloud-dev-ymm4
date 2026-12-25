@@ -42,19 +42,25 @@
 // several arrays at once.
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
+use ae_kuwahara::fitted::Fitted;
 #[cfg(test)]
 use ae_kuwahara::kuwahara::EPS;
 use ae_kuwahara::kuwahara::{interpolate_size2, quadrants, Sat};
+use ae_kuwahara::pixels::{Bytes, Sink, Source};
+use ae_kuwahara::rounds::{self, Rounds};
 pub use ae_kuwahara::sector::Window;
 use ae_kuwahara::sector::{
     orientations, sector_kuwahara, tensor_radius, window_margin, CircleKernels, Shape,
 };
+use ae_kuwahara::squares::{self, Pieces, Smooth, Squares};
+use ae_kuwahara::tensor::{whole, Field};
+use ae_kuwahara::varied::Varied;
 use ae_plugin_kit::alpha::unpremultiply;
 pub use ae_plugin_kit::geometry::{Downsample, Region};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_chunk, for_each_row_range, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 use ae_plugin_kit::pixels::Rgba;
 use ae_plugin_kit::simd::with_avx2;
@@ -181,7 +187,9 @@ impl Settings {
     }
 }
 
-/// Window size (pixels) for one straight pixel, before smoothing.
+/// Window size (pixels) for one straight pixel, before smoothing
+/// (`lanes::Sizes` computes rows of them).
+#[allow(dead_code)]
 pub fn size_for(settings: &Settings, p: Rgba) -> f32 {
     let s = settings;
     let size = if !(p[3] > 1.0 / 65536.0) {
@@ -282,24 +290,49 @@ pub(crate) fn size_map_region(
     region: Region,
     workers: usize,
 ) -> Vec<f32> {
-    let (w, h) = (input.width, input.height);
-    let (rx, ry) = s.smoothing_radius();
-    let raw_at = |i: usize| size_for(s, input.pixels[i]);
-    if rx == 0 && ry == 0 {
-        return (0..region.width * region.height)
-            .map(|j| raw_at(region.input_index(w, j % region.width, j / region.width)))
-            .collect();
-    }
-    let sat = Sat::<1>::build_with_workers(w, h, workers, |i| [raw_at(i) as f64]);
-    (0..region.width * region.height)
-        .map(|j| {
-            let x = (region.x + j % region.width) as isize;
-            let y = (region.y + j / region.width) as isize;
-            let (s, count) = sat.sum(x - rx, y - ry, x + rx, y + ry);
-            (s[0] / count) as f32
-        })
-        .collect()
+    sizes(s, Source::Image(input), region, workers)
 }
+
+/// [`size_map_region`] of any input.
+fn sizes(s: &Settings, source: Source, region: Region, workers: usize) -> Vec<f32> {
+    let (w, h) = source.size();
+    let rows = lanes::Sizes(source, s);
+    let area = [region.x, region.y, region.width, region.height];
+    let (rx, ry) = s.smoothing_radius();
+    // SAFETY: both ways write every element.
+    unsafe {
+        whole(region.width * region.height, |out| {
+            let out = Pieces::new(out, area);
+            if rx == 0 && ry == 0 {
+                for_each_row_range(region.height, workers, |ys| {
+                    for y in ys {
+                        // SAFETY: every row is another part of the region.
+                        let out = out.piece(region.y + y, region.x, region.width);
+                        rows.of_row(region.y + y, region.x, out);
+                    }
+                });
+                return;
+            }
+            Smooth {
+                width: w,
+                height: h,
+                region: area,
+                rows: &rows,
+                radius: (rx as usize, ry as usize),
+                workers,
+            }
+            .run(|y, x, n, means, _| {
+                // SAFETY: every piece is another part of the region.
+                for (o, m) in out.piece(y, x, n).iter_mut().zip(means) {
+                    *o = *m as f32;
+                }
+            });
+        })
+    }
+}
+
+#[path = "effect_lanes.rs"]
+mod lanes;
 
 pub fn render_with_workers(
     settings: Settings,
@@ -307,9 +340,200 @@ pub fn render_with_workers(
     region: Region,
     workers: usize,
 ) -> Image {
+    let region = region.clipped(input.width, input.height);
+    let source = Source::Image(input);
+    let Some(opaque) = source.survey(workers) else {
+        return render_pixelwise(settings, input, region, workers);
+    };
+    let (w, h) = (region.width, region.height);
+    // SAFETY: `render_rows` writes every pixel.
+    let pixels = unsafe {
+        whole(w * h, |out| {
+            let out = Pieces::new(out, [region.x, region.y, w, h]);
+            render_rows(settings, source, opaque, region, workers, &out);
+        })
+    };
+    Image::new(w, h, pixels)
+}
+
+/// Renders BGRA8 rows, `stride` bytes apart, on all threads.
+/// # Safety
+/// `out` must be writable for `h` rows, and not overlap the input.
+#[allow(dead_code)]
+pub unsafe fn render_bgra8(
+    settings: Settings,
+    source: (&[u8], usize),
+    (w, h): (usize, usize),
+    opaque: bool,
+    out: (*mut u8, usize),
+) {
+    let workers = workers_for(
+        (w * h).saturating_mul(16),
+        DEFAULT_MIN_ELEMENTS,
+        DEFAULT_MAX_WORKERS,
+    );
+    let source = Source::Bgra8(source.0, source.1, w, h);
+    // SAFETY: the caller's.
+    let out = unsafe { Bytes::new(out.0, out.1, w, h) };
+    render_rows(settings, source, opaque, Region::full(w, h), workers, &out);
+}
+
+/// Writes the pixels of `region` (nothing if it is empty) to `out`. All input
+/// values must be finite and far below the f32 limit ([`Source::survey`]);
+/// `opaque`: alpha is 1 everywhere.
+fn render_rows(
+    settings: Settings,
+    source: Source,
+    opaque: bool,
+    region: Region,
+    workers: usize,
+    out: &impl Sink,
+) {
+    let s = settings.sanitized();
+    if region.is_empty() {
+        return;
+    }
+    let (w, h) = source.size();
+    let area = [region.x, region.y, region.width, region.height];
+    let ds = s.stretch();
+    let sizes = sizes(&s, source, region, workers);
+    let compose = lanes::Composer {
+        source,
+        opaque,
+        out,
+    };
+    if s.view == View::SizeMap {
+        // White = the largest size the settings can give.
+        let white = s.max_size();
+        for_each_row_range(region.height, workers, |ys| {
+            for y in ys {
+                let row = &sizes[y * region.width..][..region.width];
+                compose.gray(region.y + y, region.x, row, white);
+            }
+        });
+        return;
+    }
+    let size = sizes
+        .iter()
+        .all(|v| *v == sizes[0])
+        .then_some(sizes[0] as f64);
+    if size.is_some_and(|v| !(v > 0.0)) {
+        for_each_row_range(region.height, workers, |ys| {
+            for y in ys {
+                compose.keep(region.y + y, region.x, region.width);
+            }
+        });
+        return;
+    }
+    let square = s.window == Window::Square;
+    // Round windows average values rounded to f32.
+    let planes = lanes::Planes {
+        source,
+        opaque,
+        round: !square,
+    };
+    let alpha = (!opaque).then_some(5);
+    let emit = |y: usize, x: usize, n: usize, means: &[f64], stride: usize| {
+        compose.row(y, x, n, means, stride);
+    };
+    if let (true, Some(size)) = (square, size) {
+        Squares {
+            width: w,
+            height: h,
+            region: area,
+            rows: &planes,
+            alpha,
+            jobs: &[squares::Job {
+                means: vec![0, 1, 2],
+                value: 3,
+                square: 4,
+                size: (size * ds.0, size * ds.1),
+            }],
+            sharpness: s.sharpness,
+            workers,
+        }
+        .run(emit);
+        return;
+    }
+    if square {
+        Varied {
+            width: w,
+            height: h,
+            region: area,
+            rows: &planes,
+            sizes: &sizes,
+            stretch: ds,
+            sharpness: s.sharpness,
+            workers,
+        }
+        .run(emit);
+        return;
+    }
+    let largest = sizes.iter().fold(0.0f32, |m, v| m.max(*v));
+    let reach = window_margin(s.window, largest as f64, ds);
+    let reach = (reach.0 as usize, reach.1 as usize);
+    if s.window == Window::Anisotropic {
+        let orientations = Field {
+            width: w,
+            height: h,
+            region: area,
+            rows: &lanes::Colours(source, opaque),
+            radius: tensor_radius(s.downsample.max()),
+            workers,
+        }
+        .orientations();
+        Fitted {
+            width: w,
+            height: h,
+            region: area,
+            rows: &planes,
+            sizes: &sizes,
+            orientations: &orientations,
+            stretch: ds,
+            reach,
+            sharpness: s.sharpness,
+            workers,
+        }
+        .run(emit);
+        return;
+    }
+    let kernels = CircleKernels::new(s.max_size() as f64, ds);
+    let first = size.map(|v| kernels.number(v));
+    let bins = first.is_none().then(|| {
+        let mut bins = vec![0u16; sizes.len()];
+        for_each_row_chunk(&mut bins, region.width, workers, |row, bins| {
+            for (b, v) in bins.iter_mut().zip(&sizes[row * region.width..]) {
+                *b = kernels.number(*v as f64) as u16;
+            }
+        });
+        bins
+    });
+    Rounds {
+        width: w,
+        height: h,
+        region: area,
+        rows: &planes,
+        alpha,
+        jobs: &[rounds::Job {
+            means: vec![0, 1, 2],
+            value: 3,
+            square: 4,
+            shape: &|bin| kernels.shape(first.unwrap_or(bin)),
+        }],
+        bins: bins.as_deref(),
+        bin_count: if first.is_some() { 1 } else { kernels.count() },
+        reach,
+        sharpness: s.sharpness,
+        workers,
+    }
+    .run(emit);
+}
+
+/// Pixel by pixel, for values so large that sums of their squares overflow
+/// (`render_rows` would treat them differently) and as the tests' reference.
+fn render_pixelwise(settings: Settings, input: &Image, region: Region, workers: usize) -> Image {
     let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
-    let region = region.clipped(w, h);
     let (rw, rh) = (region.width, region.height);
     if region.is_empty() {
         return Image::new(rw, rh, Vec::new());
@@ -484,6 +708,69 @@ mod tests {
 
     fn bits(img: &Image) -> Vec<u32> {
         img.pixels.iter().flatten().map(|v| v.to_bits()).collect()
+    }
+
+    /// Rows of lanes give the bits of the pixel-by-pixel filters: all
+    /// windows, sizes that vary or not, regions, small images.
+    #[test]
+    fn same_bits_as_pixel_by_pixel() {
+        for (w, h, region) in [
+            (1, 1, Region::full(1, 1)),
+            (7, 5, Region::full(7, 5)),
+            (3, 40, Region::full(3, 40)),
+            (
+                150,
+                70,
+                Region {
+                    x: 20,
+                    y: 9,
+                    width: 111,
+                    height: 50,
+                },
+            ),
+            (150, 70, Region::full(150, 70)),
+        ] {
+            for opaque in [false, true] {
+                let mut input = noisy(w, h);
+                for (i, p) in input.pixels.iter_mut().enumerate() {
+                    if i % w < w / 3 {
+                        // A smooth part, with a hidden one.
+                        let v = (i / w) as f32 / h as f32;
+                        *p = [v, 1.0 - v, 0.3, if i % 7 == 0 { 0.0 } else { 0.5 }];
+                    }
+                    if opaque {
+                        p[3] = 1.0;
+                    }
+                }
+                let s = Settings {
+                    hue_sizes: [0.0, 3.0, 7.5, 1.2, 30.0, 0.4],
+                    gray_size: 2.6,
+                    ..Settings::default()
+                };
+                for (i, p) in input.pixels.iter().enumerate() {
+                    let mut out = [0.0];
+                    lanes::Sizes(Source::Image(&input), &s).of_row(i / w, i % w, &mut out);
+                    assert_eq!(out[0].to_bits(), size_for(&s, *p).to_bits(), "{p:?}");
+                }
+                for s in [s, uniform(5.3), uniform(0.7), uniform(0.0)] {
+                    for window in [Window::Square, Window::Circle, Window::Anisotropic] {
+                        for aspect in [0.0, 0.4] {
+                            for smoothing in [0.0, 2.0] {
+                                let s = Settings {
+                                    window,
+                                    aspect,
+                                    smoothing,
+                                    ..s
+                                };
+                                let got = render_with_workers(s, &input, region, 3);
+                                let want = render_pixelwise(s, &input, region, 2);
+                                assert_eq!(bits(&got), bits(&want), "{w}x{h} {opaque} {s:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Straightforward reference: loops over every quadrant pixel.
