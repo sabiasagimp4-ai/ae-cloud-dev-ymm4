@@ -1,7 +1,7 @@
 namespace vector_warp
 
-// Label images: bitmaps of equal neighbours, joining runs into regions, and
-// the vote that smooths the borders between labels.
+// Label images: bitmaps of equal neighbours, the vote that smooths the borders
+// between labels, and the corners of the regions.
 
 @inline(always) fn same16(a: [u16], x: u64, b: [u16], y: u64) -> u64 {
     (std.simd.u16x16.load_slice(a, x) == std.simd.u16x16.load_slice(b, y)).bitmask().to_u64()
@@ -28,72 +28,92 @@ namespace vector_warp
     0
 }
 
-fn find(mut parent: [u32], x: u32) -> u32 {
-    let c = x
-    while parent[c.to_u64()] != c {
-        let up = parent[parent[c.to_u64()].to_u64()]
-        parent[c.to_u64()] = up
-        c = up
-    }
-    c
-}
-
-/// Joins the runs `[q, qe)` of one row with the runs `[r, re)` of the row
-/// below it where they overlap and carry the same label. A run is
-/// (`runs[2 i]`: first pixel, `runs[2 i + 1]`: length); `up` is the first pixel
-/// of the upper row, `w` the row length. The smaller index stays the root.
-@export("fx_join_rows") pub fn join_rows(
-    runs: [u32], tone: [u16], mut parent: [u32], q0: u64, qe: u64, r0: u64, re: u64, w: u32,
-) -> i32 {
-    let q = q0
-    let r = r0
-    while q < qe && r < re {
-        // Both as columns of the lower row.
-        let qs = runs[2 * q] + w
-        let qx = qs + runs[2 * q + 1]
-        let rs = runs[2 * r]
-        let rx = rs + runs[2 * r + 1]
-        if qs < rx && rs < qx && tone[q] == tone[r] {
-            let a = find(mut parent, q.to_u32())
-            let b = find(mut parent, r.to_u32())
-            if a < b { parent[b.to_u64()] = a } else if b < a { parent[a.to_u64()] = b }
+/// The votes for each of 16 pixels' `label`. `first` is the first pixel of the
+/// window of the first one.
+@inline(always) @overflow(wrap) fn count(
+    src: [u16], first: u64, stride: u64, weight: [u16], side: u64, label: simd<u16, 16>,
+) -> simd<u16, 16> {
+    let zero = std.simd.u16x16.splat(0)
+    let sum = zero
+    for dy in 0..side {
+        let row = src[first + dy * stride..first + dy * stride + side + 16]
+        let k = weight[dy * side..dy * side + side]
+        for dx in 0..side {
+            let hit = std.simd.u16x16.load_slice(row, dx) == label
+            sum = sum + std.simd.u16x16.select(hit, std.simd.u16x16.splat(k[dx]), zero)
         }
-        if qx <= rx { q += 1 }
-        if rx <= qx { r += 1 }
     }
-    0
+    sum
 }
 
-/// The border pixels (bits of `active`) of one row whose own label has more
-/// than half of all the votes in the window keep it; the others stay in
-/// `active`. `src` is the label image with pads, `at` the row's first pixel,
-/// `stride` its row length; `weight` the window's whole-number weights, `side`
-/// squared of them; `need` the votes that are surely enough.
+@inline(always) fn most16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+@inline(always) fn least16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+
+/// The pixels of one row (first one at `at`) with a bit in `active`: those where
+/// one of the labels at or next to them surely has the most votes get that label
+/// in `line`; the others stay in `active`. `src` is the label image with pads of
+/// `clear` (which has no vote), `weight` the window's whole-number weights,
+/// `side` squared of them with the sum `total`; `margin` is by how many votes a
+/// label must lead to surely lead in the real weights.
 @export("fx_majority_row") @overflow(wrap) pub fn majority_row(
-    src: [u16], at: u64, stride: u64, weight: [u16], side: u64, need: u16, mut active: [u64],
+    src: [u16], at: u64, stride: u64, weight: [u16], side: u64, total: u32, margin: u32, clear: u32,
+    mut active: [u64], mut line: [u16],
 ) -> i32 {
     let r = side / 2
-    let enough = std.simd.u16x16.splat(need)
+    let none = std.simd.u16x16.splat(clear.to_u16())
+    let lead = std.simd.u16x16.splat(margin.to_u16())
+    let zero = std.simd.u16x16.splat(0)
     for w in 0..active.len() {
-        let bits = active[w]
-        if bits == 0 { continue }
+        if active[w] == 0 { continue }
         for q in 0..4 {
-            if (bits >> (16 * q)) & 0xffff == 0 { continue }
+            let left = (active[w] >> (16 * q)) & 0xffff
+            if left == 0 { continue }
             let c = at + 64 * w + 16 * q
+            let near: [u64; 8] = [c + 1, c - 1, c + stride, c - stride, c + stride + 1, c + stride - 1, c + 1 - stride, c - 1 - stride]
+            let first = c - r * stride - r
             let own = std.simd.u16x16.load_slice(src, c)
-            let sum = std.simd.u16x16.splat(0)
-            for dy in 0..side {
-                let row = src[c + dy * stride - r * stride - r..c + dy * stride - r * stride - r + side + 16]
-                let k = weight[dy * side..dy * side + side]
-                for dx in 0..side {
-                    let hit = std.simd.u16x16.load_slice(row, dx) == own
-                    sum = sum + std.simd.u16x16.select(hit, std.simd.u16x16.splat(k[dx]), std.simd.u16x16.splat(0))
+            left = left & ~(own == none).bitmask().to_u64()
+            // The leading label with its votes, the most votes of another one,
+            // and those of the labels not looked at yet.
+            let label = own
+            let best = count(src, first, stride, weight, side, own)
+            let second = zero
+            let rest = std.simd.u16x16.splat(total.to_u16()) - best
+            let k: u64 = 0
+            while true {
+                let need = most16(second, rest).sat_add(lead)
+                let won = left & (best >= need).bitmask().to_u64()
+                left = left & ~won
+                if won != 0 {
+                    let to = label.to_array()
+                    while won != 0 {
+                        let i = won.trailing_zeros()
+                        won = won & (won - 1)
+                        line[64 * w + 16 * q + i] = to[i]
+                    }
                 }
+                // The next label that some pixel left has not looked at.
+                let more = false
+                let next = own
+                let old = own == own
+                while left != 0 && k < 8 && !more {
+                    next = std.simd.u16x16.load_slice(src, near[k])
+                    old = next == own
+                    for j in 0..k { old = old | (next == std.simd.u16x16.load_slice(src, near[j])) }
+                    k += 1
+                    more = left & ~old.bitmask().to_u64() != 0
+                }
+                if !more { break }
+                let votes = std.simd.u16x16.select(old, zero, count(src, first, stride, weight, side, next))
+                rest = rest - votes
+                votes = std.simd.u16x16.select(next == none, zero, votes)
+                let ahead = votes > best
+                second = most16(second, least16(votes, best))
+                best = most16(best, votes)
+                label = std.simd.u16x16.select(ahead, next, label)
             }
-            let kept = (sum >= enough).bitmask().to_u64()
-            bits = bits & ~(kept << (16 * q))
+            active[w] = (active[w] & ~(0xffffu64 << (16 * q))) | (left << (16 * q))
         }
-        active[w] = bits
     }
     0
 }

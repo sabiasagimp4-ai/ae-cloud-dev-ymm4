@@ -1,0 +1,158 @@
+namespace vector_warp
+
+// Turbulence: points carried by a divergence-free noise field, four at a time.
+
+struct Noise {
+    ok: bool
+    psi: simd<f64, 4>
+    x: simd<f64, 4>
+    y: simd<f64, 4>
+}
+
+@inline(always) fn lerp4(a: simd<f64, 4>, b: simd<f64, 4>, t: simd<f64, 4>) -> simd<f64, 4> { a + (b - a) * t }
+
+/// `smoothstep` and its slope `6 u (1 - u)`.
+@inline(always) fn ease(u: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    (u * u * (d4(3.0) - d4(2.0) * u), d4(6.0) * u * (d4(1.0) - u))
+}
+
+@inline(always) fn column4(a: [f64; 4], b: [f64; 4], c: [f64; 4], d: [f64; 4], i: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([a[i], b[i], c[i], d[i]])
+}
+
+/// The noise (its value only if `value`) and its slopes at four places.
+/// `grids`, per octave: width and height of the lattice, the place between its
+/// two time planes, where its cells start in `cells`. Not `ok`: a place is
+/// outside.
+@inline(always) @overflow(wrap) fn noise4(
+    value: bool, size: f64, grids: [f64], cells: [f64], x: simd<f64, 4>, y: simd<f64, 4>,
+) -> Noise {
+    let zero = d4(0.0)
+    let psi = zero
+    let sx = zero
+    let sy = zero
+    let cell = size
+    let a: f64 = 1.0
+    let qx = x / d4(cell)
+    let qy = y / d4(cell)
+    let o: u64 = 0
+    while o < grids.len() / 4 {
+        let g = grids[4 * o..4 * o + 4]
+        let inside = (qx > zero) & (qy > zero) & (qx < d4(g[0])) & (qy < d4(g[1]))
+        if !inside.all() { return Noise { ok: false, psi: psi, x: sx, y: sy } }
+        let xs = qx.to_array()
+        let ys = qy.to_array()
+        let wide = g[0].to_i32().to_u64()
+        let from = g[3].to_i64().to_u64()
+        let fx: [f64; 4] = [0.0; 4]
+        let fy: [f64; 4] = [0.0; 4]
+        let at: [u64; 4] = [0; 4]
+        for i in 0..4 {
+            let ix = xs[i].to_i32()
+            let iy = ys[i].to_i32()
+            fx[i] = ix.to_f64()
+            fy[i] = iy.to_f64()
+            at[i] = from + 8 * (iy.to_u64() * wide + ix.to_u64())
+        }
+        let l0 = at4(cells, at[0]).to_array()
+        let l1 = at4(cells, at[1]).to_array()
+        let l2 = at4(cells, at[2]).to_array()
+        let l3 = at4(cells, at[3]).to_array()
+        let e0 = at4(cells, at[0] + 4).to_array()
+        let e1 = at4(cells, at[1] + 4).to_array()
+        let e2 = at4(cells, at[2] + 4).to_array()
+        let e3 = at4(cells, at[3] + 4).to_array()
+        let d00 = column4(e0, e1, e2, e3, 0)
+        let d10 = column4(e0, e1, e2, e3, 1)
+        let d01 = column4(e0, e1, e2, e3, 2)
+        let d11 = column4(e0, e1, e2, e3, 3)
+        let (tx, dx) = ease(qx - std.simd.f64x4.from_array(fx))
+        let (ty, dy) = ease(qy - std.simd.f64x4.from_array(fy))
+        let phase = d4(g[2])
+        let x00 = column4(l0, l1, l2, l3, 0) + d00 * tx
+        let x10 = column4(l0, l1, l2, l3, 1) + d10 * tx
+        let x01 = column4(l0, l1, l2, l3, 2) + d01 * tx
+        let x11 = column4(l0, l1, l2, l3, 3) + d11 * tx
+        if value { psi = psi + d4(a * cell) * lerp4(lerp4(x00, x10, ty), lerp4(x01, x11, ty), phase) }
+        sx = sx + d4(a) * (dx * lerp4(lerp4(d00, d10, ty), lerp4(d01, d11, ty), phase))
+        sy = sy + d4(a) * (dy * lerp4(x10 - x00, x11 - x01, phase))
+        qx = d4(2.0) * qx
+        qy = d4(2.0) * qy
+        cell = cell * 0.5
+        a = a * 0.5
+        o += 1
+    }
+    Noise { ok: true, psi: psi, x: sx, y: sy }
+}
+
+struct Speed {
+    ok: bool
+    x: simd<f64, 4>
+    y: simd<f64, 4>
+}
+
+@inline(always) fn ramp(v: simd<f64, 4>, m: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let (s, d) = ease(unit4(v / m))
+    (s, d / m)
+}
+
+/// The speed at four places. `nums` = first cell size, layer width and height,
+/// margin, norm.
+@inline(always) fn speed4(nums: [f64], grids: [f64], cells: [f64], x: simd<f64, 4>, y: simd<f64, 4>) -> Speed {
+    let m = d4(nums[3])
+    let norm = d4(nums[4])
+    let right = d4(nums[1]) - x
+    let bottom = d4(nums[2]) - y
+    let interior = (x >= m) & (y >= m) & (right >= m) & (bottom >= m)
+    if interior.all() {
+        let n = noise4(false, nums[0], grids, cells, x, y)
+        return Speed { ok: n.ok, x: n.y / norm, y: -n.x / norm }
+    }
+    let n = noise4(true, nums[0], grids, cells, x, y)
+    let (rx0, dx0) = ramp(x, m)
+    let (rx1, dx1) = ramp(right, m)
+    let (ry0, dy0) = ramp(y, m)
+    let (ry1, dy1) = ramp(bottom, m)
+    let g = rx0 * rx1 * ry0 * ry1
+    let gdx = (dx0 * rx1 - rx0 * dx1) * ry0 * ry1
+    let gdy = (dy0 * ry1 - ry0 * dy1) * rx0 * rx1
+    // Interior points take the plain noise slopes.
+    let sx = std.simd.f64x4.select(interior, n.x, g * n.x + n.psi * gdx)
+    let sy = std.simd.f64x4.select(interior, n.y, g * n.y + n.psi * gdy)
+    Speed { ok: n.ok, x: sy / norm, y: -sx / norm }
+}
+
+@inline(always) fn within(v: simd<f64, 4>, most: f64) -> simd<f64, 4> {
+    std.simd.f64x4.select(v < d4(0.0), d4(0.0), std.simd.f64x4.select(v > d4(most), d4(most), v))
+}
+
+/// Carries groups of four points (four x, four y each) that lie inside the
+/// layer by `steps` midpoint steps of the length `dt`. `done`: 0 if one of the
+/// group left the lattice; it stays as it is then.
+@export("fx_flow_groups") pub fn flow_groups(
+    mut pts: [f64], nums: [f64], grids: [f64], cells: [f64], steps: u64, dt: f64, mut done: [u8],
+) -> i32 {
+    let half = d4(0.5 * dt)
+    let whole = d4(dt)
+    let five = nums[0..5]
+    for i in 0..done.len() {
+        let x = at4(pts, 8 * i)
+        let y = at4(pts, 8 * i + 4)
+        let ok = true
+        let s: u64 = 0
+        while s < steps && ok {
+            let v = speed4(five, grids, cells, x, y)
+            let w = speed4(five, grids, cells, x + half * v.x, y + half * v.y)
+            x = x + whole * w.x
+            y = y + whole * w.y
+            ok = v.ok && w.ok
+            s += 1
+        }
+        done[i] = if ok { 1 } else { 0 }
+        if ok {
+            within(x, five[1]).store_slice(mut pts, 8 * i)
+            within(y, five[2]).store_slice(mut pts, 8 * i + 4)
+        }
+    }
+    0
+}

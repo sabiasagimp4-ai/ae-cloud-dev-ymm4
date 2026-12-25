@@ -1,0 +1,275 @@
+namespace vector_warp
+
+// Paths: smoothing, simplification and the fit of cubics to runs of points.
+// Four points at a time; what is added up or compared in order goes through
+// the four one by one.
+
+@inline(always) fn d4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) fn at4(v: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, i) }
+
+/// `clamp(0, 1)`: NaN and -0 stay.
+@inline(always) fn unit4(v: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.select(v < d4(0.0), d4(0.0), std.simd.f64x4.select(v > d4(1.0), d4(1.0), v))
+}
+@inline(always) fn unit1(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// The point (x, y pairs) farthest from the segment `seg` = ax, ay, bx, by if
+/// any is farther than `far[0]`, the first one on a tie; -1 if none. How far it
+/// is goes to `far[0]`.
+@export("fx_farthest") @overflow(wrap) pub fn farthest(pts: [f64], seg: [f64], mut far: [f64]) -> i64 {
+    let n = pts.len() / 2
+    let ax = seg[0]
+    let ay = seg[1]
+    let dx = seg[2] - ax
+    let dy = seg[3] - ay
+    let len2 = dx * dx + dy * dy
+    let best = far[0]
+    let place: i64 = -1
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = pts[2 * i..2 * i + 8]
+        let x = std.simd.f64x4.from_array([p[0], p[2], p[4], p[6]])
+        let y = std.simd.f64x4.from_array([p[1], p[3], p[5], p[7]])
+        let t = d4(0.0)
+        if len2 > 0.0 { t = unit4(((x - d4(ax)) * d4(dx) + (y - d4(ay)) * d4(dy)) / d4(len2)) }
+        let qx = d4(ax) + t * d4(dx) - x
+        let qy = d4(ay) + t * d4(dy) - y
+        let d = (qx * qx + qy * qy).sqrt()
+        if (d > d4(best)).any() {
+            let v = d.to_array()
+            for j in 0..4 {
+                if v[j] > best {
+                    best = v[j]
+                    place = (i + j).to_i64()
+                }
+            }
+        }
+        i += 4
+    }
+    while i < n {
+        let x = pts[2 * i]
+        let y = pts[2 * i + 1]
+        let t: f64 = if len2 > 0.0 { unit1(((x - ax) * dx + (y - ay) * dy) / len2) } else { 0.0 }
+        let qx = ax + t * dx - x
+        let qy = ay + t * dy - y
+        let d = (qx * qx + qy * qy).sqrt()
+        if d > best {
+            best = d
+            place = i.to_i64()
+        }
+        i += 1
+    }
+    far[0] = best
+    place
+}
+
+/// `out[i]`: the inner values of `v`, moved by `k` towards the middle of their
+/// two neighbours; those that are `fixed` stay.
+@export("fx_relax") @overflow(wrap) pub fn relax(v: [f64], fixed: [u8], k: f64, mut out: [f64]) -> i32 {
+    let n = fixed.len()
+    let a = v[0..n]
+    let c = v[1..n + 1]
+    let b = v[2..n + 2]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let own = at4(c, i)
+        let moved = own + d4(k) * ((at4(a, i) + at4(b, i)) * d4(0.5) - own)
+        let keep = std.simd.boolx4.from_array([fixed[i] != 0, fixed[i + 1] != 0, fixed[i + 2] != 0, fixed[i + 3] != 0])
+        std.simd.f64x4.select(keep, own, moved).store_slice(mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = if fixed[i] != 0 { c[i] } else { c[i] + k * ((a[i] + b[i]) * 0.5 - c[i]) }
+        i += 1
+    }
+    0
+}
+
+@inline(always) fn way4(x: simd<f64, 4>, y: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let l = (x * x + y * y).sqrt()
+    let some = l > d4(1e-12)
+    (std.simd.f64x4.select(some, x / l, d4(0.0)), std.simd.f64x4.select(some, y / l, d4(0.0)))
+}
+@inline(always) fn way1(x: f64, y: f64) -> (f64, f64) {
+    let l = (x * x + y * y).sqrt()
+    if l > 1e-12 { (x / l, y / l) } else { (0.0, 0.0) }
+}
+
+/// `out[i]`: the cosine of the turn at point `i + win` between the directions
+/// from `win` points before and to `win` points after.
+@export("fx_turns") @overflow(wrap) pub fn turns(x: [f64], y: [f64], win: u64, mut out: [f64]) -> i32 {
+    let n = out.len()
+    let px = x[0..n]
+    let py = y[0..n]
+    let cx = x[win..win + n]
+    let cy = y[win..win + n]
+    let qx = x[2 * win..2 * win + n]
+    let qy = y[2 * win..2 * win + n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (ax, ay) = way4(at4(cx, i) - at4(px, i), at4(cy, i) - at4(py, i))
+        let (bx, by) = way4(at4(qx, i) - at4(cx, i), at4(qy, i) - at4(cy, i))
+        (ax * bx + ay * by).store_slice(mut out, i)
+        i += 4
+    }
+    while i < n {
+        let (ax, ay) = way1(cx[i] - px[i], cy[i] - py[i])
+        let (bx, by) = way1(qx[i] - cx[i], qy[i] - cy[i])
+        out[i] = ax * bx + ay * by
+        i += 1
+    }
+    0
+}
+
+/// The distances between neighbouring points.
+@export("fx_step_lengths") @overflow(wrap) pub fn step_lengths(x: [f64], y: [f64], mut out: [f64]) -> i32 {
+    let n = out.len()
+    let xs = x[0..n + 1]
+    let ys = y[0..n + 1]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let dx = at4(xs, i + 1) - at4(xs, i)
+        let dy = at4(ys, i + 1) - at4(ys, i)
+        (dx * dx + dy * dy).sqrt().store_slice(mut out, i)
+        i += 4
+    }
+    while i < n {
+        let dx = xs[i + 1] - xs[i]
+        let dy = ys[i + 1] - ys[i]
+        out[i] = (dx * dx + dy * dy).sqrt()
+        i += 1
+    }
+    0
+}
+
+/// Up to four values from `i` on; the lanes past the end hold 0.
+@inline(always) fn some4(v: [f64], i: u64) -> simd<f64, 4> {
+    if i + 4 <= v.len() {
+        at4(v, i)
+    } else {
+        let t: [f64; 4] = [0.0; 4]
+        for j in 0..4 { if i + j < v.len() { t[j] = v[i + j] } }
+        std.simd.f64x4.from_array(t)
+    }
+}
+
+/// The sums of the normal equations for the two handle lengths of a cubic,
+/// each in point order. `t`: the two end tangents.
+@export("fx_normal_sums") @overflow(wrap) pub fn normal_sums(x: [f64], y: [f64], u: [f64], t: [f64], mut sums: [f64]) -> i32 {
+    let n = x.len()
+    let one = d4(1.0)
+    let three = d4(3.0)
+    let i: u64 = 0
+    let s0 = sums[0]
+    let s1 = sums[1]
+    let s2 = sums[2]
+    let s3 = sums[3]
+    let s4 = sums[4]
+    while i < n {
+        let t4 = some4(u, i)
+        let s = one - t4
+        let b0 = s * s * s
+        let b1 = three * s * s * t4
+        let b2 = three * s * t4 * t4
+        let b3 = t4 * t4 * t4
+        let ax = d4(t[0]) * b1
+        let ay = d4(t[1]) * b1
+        let cx = d4(t[2]) * b2
+        let cy = d4(t[3]) * b2
+        let dx = some4(x, i) - (d4(x[0]) * (b0 + b1) + d4(x[n - 1]) * (b2 + b3))
+        let dy = some4(y, i) - (d4(y[0]) * (b0 + b1) + d4(y[n - 1]) * (b2 + b3))
+        let v0 = (ax * ax + ay * ay).to_array()
+        let v1 = (ax * cx + ay * cy).to_array()
+        let v2 = (cx * cx + cy * cy).to_array()
+        let v3 = (ax * dx + ay * dy).to_array()
+        let v4 = (cx * dx + cy * dy).to_array()
+        for j in 0..std.num.min(n - i, 4) {
+            s0 = s0 + v0[j]
+            s1 = s1 + v1[j]
+            s2 = s2 + v2[j]
+            s3 = s3 + v3[j]
+            s4 = s4 + v4[j]
+        }
+        i += 4
+    }
+    sums[0] = s0
+    sums[1] = s1
+    sums[2] = s2
+    sums[3] = s3
+    sums[4] = s4
+    0
+}
+
+/// One coordinate (`k`) of the cubic `q` (four x, y pairs) with the weights `w`.
+@inline(always) fn blend(q: [f64], k: u64, w0: simd<f64, 4>, w1: simd<f64, 4>, w2: simd<f64, 4>, w3: simd<f64, 4>) -> simd<f64, 4> {
+    w0 * d4(q[k]) + w1 * d4(q[2 + k]) + w2 * d4(q[4 + k]) + w3 * d4(q[6 + k])
+}
+
+@inline(always) fn bezier4(q: [f64], t: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let u = d4(1.0) - t
+    let w0 = u * u * u
+    let w1 = d4(3.0) * u * u * t
+    let w2 = d4(3.0) * u * t * t
+    let w3 = t * t * t
+    (blend(q, 0, w0, w1, w2, w3), blend(q, 1, w0, w1, w2, w3))
+}
+
+/// The largest squared distance (to `far[0]`) of the points from the cubic at
+/// their parameters, and the first point that has it (-1: all are 0).
+@export("fx_bezier_error") @overflow(wrap) pub fn bezier_error(x: [f64], y: [f64], u: [f64], q: [f64], mut far: [f64]) -> i64 {
+    let n = x.len()
+    let cubic = q[0..8]
+    let best: f64 = 0.0
+    let place: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        let (bx, by) = bezier4(cubic, some4(u, i))
+        let dx = bx - some4(x, i)
+        let dy = by - some4(y, i)
+        let d = dx * dx + dy * dy
+        if (d > d4(best)).any() {
+            let v = d.to_array()
+            for j in 0..std.num.min(n - i, 4) {
+                if v[j] > best {
+                    best = v[j]
+                    place = (i + j).to_i64()
+                }
+            }
+        }
+        i += 4
+    }
+    far[0] = best
+    place
+}
+
+/// One Newton step of every parameter towards the nearest place on the cubic.
+@export("fx_reparameterize") @overflow(wrap) pub fn reparameterize(x: [f64], y: [f64], q: [f64], mut u: [f64]) -> i32 {
+    let n = u.len()
+    let c = q[0..8]
+    let i: u64 = 0
+    while i < n {
+        let t = some4(u, i)
+        let s = d4(1.0) - t
+        let (bx, by) = bezier4(c, t)
+        let vx = bx - some4(x, i)
+        let vy = by - some4(y, i)
+        let ss = s * s
+        let st = d4(2.0) * s * t
+        let tt = t * t
+        let ax = d4(3.0) * (ss * d4(c[2] - c[0]) + st * d4(c[4] - c[2]) + tt * d4(c[6] - c[4]))
+        let ay = d4(3.0) * (ss * d4(c[3] - c[1]) + st * d4(c[5] - c[3]) + tt * d4(c[7] - c[5]))
+        let ex = d4(6.0) * (s * d4(c[4] - 2.0 * c[2] + c[0]) + t * d4(c[6] - 2.0 * c[4] + c[2]))
+        let ey = d4(6.0) * (s * d4(c[5] - 2.0 * c[3] + c[1]) + t * d4(c[7] - 2.0 * c[5] + c[3]))
+        let den = (ax * ax + ay * ay) + (vx * ex + vy * ey)
+        let step = unit4(t - (vx * ax + vy * ay) / den)
+        let r = std.simd.f64x4.select(den.abs() < d4(1e-12), t, step)
+        if i + 4 <= n {
+            r.store_slice(mut u, i)
+        } else {
+            let v = r.to_array()
+            for j in 0..n - i { u[i + j] = v[j] }
+        }
+        i += 4
+    }
+    0
+}
