@@ -1,0 +1,179 @@
+namespace spectral
+
+// A band of the spectrum is the frame projected onto the band's camera
+// response and magnified around the optical centre. The magnified columns are
+// the same in every row, so each source row is projected and resampled once
+// per band, and an output row only mixes two such rows of every band.
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always) fn at4(xs: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(xs, i) }
+
+@inline(always) fn wide4(xs: [f32], i: u64) -> simd<f64, 4> {
+    let v = std.simd.f32x4.load_slice(xs, i).to_array()
+    std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+}
+
+@inline(always) fn lerp(a: simd<f64, 4>, b: simd<f64, 4>, t: simd<f64, 4>, u: simd<f64, 4>) -> simd<f64, 4> {
+    a * u + b * t
+}
+
+/// Straight RGBA pixels (finite) in linear light, limited to `+-limit`: all
+/// red values, then green, blue and alpha (limited to 0..1). Returns 1 if
+/// every alpha is 1.
+@export("fx_light_row") pub fn light_row(src: [f32], limit: f32, mut out: [f32]) -> i32 {
+    let w = out.len() / 4
+    let opaque: i32 = 1
+    for x in 0..w {
+        let a = src[4 * x + 3]
+        a = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+        if a != 1.0 { opaque = 0 }
+        out[3 * w + x] = a
+    }
+    let lo = std.simd.f32x8.splat(-limit)
+    let hi = std.simd.f32x8.splat(limit)
+    for c in 0..3 {
+        let x: u64 = 0
+        while x < w {
+            let count = std.num.min(w - x, 8u64)
+            let v: [f32; 8] = [0.0; 8]
+            for j in 0..count { v[j] = src[4 * (x + j) + c] }
+            let l = shared.srgb_to_linear8(std.simd.f32x8.from_array(v))
+            l = std.simd.f32x8.min(std.simd.f32x8.max(l, lo), hi)
+            if count == 8 {
+                l.store_slice(mut out, c * w + x)
+            } else {
+                let l = l.to_array()
+                for j in 0..count { out[c * w + x + j] = l[j] }
+            }
+            x += count
+        }
+    }
+    opaque
+}
+
+@inline(always) fn project4(row: [f32], w: u64, r: [f64], x: u64) -> simd<f64, 4> {
+    d4(r[0]) * wide4(row, x) + d4(r[1]) * wide4(row, w + x) + d4(r[2]) * wide4(row, 2 * w + x)
+}
+
+@inline(always) fn project(row: [f32], w: u64, r: [f64], x: u64) -> f64 {
+    r[0] * row[x].to_f64() + r[1] * row[w + x].to_f64() + r[2] * row[2 * w + x].to_f64()
+}
+
+/// The camera response `r` to the pixels of a row from [`light_row`], times
+/// their alpha if `covered` is not 0. The last value is there twice.
+@export("fx_project_row") pub fn project_row(row: [f32], r: [f64], covered: i32, mut out: [f64]) -> i32 {
+    let w = row.len() / 4
+    let x: u64 = 0
+    if covered == 0 {
+        while x + 4 <= w {
+            project4(row, w, r, x).store_slice(mut out, x)
+            x += 4
+        }
+    } else {
+        while x + 4 <= w {
+            (project4(row, w, r, x) * wide4(row, 3 * w + x)).store_slice(mut out, x)
+            x += 4
+        }
+    }
+    while x < w {
+        let v = project(row, w, r, x)
+        out[x] = if covered == 0 { v } else { v * row[3 * w + x].to_f64() }
+        x += 1
+    }
+    out[w] = out[w - 1]
+    0
+}
+
+/// `line` interpolated between `before[x]` and the value after it, `t[x]` of
+/// the way.
+@export("fx_resample_row") pub fn resample_row(line: [f64], before: [u32], t: [f64], mut out: [f64]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 4 <= n {
+        let i0 = before[x].to_u64()
+        let i1 = before[x + 1].to_u64()
+        let i2 = before[x + 2].to_u64()
+        let i3 = before[x + 3].to_u64()
+        let a = std.simd.f64x4.from_array([line[i0], line[i1], line[i2], line[i3]])
+        let b = std.simd.f64x4.from_array([line[i0 + 1], line[i1 + 1], line[i2 + 1], line[i3 + 1]])
+        let v = at4(t, x)
+        lerp(a, b, v, d4(1.0) - v).store_slice(mut out, x)
+        x += 4
+    }
+    while x < n {
+        let i = before[x].to_u64()
+        out[x] = line[i] * (1.0 - t[x]) + line[i + 1] * t[x]
+        x += 1
+    }
+    0
+}
+
+/// Sums the bands and reconstructs the sRGB colours of an output row.
+///
+/// `rows` holds the resampled source rows, `stride` values apart: those of
+/// the projections and, if `here` is not empty, those of alpha. Band `k` mixes
+/// the rows `places[4 * k..]`: projection above and below, alpha above and
+/// below, `ts[k]` of the way. `r` holds the bands' camera responses, `inv` is
+/// the matrix from the sums to linear RGB. `here` is the row of [`light_row`]
+/// at the pixels themselves (`w` pixels, from `from` on): what a transparent
+/// surrounding falls back to. The alpha of `out` is left alone.
+@export("fx_reconstruct_row") pub fn reconstruct_row(
+    rows: [f64], stride: u64, places: [u64], ts: [f64], r: [f64], inv: [f64],
+    here: [f32], from: u64, limit: f32, mut out: [f32]
+) -> i32 {
+    let bands = ts.len()
+    let n = out.len() / 4
+    let w = here.len() / 4
+    let zero = d4(0.0)
+    let most = d4(limit.to_f64())
+    let x: u64 = 0
+    let part: [f32; 24] = [0.0; 24]
+    while x < n {
+        // The rows are long enough for whole blocks of eight.
+        for half in 0..2 {
+            let p = x + 4 * half
+            let s0 = zero
+            let s1 = zero
+            let s2 = zero
+            for k in 0..bands {
+                let t = d4(ts[k])
+                let u = d4(1.0 - ts[k])
+                let v = lerp(at4(rows, places[4 * k] * stride + p), at4(rows, places[4 * k + 1] * stride + p), t, u)
+                if w > 0 {
+                    // Alpha-weighted values are divided by their coverage.
+                    let c = lerp(at4(rows, places[4 * k + 2] * stride + p), at4(rows, places[4 * k + 3] * stride + p), t, u)
+                    let covered = c > zero
+                    v = v / c
+                    if !covered.all() {
+                        let own: [f64; 4] = [0.0; 4]
+                        for j in 0..4 {
+                            if p + j < n { own[j] = project(here, w, r[3 * k..3 * k + 3], from + p + j) }
+                        }
+                        v = std.simd.f64x4.select(covered, v, std.simd.f64x4.from_array(own))
+                    }
+                }
+                s0 = s0 + v * d4(r[3 * k])
+                s1 = s1 + v * d4(r[3 * k + 1])
+                s2 = s2 + v * d4(r[3 * k + 2])
+            }
+            for c in 0..3 {
+                let v = d4(inv[3 * c]) * s0 + d4(inv[3 * c + 1]) * s1 + d4(inv[3 * c + 2]) * s2
+                v = std.simd.f64x4.select(v > zero, v, zero)
+                v = std.simd.f64x4.select(v < most, v, most)
+                let v = v.to_array()
+                for j in 0..4 { part[8 * c + 4 * half + j] = v[j].to_f32() }
+            }
+        }
+        for c in 0..3 {
+            shared.linear_to_srgb8(std.simd.f32x8.load_slice(part, 8 * c)).store_slice(mut part, 8 * c)
+        }
+        for j in 0..std.num.min(n - x, 8u64) {
+            out[4 * (x + j)] = part[j]
+            out[4 * (x + j) + 1] = part[8 + j]
+            out[4 * (x + j) + 2] = part[16 + j]
+        }
+        x += 8
+    }
+    0
+}
