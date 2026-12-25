@@ -434,27 +434,7 @@ fn chord(a: [f64; 2], b: [f64; 2], stride: usize, out: &mut Vec<u32>) -> bool {
         return false;
     }
     let step = [dx / (n - 1) as f64, dy / (n - 1) as f64];
-    let same = 'walk: {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
-            // SAFETY: just checked.
-            break 'walk unsafe { chord_avx2(a, step, n - 1, stride, out) };
-        }
-        let mut same = true;
-        let mut before = u32::MAX;
-        for i in 0..n - 1 {
-            let p = [a[0] + i as f64 * step[0], a[1] + i as f64 * step[1]];
-            let nearest = pixel(p);
-            for v in p {
-                same &= (v - f64::from(round_half_even(v))).abs() < SURE;
-            }
-            if nearest != before {
-                out.push(nearest);
-                before = nearest;
-            }
-        }
-        same
-    };
+    let same = samples(a, step, n - 1, stride, out);
     // numpy's linspace pins the last sample to the endpoint.
     let end = pixel(b);
     if out.last() != Some(&end) {
@@ -467,10 +447,40 @@ fn chord(a: [f64; 2], b: [f64; 2], stride: usize, out: &mut Vec<u32>) -> bool {
 /// of rounding errors.
 const SURE: f64 = 0.5 - 1e-9;
 
-/// The pixels of the samples `0..n` for [`chord`], four at a time.
+/// The pixels of the samples `0..n` for [`chord`].
+fn samples(a: [f64; 2], step: [f64; 2], n: usize, stride: usize, out: &mut Vec<u32>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: just checked.
+        return unsafe { samples_avx2(a, step, n, stride, out) };
+    }
+    samples_scalar(a, step, n, stride, out)
+}
+
+fn samples_scalar(
+    a: [f64; 2],
+    step: [f64; 2],
+    n: usize,
+    stride: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    let mut same = true;
+    for i in 0..n {
+        let p: [f64; 2] = std::array::from_fn(|c| a[c] + i as f64 * step[c]);
+        let [x, y] = p.map(round_half_even);
+        same &= (p[0] - f64::from(x)).abs() < SURE && (p[1] - f64::from(y)).abs() < SURE;
+        let pixel = y * stride as u32 + x;
+        if out.last() != Some(&pixel) {
+            out.push(pixel);
+        }
+    }
+    same
+}
+
+/// [`samples_scalar`], four samples at a time.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
-fn chord_avx2(a: [f64; 2], step: [f64; 2], n: usize, stride: usize, out: &mut Vec<u32>) -> bool {
+fn samples_avx2(a: [f64; 2], step: [f64; 2], n: usize, stride: usize, out: &mut Vec<u32>) -> bool {
     use std::arch::x86_64::*;
     /// For every set of 64-bit lanes: their lower halves, moved together.
     static PACK: [[u32; 8]; 16] = {
@@ -637,17 +647,28 @@ fn whole_steps(residual: f64, scale: f64) -> u32 {
     below + u32::from(f64::from(below) < v)
 }
 
-/// Asks for the cache line of `v[i]`, if there is one.
+/// Asks for the cache line of `v[i]`.
 #[inline(always)]
 fn fetch<T>(v: &[T], i: usize) {
     #[cfg(target_arch = "x86_64")]
-    if i < v.len() {
+    {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        // SAFETY: inside the slice.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(v.as_ptr().add(i).cast()) };
+        // SAFETY: no address is wrong for a hint.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(v.as_ptr().wrapping_add(i).cast()) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (v, i);
+}
+
+/// All that a thread changes or needs to know at a pixel, in one place.
+#[derive(Clone, Copy)]
+struct Pixel {
+    residual: f64,
+    /// Its part of [`Chords::crossing`].
+    start: u32,
+    crossing: u16,
+    /// Threads that lie on it.
+    threads: u16,
 }
 
 impl Chords {
@@ -792,21 +813,24 @@ impl Chords {
         }
     }
 
-    /// The chords that cross a pixel.
-    #[inline(always)]
-    fn through(&self, pixel: usize) -> &[u16] {
-        &self.crossing[self.starts[pixel] as usize..self.starts[pixel + 1] as usize]
-    }
-
     /// Runs the greedy algorithm on the target darkness `residual`: how many
     /// threads lie on every pixel.
     ///
     /// The pin-index distance that [`MIN_CHORD_PINS`] is compared against is
     /// the distance along the pin loop (around the circle, or around the
     /// rectangle perimeter), as in the prototype.
-    fn wind(&self, mut residual: Vec<f64>, lines: u32, opacity: f64, workers: usize) -> Vec<u16> {
+    fn wind(&self, residual: &[f64], lines: u32, opacity: f64, workers: usize) -> Vec<u16> {
         let n = self.pins.len();
-        let mut threads = vec![0u16; residual.len()];
+        let mut pixels: Vec<Pixel> = residual
+            .iter()
+            .zip(self.starts.windows(2))
+            .map(|(&residual, range)| Pixel {
+                residual,
+                start: range[0],
+                crossing: (range[1] - range[0]) as u16,
+                threads: 0,
+            })
+            .collect();
         let most = residual
             .iter()
             .fold(1.0f64, |m, &v| if v > m { v } else { m });
@@ -820,7 +844,7 @@ impl Chords {
             for p in i * block..((i + 1) * block).min(residual.len()) {
                 let v = whole_steps(residual[p], scale);
                 if v > 0 {
-                    for &c in self.through(p) {
+                    for &c in &self.crossing[self.starts[p] as usize..self.starts[p + 1] as usize] {
                         sums[c as usize] += v;
                     }
                 }
@@ -835,7 +859,7 @@ impl Chords {
         }
 
         let mut upper = vec![0.0f64; n];
-        let (mut pixels, mut spare) = (Vec::new(), Vec::new());
+        let (mut path, mut spare) = (Vec::new(), Vec::new());
         let mut cur = 0;
         for _ in 0..lines {
             // The two chords with the highest upper bounds.
@@ -859,54 +883,51 @@ impl Chords {
             let c = numbers[best] as usize;
             let lower = f64::from(sums[c]) * self.chords[c].lower * step - step;
             let e = if lower > second {
-                chord(self.pins[cur], self.pins[best], self.width, &mut pixels);
+                chord(self.pins[cur], self.pins[best], self.width, &mut path);
                 Some(best)
             } else {
-                self.best_of(cur, &mut upper, &residual, &mut pixels, &mut spare)
+                self.best_of(cur, &mut upper, &pixels, &mut path, &mut spare)
             };
             let Some(e) = e else { break };
-            for (i, &p) in pixels.iter().enumerate() {
-                if let Some(&p) = pixels.get(i + 2 * AHEAD) {
-                    fetch(&self.starts, p as usize);
-                    fetch(&residual, p as usize);
-                    fetch(&threads, p as usize);
+            for (i, &p) in path.iter().enumerate() {
+                if let Some(&p) = path.get(i + 2 * AHEAD) {
+                    fetch(&pixels, p as usize);
                 }
-                if let Some(&p) = pixels.get(i + AHEAD) {
-                    let p = p as usize;
-                    let start = self.starts[p] as usize;
-                    fetch(&self.crossing, start);
+                if let Some(&p) = path.get(i + AHEAD) {
+                    let p = pixels[p as usize];
+                    fetch(&self.crossing, p.start as usize);
                     fetch(
                         &self.crossing,
-                        (start + 32).min(self.starts[p + 1] as usize),
+                        p.start as usize + (p.crossing as usize).min(32),
                     );
                 }
-                let p = p as usize;
-                threads[p] += 1;
-                let before = residual[p];
-                let after = (before - opacity).max(0.0);
-                residual[p] = after;
-                let change = whole_steps(before, scale) - whole_steps(after, scale);
-                if change > 0 {
-                    for &c in self.through(p) {
-                        // SAFETY: `crossing` holds numbers of chords, and
-                        // there is a sum for each.
-                        unsafe { *sums.get_unchecked_mut(c as usize) -= change };
-                    }
+                let p = &mut pixels[p as usize];
+                p.threads += 1;
+                let before = p.residual;
+                if before == 0.0 {
+                    continue;
+                }
+                p.residual = (before - opacity).max(0.0);
+                let change = whole_steps(before, scale) - whole_steps(p.residual, scale);
+                for &c in &self.crossing[p.start as usize..][..p.crossing as usize] {
+                    // SAFETY: `crossing` holds numbers of chords, and there
+                    // is a sum for each.
+                    unsafe { *sums.get_unchecked_mut(c as usize) -= change };
                 }
             }
             cur = e;
         }
-        threads
+        pixels.iter().map(|p| p.threads).collect()
     }
 
-    /// The best chord from `cur` by exact scores, with its pixels, given upper
+    /// The best chord from `cur` by exact scores, with its path, given upper
     /// bounds for all of them (used up).
     fn best_of(
         &self,
         cur: usize,
         upper: &mut [f64],
-        residual: &[f64],
-        pixels: &mut Vec<u32>,
+        pixels: &[Pixel],
+        path: &mut Vec<u32>,
         spare: &mut Vec<u32>,
     ) -> Option<usize> {
         let mut best = None;
@@ -923,14 +944,16 @@ impl Chords {
             }
             upper[e] = 0.0;
             chord(self.pins[cur], self.pins[e], self.width, spare);
-            let sum = spare.iter().fold(0.0, |sum, &p| sum + residual[p as usize]);
+            let sum = spare
+                .iter()
+                .fold(0.0, |sum, &p| sum + pixels[p as usize].residual);
             let score = sum / spare.len() as f64;
             // On a tie the lowest pin index leads (the prototype's tie-break:
             // strictly greater while scanning the pins).
             if score > best_score || (score == best_score && best.is_some_and(|b| e < b)) {
                 best_score = score;
                 best = Some(e);
-                std::mem::swap(pixels, spare);
+                std::mem::swap(path, spare);
             }
         }
     }
@@ -949,7 +972,7 @@ fn string_canvas(
     workers: usize,
 ) -> Vec<f64> {
     let threads = if lines > 0 && opacity > 0.0 {
-        Chords::of(pins, iw, ih, workers).wind(target(), lines, opacity, workers)
+        Chords::of(pins, iw, ih, workers).wind(&target(), lines, opacity, workers)
     } else {
         vec![0; iw * ih]
     };
@@ -1755,6 +1778,105 @@ mod tests {
         for p in &out.pixels {
             assert!(p.iter().all(|v| v.is_finite()), "{p:?}");
             assert!((0.0..=1.0).contains(&p[3]), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn chord_paths_agree() {
+        // The pixels one at a time, with a set of those already seen.
+        let plain = |a: [f64; 2], b: [f64; 2], stride: usize| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let n = (dx.abs().max(dy.abs()) / CHORD_STEP) as usize + 1;
+            let mut seen = std::collections::HashSet::new();
+            let mut list = Vec::new();
+            for i in 0..n {
+                let at = |a: f64, b: f64| match i {
+                    0 => a,
+                    i if i == n - 1 => b,
+                    i => a + i as f64 * ((b - a) / (n - 1) as f64),
+                };
+                let pixel = at(a[1], b[1]).round_ties_even() as u32 * stride as u32
+                    + at(a[0], b[0]).round_ties_even() as u32;
+                if seen.insert(pixel) {
+                    list.push(pixel);
+                }
+            }
+            list
+        };
+        let layouts = [
+            (circle_pins(37), INTERNAL),
+            (rect_pins(640, 360, 41), 640),
+            (rect_pins(640, 2, 48), 640),
+            (rect_pins(9, 5, 24), 9),
+        ];
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        for (pins, width) in layouts {
+            for &a in &pins {
+                for &b in &pins {
+                    let same = chord(a, b, width, &mut there);
+                    assert_eq!(there, plain(a, b, width), "{a:?} {b:?}");
+                    // Without the endpoint, on machines without AVX2, too.
+                    #[cfg(target_arch = "x86_64")]
+                    if std::is_x86_feature_detected!("avx2") {
+                        let step = [(b[0] - a[0]) / 99.0, (b[1] - a[1]) / 99.0];
+                        let (mut four, mut one) = (Vec::new(), Vec::new());
+                        for n in 1..99 {
+                            four.clear();
+                            one.clear();
+                            // SAFETY: just checked.
+                            let sure = unsafe { samples_avx2(a, step, n, width, &mut four) };
+                            assert_eq!(samples_scalar(a, step, n, width, &mut one), sure);
+                            assert_eq!(four, one);
+                        }
+                    }
+                    chord(b, a, width, &mut back);
+                    assert!(!same || there.iter().eq(back.iter().rev()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_find_what_a_full_scan_finds() {
+        // Every chord from the current pin scored for every thread.
+        let scan = |mut residual: Vec<f64>, pins: &[[f64; 2]], width, lines, opacity: f64| {
+            let n = pins.len();
+            let mut threads = vec![0u16; residual.len()];
+            let (mut cur, mut path) = (0, Vec::new());
+            for _ in 0..lines {
+                let (mut best, mut best_score) = (None, MIN_SCORE);
+                for e in (0..n).filter(|e| e.abs_diff(cur).min(n - e.abs_diff(cur)) > 10) {
+                    chord(pins[cur], pins[e], width, &mut path);
+                    let sum = path.iter().fold(0.0, |sum, &p| sum + residual[p as usize]);
+                    let score = sum / path.len() as f64;
+                    if score > best_score {
+                        (best, best_score) = (Some(e), score);
+                    }
+                }
+                let Some(e) = best else { break };
+                chord(pins[cur], pins[e], width, &mut path);
+                for &p in &path {
+                    residual[p as usize] = (residual[p as usize] - opacity).max(0.0);
+                    threads[p as usize] += 1;
+                }
+                cur = e;
+            }
+            threads
+        };
+        let ramp = |i: usize| ((i * 7919) % 1009) as f64 / 1008.0;
+        for (width, height, n) in [(64, 40, 50), (640, 2, 48), (90, 90, 24)] {
+            let pins = rect_pins(width, height, n);
+            let chords = Chords::new(pins.clone(), width, height, 3);
+            // Noise, ties everywhere, and values far above 1.
+            let targets: [&dyn Fn(usize) -> f64; 3] =
+                [&ramp, &|_| 1.0, &|i| ramp(i).powi(40) * 1e30];
+            for target in targets {
+                let target: Vec<f64> = (0..width * height).map(target).collect();
+                assert_eq!(
+                    chords.wind(&target, 300, 0.145, 2),
+                    scan(target, &pins, width, 300, 0.145)
+                );
+            }
         }
     }
 
