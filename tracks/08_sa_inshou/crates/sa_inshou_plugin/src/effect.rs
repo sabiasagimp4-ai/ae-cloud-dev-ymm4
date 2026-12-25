@@ -1769,6 +1769,49 @@ mod tests {
         }
     }
 
+    /// Strokes hidden by others are left out: that must not show, not even in
+    /// the last bit, however dark or faint the picture is.
+    #[test]
+    fn hidden_strokes_do_not_change_the_result() {
+        let mut random = 1u32;
+        let mut noise = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 8) as f32 / 16_777_216.0
+        };
+        for (w, h) in [(24, 79), (61, 40)] {
+            // Colours from -0.2 to 1.4 under an alpha that is even in blocks.
+            let alphas: Vec<f32> = (0..200).map(|_| noise() * noise() * noise()).collect();
+            let pixels = (0..w * h)
+                .map(|i| {
+                    let a = alphas[i / w / 8 * 16 + i % w / 8];
+                    let mut c = || noise() * 1.6 - 0.2;
+                    [c(), c(), c(), a]
+                })
+                .collect();
+            let (p, pre) = plan_canvas(&Settings::default(), &Image::new(w, h, pixels));
+            let c = canvas_of(w, h, &pre);
+            let all = strokes_for(&c, &p, (0.0, w as f64), (0.0, h as f64));
+            let order: Vec<u32> = (0..all.len() as u32).collect();
+            let painted = |one_by_one: bool| {
+                let mut tile = Tile::default();
+                tile.start((0, 0), (w, h), |y| &pre[y * w..][..w]);
+                if one_by_one {
+                    all.iter().for_each(|s| tile.paint_one(&p, s));
+                } else {
+                    tile.paint(&p, &all, &order);
+                }
+                (0..h)
+                    .map(|y| {
+                        let mut row = [[0.0; 4]; TILE];
+                        tile.finish(y, 1.0, &mut row);
+                        row[..w].iter().map(|p| p.map(f32::to_bits)).collect()
+                    })
+                    .collect::<Vec<Vec<_>>>()
+            };
+            assert!(painted(true) == painted(false), "{w}x{h}");
+        }
+    }
+
     #[test]
     fn seed_and_time() {
         let img = picture(80, 60);

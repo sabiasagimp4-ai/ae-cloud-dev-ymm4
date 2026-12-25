@@ -383,10 +383,19 @@ struct Lattice { h: u64, k0: f64, n: u64 }
         for piece in pieces[from..stop] {
             let g = piece & 2047
             let at = 8 * g.to_u64()
-            let hidden = (std.simd.u32x8.load_slice(first, at) > rank).bitmask()
+            let top = std.simd.u32x8.load_slice(first, at)
+            let hidden = (top > rank).bitmask()
             // Beyond the tile's edge the marks are large, but nothing is live.
             let live = (piece >> 11) & (hidden ^ 255)
             if live == 0 { continue }
+            // Where this one hides all below, the canvas becomes 0: what was
+            // not painted there would have been close enough for the result
+            // to be exactly this paint, but the picture need not be.
+            let lowest = top == rank
+            for c in 0..4 {
+                let was = std.simd.f32x8.load_slice(o, c * n + at)
+                std.simd.f32x8.select(lowest, f8(0.0), was).store_slice(mut o, c * n + at)
+            }
             let f = std.simd.f32x8.select(lanes(live), f8(1.0), f8(0.0))
             if (piece >> 27) != 0 { f = f * bound(dist2(q, at, n, sampled)) }
             f.store_slice(mut ks, 8 * ng)

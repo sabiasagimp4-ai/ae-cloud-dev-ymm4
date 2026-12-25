@@ -177,7 +177,7 @@ impl Tile {
     }
 
     /// Paints one stroke, pixel by pixel: the definition of the result.
-    fn paint_one(&mut self, p: &Plan, s: &Stroke) {
+    pub fn paint_one(&mut self, p: &Plan, s: &Stroke) {
         let (inv_x, inv_y) = (1.0 / p.sx, 1.0 / p.sy);
         // Rendered pixels per full-resolution pixel.
         let aa_px = 1.0 / p.aa;
@@ -1475,6 +1475,10 @@ pub mod avx2 {
     /// Gathers what is still to be seen of a stroke's pieces: the groups, how
     /// strongly the picture's colours let it paint, and the pixels at its edge
     /// and inside. Returns the number of groups.
+    ///
+    /// Where the stroke hides all below, the canvas becomes 0: what was not
+    /// painted there would have been so close to this paint `v` that
+    /// `o + (v - o)` is exactly v, but the picture need not be.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn collect(tile: &mut Tile, s: &Stroke, rank: i32, range: std::ops::Range<usize>) -> usize {
@@ -1483,6 +1487,7 @@ pub mod avx2 {
             hiding,
             pieces,
             brush,
+            canvas,
             ..
         } = tile;
         let sampled = splat(&s.sampled);
@@ -1502,6 +1507,14 @@ pub mod avx2 {
             let live = piece.live & !hidden;
             if live == 0 {
                 continue;
+            }
+            let lowest = _mm256_castsi256_ps(_mm256_cmpeq_epi32(first, rank));
+            for o in &mut canvas[at].0 {
+                // SAFETY: eight aligned floats.
+                unsafe {
+                    let was = _mm256_load_ps(o.as_ptr());
+                    _mm256_store_ps(o.as_mut_ptr(), _mm256_andnot_ps(lowest, was));
+                }
             }
             let lanes = _mm256_and_si256(_mm256_set1_epi32(live as i32), bits);
             let lanes = _mm256_castsi256_ps(_mm256_cmpeq_epi32(lanes, bits));
