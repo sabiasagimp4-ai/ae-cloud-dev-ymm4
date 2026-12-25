@@ -1,0 +1,198 @@
+namespace weave
+
+// One output row of the weave over opaque BGRA8. The strips are separable:
+// what depends on x only (strip parity, shade, source column and weight) is a
+// table, what depends on y only is an argument, so a row is a list of runs in
+// which one direction is on top and nothing has to be decided per pixel.
+
+fn unit() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256 { t[i] = (i.to_f32() / 255.0).to_f64() }
+    t
+}
+
+const UNIT: [f64; 256] = unit()
+
+@inline(always) fn px(src: [u8], at: u64) -> simd<f64, 4> {
+    let p = src[at..at + 4]
+    std.simd.f64x4.from_array([
+        UNIT[p[0].to_u64()], UNIT[p[1].to_u64()], UNIT[p[2].to_u64()], UNIT[p[3].to_u64()]])
+}
+
+@inline(always) fn wide(v: simd<f32, 8>, mut a: simd<f64, 4>, mut b: simd<f64, 4>) {
+    let f = v.to_array()
+    a = std.simd.f64x4.from_array([f[0].to_f64(), f[1].to_f64(), f[2].to_f64(), f[3].to_f64()])
+    b = std.simd.f64x4.from_array([f[4].to_f64(), f[5].to_f64(), f[6].to_f64(), f[7].to_f64()])
+}
+
+/// Four neighbouring pixels, channels in memory order.
+@inline(always) fn px4(src: [u8], at: u64, mut out: [simd<f64, 4>; 4]) {
+    let full = std.simd.f32x8.splat(255.0)
+    let lo = std.simd.u8x16.from_array([0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255])
+    let four = std.simd.u8x16.splat(4)
+    let tmp: [u8; 64] = [0; 64]
+    let v = std.simd.u8x16.load(src, at)
+    let idx = lo
+    let i: u64 = 0
+    while i < 4 {
+        std.simd.u8x16.swizzle(v, idx).store(mut tmp, i * 16)
+        idx = std.simd.u8x16.select(idx < std.simd.u8x16.splat(128), idx.wrapping_add(four), idx)
+        i += 1
+    }
+    let z = std.simd.f64x4.splat(0.0)
+    let a = z
+    let b = z
+    wide(std.simd.u32x8.load(tmp, 0).to_f32() / full, mut a, mut b)
+    out[0] = a
+    out[1] = b
+    wide(std.simd.u32x8.load(tmp, 32).to_f32() / full, mut a, mut b)
+    out[2] = a
+    out[3] = b
+}
+
+@inline(always) fn narrow(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([
+        x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32(),
+        y[0].to_f32(), y[1].to_f32(), y[2].to_f32(), y[3].to_f32()])
+}
+
+/// `(v * 255 + 0.5)` cut to an integer, left in the low byte of each lane.
+@inline(always) fn quantise(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let magic = std.simd.f32x8.splat(8388608.0)
+    let lo = std.simd.f32x8.select(v > zero, v, zero)
+    let c = std.simd.f32x8.select(lo < one, lo, one)
+    let q = c * std.simd.f32x8.splat(255.0) + std.simd.f32x8.splat(0.5)
+    let m = q + magic
+    std.simd.f32x8.select(m - magic > q, m - one, m)
+}
+
+@inline(always) fn store4(p: [simd<f64, 4>; 4], mut dst: [u8], at: u64) {
+    let x = std.simd.u8x16.splat(255)
+    let first = std.simd.u8x16.from_array([0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+    let tmp: [u8; 64] = [0; 64]
+    quantise(narrow(p[0], p[1])).store(mut tmp, 0)
+    quantise(narrow(p[2], p[3])).store(mut tmp, 32)
+    let out = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0), first)
+    out = out | std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16), std.simd.u8x16.alignr(x, first, 12))
+    out = out | std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 32), std.simd.u8x16.alignr(x, first, 8))
+    out = out | std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 48), std.simd.u8x16.alignr(x, first, 4))
+    out.store(mut dst, at)
+}
+
+@inline(always) fn store1(p: simd<f64, 4>, mut dst: [u8], at: u64) {
+    let v = p.to_array()
+    for c in 0..4 {
+        let f = v[c].to_f32()
+        let k = if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+        dst[at + c] = (k * 255.0 + 0.5).to_u8()
+    }
+}
+
+@inline(always) fn mix(a: simd<f64, 4>, b: simd<f64, 4>, t: simd<f64, 4>) -> simd<f64, 4> { a + (b - a) * t }
+
+@inline(always) fn shade4(s: f64) -> simd<f64, 4> { std.simd.f64x4.from_array([s, s, s, 1.0]) }
+
+/// Whether `t[x..x + 4]` counts up from `from`.
+@inline(always) fn steps(t: [u32], x: u64, from: u32) -> bool {
+    let want = std.simd.u32x4.splat(from) + std.simd.u32x4.from_array([0, 1, 2, 3])
+    (std.simd.u32x4.load_slice(t, x) == want).all()
+}
+
+@inline(always) fn row(
+    src: [u8], stride: u64, y: u64, mut dst: [u8],
+    runs: [u32], first_odd: u64, row_odd: u64, row_shade: f64,
+    lo: [u32], hi: [u32], xt: [f64], shade: [f64],
+    v_row: [u32], v_t: [f64], amount: f64, partly: bool) {
+    let own = src[y * stride..y * stride + dst.len()]
+    let mixing = std.simd.f64x4.splat(amount)
+    let a: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
+    let b = a
+    let o = a
+    let r: u64 = 0
+    while r + 1 < runs.len() {
+        let x = runs[r].to_u64()
+        let end = runs[r + 1].to_u64()
+        let odd = (first_odd + r) & 1
+        if odd == row_odd {
+            // The horizontal strip: one shade, columns from the tables.
+            let sh = shade4(row_shade)
+            while x < end {
+                let at = lo[x].to_u64()
+                let four = if x + 4 <= end { steps(lo, x, lo[x]) && steps(hi, x, lo[x] + 1) } else { false }
+                if four {
+                    // `hi` is inside the row, so the 16 bytes from it end inside too.
+                    px4(own, at * 4, mut a)
+                    // Weight 0 leaves the pixel: the values are not below 0.
+                    if (std.simd.f64x4.load_slice(xt, x) == std.simd.f64x4.splat(0.0)).all() {
+                        for i in 0..4 { a[i] = a[i] * sh }
+                    } else {
+                        px4(own, at * 4 + 4, mut b)
+                        for i in 0..4 { a[i] = mix(a[i], b[i], std.simd.f64x4.splat(xt[x + i])) * sh }
+                    }
+                    if partly {
+                        px4(own, x * 4, mut o)
+                        for i in 0..4 { a[i] = mix(o[i], a[i], mixing) }
+                    }
+                    store4(a, mut dst, x * 4)
+                    x += 4
+                } else {
+                    let p = mix(px(own, at * 4), px(own, hi[x].to_u64() * 4), std.simd.f64x4.splat(xt[x])) * sh
+                    if partly { p = mix(px(own, x * 4), p, mixing) }
+                    store1(p, mut dst, x * 4)
+                    x += 1
+                }
+            }
+        } else {
+            // The vertical strip: two source rows, the shade from the table.
+            let above = v_row[2 * odd].to_u64() * stride
+            let below = v_row[2 * odd + 1].to_u64() * stride
+            let r0 = src[above..above + dst.len()]
+            let r1 = src[below..below + dst.len()]
+            let t = std.simd.f64x4.splat(v_t[odd])
+            let still = v_t[odd] == 0.0
+            while x < end {
+                if x + 4 <= end {
+                    px4(r0, x * 4, mut a)
+                    if still {
+                        for i in 0..4 { a[i] = a[i] * shade4(shade[x + i]) }
+                    } else {
+                        px4(r1, x * 4, mut b)
+                        for i in 0..4 { a[i] = mix(a[i], b[i], t) * shade4(shade[x + i]) }
+                    }
+                    if partly {
+                        px4(own, x * 4, mut o)
+                        for i in 0..4 { a[i] = mix(o[i], a[i], mixing) }
+                    }
+                    store4(a, mut dst, x * 4)
+                    x += 4
+                } else {
+                    let p = mix(px(r0, x * 4), px(r1, x * 4), t) * shade4(shade[x])
+                    if partly { p = mix(px(own, x * 4), p, mixing) }
+                    store1(p, mut dst, x * 4)
+                    x += 1
+                }
+            }
+        }
+        r += 1
+    }
+}
+
+/// `runs` holds the first column of every strip and the width at the end;
+/// `v_row`/`v_t` the source rows and the weight of vertical strips with an even
+/// and an odd index.
+@export("fx_weave_row") pub fn weave_row(
+    src: [u8], stride: u64, y: u64, mut dst: [u8],
+    runs: [u32], first_odd: u64, row_odd: u64, row_shade: f64,
+    lo: [u32], hi: [u32], xt: [f64], shade: [f64],
+    v_row: [u32], v_t: [f64], amount: f64) -> i32 {
+    if amount < 1.0 {
+        row(src, stride, y, mut dst, runs, first_odd, row_odd, row_shade, lo, hi, xt, shade, v_row, v_t, amount, true)
+    } else {
+        row(src, stride, y, mut dst, runs, first_odd, row_odd, row_shade, lo, hi, xt, shade, v_row, v_t, amount, false)
+    }
+    0
+}

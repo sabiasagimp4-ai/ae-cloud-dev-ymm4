@@ -51,11 +51,13 @@
 //! scaling), i.e. in buffer pixels.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use ae_plugin_kit::simd::with_avx2;
 
 /// Smallest Strip Width in pixels (SA_WEAVE_PITCH_MIN).
 pub const MIN_PITCH: f32 = 2.0;
@@ -86,6 +88,7 @@ fn clampf(v: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
+#[inline(always)]
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
@@ -268,6 +271,7 @@ impl Settings {
 
 /// Finite values first (NaN is 0); alpha clipped to 0..1,
 /// colour kept raw (HDR survives, as in the original).
+#[inline(always)]
 fn clean(p: [f32; 4]) -> [f32; 4] {
     [
         finite_or_zero(p[0]),
@@ -277,14 +281,143 @@ fn clean(p: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Edge-clamped fetch in the buffer's own coordinates (the
-/// original's `sa_sample_clamp`), converted to premultiplied
-/// — the original loads premultiplied pixels from the AE
-/// world; the kit's Image is straight.
-fn sample_clamp_premul(input: &Image, x: i64, y: i64) -> [f64; 4] {
-    let sx = x.clamp(0, input.width as i64 - 1) as usize;
-    let sy = y.clamp(0, input.height as i64 - 1) as usize;
-    let p = clean(input.pixels[sy * input.width + sx]);
+/// What the position along one axis decides, for `n` columns (or rows)
+/// from buffer position `first`: the strips are separable, so nothing of
+/// this is computed per pixel.
+struct Axis {
+    /// The strip index is odd.
+    odd: Vec<bool>,
+    /// The shade of a strip running across this axis.
+    shade: Vec<f64>,
+    /// Edge-clamped lower and upper source position and the weight of the
+    /// upper one, for a strip along this axis with an even / odd index
+    /// (they slide opposite ways).
+    taps: [Taps; 2],
+}
+
+struct Taps {
+    lo: Vec<u32>,
+    hi: Vec<u32>,
+    t: Vec<f64>,
+}
+
+impl Axis {
+    fn new(wv: &Weave, origin: i32, first: usize, n: usize, source: usize) -> Self {
+        // The sample position is a layer position; the buffer sits at
+        // `origin` within the layer, and the original samples at
+        // (position − origin − 0.5) in buffer coordinates.
+        let centre = |k: usize| (origin + (first + k) as i32) as f64 + 0.5;
+        let strip = |k: usize| {
+            let g = centre(k) * wv.inv_pitch;
+            (g, g.floor())
+        };
+        let taps = |shift: f64| {
+            let at = |k: usize| centre(k) + shift - origin as f64 - 0.5;
+            let clamp = |v: i64| v.clamp(0, source as i64 - 1) as u32;
+            Taps {
+                lo: (0..n).map(|k| clamp(at(k).floor() as i64)).collect(),
+                hi: (0..n).map(|k| clamp(at(k).floor() as i64 + 1)).collect(),
+                t: (0..n).map(|k| at(k) - at(k).floor()).collect(),
+            }
+        };
+        Self {
+            odd: (0..n).map(|k| (strip(k).1 as i64) & 1 != 0).collect(),
+            shade: (0..n).map(|k| wv.shade(strip(k).0 - strip(k).1)).collect(),
+            taps: [taps(-wv.shift), taps(wv.shift)],
+        }
+    }
+}
+
+/// The weave over one region: [`Weave::sample`] of its pixels, by axis.
+struct Plan {
+    x: Axis,
+    y: Axis,
+    first_x: usize,
+    first_y: usize,
+    /// First column of every vertical strip, and the width at the end.
+    runs: Vec<usize>,
+    source: (usize, usize),
+    amount: f64,
+}
+
+impl Plan {
+    fn new(s: &Settings, region: Region, origin: (i32, i32), source: (usize, usize)) -> Self {
+        let wv = s.weave();
+        let x = Axis::new(&wv, origin.0, region.x, region.width, source.0);
+        let y = Axis::new(&wv, origin.1, region.y, region.height, source.1);
+        let edge = |&k: &usize| k == 0 || k == region.width || x.odd[k] != x.odd[k - 1];
+        let runs = (0..=region.width).filter(edge).collect();
+        Self {
+            runs,
+            x,
+            y,
+            first_x: region.x,
+            first_y: region.y,
+            source,
+            amount: s.amount as f64,
+        }
+    }
+
+    /// One pixel, the original's inner loop, over premultiplied source
+    /// pixels: bilinear of premultiplied pixels is not the premultiply of a
+    /// bilinear of straight pixels when alpha varies, and the original
+    /// samples the premultiplied world. The result is converted back to
+    /// the kit's straight alpha at the end (a fully transparent pixel
+    /// outputs rgb 0 — its premultiplied value is 0 anyway, so nothing is
+    /// lost).
+    #[inline(always)]
+    fn pixel(&self, x: usize, y: usize, fetch: impl Fn(usize, usize) -> [f64; 4]) -> [f32; 4] {
+        let (bx, by) = (self.first_x + x, self.first_y + y);
+        let (i, j) = (self.x.odd[x], self.y.odd[y]);
+        // A strip never moves across itself: that weight is 0.
+        let own = |at: usize, n: usize| (at.min(n - 1), (at + 1).min(n - 1), 0.0);
+        let ((x0, x1, tx), (y0, y1, ty), shade) = if i == j {
+            let t = &self.x.taps[j as usize];
+            let h = (t.lo[x] as usize, t.hi[x] as usize, t.t[x]);
+            (h, own(by, self.source.1), self.y.shade[y])
+        } else {
+            let t = &self.y.taps[i as usize];
+            let v = (t.lo[y] as usize, t.hi[y] as usize, t.t[y]);
+            (own(bx, self.source.0), v, self.x.shade[x])
+        };
+        let (p00, p10) = (fetch(x0, y0), fetch(x1, y0));
+        let (p01, p11) = (fetch(x0, y1), fetch(x1, y1));
+        let mut p = [0.0; 4];
+        for k in 0..4 {
+            let a = lerp(p00[k], p10[k], tx);
+            let b = lerp(p01[k], p11[k], tx);
+            p[k] = lerp(a, b, ty);
+        }
+
+        // Shading multiplies colour only. The pixels are
+        // premultiplied, so alpha stays as sampled and the ribbon
+        // keeps the source's own transparency.
+        for c in &mut p[..3] {
+            *c *= shade;
+        }
+        if self.amount < 1.0 {
+            let o = fetch(bx, by);
+            for k in 0..4 {
+                p[k] = lerp(o[k], p[k], self.amount);
+            }
+        }
+        if p[3] > 0.0 {
+            [
+                (p[0] / p[3]) as f32,
+                (p[1] / p[3]) as f32,
+                (p[2] / p[3]) as f32,
+                p[3] as f32,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, p[3] as f32]
+        }
+    }
+}
+
+/// A straight pixel, cleaned, as the original's premultiplied one.
+#[inline(always)]
+fn premul(p: [f32; 4]) -> [f64; 4] {
+    let p = clean(p);
     [
         p[0] as f64 * p[3] as f64,
         p[1] as f64 * p[3] as f64,
@@ -293,93 +426,291 @@ fn sample_clamp_premul(input: &Image, x: i64, y: i64) -> [f64; 4] {
     ]
 }
 
-/// Edge-clamped bilinear fetch at a continuous buffer
-/// coordinate (the original's `sa_sample_bilinear`), over
-/// premultiplied values: bilinear of premultiplied pixels is
-/// not the premultiply of a bilinear of straight pixels when
-/// alpha varies, and the original samples the premultiplied
-/// world.
-fn sample_bilinear_premul(input: &Image, x: f64, y: f64) -> [f64; 4] {
-    let fx = x.floor();
-    let fy = y.floor();
-    let tx = x - fx;
-    let ty = y - fy;
-    let x0 = fx as i64;
-    let y0 = fy as i64;
-
-    let p00 = sample_clamp_premul(input, x0, y0);
-    let p10 = sample_clamp_premul(input, x0 + 1, y0);
-    let p01 = sample_clamp_premul(input, x0, y0 + 1);
-    let p11 = sample_clamp_premul(input, x0 + 1, y0 + 1);
-
-    let mut out = [0.0; 4];
-    for k in 0..4 {
-        let a = lerp(p00[k], p10[k], tx);
-        let b = lerp(p01[k], p11[k], tx);
-        out[k] = lerp(a, b, ty);
-    }
-    out
+/// [`render`] from a premultiplied BGRA8 frame straight into another one, the
+/// bytes that decoding, rendering and encoding give. (Only for hosts with such
+/// frames; the After Effects build has none.)
+#[allow(dead_code)]
+pub fn render_bgra8(
+    settings: Settings,
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (w, h): (usize, usize),
+) {
+    let plan = Plan::new(&settings.sanitized(), Region::full(w, h), (0, 0), (w, h));
+    let fast = cfg!(target_arch = "x86_64") && has_avx2();
+    let opaque = fast && host_pixels::is_opaque(src, src_stride, w, h);
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    par_rows(dst, dst_stride, 16, workers, |y0, rows| {
+        for (y, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
+            let row = &mut row[..w * 4];
+            #[cfg(target_arch = "x86_64")]
+            if fast {
+                // SAFETY: AVX2 is present, the frame holds the plan's source.
+                unsafe {
+                    match (opaque, plan.amount < 1.0) {
+                        (true, false) => avx2::row::<true, false>(&plan, src, src_stride, y, row),
+                        (true, true) => avx2::row::<true, true>(&plan, src, src_stride, y, row),
+                        (false, false) => avx2::row::<false, false>(&plan, src, src_stride, y, row),
+                        (false, true) => avx2::row::<false, true>(&plan, src, src_stride, y, row),
+                    }
+                }
+                continue;
+            }
+            let _ = opaque;
+            for (x, d) in row.chunks_exact_mut(4).enumerate() {
+                let p = plan.pixel(x, y, |x, y| {
+                    let at = y * src_stride + x * 4;
+                    premul(host_pixels::from_bgra8([
+                        src[at],
+                        src[at + 1],
+                        src[at + 2],
+                        src[at + 3],
+                    ]))
+                });
+                d.copy_from_slice(&host_pixels::to_bgra8(p));
+            }
+        }
+    });
 }
 
-/// One pixel, the original's inner loop. (`bx`, `by`) is the
-/// pixel's buffer position; `origin` is the layer position of
-/// the buffer's top-left pixel, so the pixel's centre in layer
-/// coordinates is `origin + (bx, by) + 0.5`. All compositing
-/// is premultiplied, as in the C++; the result is converted
-/// back to the kit's straight alpha at the end (a fully
-/// transparent pixel outputs rgb 0 — its premultiplied value
-/// is 0 anyway, so nothing is lost).
-fn render_pixel(
-    s: &Settings,
-    wv: &Weave,
-    input: &Image,
-    bx: usize,
-    by: usize,
-    origin: (i32, i32),
-) -> [f32; 4] {
-    let lx = (origin.0 + bx as i32) as f64 + 0.5;
-    let ly = (origin.1 + by as i32) as f64 + 0.5;
+/// Whether the CPU has AVX2.
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
 
-    let (sx, sy, shade, _) = wv.sample(lx, ly);
+/// [`Plan::pixel`] over BGRA8 rows, designed in
+/// `blood/effects/44_weave/weave.blood`: a row is a list of runs in which one
+/// direction is on top, and a run is four pixels per step.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Plan, Taps};
+    use std::arch::x86_64::*;
 
-    // The sample position is a layer position; the buffer
-    // sits at `origin` within the layer, and the original
-    // samples at (sx − origin − 0.5) in buffer coordinates.
-    let mut p = sample_bilinear_premul(
-        input,
-        sx - origin.0 as f64 - 0.5,
-        sy - origin.1 as f64 - 0.5,
-    );
+    /// Two pixels (eight bytes) as premultiplied f64, channels in memory order.
+    /// `OPAQUE`: alpha is known to be 255.
+    #[inline(always)]
+    unsafe fn two<const OPAQUE: bool>(bytes: __m128i) -> [__m256d; 2] {
+        let c = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
+        let c = _mm256_div_ps(c, _mm256_set1_ps(255.0));
+        if OPAQUE {
+            return halves(c);
+        }
+        let a = _mm256_permute_ps::<0xff>(c);
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let straight = _mm256_and_ps(_mm256_div_ps(c, a), some);
+        let (s, a) = (
+            halves(straight),
+            halves(_mm256_blend_ps::<0x88>(a, _mm256_set1_ps(1.0))),
+        );
+        let c = halves(c);
+        std::array::from_fn(|i| _mm256_blend_pd::<8>(_mm256_mul_pd(s[i], a[i]), c[i]))
+    }
 
-    // Shading multiplies colour only. The pixels are
-    // premultiplied, so alpha stays as sampled and the ribbon
-    // keeps the source's own transparency.
-    p[0] *= shade;
-    p[1] *= shade;
-    p[2] *= shade;
+    #[inline(always)]
+    unsafe fn halves(v: __m256) -> [__m256d; 2] {
+        [
+            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+        ]
+    }
 
-    if s.amount < 1.0 {
-        let o = clean(input.pixels[by * input.width + bx]);
-        let op = [
-            o[0] as f64 * o[3] as f64,
-            o[1] as f64 * o[3] as f64,
-            o[2] as f64 * o[3] as f64,
-            o[3] as f64,
-        ];
-        for k in 0..4 {
-            p[k] = lerp(op[k], p[k], s.amount as f64);
+    #[inline(always)]
+    unsafe fn four<const OPAQUE: bool>(at: *const u8) -> [__m256d; 4] {
+        let v = _mm_loadu_si128(at.cast());
+        let ([a, b], [c, d]) = (two::<OPAQUE>(v), two::<OPAQUE>(_mm_unpackhi_epi64(v, v)));
+        [a, b, c, d]
+    }
+
+    #[inline(always)]
+    unsafe fn one<const OPAQUE: bool>(at: *const u8) -> __m256d {
+        two::<OPAQUE>(_mm_cvtsi32_si128(at.cast::<i32>().read_unaligned()))[0]
+    }
+
+    /// Back to straight f32, premultiplied again and as 8-bit integers.
+    #[inline(always)]
+    unsafe fn bytes<const OPAQUE: bool>(a: __m256d, b: __m256d) -> __m256i {
+        let one = _mm256_set1_ps(1.0);
+        let join = |a: __m256d, b: __m256d| {
+            _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm256_cvtpd_ps(a)),
+                _mm256_cvtpd_ps(b),
+            )
+        };
+        let v = if OPAQUE {
+            join(a, b)
+        } else {
+            let part = |p: __m256d| {
+                let a = _mm256_permute4x64_pd::<0xff>(p);
+                let some = _mm256_cmp_pd::<_CMP_GT_OQ>(a, _mm256_setzero_pd());
+                _mm256_blend_pd::<8>(_mm256_and_pd(_mm256_div_pd(p, a), some), p)
+            };
+            let v = join(part(a), part(b));
+            _mm256_mul_ps(
+                v,
+                _mm256_blend_ps::<0x88>(_mm256_permute_ps::<0xff>(v), one),
+            )
+        };
+        let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), one);
+        let v = _mm256_mul_ps(v, _mm256_set1_ps(255.0));
+        _mm256_cvttps_epi32(_mm256_add_ps(v, _mm256_set1_ps(0.5)))
+    }
+
+    #[inline(always)]
+    unsafe fn store<const OPAQUE: bool>(p: [__m256d; 4], at: *mut u8) {
+        let v = _mm256_packs_epi32(bytes::<OPAQUE>(p[0], p[1]), bytes::<OPAQUE>(p[2], p[3]));
+        let v = _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        // Pixels 0 2 1 3 to their order.
+        _mm_storeu_si128(at.cast(), _mm_shuffle_epi32::<0b11_01_10_00>(v));
+    }
+
+    #[inline(always)]
+    unsafe fn store_one<const OPAQUE: bool>(p: __m256d, at: *mut u8) {
+        let v = _mm256_castsi256_si128(bytes::<OPAQUE>(p, p));
+        let v = _mm_packus_epi16(_mm_packs_epi32(v, v), v);
+        at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v));
+    }
+
+    #[inline(always)]
+    unsafe fn mix(a: __m256d, b: __m256d, t: __m256d) -> __m256d {
+        _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), t))
+    }
+
+    /// The shade of the colour channels; alpha keeps its value.
+    #[inline(always)]
+    unsafe fn rgb(shade: f64) -> __m256d {
+        _mm256_blend_pd::<8>(_mm256_set1_pd(shade), _mm256_set1_pd(1.0))
+    }
+
+    /// Whether four pixels from `x` read four neighbours.
+    #[inline(always)]
+    unsafe fn steps(t: &Taps, x: usize) -> bool {
+        let first = _mm_set1_epi32(t.lo[x] as i32);
+        let want = _mm_add_epi32(first, _mm_setr_epi32(0, 1, 2, 3));
+        let lo = _mm_cmpeq_epi32(_mm_loadu_si128(t.lo.as_ptr().add(x).cast()), want);
+        let hi = _mm_loadu_si128(t.hi.as_ptr().add(x).cast());
+        let hi = _mm_cmpeq_epi32(hi, _mm_add_epi32(want, _mm_set1_epi32(1)));
+        _mm_movemask_epi8(_mm_and_si128(lo, hi)) == 0xffff
+    }
+
+    /// # Safety
+    /// AVX2, and `src` must hold rows of `dst.len()` bytes, `stride` apart, as
+    /// many as the plan's source has.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn row<const OPAQUE: bool, const PARTLY: bool>(
+        plan: &Plan,
+        src: &[u8],
+        stride: usize,
+        y: usize,
+        dst: &mut [u8],
+    ) {
+        let w = dst.len() / 4;
+        let line = |y: usize| src[y * stride..][..w * 4].as_ptr();
+        let own = line(y);
+        let to = dst.as_mut_ptr();
+        let j = plan.y.odd[y];
+        let amount = _mm256_set1_pd(plan.amount);
+        let across = rgb(plan.y.shade[y]);
+        for run in plan.runs.windows(2) {
+            let (mut x, end) = (run[0], run[1]);
+            let i = plan.x.odd[x];
+            if i == j {
+                let taps = &plan.x.taps[j as usize];
+                while x < end {
+                    let (lo, hi) = (taps.lo[x] as usize, taps.hi[x] as usize);
+                    if x + 4 <= end && steps(taps, x) {
+                        // `lo + 4` is a column, so both reads stay in the row.
+                        let mut p = four::<OPAQUE>(own.add(lo * 4));
+                        let t = &taps.t[x..x + 4];
+                        // Weight 0 leaves the pixel: the values are not below 0.
+                        if t.iter().any(|&t| t != 0.0) {
+                            let q = four::<OPAQUE>(own.add(lo * 4 + 4));
+                            for k in 0..4 {
+                                p[k] = mix(p[k], q[k], _mm256_set1_pd(t[k]));
+                            }
+                        }
+                        for p in &mut p {
+                            *p = _mm256_mul_pd(*p, across);
+                        }
+                        finish::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+                        x += 4;
+                    } else {
+                        let (p, q) = (
+                            one::<OPAQUE>(own.add(lo * 4)),
+                            one::<OPAQUE>(own.add(hi * 4)),
+                        );
+                        let p = mix(p, q, _mm256_set1_pd(taps.t[x]));
+                        let p = _mm256_mul_pd(p, across);
+                        finish_one::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+                        x += 1;
+                    }
+                }
+            } else {
+                let taps = &plan.y.taps[i as usize];
+                let (r0, r1) = (line(taps.lo[y] as usize), line(taps.hi[y] as usize));
+                let still = taps.t[y] == 0.0;
+                let t = _mm256_set1_pd(taps.t[y]);
+                let shade = &plan.x.shade[..w];
+                while x + 4 <= end {
+                    let mut p = four::<OPAQUE>(r0.add(x * 4));
+                    if !still {
+                        let q = four::<OPAQUE>(r1.add(x * 4));
+                        for k in 0..4 {
+                            p[k] = mix(p[k], q[k], t);
+                        }
+                    }
+                    for k in 0..4 {
+                        p[k] = _mm256_mul_pd(p[k], rgb(shade[x + k]));
+                    }
+                    finish::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+                    x += 4;
+                }
+                while x < end {
+                    let p = mix(
+                        one::<OPAQUE>(r0.add(x * 4)),
+                        one::<OPAQUE>(r1.add(x * 4)),
+                        t,
+                    );
+                    let p = _mm256_mul_pd(p, rgb(shade[x]));
+                    finish_one::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+                    x += 1;
+                }
+            }
         }
     }
 
-    if p[3] > 0.0 {
-        [
-            (p[0] / p[3]) as f32,
-            (p[1] / p[3]) as f32,
-            (p[2] / p[3]) as f32,
-            p[3] as f32,
-        ]
-    } else {
-        [0.0, 0.0, 0.0, p[3] as f32]
+    /// The Amount blend with the original and the store.
+    #[inline(always)]
+    unsafe fn finish<const OPAQUE: bool, const PARTLY: bool>(
+        mut p: [__m256d; 4],
+        own: *const u8,
+        amount: __m256d,
+        to: *mut u8,
+    ) {
+        if PARTLY {
+            let o = four::<OPAQUE>(own);
+            for k in 0..4 {
+                p[k] = mix(o[k], p[k], amount);
+            }
+        }
+        store::<OPAQUE>(p, to);
+    }
+
+    #[inline(always)]
+    unsafe fn finish_one<const OPAQUE: bool, const PARTLY: bool>(
+        mut p: __m256d,
+        own: *const u8,
+        amount: __m256d,
+        to: *mut u8,
+    ) {
+        if PARTLY {
+            p = mix(one::<OPAQUE>(own), p, amount);
+        }
+        store_one::<OPAQUE>(p, to);
     }
 }
 
@@ -444,17 +775,20 @@ fn render_inner(
     if w == 0 || h == 0 || input.width == 0 || input.height == 0 {
         return Image::new(w, h, vec![[0.0; 4]; w * h]);
     }
-    let wv = s.weave();
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = region.y + y0 + dy;
-            for (dx, cell) in row.iter_mut().enumerate() {
-                let x = region.x + dx;
-                *cell = render_pixel(&s, &wv, input, x, y, origin);
-            }
-        }
-    });
+    let plan = Plan::new(&s, region, origin, (input.width, input.height));
+    // SAFETY: every pixel of every row is written.
+    let out = unsafe {
+        new_rows(w * h, w, 16, workers, |y0, rows| {
+            with_avx2(|| {
+                for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                    for (x, cell) in row.iter_mut().enumerate() {
+                        *cell = plan
+                            .pixel(x, y0 + dy, |x, y| premul(input.pixels[y * input.width + x]));
+                    }
+                }
+            })
+        })
+    };
     Image::new(w, h, out)
 }
 
@@ -486,6 +820,47 @@ mod tests {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// The 8-bit path writes what decoding, rendering and encoding write, for
+    /// opaque, transparent and not premultiplied pixels.
+    #[test]
+    fn bgra8_frames_equal_the_float_path() {
+        for (k, (w, h)) in [(1, 1), (7, 5), (3, 40), (97, 61), (160, 90)]
+            .into_iter()
+            .enumerate()
+        {
+            for opaque in [true, false] {
+                let stride = w * 4 + 12;
+                let src: Vec<u8> = (0..stride * h)
+                    .map(|i| match (i % stride % 4, opaque) {
+                        (3, true) => 255,
+                        (3, false) if i % 7 < 2 => 0,
+                        _ => (rand2(i, k as u64) * 256.0) as u8,
+                    })
+                    .collect();
+                for (pitch, shift, amount) in [
+                    (18.0, 0.5, 1.0),
+                    (2.0, 0.5, 1.0),
+                    (7.3, 0.3, 1.0),
+                    (33.0, 0.77, 0.4),
+                    (18.0, 0.0, 0.0),
+                ] {
+                    let s = Settings {
+                        pitch,
+                        shift,
+                        amount,
+                        ..Settings::default()
+                    };
+                    let img = host_pixels::decode_bgra8(&src, stride, w, h);
+                    let mut want = vec![7u8; src.len()];
+                    host_pixels::encode_bgra8(&render(s, &img), &mut want, stride);
+                    let mut got = vec![7u8; src.len()];
+                    render_bgra8(s, &src, stride, &mut got, stride, (w, h));
+                    assert_eq!(got, want, "{w}x{h} opaque {opaque} {s:?}");
+                }
+            }
+        }
     }
 
     // The original's test_math.cpp, sections 1-9, ported.
