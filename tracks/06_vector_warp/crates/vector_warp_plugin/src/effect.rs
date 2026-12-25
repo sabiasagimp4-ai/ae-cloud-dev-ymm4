@@ -760,35 +760,58 @@ fn composite_coincident(base: Rgba, src: Rgba, opacity: &[f32], above: bool) -> 
     }
 }
 
-/// Stroke coverage of the polygons' edges, as the union (max) of their
-/// strokes. Edges along the image border are skipped.
-fn stroke_coverage(w: usize, h: usize, polys: &[Poly], half_width: f64) -> Vec<f32> {
-    let mut cov = vec![0.0f32; w * h];
+/// Draws the strokes of the polygons' edges over `img`, as their union (the
+/// largest coverage). Edges along the image border are skipped.
+fn draw_strokes(
+    img: &mut [Rgba],
+    (w, h): (usize, usize),
+    polys: &[Poly],
+    half_width: f64,
+    colour: [f32; 3],
+    workers: usize,
+) {
     let (wf, hf) = (w as f64, h as f64);
     let r = half_width + 1.0;
-    // A thick stroke visits heavily overlapping spans. A word tracks which
-    // of its pixels can still change, so covered runs cost one check per word.
-    const WORD_BITS: usize = u64::BITS as usize;
-    let stride = w.div_ceil(WORD_BITS);
-    let mut open = if half_width >= 4.0 {
-        vec![u64::MAX; stride * h]
-    } else {
-        Vec::new()
-    };
-    for poly in polys {
-        let n = poly.pts.len();
-        for i in 0..n {
-            let (p, q) = (poly.pts[i], poly.pts[(i + 1) % n]);
-            let on_border = (p[0] == 0.0 && q[0] == 0.0)
+    const BAND: usize = 32;
+    let edges: Vec<(Pt, Pt)> = polys
+        .iter()
+        .flat_map(|p| raster::edges(&p.pts))
+        .filter(|(p, q)| {
+            !((p[0] == 0.0 && q[0] == 0.0)
                 || (p[0] == wf && q[0] == wf)
                 || (p[1] == 0.0 && q[1] == 0.0)
-                || (p[1] == hf && q[1] == hf);
-            if on_border {
-                continue;
-            }
-            let y_lo = (p[1].min(q[1]) - r).floor().max(0.0) as usize;
-            let y_hi = ((p[1].max(q[1]) + r).ceil().max(0.0) as usize).min(h - 1);
-            for y in y_lo..=y_hi {
+                || (p[1] == hf && q[1] == hf))
+        })
+        .collect();
+    // The rows each edge can reach, and which edges reach each band of rows.
+    let rows = |(p, q): &(Pt, Pt)| {
+        let lo = (p[1].min(q[1]) - r).floor().max(0.0) as usize;
+        let hi = ((p[1].max(q[1]) + r).ceil().max(0.0) as usize).min(h - 1);
+        (lo, hi)
+    };
+    let by_band = raster::Lists::new(h.div_ceil(BAND), || {
+        edges.iter().enumerate().flat_map(|(i, e)| {
+            let (lo, hi) = rows(e);
+            let bands = if lo <= hi {
+                lo / BAND..hi / BAND + 1
+            } else {
+                0..0
+            };
+            bands.map(move |b| (b, i as u32))
+        })
+    });
+    // Eight pixels at a time: a thick stroke visits heavily overlapping
+    // spans, so those that are covered already are left out.
+    const STEP: usize = kernels::COVER_STEP;
+    let steps = w.div_ceil(STEP);
+    ae_plugin_kit::parallel::par_rows(img, w, BAND, workers, |first, img| {
+        let height = img.len() / w;
+        let mut cover = vec![[0.0f32; STEP]; steps * height];
+        let mut full = vec![false; steps * height];
+        for &i in by_band.get(first / BAND) {
+            let (p, q) = edges[i as usize];
+            let (lo, hi) = rows(&(p, q));
+            for y in lo.max(first)..=hi.min(first + height - 1) {
                 let yc = y as f64 + 0.5;
                 let (t0, t1) = if p[1] == q[1] {
                     (0.0, 1.0)
@@ -807,44 +830,29 @@ fn stroke_coverage(w: usize, h: usize, polys: &[Poly], half_width: f64) -> Vec<f
                 if x_lo > x_hi {
                     continue;
                 }
-                let row = &mut cov[y * w..(y + 1) * w];
-                let coverage = |x: usize| {
-                    let d = trace::seg_dist([x as f64 + 0.5, yc], p, q);
-                    (half_width + 0.5 - d).clamp(0.0, 1.0) as f32
-                };
-                if open.is_empty() {
-                    for (x, cell) in (x_lo..=x_hi).zip(&mut row[x_lo..=x_hi]) {
-                        if *cell < 1.0 {
-                            *cell = cell.max(coverage(x));
-                        }
-                    }
-                } else {
-                    let words = &mut open[y * stride..(y + 1) * stride];
-                    let first = x_lo / WORD_BITS;
-                    let last = x_hi / WORD_BITS;
-                    for (i, word) in words.iter_mut().enumerate().take(last + 1).skip(first) {
-                        let start = i * WORD_BITS;
-                        let low = x_lo.saturating_sub(start);
-                        let high = (x_hi - start).min(WORD_BITS - 1);
-                        let mut pending =
-                            *word & (u64::MAX << low) & (u64::MAX >> (WORD_BITS - 1 - high));
-                        while pending != 0 {
-                            let x = pending.trailing_zeros() as usize;
-                            let bit = 1u64 << x;
-                            pending &= !bit;
-                            let c = coverage(start + x);
-                            let cell = &mut row[start + x];
-                            *cell = cell.max(c);
-                            if c == 1.0 {
-                                *word &= !bit;
-                            }
-                        }
+                // Pixels of the outer steps that lie outside this span are too
+                // far away to be covered.
+                let span = x_lo / STEP..x_hi / STEP + 1;
+                let at = (y - first) * steps;
+                kernels::cover_span(
+                    [span.start as f64 * STEP as f64 + 0.5, yc],
+                    (p, q),
+                    half_width + 0.5,
+                    &mut cover[at + span.start..at + span.end],
+                    &mut full[at + span.start..at + span.end],
+                );
+            }
+        }
+        for (line, cover) in img.chunks_mut(w).zip(cover.chunks(steps)) {
+            for (px, cover) in line.chunks_mut(STEP).zip(cover) {
+                if *cover != [0.0; STEP] {
+                    for (p, c) in px.iter_mut().zip(cover) {
+                        *p = over(*p, colour, *c);
                     }
                 }
             }
         }
-    }
-    cov
+    });
 }
 
 const PATH_COLOR: [f32; 3] = [1.0, 0.1, 0.6];
@@ -927,10 +935,8 @@ pub fn draw(s: &Settings, input: &Image, scene: &Scene) -> Image {
                     workers,
                 );
                 if width > 0.0 {
-                    let cov = stroke_coverage(w, h, polys, width as f64 * 0.5);
-                    for (p, c) in img.iter_mut().zip(&cov) {
-                        *p = over(*p, s.outline_color, *c);
-                    }
+                    let half = width as f64 * 0.5;
+                    draw_strokes(&mut img, (w, h), polys, half, s.outline_color, workers);
                 }
                 img
             };
@@ -1001,10 +1007,7 @@ pub fn draw(s: &Settings, input: &Image, scene: &Scene) -> Image {
                     all.extend(polys_of(map));
                 }
             }
-            let cov = stroke_coverage(w, h, &all, hw);
-            for (p, c) in img.iter_mut().zip(&cov) {
-                *p = over(*p, PATH_COLOR, *c);
-            }
+            draw_strokes(&mut img, (w, h), &all, hw, PATH_COLOR, workers);
             for r in &scene.regions {
                 for a in &r.path {
                     let (cx, cy) = (a.p[0].floor() as i64, a.p[1].floor() as i64);

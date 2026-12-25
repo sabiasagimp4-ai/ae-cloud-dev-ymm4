@@ -316,20 +316,17 @@ pub fn mask_components(
     join(runs, w, h, workers)
 }
 
-/// Whether a `k` x `k` square of pixels fits inside component `c`: `k` rows on
-/// top of each other, each with `k` pixels of the component from the same
+/// Whether a `k` x `k` square of pixels fits inside a region (its runs in
+/// raster order, none touching another in its row): `k` rows on
+/// top of each other, each with `k` pixels of the region from the same
 /// column on. Otherwise it is a line thinner than `k` pixels (or a short
 /// stub). `seen` holds a pair per column, both 0 at first: the row (+ 1) where
 /// such a stack of rows ends for now, and its height; `mark` keeps the rows of
 /// different components apart.
-fn has_square(comps: &Components, c: usize, w: usize, k: usize, seen: &mut Seen) -> bool {
-    if comps.area(c) < k * k {
-        return false;
-    }
+fn has_square(runs: &[Run], w: usize, k: usize, seen: &mut Seen) -> bool {
     let (w, k) = (w as u32, k as u32);
     // Rows are counted from `mark` on, so what earlier components left
     // behind never lies just above a row of this one.
-    let runs = comps.runs(c);
     let (y0, y1) = (runs[0].0 / w, runs[runs.len() - 1].0 / w);
     if seen.mark > u32::MAX - (y1 - y0) - 3 {
         seen.stacks.fill((0, 0));
@@ -360,29 +357,31 @@ struct Seen {
     mark: u32,
 }
 
-/// For every component: `true` if it is thinner than `k` pixels. `known[c]`:
-/// it is known not to be.
-fn thin_flags(comps: &Components, w: usize, k: usize, known: &[bool], workers: usize) -> Vec<bool> {
+impl Seen {
+    fn new(w: usize) -> Self {
+        Self {
+            stacks: vec![(0, 0); w],
+            mark: 0,
+        }
+    }
+}
+
+/// For every component: `true` if it is thinner than `k` pixels.
+fn thin_flags(comps: &Components, w: usize, k: usize, workers: usize) -> Vec<bool> {
     let spare: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
     let mut thin = vec![false; comps.count];
     par_rows(&mut thin, 1, 256, workers, |first, chunk| {
         let mut seen = None;
         for (c, t) in (first..).zip(chunk) {
-            if known[c] {
-                continue;
-            }
             if comps.area(c) < k * k {
                 *t = true;
                 continue;
             }
             let seen = seen.get_or_insert_with(|| {
                 let kept = spare.lock().expect("no panic while held").pop();
-                kept.unwrap_or_else(|| Seen {
-                    stacks: vec![(0, 0); w],
-                    mark: 0,
-                })
+                kept.unwrap_or_else(|| Seen::new(w))
             });
-            *t = !has_square(comps, c, w, k, seen);
+            *t = !has_square(comps.runs(c), w, k, seen);
         }
         if let Some(seen) = seen {
             spare.lock().expect("no panic while held").push(seen);
@@ -402,58 +401,29 @@ pub fn merge_small(
     min_width: usize,
     workers: usize,
 ) -> Components {
-    let mut comps = merge_passes(labels, w, h, min_area, min_width, workers, true);
+    merge_labels(labels, w, h, min_area, min_width, workers);
+    let mut comps = components(labels, w, h, workers);
     comps.fill_ids(w, h, workers);
     comps
 }
 
-/// `merge_small` with the thin flags looked at anew in every pass (what
-/// carrying them over must give).
+/// `merge_small` as it is defined: look at the whole picture again in every
+/// pass.
 #[cfg(test)]
-pub fn merge_small_fresh(
+pub fn merge_small_by_passes(
     labels: &mut [u16],
     w: usize,
     h: usize,
     min_area: usize,
     min_width: usize,
-    workers: usize,
-) -> Components {
-    let mut comps = merge_passes(labels, w, h, min_area, min_width, workers, false);
-    comps.fill_ids(w, h, workers);
-    comps
-}
-
-/// The component that pixel `p` belongs to.
-fn comp_at(comps: &Components, p: u32, w: usize) -> usize {
-    let y = p as usize / w;
-    let first = comps.row_first[y] as usize;
-    let row = &comps.raster[first..comps.row_first[y + 1] as usize];
-    comps.comp_of[first + row.partition_point(|&(s, _)| s <= p) - 1] as usize
-}
-
-fn merge_passes(
-    labels: &mut [u16],
-    w: usize,
-    h: usize,
-    min_area: usize,
-    min_width: usize,
-    workers: usize,
-    carry: bool,
-) -> Components {
+) {
     if (min_area <= 1 && min_width <= 1) || w == 0 {
-        return components(labels, w, h, workers);
+        return;
     }
-    // First pixels of the regions of the previous pass that kept their pixels
-    // and hold a square: the region a pixel is in now holds the same one.
-    let mut thick: Vec<u32> = Vec::new();
     for _pass in 0..8 {
-        let comps = components(labels, w, h, workers);
+        let comps = components(labels, w, h, 1);
         let thin = if min_width > 1 {
-            let mut known = vec![false; comps.count];
-            for &p in thick.iter().filter(|_| carry) {
-                known[comp_at(&comps, p, w)] = true;
-            }
-            thin_flags(&comps, w, min_width, &known, workers)
+            thin_flags(&comps, w, min_width, 1)
         } else {
             vec![false; comps.count]
         };
@@ -461,11 +431,10 @@ fn merge_passes(
             .filter(|&c| comps.area(c as usize) < min_area || thin[c as usize])
             .collect();
         if small.is_empty() {
-            return comps;
+            return;
         }
         small.sort_unstable_by_key(|&c| (comps.areas[c as usize], c));
         let mut changed = false;
-        let mut kept: Vec<bool> = thin.iter().map(|&t| !t).collect();
         let mut counts: Vec<(u16, u32)> = Vec::new();
         for c in small {
             let c = c as usize;
@@ -513,20 +482,292 @@ fn merge_passes(
                 for &(s, l) in comps.runs(c) {
                     labels[s as usize..][..l as usize].fill(best);
                 }
-                kept[c] = false;
                 changed = true;
             }
         }
         if !changed {
-            // Nothing moved: the components are still those of `labels`.
-            return comps;
+            return;
         }
-        thick = (0..comps.count)
-            .filter(|&c| kept[c])
-            .map(|c| comps.runs(c)[0].0)
-            .collect();
     }
-    components(labels, w, h, workers)
+}
+
+/// What some of the components touch, and along how many pixels.
+struct Borders {
+    /// Per component its place in `ends` (only of those asked for).
+    place: Vec<u32>,
+    /// Neighbour and number of pixels; a neighbour can come more than once.
+    list: Vec<(u32, u32)>,
+    ends: Vec<u32>,
+}
+
+impl Borders {
+    fn new(comps: &Components, of: &[u32], w: usize, h: usize, workers: usize) -> Self {
+        let runs = &comps.raster;
+        let row = |y: usize| comps.row_first[y] as usize..comps.row_first[y + 1] as usize;
+        // Per run the first run above and the first one below that ends past
+        // its start.
+        let mut beside: Vec<[u32; 2]> = vec![[0; 2]; runs.len()];
+        {
+            let per = h.div_ceil(pieces(workers)).max(1);
+            let mut rest = &mut beside[..];
+            let mut bands = Vec::new();
+            for y0 in (0..h).step_by(per) {
+                let y1 = (y0 + per).min(h);
+                let (own, tail) = rest.split_at_mut(row(y1 - 1).end - row(y0).start);
+                rest = tail;
+                bands.push(Mutex::new((y0, y1, own)));
+            }
+            par_map(bands.len(), workers, |b| {
+                let mut band = bands[b].lock().expect("each band is taken once");
+                let (y0, y1, own) = &mut *band;
+                let base = row(*y0).start;
+                for y in *y0..*y1 {
+                    for (side, other) in [y.wrapping_sub(1), y + 1].into_iter().enumerate() {
+                        if other >= h {
+                            continue;
+                        }
+                        let (to_own, to_other) = ((y * w) as u32, (other * w) as u32);
+                        let mut j = row(other).start;
+                        for i in row(y) {
+                            let start = runs[i].0 - to_own;
+                            while runs[j].0 - to_other + runs[j].1 <= start {
+                                j += 1;
+                            }
+                            own[i - base][side] = j as u32;
+                        }
+                    }
+                }
+            });
+        }
+        // The components' runs as places in raster order.
+        let mut fill = comps.run_start.clone();
+        let mut places = vec![0u32; runs.len()];
+        for (i, &c) in comps.comp_of.iter().enumerate() {
+            places[fill[c as usize] as usize] = i as u32;
+            fill[c as usize] += 1;
+        }
+        let touch = |i: usize, found: &mut dyn FnMut(u32, u32)| {
+            let (s, l) = runs[i];
+            let y = s as usize / w;
+            let own = row(y);
+            if i > own.start {
+                found(comps.comp_of[i - 1], 1);
+            }
+            if i + 1 < own.end {
+                found(comps.comp_of[i + 1], 1);
+            }
+            for (side, other) in [y.wrapping_sub(1), y + 1].into_iter().enumerate() {
+                if other >= h {
+                    continue;
+                }
+                let from = s - (y * w) as u32 + (other * w) as u32;
+                for j in beside[i][side] as usize..row(other).end {
+                    let (os, ol) = runs[j];
+                    if os >= from + l {
+                        break;
+                    }
+                    found(comps.comp_of[j], (os + ol).min(from + l) - os.max(from));
+                }
+            }
+        };
+        let per = of.len().div_ceil(8 * pieces(workers)).max(1);
+        let parts = par_map(of.len().div_ceil(per), workers, |b| {
+            let (mut list, mut ends) = (Vec::with_capacity(8 * per), Vec::with_capacity(per));
+            for &c in &of[b * per..((b + 1) * per).min(of.len())] {
+                let from = list.len();
+                let own = comps.run_start[c as usize]..comps.run_start[c as usize + 1];
+                for &i in &places[own.start as usize..own.end as usize] {
+                    touch(i as usize, &mut |d, n| match list[from..].last_mut() {
+                        Some((e, m)) if *e == d => *m += n,
+                        _ => list.push((d, n)),
+                    });
+                }
+                ends.push(list.len() as u32);
+            }
+            (list, ends)
+        });
+        let mut all = Self {
+            place: vec![0; comps.count],
+            list: Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()),
+            ends: Vec::with_capacity(of.len() + 1),
+        };
+        all.ends.push(0);
+        for (list, ends) in parts {
+            let base = all.list.len() as u32;
+            all.list.extend(list);
+            all.ends.extend(ends.iter().map(|e| e + base));
+        }
+        for (i, &c) in of.iter().enumerate() {
+            all.place[c as usize] = i as u32;
+        }
+        all
+    }
+
+    fn of(&self, c: u32) -> &[(u32, u32)] {
+        let i = self.place[c as usize] as usize;
+        &self.list[self.ends[i] as usize..self.ends[i + 1] as usize]
+    }
+}
+
+/// Regions while small ones are merged: sets of components, named by the
+/// smallest one (the one with the first pixel).
+struct Regions {
+    parent: Vec<u32>,
+    /// The components of a set, one after the other in a ring.
+    next: Vec<u32>,
+    area: Vec<u32>,
+    /// It holds a square of the smallest width.
+    thick: Vec<bool>,
+    /// It holds a component that was large enough from the start.
+    large: Vec<bool>,
+}
+
+impl Regions {
+    fn join(&mut self, a: u32, b: u32) {
+        let (a, b) = (find(&mut self.parent, a), find(&mut self.parent, b));
+        if a != b {
+            let (to, from) = (a.min(b) as usize, a.max(b) as usize);
+            self.parent[from] = to as u32;
+            self.next.swap(from, to);
+            self.area[to] += self.area[from];
+            self.thick[to] |= self.thick[from];
+            self.large[to] |= self.large[from];
+        }
+    }
+
+    fn parts(&self, r: u32) -> impl Iterator<Item = u32> + '_ {
+        let after = move |c: &u32| Some(self.next[*c as usize]).filter(|&n| n != r);
+        std::iter::successors(Some(r), after)
+    }
+}
+
+/// The passes of `merge_small`, on the components of the first one: later
+/// regions are made up of those. A region that is large enough stays so, so
+/// only components that are small from the start ever move.
+fn merge_labels(
+    labels: &mut [u16],
+    w: usize,
+    h: usize,
+    min_area: usize,
+    min_width: usize,
+    workers: usize,
+) {
+    if (min_area <= 1 && min_width <= 1) || w == 0 {
+        return;
+    }
+    let comps = components(labels, w, h, workers);
+    let thin = if min_width > 1 {
+        thin_flags(&comps, w, min_width, workers)
+    } else {
+        vec![false; comps.count]
+    };
+    let is_small = |area: u32, thick: bool| (area as usize) < min_area || !thick;
+    let list: Vec<u32> = (0..comps.count as u32)
+        .filter(|&c| is_small(comps.areas[c as usize], !thin[c as usize]))
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    let borders = Borders::new(&comps, &list, w, h, workers);
+    let mut label = comps.label.clone();
+    let mut regions = Regions {
+        parent: (0..comps.count as u32).collect(),
+        next: (0..comps.count as u32).collect(),
+        area: comps.areas.clone(),
+        thick: thin.iter().map(|&t| !t).collect(),
+        large: vec![true; comps.count],
+    };
+    for &c in &list {
+        regions.large[c as usize] = false;
+    }
+    let mut small = list.clone();
+    let mut counts: Vec<(u16, u32)> = Vec::new();
+    let mut seen = Seen::new(w);
+    let mut runs: Vec<Run> = Vec::new();
+    for _pass in 0..8 {
+        // Smallest first, equal ones by their first pixel.
+        small.sort_unstable_by_key(|&r| (regions.area[r as usize] as u64) << 32 | r as u64);
+        // The components that take another label.
+        let mut moved: Vec<u32> = Vec::new();
+        for &r in &small {
+            let own = label[r as usize];
+            counts.clear();
+            // Neighbouring pixels with another label, by label.
+            for &(d, n) in regions.parts(r).flat_map(|c| borders.of(c)) {
+                let l = label[d as usize];
+                if l != own {
+                    match counts.iter_mut().find(|e| e.0 == l) {
+                        Some(e) => e.1 += n,
+                        None => counts.push((l, n)),
+                    }
+                }
+            }
+            let best = counts
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+            if let Some(&(best, _)) = best {
+                for c in regions.parts(r) {
+                    label[c as usize] = best;
+                    moved.push(c);
+                }
+            }
+        }
+        if moved.is_empty() {
+            break;
+        }
+        for &c in &moved {
+            for &(d, _) in borders.of(c) {
+                if label[d as usize] == label[c as usize] {
+                    regions.join(c, d);
+                }
+            }
+        }
+        for r in &mut small {
+            *r = find(&mut regions.parent, *r);
+        }
+        small.sort_unstable();
+        small.dedup();
+        small.retain(|&r| {
+            let i = r as usize;
+            if regions.large[i] {
+                return false;
+            }
+            if !regions.thick[i] && regions.area[i] as usize >= min_width * min_width {
+                runs.clear();
+                for c in regions.parts(r) {
+                    runs.extend_from_slice(comps.runs(c as usize));
+                }
+                runs.sort_unstable();
+                let mut n = 0;
+                for i in 1..runs.len() {
+                    let (s, l) = runs[i];
+                    let last = runs[n];
+                    if last.0 + last.1 == s && s as usize % w != 0 {
+                        runs[n].1 += l;
+                    } else {
+                        n += 1;
+                        runs[n] = (s, l);
+                    }
+                }
+                runs.truncate(n + 1);
+                regions.thick[i] = has_square(&runs, w, min_width, &mut seen);
+            }
+            let small = is_small(regions.area[i], regions.thick[i]);
+            regions.large[i] = !small;
+            small
+        });
+        if small.is_empty() {
+            break;
+        }
+    }
+    for &c in &list {
+        let c = c as usize;
+        if label[c] != comps.label[c] {
+            for &(s, l) in comps.runs(c) {
+                labels[s as usize..][..l as usize].fill(label[c]);
+            }
+        }
+    }
 }
 
 /// Give every pixel with `mask[p]` the label of the nearest unmasked pixel.
@@ -636,13 +877,12 @@ pub fn smooth_labels(
                 .map(move |dx| (-((dx * dx + dy * dy) as f64) / (2.0 * sigma * sigma)).exp() as f32)
         })
         .collect();
-    // Whole-number weights that add up to less than 2^16. Each is off by at
-    // most half a unit, and the sums of the real ones (scaled alike) by less
-    // than two.
+    // Whole-number weights that add up to less than 2^16. Each is less than one
+    // below the real one (scaled alike), and the rounding of the real sums is
+    // less than one in all.
     let scale = 65000.0 / weight.iter().map(|&v| v as f64).sum::<f64>();
     let whole: Vec<u16> = weight.iter().map(|&v| (v as f64 * scale) as u16).collect();
     let total: usize = whole.iter().map(|&v| v as usize).sum();
-    let need = ((total + 2 * whole.len() + 4) / 2 + 1) as u16;
 
     // The labels with transparent pads, so the windows need no border case.
     let r = r as usize;
@@ -701,7 +941,8 @@ pub fn smooth_labels(
         stride,
         weight: &whole,
         side,
-        need,
+        total: total as u16,
+        margin: whole.len() as u16 + 8,
         clear,
     };
     // Only pixels near borders vote, so rows cost very different amounts:

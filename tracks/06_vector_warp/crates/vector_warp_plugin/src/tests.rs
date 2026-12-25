@@ -749,15 +749,16 @@ fn patchwork(w: usize, h: usize, seed: u32) -> Vec<u16> {
 }
 
 #[test]
-fn merging_with_carried_thin_flags_matches_looking_anew() {
-    use super::regions::{merge_small, merge_small_fresh};
+fn merging_components_matches_looking_at_the_picture_again() {
+    use super::regions::{merge_small, merge_small_by_passes};
     for (seed, (w, h)) in [(1u32, (61usize, 47usize)), (7, (90, 33)), (42, (40, 80))] {
         let labels = patchwork(w, h, seed);
-        for (min_area, min_width) in [(0, 2), (6, 3), (20, 4), (3, 5)] {
+        for (min_area, min_width) in [(0, 2), (6, 3), (20, 4), (3, 5), (50, 0), (200, 9)] {
             for workers in [1, 4] {
                 let (mut a, mut b) = (labels.clone(), labels.clone());
                 let ca = merge_small(&mut a, w, h, min_area, min_width, workers);
-                let cb = merge_small_fresh(&mut b, w, h, min_area, min_width, workers);
+                merge_small_by_passes(&mut b, w, h, min_area, min_width);
+                let cb = merge_small(&mut b, w, h, 0, 0, 1);
                 assert_eq!(a, b, "seed {seed} area {min_area} width {min_width}");
                 assert_eq!(ca.id, cb.id);
                 assert_eq!(ca.label, cb.label);

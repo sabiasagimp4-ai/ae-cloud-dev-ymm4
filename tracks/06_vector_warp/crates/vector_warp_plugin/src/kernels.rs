@@ -155,16 +155,19 @@ pub struct Votes<'a> {
     /// The window's whole-number weights, `side` squared of them.
     pub weight: &'a [u16],
     pub side: usize,
-    /// The votes that are surely more than half of all.
-    pub need: u16,
+    /// The sum of the weights.
+    pub total: u16,
+    /// By how many votes a label must lead to surely lead in the real weights,
+    /// of which the whole ones are the rounded ones.
+    pub margin: u16,
     /// The label that has no vote.
     pub clear: u16,
 }
 
 /// The pixels of one row (first pixel at `at`) with a bit in `active`: those
-/// where their own label, or the first other one next to them, surely has more
-/// than half of all votes get that label in `line`; the others stay in
-/// `active`. Pixels without a vote keep their label.
+/// where one of the labels at or next to them surely has the most votes get
+/// that label in `line`; the others stay in `active`. Pixels without a vote
+/// keep their label.
 pub fn majority_row(v: &Votes, at: usize, active: &mut [u64], line: &mut [u16]) {
     let r = v.side / 2;
     assert!(v.weight.len() == v.side * v.side && at >= r * v.stride + r && r >= 1);
@@ -356,7 +359,177 @@ wide!(
     pub fn reparameterize(x: &[f64], y: &[f64], q: &[[f64; 2]; 4], u: &mut [f64])
 );
 
+/// An edge of a polygon: the first sub-rows at or below its two points, and
+/// the points.
+pub type Edge = (u32, u32, [f64; 2], [f64; 2]);
+
+/// Where edges cross the centres of a band's sub-rows.
+pub struct Crossings {
+    /// Sub-samples per pixel.
+    ss: f64,
+    /// Columns per row.
+    limit: usize,
+    /// The band's first sub-row, and the one after its last.
+    first: usize,
+    end: usize,
+}
+
+impl Crossings {
+    pub fn new(ss: usize, limit: usize, first: usize, rows: usize) -> Self {
+        assert!(limit < i32::MAX as usize);
+        Self {
+            ss: ss as f64,
+            limit,
+            first,
+            end: first + rows,
+        }
+    }
+
+    /// Adds to the band's rows, for every edge that crosses them, twice the
+    /// first column whose centre is at or past the crossing, plus 1 for an edge
+    /// that goes down.
+    pub fn collect(&self, edges: impl Iterator<Item = Edge>, rows: &mut [Vec<u32>]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { self.collect_avx2(edges, rows) };
+        }
+        for e in edges {
+            if let Some((sub, p, q, down)) = self.clip(e) {
+                let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                for (r, row) in sub.clone().zip(&mut rows[sub.start - self.first..]) {
+                    let yc = (r as f64 + 0.5) / self.ss;
+                    let x = p[0] + (yc - p[1]) * dx / dy;
+                    row.push(self.column(x) << 1 | down);
+                }
+            }
+        }
+    }
+
+    /// The band's rows the edge crosses, its upper and its lower point (the
+    /// rows are in the order of the points' y), and whether it goes down.
+    #[inline(always)]
+    fn clip(
+        &self,
+        (a, b, p, q): Edge,
+    ) -> Option<(std::ops::Range<usize>, [f64; 2], [f64; 2], u32)> {
+        let first = (a.min(b) as usize).max(self.first);
+        let last = (a.max(b) as usize).min(self.end);
+        if first >= last {
+            None
+        } else if a > b {
+            Some((first..last, q, p, 0))
+        } else {
+            Some((first..last, p, q, 1))
+        }
+    }
+
+    /// First column whose centre is at or past `x` (pixels), at most `limit`.
+    #[inline(always)]
+    fn column(&self, x: f64) -> u32 {
+        let x = x * self.ss - 0.5;
+        if x <= 0.0 {
+            return 0;
+        }
+        let i = x as usize;
+        if i >= self.limit {
+            self.limit as u32
+        } else {
+            i as u32 + u32::from(x > i as f64)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn collect_avx2(&self, edges: impl Iterator<Item = Edge>, rows: &mut [Vec<u32>]) {
+        use std::arch::x86_64::*;
+        let k = |v: f64| _mm256_set1_pd(v);
+        for e in edges {
+            let Some((sub, p, q, down)) = self.clip(e) else {
+                continue;
+            };
+            let (dx, dy) = (k(q[0] - p[0]), k(q[1] - p[1]));
+            let mut r = _mm256_add_pd(k(sub.start as f64), _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
+            for rows in rows[sub.start - self.first..sub.end - self.first].chunks_mut(4) {
+                let yc = _mm256_div_pd(_mm256_add_pd(r, k(0.5)), k(self.ss));
+                let rise = _mm256_mul_pd(_mm256_sub_pd(yc, k(p[1])), dx);
+                let x = _mm256_add_pd(k(p[0]), _mm256_div_pd(rise, dy));
+                // `column`: rounded up, within 0..=limit, 0 for NaN.
+                let x = _mm256_sub_pd(_mm256_mul_pd(x, k(self.ss)), k(0.5));
+                let x = _mm256_max_pd(x, _mm256_setzero_pd());
+                let x = _mm256_ceil_pd(_mm256_min_pd(x, k(self.limit as f64)));
+                let hit = _mm_or_si128(
+                    _mm_slli_epi32::<1>(_mm256_cvttpd_epi32(x)),
+                    _mm_set1_epi32(down as i32),
+                );
+                let mut hits = [0u32; 4];
+                _mm_storeu_si128(hits.as_mut_ptr().cast(), hit);
+                for (row, hit) in rows.iter_mut().zip(hits) {
+                    row.push(hit);
+                }
+                r = _mm256_add_pd(r, k(4.0));
+            }
+        }
+    }
+}
+
+/// Pixels per step of [`cover_span`].
+pub const COVER_STEP: usize = 8;
+wide!(
+    /// Raises the coverage of pixels to that by the stroke of `edge`, which
+    /// falls from 1 to 0 at the distance `reach`. `at`: the centre of the first
+    /// pixel. Steps that are `full` (all 1) are left out.
+    pub fn cover_span(
+        at: [f64; 2],
+        edge: ([f64; 2], [f64; 2]),
+        reach: f64,
+        cover: &mut [[f32; COVER_STEP]],
+        full: &mut [bool],
+    )
+);
+
 mod body {
+    use super::COVER_STEP;
+
+    #[inline(always)]
+    pub fn cover_span(
+        at: [f64; 2],
+        (a, b): ([f64; 2], [f64; 2]),
+        reach: f64,
+        cover: &mut [[f32; COVER_STEP]],
+        full: &mut [bool],
+    ) {
+        const PLACES: [f64; COVER_STEP] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        // `trace::seg_dist` for a row of points.
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        let down = (at[1] - a[1]) * dy;
+        for (i, (cover, full)) in cover.iter_mut().zip(full).enumerate() {
+            if *full {
+                continue;
+            }
+            let x0 = at[0] + (i * COVER_STEP) as f64;
+            let mut c = [0.0f32; COVER_STEP];
+            for (c, k) in c.iter_mut().zip(PLACES) {
+                let x = x0 + k;
+                let t = if len2 > 0.0 {
+                    (((x - a[0]) * dx + down) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (qx, qy) = (a[0] + t * dx - x, a[1] + t * dy - at[1]);
+                let d = (qx * qx + qy * qy).sqrt();
+                *c = (reach - d).clamp(0.0, 1.0) as f32;
+            }
+            let mut all = true;
+            for (cover, c) in cover.iter_mut().zip(c) {
+                *cover = if c > *cover { c } else { *cover };
+                all &= *cover == 1.0;
+            }
+            *full = all;
+        }
+    }
+
     /// Values computed at a time before something is done with them in order.
     const N: usize = 32;
 
@@ -516,9 +689,7 @@ mod body {
             let s = 1.0 - t;
             let b = bezier(q, t);
             let v = [b.0 - x[i], b.1 - y[i]];
-            let d1 = |k: usize| {
-                3.0 * (s * s * d(0, k) + 2.0 * s * t * d(1, k) + t * t * d(2, k))
-            };
+            let d1 = |k: usize| 3.0 * (s * s * d(0, k) + 2.0 * s * t * d(1, k) + t * t * d(2, k));
             let d2 = |k: usize| 6.0 * (s * e(0, k) + t * e(1, k));
             let (d1, d2) = ([d1(0), d1(1)], [d2(0), d2(1)]);
             let den = (d1[0] * d1[0] + d1[1] * d1[1]) + (v[0] * d2[0] + v[1] * d2[1]);
@@ -854,7 +1025,7 @@ pub mod plain {
                             sum += if l == label { k } else { 0 };
                         }
                     }
-                    if sum >= v.need && label != v.clear {
+                    if sum as u32 >= (v.total - sum) as u32 + v.margin as u32 && label != v.clear {
                         *bits &= !(1 << i);
                         line[64 * w + i] = label;
                         break;
@@ -1344,11 +1515,11 @@ mod avx2 {
         plain::equal_bits(a, b, out, w);
     }
 
-    /// Which of 16 pixels have at least `need` votes for their `label`. `first`
-    /// is the first pixel of the window of the first one.
+    /// The votes for each of 16 pixels' `label`. `first` is the first pixel of
+    /// the window of the first one.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn enough(v: &Votes, first: *const u16, label: __m256i) -> u64 {
+    unsafe fn count(v: &Votes, first: *const u16, label: __m256i) -> __m256i {
         let mut sum = _mm256_setzero_si256();
         for (dy, k) in v.weight.chunks_exact(v.side).enumerate() {
             let row = first.add(dy * v.stride);
@@ -1357,8 +1528,7 @@ mod avx2 {
                 sum = _mm256_add_epi16(sum, _mm256_and_si256(hit, _mm256_set1_epi16(k as i16)));
             }
         }
-        let need = _mm256_set1_epi16(v.need as i16);
-        bits16(_mm256_cmpeq_epi16(_mm256_max_epu16(sum, need), sum))
+        sum
     }
 
     /// A bit per 16-bit lane of a mask.
@@ -1371,8 +1541,20 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn majority_row(v: &Votes, at: usize, active: &mut [u64], line: &mut [u16]) {
-        let (r, stride) = (v.side / 2, v.stride);
+        let (r, stride) = (v.side / 2, v.stride as isize);
         let clear = _mm256_set1_epi16(v.clear as i16);
+        let margin = _mm256_set1_epi16(v.margin as i16);
+        let near = [
+            1,
+            -1,
+            stride,
+            -stride,
+            stride + 1,
+            stride - 1,
+            1 - stride,
+            -1 - stride,
+        ];
+        let same = |a, b| _mm256_cmpeq_epi16(a, b);
         for (w, bits) in active.iter_mut().enumerate() {
             for q in 0..4 {
                 let mut left = *bits >> (16 * q) & 0xffff;
@@ -1380,29 +1562,55 @@ mod avx2 {
                     continue;
                 }
                 let c = v.src.as_ptr().add(at + 64 * w + 16 * q);
-                let first = c.sub(r * stride + r);
-                let ld = |p: *const u16| _mm256_loadu_si256(p.cast());
-                let own = ld(c);
-                left &= !bits16(_mm256_cmpeq_epi16(own, clear));
-                if left != 0 {
-                    left &= !enough(v, first, own);
-                }
-                if left != 0 {
-                    let mut other = own;
-                    for p in [c.add(stride), c.sub(stride), c.add(1), c.sub(1)] {
-                        let l = ld(p);
-                        other = _mm256_blendv_epi8(l, other, _mm256_cmpeq_epi16(l, own));
-                    }
-                    let voted = !bits16(_mm256_cmpeq_epi16(other, clear));
-                    let mut won = left & voted & enough(v, first, other);
+                let first = c.sub(r * v.stride + r);
+                let own = _mm256_loadu_si256(c.cast());
+                left &= !bits16(same(own, clear));
+                // The leading label with its votes, the most votes of another
+                // one, and those of the labels not looked at yet.
+                let mut label = own;
+                let mut best = count(v, first, own);
+                let mut second = _mm256_setzero_si256();
+                let mut rest = _mm256_sub_epi16(_mm256_set1_epi16(v.total as i16), best);
+                let mut seen = [own; 9];
+                let mut k = 0;
+                loop {
+                    let need = _mm256_adds_epu16(_mm256_max_epu16(second, rest), margin);
+                    let mut won = left & bits16(same(_mm256_max_epu16(best, need), best));
                     left &= !won;
-                    let mut label = [0u16; 16];
-                    _mm256_storeu_si256(label.as_mut_ptr().cast(), other);
+                    let mut to = [0u16; 16];
+                    _mm256_storeu_si256(to.as_mut_ptr().cast(), label);
                     while won != 0 {
                         let i = won.trailing_zeros() as usize;
                         won &= won - 1;
-                        line[64 * w + 16 * q + i] = label[i];
+                        line[64 * w + 16 * q + i] = to[i];
                     }
+                    // The next label that some pixel left has not looked at.
+                    let mut next = None;
+                    while left != 0 && k < near.len() && next.is_none() {
+                        let l = _mm256_loadu_si256(c.offset(near[k]).cast());
+                        let mut old = same(l, own);
+                        for &s in &seen[1..=k] {
+                            old = _mm256_or_si256(old, same(l, s));
+                        }
+                        k += 1;
+                        seen[k] = l;
+                        if left & !bits16(old) != 0 {
+                            next = Some((l, old));
+                        }
+                    }
+                    let Some((l, old)) = next else {
+                        break;
+                    };
+                    let votes = _mm256_andnot_si256(old, count(v, first, l));
+                    rest = _mm256_sub_epi16(rest, votes);
+                    let votes = _mm256_andnot_si256(same(l, clear), votes);
+                    let ahead = _mm256_andnot_si256(
+                        same(votes, best),
+                        same(_mm256_max_epu16(votes, best), votes),
+                    );
+                    second = _mm256_max_epu16(second, _mm256_min_epu16(votes, best));
+                    best = _mm256_max_epu16(best, votes);
+                    label = _mm256_blendv_epi8(label, l, ahead);
                 }
                 *bits = *bits & !(0xffff << (16 * q)) | left << (16 * q);
             }

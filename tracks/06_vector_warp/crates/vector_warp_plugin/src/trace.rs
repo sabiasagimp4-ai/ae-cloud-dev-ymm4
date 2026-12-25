@@ -850,7 +850,12 @@ impl Track {
         for _ in 0..ROUNDS {
             for k in [LAMBDA, MU] {
                 for v in [&mut self.x, &mut self.y] {
-                    kernels::relax(&v[from - 1..=to], &fixed[free.clone()], k, &mut next[from..]);
+                    kernels::relax(
+                        &v[from - 1..=to],
+                        &fixed[free.clone()],
+                        k,
+                        &mut next[from..],
+                    );
                     v[from..to].copy_from_slice(&next[from..]);
                     if self.closed {
                         v[WIN - 1] = v[WIN + n - 1];
@@ -1268,7 +1273,11 @@ pub fn contours(chains: &[Chain]) -> Vec<Contour> {
 /// The closed path of a contour: its chains' anchors joined end to end.
 pub fn contour_path(chains: &[Chain], contour: &Contour) -> Vec<Anchor> {
     let anchors = |ci: u32| &chains[ci as usize].anchors;
-    let total = contour.chains.iter().map(|&(ci, _)| anchors(ci).len()).sum();
+    let total = contour
+        .chains
+        .iter()
+        .map(|&(ci, _)| anchors(ci).len())
+        .sum();
     let mut path: Vec<Anchor> = Vec::with_capacity(total);
     for &(ci, rev) in &contour.chains {
         let a = anchors(ci);
@@ -1277,7 +1286,11 @@ pub fn contour_path(chains: &[Chain], contour: &Contour) -> Vec<Anchor> {
             hin: a.hout,
             hout: a.hin,
         };
-        let Some(first) = (if rev { a.last().map(turned) } else { a.first().copied() }) else {
+        let Some(first) = (if rev {
+            a.last().map(turned)
+        } else {
+            a.first().copied()
+        }) else {
             continue;
         };
         match path.last_mut() {

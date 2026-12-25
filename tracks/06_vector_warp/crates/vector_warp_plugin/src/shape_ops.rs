@@ -23,7 +23,7 @@ use ae_detmath::{hash3, value3};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Popup values are 1-based. Append only.
 macro_rules! popup_enum {
@@ -411,17 +411,21 @@ pub fn twist(path: &[Anchor], angle: f64, center: Pt, radius: f64, step: f64) ->
 
 const FLOW_CACHE_SHARDS: usize = 64;
 type CubicKey = [[u64; 2]; 4];
+/// A mapped cubic, set once by the path that met it first.
+type Mapped = Arc<OnceLock<Box<[Pt]>>>;
 
 #[derive(Default)]
 struct FlowCache {
     points: usize,
-    segments: HashMap<CubicKey, Box<[Pt]>>,
+    segments: HashMap<CubicKey, Mapped>,
 }
 
 /// A render's flow and its canonical, shared edge trajectories. The cache
 /// holds at most 32 MiB of points plus its keys. When full, new trajectories
-/// are evaluated on demand. Locking per shard lets unrelated cubics run in
-/// parallel and prevents double integration when both sides arrive together.
+/// are evaluated on demand. A path first claims its cubics that nobody has
+/// mapped yet, maps them together, and only then waits for those that others
+/// have claimed: no double integration when both sides arrive together, and
+/// nobody waits for a path that waits.
 pub struct Turbulence {
     flow: PreparedFlow,
     step: f64,
@@ -454,30 +458,57 @@ impl Turbulence {
         if path.len() < 2 {
             return path.to_vec();
         }
-        let mut pts = Vec::new();
         let mut scratch = FlowScratch::default();
-        let mut map = |p| self.flow.map(p, &mut scratch);
+        const POINTS_PER_SHARD: usize = (2 * 1024 * 1024) / FLOW_CACHE_SHARDS;
+        let mut mine: Vec<([Pt; 4], Mapped)> = Vec::new();
+        let mut parts: Vec<([Pt; 4], bool, Mapped)> = Vec::with_capacity(path.len());
         for (a, b) in path.iter().zip(path.iter().cycle().skip(1)) {
             let (q, rev) = canonical(a, b);
             let key = q.map(|p| p.map(f64::to_bits));
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
             let shard = hash.finish() as usize % FLOW_CACHE_SHARDS;
-            let cache = self.cache[shard].lock().expect("flow cache");
-            if let Some(mapped) = cache.segments.get(&key) {
-                append_mapped(&mut pts, mapped, rev);
-                continue;
+            let mut cache = self.cache[shard].lock().expect("flow cache");
+            let mapped = match cache.segments.get(&key) {
+                Some(mapped) => Arc::clone(mapped),
+                None => {
+                    let new = Mapped::default();
+                    mine.push((q, Arc::clone(&new)));
+                    // A cubic can spend up to the refinement cap plus its
+                    // initial points.
+                    if cache.points <= POINTS_PER_SHARD - 2 * MAX_SEGMENT_POINTS {
+                        cache.points += segment_steps(&q, self.step) + 1;
+                        cache.segments.insert(key, Arc::clone(&new));
+                    }
+                    new
+                }
+            };
+            parts.push((q, rev, mapped));
+        }
+        let cubics: Vec<[Pt; 4]> = mine.iter().map(|m| m.0).collect();
+        let mut map = |pts: &mut [Pt]| self.flow.map_all(pts, &mut scratch);
+        for ((_, slot), pts) in mine
+            .iter()
+            .zip(mapped_segments(&cubics, &mut map, self.step))
+        {
+            // Nobody else sets a claimed cubic.
+            let _ = slot.set(pts.into_boxed_slice());
+        }
+        let mut pts = Vec::new();
+        for (q, rev, mapped) in &parts {
+            let mut tries = 0;
+            while mapped.get().is_none() && tries < 100_000 {
+                std::thread::yield_now();
+                tries += 1;
             }
-            const POINTS_PER_SHARD: usize = (2 * 1024 * 1024) / FLOW_CACHE_SHARDS;
-            // A cubic can spend up to the refinement cap plus its initial
-            // points. Release a full shard before doing any more integration.
-            let cache =
-                (cache.points <= POINTS_PER_SHARD - 2 * MAX_SEGMENT_POINTS).then_some(cache);
-            let mapped = mapped_segment(&q, &mut map, self.step, 8);
-            append_mapped(&mut pts, &mapped, rev);
-            if let Some(mut cache) = cache {
-                cache.points += mapped.len();
-                cache.segments.insert(key, mapped.into_boxed_slice());
+            match mapped.get() {
+                Some(m) => append_mapped(&mut pts, m, *rev),
+                // Never wait for good (the other path may have failed).
+                None => append_mapped(
+                    &mut pts,
+                    &mapped_segments(&[*q], &mut map, self.step)[0],
+                    *rev,
+                ),
             }
         }
         pts.dedup();
@@ -508,11 +539,98 @@ fn refine_mapped(
     refine_mapped(q, (tm, t.1), (mm, m.1), map, step, depth - 1, out);
 }
 
-/// Mapped points of a canonical cubic, including both ends. Split before
-/// advection, then refine any pieces that stretched past the same step.
-fn mapped_segment(q: &[Pt; 4], map: &mut impl FnMut(Pt) -> Pt, step: f64, depth: u32) -> Vec<Pt> {
+/// Into how many pieces a cubic is cut before it is mapped.
+fn segment_steps(q: &[Pt; 4], step: f64) -> usize {
     let l = len(sub(q[1], q[0])) + len(sub(q[2], q[1])) + len(sub(q[3], q[2]));
-    let n = ((l / step).ceil() as usize).clamp(1, MAX_SEGMENT_POINTS / 2);
+    ((l / step).ceil() as usize).clamp(1, MAX_SEGMENT_POINTS / 2)
+}
+
+/// How often a piece is halved at most.
+const REFINE_DEPTH: u32 = 8;
+
+/// Mapped points of canonical cubics, including both ends. Split before
+/// advection, then refine any pieces that stretched past the same step. `map`
+/// gets the points of all cubics together, one round of halving after the
+/// other; the result is that of going along each cubic (`refine_mapped`).
+fn mapped_segments(cubics: &[[Pt; 4]], map: &mut impl FnMut(&mut [Pt]), step: f64) -> Vec<Vec<Pt>> {
+    // The points of cubic `c`, by their parameter, in the order they are found.
+    let mut found: Vec<Vec<(f64, Pt)>> = Vec::with_capacity(cubics.len());
+    let mut pts: Vec<Pt> = Vec::new();
+    for q in cubics {
+        let n = segment_steps(q, step);
+        let mut list = Vec::with_capacity(2 * n + 2);
+        for j in 0..=n {
+            let t = j as f64 / n as f64;
+            list.push((t, [0.0; 2]));
+            pts.push(match j {
+                0 => q[0],
+                j if j == n => q[3],
+                _ => bezier(q, t),
+            });
+        }
+        found.push(list);
+    }
+    map(&mut pts);
+    // The pieces that are still too long.
+    let mut open: Vec<(usize, (f64, Pt), (f64, Pt))> = Vec::new();
+    let long = |a: Pt, b: Pt| !(len(sub(b, a)) <= step);
+    let mut mapped = pts.iter();
+    for (c, list) in found.iter_mut().enumerate() {
+        for (e, &m) in list.iter_mut().zip(&mut mapped) {
+            e.1 = m;
+        }
+        for w in list.windows(2).filter(|w| long(w[0].1, w[1].1)) {
+            open.push((c, w[0], w[1]));
+        }
+    }
+    for _ in 0..REFINE_DEPTH {
+        if open.is_empty() {
+            break;
+        }
+        let middle = |a: &(f64, Pt), b: &(f64, Pt)| 0.5 * (a.0 + b.0);
+        pts.clear();
+        pts.extend(
+            open.iter()
+                .map(|(c, a, b)| bezier(&cubics[*c], middle(a, b))),
+        );
+        map(&mut pts);
+        let mut next = Vec::with_capacity(2 * open.len());
+        for ((c, a, b), &m) in open.iter().zip(&pts) {
+            // A cubic that reaches the cap is done again below.
+            if found[*c].len() >= MAX_SEGMENT_POINTS {
+                continue;
+            }
+            let mid = (middle(a, b), m);
+            found[*c].push(mid);
+            if long(a.1, m) {
+                next.push((*c, *a, mid));
+            }
+            if long(m, b.1) {
+                next.push((*c, mid, *b));
+            }
+        }
+        open = next;
+    }
+    let mut out = Vec::with_capacity(cubics.len());
+    for (q, mut list) in cubics.iter().zip(found) {
+        if list.len() >= MAX_SEGMENT_POINTS {
+            let mut one = |p: Pt| {
+                let mut p = [p];
+                map(&mut p);
+                p[0]
+            };
+            out.push(mapped_segment(q, &mut one, step, REFINE_DEPTH));
+        } else {
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out.push(list.into_iter().map(|e| e.1).collect());
+        }
+    }
+    out
+}
+
+/// Mapped points of one canonical cubic, found along the way.
+fn mapped_segment(q: &[Pt; 4], map: &mut impl FnMut(Pt) -> Pt, step: f64, depth: u32) -> Vec<Pt> {
+    let n = segment_steps(q, step);
     let mut prev = (0.0, map(q[0]));
     let mut out = Vec::with_capacity(n + 1);
     out.push(prev.1);
@@ -541,7 +659,7 @@ fn map_path(path: &[Anchor], map: &mut impl FnMut(Pt) -> Pt, step: f64) -> Vec<A
     let mut pts = Vec::new();
     for (a, b) in path.iter().zip(path.iter().cycle().skip(1)) {
         let (q, rev) = canonical(a, b);
-        append_mapped(&mut pts, &mapped_segment(&q, map, step, 8), rev);
+        append_mapped(&mut pts, &mapped_segment(&q, map, step, REFINE_DEPTH), rev);
     }
     pts.dedup();
     corners(&pts)

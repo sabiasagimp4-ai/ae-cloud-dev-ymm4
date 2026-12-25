@@ -297,14 +297,14 @@ pub fn in_blocks<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Syn
 
 /// Lists of numbers, end to end in one buffer.
 #[derive(Default)]
-struct Lists {
+pub struct Lists {
     starts: Vec<u32>,
     items: Vec<u32>,
 }
 
 impl Lists {
     /// `n` lists from pairs (list, item), which are gone through twice.
-    fn new<I: Iterator<Item = (usize, u32)>>(n: usize, pairs: impl Fn() -> I) -> Self {
+    pub fn new<I: Iterator<Item = (usize, u32)>>(n: usize, pairs: impl Fn() -> I) -> Self {
         let mut starts = vec![0u32; n + 1];
         for (l, _) in pairs() {
             starts[l + 1] += 1;
@@ -321,7 +321,7 @@ impl Lists {
         Self { starts, items }
     }
 
-    fn get(&self, l: usize) -> &[u32] {
+    pub fn get(&self, l: usize) -> &[u32] {
         &self.items[self.starts[l] as usize..self.starts[l + 1] as usize]
     }
 }
@@ -679,6 +679,13 @@ impl ScanPoly {
     }
 }
 
+/// The edges of a closed polygon.
+pub fn edges(pts: &[Pt]) -> impl Iterator<Item = (Pt, Pt)> + '_ {
+    let steps = pts.windows(2).map(|w| (w[0], w[1]));
+    let last = pts.first().map(|&p| (pts[pts.len() - 1], p));
+    steps.chain(last)
+}
+
 /// Calls `sink(row, x0, x1)` for every run of sub-samples the polygon covers.
 fn fill(
     poly: &Poly,
@@ -691,56 +698,46 @@ fn fill(
 ) {
     let base_y = band * SUB_ROWS;
     let pts = &poly.pts;
-    let mut edge = |i: usize, next: usize| {
-        let (a, b) = (scan.rows[i] as usize, scan.rows[next] as usize);
-        // The rows are in the order of the points' y.
-        let (up, a, b) = (a > b, a.min(b), a.max(b));
-        let (first, last) = (a.max(base_y), b.min(base_y + sub_rows));
-        if first >= last {
-            return;
-        }
-        let (p, q) = if up {
-            (pts[next], pts[i])
-        } else {
-            (pts[i], pts[next])
-        };
-        let dx = q[0] - p[0];
-        let dy = q[1] - p[1];
-        for (r, row) in (first..last).zip(hits[first - base_y..].iter_mut()) {
-            let yc = (r as f64 + 0.5) / SS as f64;
-            let x = p[0] + (yc - p[1]) * dx / dy;
-            // Crossings quantized to the same column can be ordered either
-            // way: any spans between them contain zero sub-sample centres.
-            row.push((sample_index(x, sw) as u32) << 1 | u32::from(!up));
-        }
-    };
+    let scale = kernels::Crossings::new(SS, sw, base_y, sub_rows);
+    let ends = |i: usize, next: usize| (scan.rows[i], scan.rows[next], pts[i], pts[next]);
     if scan.short_edges.starts.is_empty() {
-        for i in 1..pts.len() {
-            edge(i - 1, i);
-        }
-        if !pts.is_empty() {
-            edge(pts.len() - 1, 0);
-        }
+        let last = pts.len().wrapping_sub(1);
+        let edges = (1..pts.len()).map(|i| ends(i - 1, i));
+        scale.collect(edges.chain((!pts.is_empty()).then(|| ends(last, 0))), hits);
     } else {
         let short = scan.short_edges.get(band - scan.bands.start);
-        for &i in short.iter().chain(&scan.long_edges) {
+        let edges = short.iter().chain(&scan.long_edges).map(|&i| {
             let i = i as usize;
-            edge(i, if i + 1 == pts.len() { 0 } else { i + 1 });
-        }
+            ends(i, if i + 1 == pts.len() { 0 } else { i + 1 })
+        });
+        scale.collect(edges, hits);
     }
 
     for (r, row) in hits[..sub_rows].iter_mut().enumerate() {
-        row.sort_unstable();
+        if let [a, b] = &mut row[..] {
+            if a > b {
+                std::mem::swap(a, b);
+            }
+        } else {
+            row.sort_unstable();
+        }
+        if poly.sign == 0 {
+            // Every crossing changes the parity.
+            for run in row.chunks_exact(2) {
+                let (a, b) = (run[0] >> 1, run[1] >> 1);
+                if b > a {
+                    sink(r, a as usize, b as usize);
+                }
+            }
+            row.clear();
+            continue;
+        }
         let mut winding = 0;
         let mut start = 0;
         let mut inside = false;
         for &hit in row.iter() {
             winding += if hit & 1 != 0 { 1 } else { -1 };
-            let now = if poly.sign == 0 {
-                winding & 1 != 0
-            } else {
-                winding * poly.sign > 0
-            };
+            let now = winding * poly.sign > 0;
             let column = hit >> 1;
             if now && !inside {
                 start = column;
