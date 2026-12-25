@@ -1,0 +1,70 @@
+namespace astigmatism
+
+/// [`anamorphic.colours`].
+@export("fx_linear_colours") pub fn linear_colours(src: [f32], mut out: [f32]) -> i32 {
+    anamorphic.colours(src, mut out)
+    0
+}
+
+/// [`anamorphic.sums`]: both polar blurs.
+@export("fx_blur") pub fn blur(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) -> i32 {
+    anamorphic.sums(src, starts, kernel, mut out)
+    0
+}
+
+/// [`unwrap`] of r g b pixels, with `place` the centre and direction.
+@export("fx_unwrap_row") pub fn unwrap_row(f: [f32], w: u64, h: u64, place: [f32], mut out: [f32]) -> i32 {
+    unwrap(f, 3, w, h, place[0], place[1], place[2], place[3], mut out)
+    0
+}
+
+/// [`locate`].
+@export("fx_locate_row") pub fn locate_row(
+    y: f32, cx: f32, cy: f32, nt: f64, mut angle: [f32], mut radius: [f32]
+) -> i32 {
+    locate(y, cx, cy, nt, mut angle, mut radius)
+    0
+}
+
+@inline(always) fn unit(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// The sRGB colours of a row whose pixels lie at `angle` and `radius`: the
+/// originals `src` (r g b), covered by the tangential blur `tan` inside the
+/// focus ring and by the radial blur `rad` outside it. `mix` holds the largest
+/// radius, both limits of the ring in units of it and the gain, `both` asks
+/// for both blurs also where one has no weight.
+@export("fx_mix_row") pub fn mix_row(
+    src: [f32], tan: [f32], rad: [f32], nr: u64, nt: u64, angle: [f32], radius: [f32],
+    mix: [f32], both: i32, mut out: [f32]
+) -> i32 {
+    let n = angle.len()
+    let part: [f32; 32] = [0.0; 32]
+    let x: u64 = 0
+    while x < n {
+        let count = std.num.min(n - x, 8u64)
+        for j in 0..count {
+            let r = radius[x + j]
+            let rn = if mix[0] > 0.0 { r / mix[0] } else { 0.0 }
+            let t = unit((rn - mix[1]) / (mix[2] - mix[1]))
+            let weight = t * t * (3.0 - 2.0 * t)
+            let strength = unit(std.num.min(0.25 + rn, 1.0) * mix[3])
+            let a = v4(0.0)
+            let b = a
+            if weight < 1.0 || both != 0 { a = sample(tan, 3, nr, nt, angle[x + j], r) }
+            if weight > 0.0 || both != 0 { b = sample(rad, 3, nr, nt, angle[x + j], r) }
+            let direc = v4(1.0 - weight) * a + v4(weight) * b
+            let v = v4(1.0 - strength) * at4(src, 3 * (x + j)) + v4(strength) * direc
+            v.store_slice(mut part, 4 * j)
+        }
+        for j in 0..4 {
+            shared.linear_to_srgb8(std.simd.f32x8.load_slice(part, 8 * j)).store_slice(mut part, 8 * j)
+        }
+        for j in 0..count {
+            out[4 * (x + j)] = part[4 * j]
+            out[4 * (x + j) + 1] = part[4 * j + 1]
+            out[4 * (x + j) + 2] = part[4 * j + 2]
+        }
+        x += count
+    }
+    0
+}

@@ -8,7 +8,7 @@ namespace anamorphic
 /// `out[p] = sum over i of kernel[i] * src[starts[i] + p]`, added up in kernel
 /// order from 0. The sums of 96 neighbouring outputs stay in registers while
 /// the kernel runs over them.
-@export("fx_weigh") pub fn weigh(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) -> i32 {
+@inline(always) pub fn sums(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) {
     let n = out.len()
     let taps = kernel.len()
     let p: u64 = 0
@@ -68,6 +68,11 @@ namespace anamorphic
         out[p] = a
         p += 1
     }
+}
+
+/// [`sums`].
+@export("fx_weigh") pub fn weigh(src: [f32], starts: [u64], kernel: [f32], mut out: [f32]) -> i32 {
+    sums(src, starts, kernel, mut out)
     0
 }
 
@@ -221,7 +226,7 @@ namespace anamorphic
 
 /// The colours of straight RGBA pixels in linear light, r g b per pixel.
 /// Any finite values.
-@export("fx_linear_rgb") pub fn linear_rgb(src: [f32], mut out: [f32]) -> i32 {
+@inline(always) pub fn colours(src: [f32], mut out: [f32]) {
     let n = src.len() / 4
     let x: u64 = 0
     let v: [f32; 24] = [0.0; 24]
@@ -240,6 +245,11 @@ namespace anamorphic
         }
         x += count
     }
+}
+
+/// [`colours`].
+@export("fx_linear_rgb") pub fn linear_rgb(src: [f32], mut out: [f32]) -> i32 {
+    colours(src, mut out)
     0
 }
 

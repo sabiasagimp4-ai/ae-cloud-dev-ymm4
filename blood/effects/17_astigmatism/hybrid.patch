@@ -1,0 +1,327 @@
+diff --git a/tracks/17_astigmatism/crates/astigmatism_plugin/src/effect.rs b/tracks/17_astigmatism/crates/astigmatism_plugin/src/effect.rs
+index 53561de..97c7d88 100644
+--- a/tracks/17_astigmatism/crates/astigmatism_plugin/src/effect.rs
++++ b/tracks/17_astigmatism/crates/astigmatism_plugin/src/effect.rs
+@@ -56,10 +56,8 @@
+ pub use ae_plugin_kit::geometry::Region;
+ pub use ae_plugin_kit::image::Image;
+ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+-use ae_plugin_kit::imaging::polar::{
+-    blur_radius, blur_theta, sample_polar, theta_samples, to_polar,
+-};
+-use ae_plugin_kit::imaging::{gaussian_kernel, linear_to_srgb, smoothstep32, srgb_to_linear};
++use ae_plugin_kit::imaging::polar::theta_samples;
++use ae_plugin_kit::imaging::{gaussian_kernel, reflect_index};
+ use ae_plugin_kit::parallel::{
+     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+ };
+@@ -199,18 +197,12 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     if s.amount == 0.0 {
+         return clean;
+     }
+-    // To linear light.
+-    let lin: Vec<[f32; 3]> = clean
+-        .pixels
+-        .iter()
+-        .map(|p| {
+-            [
+-                srgb_to_linear(p[0]),
+-                srgb_to_linear(p[1]),
+-                srgb_to_linear(p[2]),
+-            ]
+-        })
+-        .collect();
++    // To linear light; the kernels read a pixel of three values as four.
++    let mut lin = vec![[0.0f32; CH]; w * h + 1];
++    for_each_row_chunk(&mut lin[..w * h], w, workers, |y0, rows| {
++        let src = clean.pixels[y0 * w..][..rows.len()].as_flattened();
++        fx::linear_colours(src, rows.as_flattened_mut());
++    });
+     // Geometry: the centre in pixels, the farthest corner distance
+     // (the prototype's r.max() at the default centre), and one polar
+     // column per pixel of radius out to just past that corner.
+@@ -222,10 +214,28 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     let nr = (rmax.ceil() as usize + 1).max(1);
+     let nt = theta_samples(nr, N_THETA, POLAR_PIXEL_CAP);
+     // Unwrap, blur both ways in polar space.
+-    let polar = to_polar(&lin, w, h, cx, cy, nr, nt, workers);
++    let polar = unwrap(&lin, (w, h), (cx, cy), nr, nt, workers);
+     let kernel = gaussian_kernel(s.blur as f64);
+-    let p_rad = blur_radius(&polar, nr, nt, &kernel, workers);
+-    let p_tan = blur_theta(&polar, nr, nt, &kernel, workers);
++    let p_tan = blur_angle(&polar, nr, nt, &kernel, workers);
++    let mut p_rad = vec![[0.0f32; CH]; nr * (nt + 1)];
++    for_each_row_chunk(&mut p_rad[..nr * nt], nr, workers, |t0, rows| {
++        let r = kernel.len() / 2;
++        let starts: Vec<usize> = (0..kernel.len()).map(|i| i * CH).collect();
++        let mut padded = vec![[0.0f32; CH]; nr + 2 * r];
++        for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
++            let polar = &polar[t * nr..][..nr];
++            padded[r..][..nr].copy_from_slice(polar);
++            for p in (0..r).chain(r + nr..nr + 2 * r) {
++                padded[p] = polar[reflect_index(p as isize - r as isize, nr)];
++            }
++            fx::blur(
++                padded.as_flattened(),
++                &starts,
++                &kernel,
++                row.as_flattened_mut(),
++            );
++        }
++    });
+     drop(polar);
+     // Map back and mix, per pixel: inside the focus ring the
+     // tangential blur wins, outside it the radial blur wins.
+@@ -233,41 +243,222 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     let ring_lo = focus - FOCUS_HALF_WIDTH;
+     let ring_hi = focus + FOCUS_HALF_WIDTH;
+     let gain = STRENGTH_GAIN * (s.amount / 100.0);
+-    let mut pixels = vec![[0.0f32; 4]; w * h];
+-    for_each_row_chunk(&mut pixels, w, workers, |y0, chunk| {
+-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
+-            let y = y0 + dy;
+-            for (x, px) in row.iter_mut().enumerate() {
+-                let dx = x as f32 - cx;
+-                let dyy = y as f32 - cy;
+-                let r = (dx * dx + dyy * dyy).sqrt();
+-                let rn = if rmax > 0.0 { r / rmax } else { 0.0 };
+-                // Deterministic atan2 (ae_detmath, no libm), as in
+-                // track 14's from_polar.
+-                let t = ae_detmath::atan2(dyy as f64, dx as f64);
+-                let t = if t < 0.0 {
+-                    t + std::f64::consts::TAU
+-                } else {
+-                    t
+-                };
+-                let ft = (t / std::f64::consts::TAU * nt as f64) as f32;
+-                let a_rad = sample_polar(&p_rad, nr, nt, ft, r);
+-                let a_tan = sample_polar(&p_tan, nr, nt, ft, r);
+-                let wgt = smoothstep32(ring_lo, ring_hi, rn);
+-                let strength = ((STRENGTH_OFFSET + rn).min(1.0) * gain).clamp(0.0, 1.0);
+-                let src = lin[y * w + x];
+-                let mut rgb = [0.0f32; 3];
+-                for c in 0..3 {
+-                    let direc = (1.0 - wgt) * a_tan[c] + wgt * a_rad[c];
+-                    rgb[c] = linear_to_srgb((1.0 - strength) * src[c] + strength * direc);
+-                }
+-                *px = [rgb[0], rgb[1], rgb[2], clean.pixels[y * w + x][3]];
+-            }
++    // Where a blur has no weight its samples count only if they may not be
++    // finite.
++    let both = !lin.as_flattened().iter().all(|v| v.abs() <= 1.0e30);
++    let mut pixels = clean.pixels;
++    for_each_row_chunk(&mut pixels, w, workers, |y0, rows| {
++        let (mut angle, mut radius) = (vec![0.0f32; w], vec![0.0f32; w]);
++        for (y, row) in (y0..).zip(rows.chunks_exact_mut(w)) {
++            fx::locate_row(y as f32, (cx, cy), nt, &mut angle, &mut radius);
++            fx::mix_row(
++                lin[y * w..][..w + 1].as_flattened(),
++                [p_tan.as_flattened(), p_rad.as_flattened()],
++                (nr, nt),
++                (&angle, &radius),
++                [rmax, ring_lo, ring_hi, gain],
++                both,
++                row.as_flattened_mut(),
++            );
+         }
+     });
+     Image::new(w, h, pixels)
+ }
+ 
++/// Channels of the images in linear light.
++const CH: usize = 3;
++
++/// The frame around (`cx`, `cy`) in polar space, and one more row of zeros.
++#[allow(clippy::too_many_arguments)]
++fn unwrap(
++    f: &[[f32; CH]],
++    (w, h): (usize, usize),
++    (cx, cy): (f32, f32),
++    nr: usize,
++    nt: usize,
++    workers: usize,
++) -> Vec<[f32; CH]> {
++    let mut polar = vec![[0.0f32; CH]; nr * (nt + 1)];
++    for_each_row_chunk(&mut polar[..nr * nt], nr, workers, |t0, rows| {
++        for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
++            let angle = std::f64::consts::TAU * t as f64 / nt as f64;
++            let (sin, cos) = ae_detmath::sin_cos(angle);
++            let place = [cx, cy, cos as f32, sin as f32];
++            fx::unwrap_row(f.as_flattened(), (w, h), place, row.as_flattened_mut());
++        }
++    });
++    polar
++}
++
++/// The polar image convolved with `kernel` along the angle, and one more row
++/// of zeros.
++fn blur_angle(
++    polar: &[[f32; CH]],
++    nr: usize,
++    nt: usize,
++    kernel: &[f32],
++    workers: usize,
++) -> Vec<[f32; CH]> {
++    let r = kernel.len() / 2;
++    let mut out = vec![[0.0f32; CH]; nr * (nt + 1)];
++    for_each_row_chunk(&mut out[..nr * nt], nr, workers, |t0, rows| {
++        let mut starts = Vec::new();
++        for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
++            starts.clear();
++            starts.extend((0..kernel.len()).map(|i| {
++                let t = (t as isize + i as isize - r as isize).rem_euclid(nt as isize);
++                t as usize * nr * CH
++            }));
++            fx::blur(
++                polar.as_flattened(),
++                &starts,
++                kernel,
++                row.as_flattened_mut(),
++            );
++        }
++    });
++    out
++}
++
++/// The kernels in blood/effects/17_astigmatism.
++mod fx {
++    #[link(name = "blood_astigmatism")]
++    extern "C" {
++        fn fx_linear_colours(s: *const f32, sn: usize, d: *mut f32, dn: usize) -> i32;
++        fn fx_blur(
++            s: *const f32,
++            sn: usize,
++            at: *const usize,
++            atn: usize,
++            k: *const f32,
++            kn: usize,
++            d: *mut f32,
++            dn: usize,
++        ) -> i32;
++        fn fx_unwrap_row(
++            s: *const f32,
++            sn: usize,
++            w: usize,
++            h: usize,
++            place: *const f32,
++            pn: usize,
++            d: *mut f32,
++            dn: usize,
++        ) -> i32;
++        fn fx_locate_row(
++            y: f32,
++            cx: f32,
++            cy: f32,
++            nt: f64,
++            angle: *mut f32,
++            an: usize,
++            radius: *mut f32,
++            rn: usize,
++        ) -> i32;
++        fn fx_mix_row(
++            src: *const f32,
++            sn: usize,
++            tan: *const f32,
++            tn: usize,
++            rad: *const f32,
++            radn: usize,
++            nr: usize,
++            nt: usize,
++            angle: *const f32,
++            an: usize,
++            radius: *const f32,
++            rn: usize,
++            mix: *const f32,
++            mn: usize,
++            both: i32,
++            d: *mut f32,
++            dn: usize,
++        ) -> i32;
++    }
++
++    pub fn linear_colours(s: &[f32], d: &mut [f32]) {
++        // SAFETY: slices, here and below.
++        unsafe { fx_linear_colours(s.as_ptr(), s.len(), d.as_mut_ptr(), d.len()) };
++    }
++
++    pub fn blur(s: &[f32], at: &[usize], k: &[f32], d: &mut [f32]) {
++        unsafe {
++            fx_blur(
++                s.as_ptr(),
++                s.len(),
++                at.as_ptr(),
++                at.len(),
++                k.as_ptr(),
++                k.len(),
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++
++    pub fn unwrap_row(s: &[f32], (w, h): (usize, usize), place: [f32; 4], d: &mut [f32]) {
++        unsafe {
++            fx_unwrap_row(
++                s.as_ptr(),
++                s.len(),
++                w,
++                h,
++                place.as_ptr(),
++                4,
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++
++    pub fn locate_row(y: f32, (cx, cy): (f32, f32), nt: usize, a: &mut [f32], r: &mut [f32]) {
++        unsafe {
++            fx_locate_row(
++                y,
++                cx,
++                cy,
++                nt as f64,
++                a.as_mut_ptr(),
++                a.len(),
++                r.as_mut_ptr(),
++                r.len(),
++            )
++        };
++    }
++
++    pub fn mix_row(
++        src: &[f32],
++        [tan, rad]: [&[f32]; 2],
++        (nr, nt): (usize, usize),
++        (angle, radius): (&[f32], &[f32]),
++        mix: [f32; 4],
++        both: bool,
++        d: &mut [f32],
++    ) {
++        unsafe {
++            fx_mix_row(
++                src.as_ptr(),
++                src.len(),
++                tan.as_ptr(),
++                tan.len(),
++                rad.as_ptr(),
++                rad.len(),
++                nr,
++                nt,
++                angle.as_ptr(),
++                angle.len(),
++                radius.as_ptr(),
++                radius.len(),
++                mix.as_ptr(),
++                4,
++                both as i32,
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

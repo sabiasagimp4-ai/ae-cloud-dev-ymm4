@@ -1,0 +1,7 @@
+Package {
+    name: "astigmatism"
+    ffi: Ffi { symbols: ["fx_*"] }
+    deps: [
+        Dep { name: "shared", source: .Path { path: "../../shared" } },
+        Dep { name: "anamorphic", source: .Path { path: "../15_anamorphic" } }]
+}
