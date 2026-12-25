@@ -334,25 +334,37 @@ vectorised! {
         const N: usize = 64;
         for (g, out) in out.chunks_mut(N).enumerate() {
             let (n, from) = (out.len(), g * N);
+            if valid.is_none() {
+                // The weights add up to the same everywhere.
+                let mut total = 0.0f32;
+                taps.iter().for_each(|tap| total += tap.weight);
+                let here = &v[1][from + 1..][..n];
+                let mut acc = [0.0f32; N];
+                for tap in taps {
+                    let v = &v[(tap.dy + 1) as usize][from + (tap.dx + 1) as usize..][..n];
+                    for i in 0..n {
+                        acc[i] += v[i] * tap.weight;
+                    }
+                }
+                for i in 0..n {
+                    let large = if total > 0.0 { acc[i] / total } else { here[i] };
+                    let dog = here[i] - large;
+                    let line = if invert { dog > threshold } else { dog < -threshold };
+                    out[i] = if line { 1.0 } else { 0.0 };
+                }
+                continue;
+            }
             let (mut acc, mut wsum) = ([0.0f32; N], [0.0f32; N]);
             for tap in taps {
                 let at = from + (tap.dx + 1) as usize;
                 let row = (tap.dy + 1) as usize;
                 let v = &v[row][at..at + n];
-                match valid {
-                    None => {
-                        for i in 0..n {
-                            acc[i] += v[i] * tap.weight;
-                            wsum[i] += tap.weight;
-                        }
-                    }
-                    Some(valid) => {
-                        let valid = &valid[row][at..at + n];
-                        for i in 0..n {
-                            let wgt = tap.weight * valid[i];
-                            acc[i] += v[i] * wgt;
-                            wsum[i] += wgt;
-                        }
+                if let Some(valid) = valid {
+                    let valid = &valid[row][at..at + n];
+                    for i in 0..n {
+                        let wgt = tap.weight * valid[i];
+                        acc[i] += v[i] * wgt;
+                        wsum[i] += wgt;
                     }
                 }
             }
@@ -393,6 +405,7 @@ fn box_pass_h(v: &[f32], valid: Option<&[f32]>, w: usize, r: usize, workers: usi
 #[inline(always)]
 fn rows_to_columns(rows: &[f32], w: usize, columns: &mut [[f32; 8]]) {
     #[allow(unused_mut)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if rows.len() == 8 * w && ae_detmath::x4::available() {
@@ -411,6 +424,7 @@ fn rows_to_columns(rows: &[f32], w: usize, columns: &mut [[f32; 8]]) {
 #[inline(always)]
 fn columns_to_rows(columns: &[[f32; 8]], w: usize, rows: &mut [f32]) {
     #[allow(unused_mut)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if rows.len() == 8 * w && ae_detmath::x4::available() {
@@ -724,6 +738,7 @@ fn gamma_row(mask: &[f32], contrast: f32, out: &mut [f32], wide: &mut Vec<f64>) 
 /// OKLab of a row of linear colours: three planes of `w` values each. `lab`
 /// may hold the first plane, L, only.
 fn lab_row(linear: &[f32], w: usize, lab: &mut [f32]) {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if ae_detmath::x4::available() {
@@ -742,6 +757,7 @@ fn lab_row(linear: &[f32], w: usize, lab: &mut [f32]) {
 /// to be left alone (mask 0 too).
 fn boost_row(lab: &[f32], mask: &[f32], amount: f32, gain: &mut [f32], linear: &mut [f32]) {
     let w = mask.len();
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if ae_detmath::x4::available() {
@@ -780,15 +796,65 @@ mod avx2 {
     }
 
     /// [`super::cbrt`].
+    ///
+    /// `pow`'s result is the exact root but for 1e-14 of it. So is a cheaper
+    /// one from two Newton-like steps, and both round to the same f32 unless
+    /// a rounding boundary is next to them: only then `pow` has to be asked.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn cbrt(v: __m256) -> __m256 {
+    pub fn cbrt(v: __m256) -> __m256 {
+        let set = |v: f32| _mm256_set1_ps(v);
+        let set_d = |v: f64| _mm256_set1_pd(v);
         let sign = _mm256_and_ps(
             _mm256_cmp_ps::<_CMP_LT_OQ>(v, _mm256_setzero_ps()),
-            _mm256_set1_ps(-0.0),
+            set(-0.0),
         );
-        let root = in_f64(_mm256_xor_ps(v, sign), |v| pow(v, 1.0 / 3.0));
-        _mm256_xor_ps(root, sign)
+        let a = _mm256_xor_ps(v, sign);
+        let zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(a, _mm256_setzero_ps());
+        let x = _mm256_blendv_ps(a, set(1.0), zero);
+        // r = x^(-1/3): a third of the exponent, within 4 %, then within
+        // 2e-5.
+        let third = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_castps_si256(x)), set(1.0 / 3.0));
+        let r = _mm256_sub_epi32(_mm256_set1_epi32(0x54a2_fa8c), _mm256_cvtps_epi32(third));
+        let r = _mm256_castsi256_ps(r);
+        let c = _mm256_mul_ps(_mm256_mul_ps(x, r), _mm256_mul_ps(r, r));
+        let c = _mm256_sub_ps(set(1.0), c);
+        let p = _mm256_add_ps(_mm256_mul_ps(c, set(14.0 / 81.0)), set(2.0 / 9.0));
+        let p = _mm256_add_ps(_mm256_mul_ps(c, p), set(1.0 / 3.0));
+        let r = _mm256_add_ps(r, _mm256_mul_ps(_mm256_mul_ps(r, c), p));
+        // x r^2 with the rest of the error taken out: (1 - c)^(-2/3).
+        let root = |x: __m128, r: __m128| {
+            let (x, r) = (_mm256_cvtps_pd(x), _mm256_cvtps_pd(r));
+            let t = _mm256_mul_pd(x, _mm256_mul_pd(r, r));
+            let c = _mm256_sub_pd(set_d(1.0), _mm256_mul_pd(t, r));
+            let p = _mm256_add_pd(_mm256_mul_pd(c, set_d(5.0 / 9.0)), set_d(2.0 / 3.0));
+            _mm256_add_pd(t, _mm256_mul_pd(_mm256_mul_pd(t, c), p))
+        };
+        let lo = root(_mm256_castps256_ps128(x), _mm256_castps256_ps128(r));
+        let hi = root(_mm256_extractf128_ps::<1>(x), _mm256_extractf128_ps::<1>(r));
+        // The bits an f32 drops, within 2^13 of the half: about 2e-12.
+        let close = |v: __m256d| {
+            let v = _mm256_castpd_si256(v);
+            let v = _mm256_sub_epi64(v, _mm256_set1_epi64x((1 << 28) - (1 << 13)));
+            let v = _mm256_and_si256(v, _mm256_set1_epi64x((1 << 29) - 1));
+            _mm256_cmpgt_epi32(_mm256_set1_epi64x(1 << 14), v)
+        };
+        // (NaN is outside the range as well.)
+        let normal = _mm256_and_ps(
+            _mm256_cmp_ps::<_CMP_GT_OQ>(x, set(1.0e-30)),
+            _mm256_cmp_ps::<_CMP_LT_OQ>(x, set(1.0e30)),
+        );
+        let odd = _mm256_andnot_ps(normal, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
+        let odd = _mm256_or_si256(
+            _mm256_castps_si256(odd),
+            _mm256_or_si256(close(lo), close(hi)),
+        );
+        if _mm256_testz_si256(odd, odd) == 0 {
+            let root = in_f64(a, |v| pow(v, 1.0 / 3.0));
+            return _mm256_xor_ps(root, sign);
+        }
+        let root = _mm256_set_m128(_mm256_cvtpd_ps(hi), _mm256_cvtpd_ps(lo));
+        _mm256_xor_ps(_mm256_andnot_ps(zero, root), sign)
     }
 
     /// Eight values of each of three planes of `w` values, from `x` on.
@@ -899,16 +965,19 @@ mod avx2 {
                 for j in 0..K {
                     let g = _mm256_mul_ps(_mm256_add_ps(lo[j], hi[j]), _mm256_set1_ps(0.5));
                     let [r, gr, b] = from_lab(lab[j], g);
-                    // In 0..=1, false for NaN.
-                    let within = |v: __m256| {
-                        _mm256_and_ps(
-                            _mm256_cmp_ps::<_CMP_GE_OQ>(v, zero),
-                            _mm256_cmp_ps::<_CMP_LE_OQ>(v, one),
-                        )
-                    };
-                    let ok = _mm256_and_ps(_mm256_and_ps(within(r), within(gr)), within(b));
-                    lo[j] = _mm256_blendv_ps(lo[j], g, ok);
-                    hi[j] = _mm256_blendv_ps(g, hi[j], ok);
+                    // All in 0..=1. (The colours are finite where the result
+                    // counts: the mask is 0 for out-of-gamut pixels.)
+                    let low = _mm256_min_ps(_mm256_min_ps(r, gr), b);
+                    let high = _mm256_max_ps(_mm256_max_ps(r, gr), b);
+                    let ok = _mm256_and_ps(
+                        _mm256_cmp_ps::<_CMP_GE_OQ>(low, zero),
+                        _mm256_cmp_ps::<_CMP_LE_OQ>(high, one),
+                    );
+                    // lo = ok ? g : lo, as 0 < lo <= g. hi = ok ? hi : g, as
+                    // g <= hi and the minimum with a NaN is its second
+                    // operand.
+                    lo[j] = _mm256_max_ps(_mm256_and_ps(g, ok), lo[j]);
+                    hi[j] = _mm256_min_ps(_mm256_or_ps(g, ok), hi[j]);
                 }
             }
             for j in 0..K {
@@ -1151,6 +1220,7 @@ impl Bytes {
         assert!(linear.len() >= 3 * w && src.len() == 4 * w && out.len() == 4 * w);
         // Byte positions and values still to compute.
         let mut exact: (Vec<u32>, Vec<f32>) = Default::default();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut start = 0;
         #[cfg(target_arch = "x86_64")]
         if ae_detmath::x4::available() {
@@ -1252,6 +1322,24 @@ impl Bytes {
     }
 }
 
+vectorised! {
+    /// [`Bytes::write_row`] of colours that are not encoded.
+    fn write_linear_row(gain: &[f32], linear: &[f32], src: &[u8], out: &mut [u8]) {
+        let w = gain.len();
+        let (r, rest) = linear.split_at(w);
+        let (g, b) = rest.split_at(w);
+        let (g, b) = (&g[..w], &b[..w]);
+        // `to_u8`, whose result fits any integer.
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u32;
+        for x in 0..w {
+            let own = u32::from_le_bytes([src[4 * x], src[4 * x + 1], src[4 * x + 2], src[4 * x + 3]]);
+            let new = byte(b[x]) | byte(g[x]) << 8 | byte(r[x]) << 16 | 0xff00_0000;
+            let px = if gain[x] == 1.0 { own } else { new };
+            out[4 * x..4 * x + 4].copy_from_slice(&px.to_le_bytes());
+        }
+    }
+}
+
 /// [`render`] of an opaque BGRA8 frame into another (strides in bytes; the
 /// last output row may end after its pixels): the bytes of decoding,
 /// rendering and encoding it. `false`, and nothing is written, for frames
@@ -1267,10 +1355,20 @@ pub fn render_opaque_bgra8(
 ) -> bool {
     let s = settings.sanitized();
     let composite = s.output_mode == OutputMode::Composite;
-    if (composite && (s.amount == 0.0 || s.linear)) || !is_opaque(input, in_stride, w, h) {
+    if !is_opaque(input, in_stride, w, h) {
         return false;
     }
     let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    if composite && s.amount == 0.0 {
+        // Bytes survive decoding and encoding.
+        par_rows(output, out_stride, BLOCK, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_mut(out_stride).enumerate() {
+                let src = &input[(y0 + dy) * in_stride..];
+                row[..4 * w].copy_from_slice(&src[..4 * w]);
+            }
+        });
+        return true;
+    }
     let mut linear: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
     if !s.linear {
         srgb_to_linear_slice(&mut linear);
@@ -1300,7 +1398,11 @@ pub fn render_opaque_bgra8(
             if composite {
                 let lab = &f.lab[y * f.lab_stride..][..f.lab_stride];
                 boost_row(lab, &mask, s.amount, &mut gain, &mut rgb);
-                bytes.write_row(&gain, &rgb, source(y), row);
+                if s.linear {
+                    write_linear_row(&gain, &rgb, source(y), row);
+                } else {
+                    bytes.write_row(&gain, &rgb, source(y), row);
+                }
                 continue;
             }
             for (px, &m) in row.chunks_exact_mut(4).zip(&mask) {
@@ -1368,6 +1470,39 @@ mod tests {
                 [0.5, 0.5, 0.5, 1.0]
             }
         })
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vector_cbrt_equals_the_scalar_one() {
+        if !ae_detmath::x4::available() {
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        fn check(v: [f32; 8]) {
+            use std::arch::x86_64::*;
+            let mut got = [0.0f32; 8];
+            // SAFETY: eight floats each.
+            unsafe { _mm256_storeu_ps(got.as_mut_ptr(), avx2::cbrt(_mm256_loadu_ps(v.as_ptr()))) };
+            for (v, got) in v.into_iter().zip(got) {
+                let want = cbrt(v);
+                let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                assert!(same, "{v:e}: {got:e} {want:e}");
+            }
+        }
+        // Every magnitude, denser where linear colours are.
+        let step = option_env!("CBRT_STEP").map_or(1009, |v| v.parse().expect("a number"));
+        let bits = |v: f32| v.to_bits();
+        for (from, to, step) in [
+            (0, u32::MAX - 8 * 65537, 65537),
+            (bits(1.0e-10), bits(16.0), step),
+        ] {
+            for b in (from..to).step_by(8 * step) {
+                let v = std::array::from_fn(|i| f32::from_bits(b + (i * step) as u32));
+                // SAFETY: AVX2 is present.
+                unsafe { check(v) };
+            }
+        }
     }
 
     #[test]
