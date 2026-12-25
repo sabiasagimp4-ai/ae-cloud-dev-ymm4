@@ -1,0 +1,24 @@
+namespace trimesh
+
+// A directed edge accepts a contiguous prefix or suffix on a scanline.
+@export("fx_span") pub fn span(mut row: [i32], t: i32, x: f64, y: f64, pts: [f64]) -> i32 {
+    let lo: u64 = 0
+    let hi = row.len()
+    for i in 0..3 {
+        let j = i * 2
+        let ax = pts[j]
+        let ay = pts[j+1]
+        let left = (pts[j+2]-ax) * (y-ay)
+        let dy = pts[j+3]-ay
+        let l = lo
+        let h = hi
+        while l < h {
+            let mid = (l+h)/2
+            let v = left - dy * (x+mid.to_f64()-ax)
+            if (dy > 0.0) == (v >= 0.0) { l = mid+1 } else { h = mid }
+        }
+        if dy > 0.0 { hi = l } else { lo = l }
+    }
+    for k in lo..hi { row[k] = t }
+    0
+}

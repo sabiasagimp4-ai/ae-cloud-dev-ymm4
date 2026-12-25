@@ -53,7 +53,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old", type=Path, required=True)
     parser.add_argument("--new", type=Path, required=True)
-    parser.add_argument("--only", required=True, choices=["86", "49", "48", "15"])
+    parser.add_argument("--only", required=True, choices=["86", "49", "48", "15", "75"])
     args = parser.parse_args()
     track = next(k for k in cases.EFFECTS if k.startswith(args.only + "_"))
     effect = cases.EFFECTS[track][0]

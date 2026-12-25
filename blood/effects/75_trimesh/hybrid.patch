@@ -1,0 +1,25 @@
+diff --git a/tracks/75_trimesh/crates/trimesh_plugin/src/effect.rs b/tracks/75_trimesh/crates/trimesh_plugin/src/effect.rs
+index 395ac43..a01b69b 100644
+--- a/tracks/75_trimesh/crates/trimesh_plugin/src/effect.rs
++++ b/tracks/75_trimesh/crates/trimesh_plugin/src/effect.rs
+@@ -1272,15 +1272,12 @@ pub fn rasterize_rows(
+             let row = &mut chunk
+                 [(y - y_base) as usize * rw as usize..(y - y_base + 1) as usize * rw as usize];
+             let qy = (y + ry) as f64 + 0.5;
+-            for x in x0..=x1 {
+-                let q = Pt {
+-                    x: (x + rx) as f64 + 0.5,
+-                    y: qy,
+-                };
+-                if cross(a, b, q) >= 0.0 && cross(b, c, q) >= 0.0 && cross(c, a, q) >= 0.0 {
+-                    row[x as usize] = t as i32;
+-                }
++            extern "C" {
++                fn fx_span(row:*mut i32, n:usize, t:i32, x:f64, y:f64, pts:*const f64, m:usize)->i32;
+             }
++            let dst = &mut row[x0 as usize..=x1 as usize];
++            let pts = [a.x,a.y,b.x,b.y,c.x,c.y,a.x,a.y];
++            unsafe { assert_eq!(fx_span(dst.as_mut_ptr(), dst.len(), t as i32, (x0+rx) as f64+0.5, qy, pts.as_ptr(), 8),0); }
+         }
+     }
+ }
