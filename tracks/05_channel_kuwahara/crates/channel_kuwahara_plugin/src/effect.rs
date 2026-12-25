@@ -38,10 +38,14 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 use ae_kuwahara::kuwahara::{interpolate_size2, quadrants, Sat};
+use ae_kuwahara::rounds::{self, Rounds};
 pub use ae_kuwahara::sector::Window;
 use ae_kuwahara::sector::{
     orientations, sector_kuwahara, tensor_radius, window_margin, Kernel, OrientedKernels, Shape,
+    ANISOTROPY_LEVELS, DIRECTIONS,
 };
+use ae_kuwahara::squares::{self, Pieces, Squares};
+use ae_kuwahara::tensor::{whole, Field};
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 pub use ae_plugin_kit::geometry::{Downsample, Region};
 pub use ae_plugin_kit::image::Image;
@@ -176,6 +180,11 @@ impl Settings {
     }
 }
 
+#[path = "effect_lanes.rs"]
+mod lanes;
+pub use lanes::Source;
+use lanes::{Planes, Sink};
+
 // ---------------------------------------------------------------------------
 // Colour spaces (ae_color: f64, no libm)
 
@@ -253,9 +262,179 @@ pub fn render_with_workers(
     region: Region,
     workers: usize,
 ) -> Image {
+    let region = region.clipped(input.width, input.height);
+    let source = Source::Image(input);
+    let Some(opaque) = source.survey(workers) else {
+        return render_pixelwise(settings, input, region, workers);
+    };
+    let (w, h) = (region.width, region.height);
+    // SAFETY: `render_rows` writes every pixel.
+    let pixels = unsafe {
+        whole(w * h, |out| {
+            let out = Pieces::new(out, [region.x, region.y, w, h]);
+            render_rows(settings, source, opaque, region, workers, &out);
+        })
+    };
+    Image::new(w, h, pixels)
+}
+
+/// Renders BGRA8 rows, `stride` bytes apart, on all threads.
+/// # Safety
+/// `out` must be writable for `h` rows, and not overlap the input.
+#[allow(dead_code)]
+pub unsafe fn render_bgra8(
+    settings: Settings,
+    source: (&[u8], usize),
+    (w, h): (usize, usize),
+    opaque: bool,
+    out: (*mut u8, usize),
+) {
+    let workers = workers_for(
+        (w * h).saturating_mul(16),
+        DEFAULT_MIN_ELEMENTS,
+        DEFAULT_MAX_WORKERS,
+    );
+    let source = Source::Bgra8(source.0, source.1, w, h);
+    // SAFETY: the caller's.
+    let out = unsafe { lanes::Bytes::new(out.0, out.1, w, h) };
+    render_rows(settings, source, opaque, Region::full(w, h), workers, &out);
+}
+
+/// Writes the pixels of `region` (not empty in vain: nothing is written then)
+/// to `out`. All input values must be finite and far below the f32 limit
+/// ([`Source::survey`]); `opaque`: alpha is 1 everywhere.
+fn render_rows(
+    settings: Settings,
+    source: Source,
+    opaque: bool,
+    region: Region,
+    workers: usize,
+    out: &impl Sink,
+) {
+    let s = settings.sanitized();
+    if region.is_empty() {
+        return;
+    }
+    let (w, h) = source.size();
+    let area = [region.x, region.y, region.width, region.height];
+    let ds = s.stretch();
+    let shown = |c: usize| s.view == View::Result || s.view as usize - 2 == c;
+    let channels: Vec<usize> = (0..3)
+        .filter(|&c| {
+            shown(c)
+                && s.size(c) > 0.0
+                && (s.window != Window::Circle || Shape::circle(s.size(c), ds).is_some())
+        })
+        .collect();
+    let compose = lanes::Composer {
+        source,
+        space: s.space,
+        view: s.view,
+        channels: &channels,
+        opaque,
+        out,
+    };
+    if channels.is_empty() {
+        ae_plugin_kit::parallel::for_each_row_range(region.height, workers, |rows| {
+            for y in rows {
+                compose.row(region.y + y, region.x, region.width, &[], 0);
+            }
+        });
+        return;
+    }
+    let square = s.window == Window::Square;
+    // Round windows average values rounded to f32.
+    let planes = Planes::new(source, s.space, &channels, opaque, !square, workers);
+    let n = channels.len();
+    let alpha = (!opaque).then_some(2 * n);
+    let emit = |y: usize, x: usize, n: usize, means: &[f64], stride: usize| {
+        compose.row(y, x, n, means, stride);
+    };
+    if square {
+        let jobs: Vec<squares::Job> = channels
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| squares::Job {
+                means: vec![i],
+                value: i,
+                square: n + i,
+                size: (s.size(c) * ds.0, s.size(c) * ds.1),
+            })
+            .collect();
+        Squares {
+            width: w,
+            height: h,
+            region: area,
+            rows: &planes,
+            alpha,
+            jobs: &jobs,
+            sharpness: s.sharpness,
+            workers,
+        }
+        .run(emit);
+        return;
+    }
+    let oriented = s.window == Window::Anisotropic;
+    let bins = oriented.then(|| {
+        Field {
+            width: w,
+            height: h,
+            region: area,
+            rows: &lanes::Colours(source, opaque),
+            radius: tensor_radius(s.downsample.max()),
+            workers,
+        }
+        .bins()
+    });
+    type Shapes = Box<dyn Fn(usize) -> Option<Shape> + Sync>;
+    let shapes: Vec<Shapes> = channels
+        .iter()
+        .map(|&c| -> Shapes {
+            let size = s.size(c);
+            if oriented {
+                let kernels = OrientedKernels::new(size, ds);
+                Box::new(move |bin| kernels.shape(bin))
+            } else {
+                Box::new(move |_| Shape::circle(size, ds))
+            }
+        })
+        .collect();
+    let jobs: Vec<rounds::Job> = shapes
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| rounds::Job {
+            means: vec![i],
+            value: i,
+            square: n + i,
+            shape,
+        })
+        .collect();
+    let reach = s.margin();
+    Rounds {
+        width: w,
+        height: h,
+        region: area,
+        rows: &planes,
+        alpha,
+        jobs: &jobs,
+        bins: bins.as_deref(),
+        bin_count: if oriented {
+            DIRECTIONS * ANISOTROPY_LEVELS
+        } else {
+            1
+        },
+        reach: (reach.0 as usize, reach.1 as usize),
+        sharpness: s.sharpness,
+        workers,
+    }
+    .run(emit);
+}
+
+/// Pixel by pixel, for values so large that sums of their squares overflow
+/// (`render_rows` would treat them differently) and as the tests' reference.
+fn render_pixelwise(settings: Settings, input: &Image, region: Region, workers: usize) -> Image {
     let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
-    let region = region.clipped(w, h);
     let (rw, rh) = (region.width, region.height);
     let ds = s.stretch();
     let plans: [Plan; 3] = std::array::from_fn(|c| {

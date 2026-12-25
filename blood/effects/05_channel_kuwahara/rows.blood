@@ -1,0 +1,185 @@
+namespace channel_kuwahara
+
+// Rows of straight RGBA pixels to a frame's planes and back, four pixels at
+// a time, in the colour spaces 1 RGB, 2 YCbCr, 3 Lab (`ae_color`).
+
+const KR: f64 = 0.2126
+const KG: f64 = 0.7152
+const KB: f64 = 0.0722
+const CB: f64 = 1.8556
+const CR: f64 = 1.5748
+const WX: f64 = 0.95047
+const WY: f64 = 1.0000001
+const WZ: f64 = 1.08883
+const DELTA: f64 = 6.0 / 29.0
+
+@derive(Copy) pub struct V3 { x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4> }
+
+@inline(always) fn mul(m: [f64; 9], v: V3) -> V3 {
+    V3 {
+        x: s4(m[0]) * v.x + s4(m[1]) * v.y + s4(m[2]) * v.z,
+        y: s4(m[3]) * v.x + s4(m[4]) * v.y + s4(m[5]) * v.z,
+        z: s4(m[6]) * v.x + s4(m[7]) * v.y + s4(m[8]) * v.z,
+    }
+}
+
+/// Cube root of x > 0 by Newton's method.
+@inline(always) @overflow(wrap) fn cbrt(x: simd<f64, 4>) -> simd<f64, 4> {
+    let a = x.to_array()
+    let g: [f64; 4] = [0.0; 4]
+    for i in 0..4 { g[i] = std.f64.from_bits(a[i].to_bits() / 3u64 + 0x2A9F78937_82DA1CEu64) }
+    let y = std.simd.f64x4.from_array(g)
+    for _i in 0..6 { y = y - (y * y * y - x) / (s4(3.0) * y * y) }
+    y
+}
+
+@inline(always) fn lab_f(t: simd<f64, 4>) -> simd<f64, 4> {
+    let curve = t > s4(DELTA * DELTA * DELTA)
+    sel(curve, cbrt(sel(curve, t, s4(1.0))), t / s4(3.0 * DELTA * DELTA) + s4(4.0 / 29.0))
+}
+
+@inline(always) fn lab_f_inv(f: simd<f64, 4>) -> simd<f64, 4> {
+    sel(f > s4(DELTA), f * f * f, s4(3.0 * DELTA * DELTA) * (f - s4(4.0 / 29.0)))
+}
+
+@inline(always) fn to_space(space: u32, c: V3) -> V3 {
+    if space == 2 {
+        let y = s4(KR) * c.x + s4(KG) * c.y + s4(KB) * c.z
+        return V3 { x: y, y: (c.z - y) / s4(CB), z: (c.x - y) / s4(CR) }
+    }
+    if space == 3 {
+        let m = mul([0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.0721750, 0.0193339, 0.1191920, 0.9503041], c)
+        let x = lab_f(m.x / s4(WX))
+        let y = lab_f(m.y / s4(WY))
+        let z = lab_f(m.z / s4(WZ))
+        return V3 { x: (s4(116.0) * y - s4(16.0)) / s4(100.0), y: s4(5.0) * (x - y), z: s4(2.0) * (y - z) }
+    }
+    c
+}
+
+@inline(always) fn from_space(space: u32, t: V3) -> V3 {
+    if space == 2 {
+        let r = t.x + s4(CR) * t.z
+        let b = t.x + s4(CB) * t.y
+        return V3 { x: r, y: (t.x - s4(KR) * r - s4(KB) * b) / s4(KG), z: b }
+    }
+    if space == 3 {
+        let y = (t.x * s4(100.0) + s4(16.0)) / s4(116.0)
+        let x = y + t.y / s4(5.0)
+        let z = y - t.z / s4(2.0)
+        return mul([3.2404548360214087, -1.5371388501025751, -0.498531546868481, -0.9692663898756538, 1.876010928842491, 0.041556082346673545, 0.05564341960421367, -0.20402585426769818, 1.057225162457929],
+            V3 { x: lab_f_inv(x) * s4(WX), y: lab_f_inv(y) * s4(WY), z: lab_f_inv(z) * s4(WZ) })
+    }
+    t
+}
+
+/// Values rounded to f32.
+@inline(always) pub fn single(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f32().to_f64(), a[1].to_f32().to_f64(), a[2].to_f32().to_f64(), a[3].to_f32().to_f64()])
+}
+
+/// Channel c of pixels i to i + 3 (the last one again behind the end).
+@inline(always) @overflow(wrap) fn channel(px: [f32], i: u64, n: u64, c: u64) -> simd<f64, 4> {
+    if i + 4 <= n {
+        let r = px[4 * i..4 * i + 16]
+        return std.simd.f64x4.from_array([r[c].to_f64(), r[4 + c].to_f64(), r[8 + c].to_f64(), r[12 + c].to_f64()])
+    }
+    let a: [f64; 4] = [0.0; 4]
+    for k in 0..4 { a[k] = px[4 * std.num.min(i + k, n - 1) + c].to_f64() }
+    std.simd.f64x4.from_array(a)
+}
+
+@inline(always) @overflow(wrap) fn put(v: simd<f64, 4>, mut out: [f64], at: u64, n: u64) {
+    if n >= 4 { std.simd.f64x4.store_slice(v, mut out, at); return }
+    let a = v.to_array()
+    for k in 0..n { out[at + k] = a[k] }
+}
+
+@inline(always) @overflow(wrap) fn frame_rows(space: u32, round: bool, opaque: bool, w: u64, px: [f32], mut out: [f64]) {
+    let planes: u64 = if opaque { 3 } else { 4 }
+    for y in 0..px.len / (4 * w) {
+        let row = px[4 * w * y..4 * w * (y + 1)]
+        let to = y * planes * w
+        let i: u64 = 0
+        while i < w {
+            let a = max4(channel(row, i, w, 3), s4(0.0))
+            let t = to_space(space, V3 { x: channel(row, i, w, 0), y: channel(row, i, w, 1), z: channel(row, i, w, 2) })
+            let v: [simd<f64, 4>; 3] = [t.x, t.y, t.z]
+            for c in 0..3 {
+                let p = if opaque { v[c] } else { v[c] * a }
+                put(if round { single(p) } else { p }, mut out, to + c * w + i, w - i)
+            }
+            if !opaque { put(a, mut out, to + 3 * w + i, w - i) }
+            i += 4
+        }
+    }
+}
+
+/// Whole rows of finite pixels to a frame of premultiplied channels (and
+/// alpha), rounded to f32 for round windows.
+@export("fx_frame") pub fn fx_frame(space: u32, round: u32, opaque: u32, w: u64, px: [f32], mut out: [f64]) -> i32 {
+    match space {
+        1 => frame_rows(1, round != 0, opaque != 0, w, px, mut out),
+        2 => frame_rows(2, round != 0, opaque != 0, w, px, mut out),
+        _ => frame_rows(3, round != 0, opaque != 0, w, px, mut out),
+    }
+    0
+}
+
+@inline(always) @overflow(wrap) fn compose_row(space: u32, view: u32, active: u32, opaque: bool, px: [f32], means: [f64], stride: u64, mut out: [f32]) {
+    let n = px.len / 4
+    let edge = s4((1.0f32 / 65536.0f32).to_f64())
+    let kinds: u64 = if opaque { 1 } else { 2 }
+    let i: u64 = 0
+    while i < n {
+        let alpha = channel(px, i, n, 3)
+        let visible = alpha > edge
+        let s = to_space(space, V3 { x: channel(px, i, n, 0), y: channel(px, i, n, 1), z: channel(px, i, n, 2) })
+        let t: [simd<f64, 4>; 3] = [s.x, s.y, s.z]
+        for c in 0..3 {
+            if (active >> c.to_u32()) & 1 == 0 { continue }
+            let m = at4(means, c * kinds * stride + i)
+            let f = single(m)
+            if !opaque {
+                // Rounding the quotient of two f32 twice is exact.
+                let a = single(at4(means, (c * kinds + 1) * stride + i))
+                f = sel(visible, sel(a > edge, single(f / a), s4(0.0)), s4(0.0))
+            }
+            // Not a number: the pixel is kept.
+            t[c] = sel(m == m, f, t[c])
+        }
+        let o = V3 { x: t[0], y: t[1], z: t[2] }
+        if view > 1 {
+            let c: u64 = view.to_u64() - 2
+            let g = if space == 1 || c == 0 { t[c] } else if space == 2 { t[c] + s4(0.5) } else { t[c] * s4(0.5) + s4(0.5) }
+            o = V3 { x: g, y: g, z: g }
+        } else if space != 1 {
+            let r = from_space(space, o)
+            o = V3 { x: sel(visible, r.x, s4(0.0)), y: sel(visible, r.y, s4(0.0)), z: sel(visible, r.z, s4(0.0)) }
+        }
+        let r = o.x.to_array()
+        let g = o.y.to_array()
+        let b = o.z.to_array()
+        let a = alpha.to_array()
+        let count = std.num.min(n - i, 4)
+        for k in 0..count {
+            out[4 * (i + k)] = r[k].to_f32()
+            out[4 * (i + k) + 1] = g[k].to_f32()
+            out[4 * (i + k) + 2] = b[k].to_f32()
+            out[4 * (i + k) + 3] = a[k].to_f32()
+        }
+        i += 4
+    }
+}
+
+/// A piece of a row from the pixels and the filtered means (see [`strip`]).
+/// Bit c of `active`: channel c was filtered. `view`: 1 all, 2.. one channel.
+@export("fx_compose") pub fn fx_compose(space: u32, view: u32, active: u32, opaque: u32, px: [f32], means: [f64], stride: u64, mut out: [f32]) -> i32 {
+    match space {
+        1 => compose_row(1, view, active, opaque != 0, px, means, stride, mut out),
+        2 => compose_row(2, view, active, opaque != 0, px, means, stride, mut out),
+        _ => compose_row(3, view, active, opaque != 0, px, means, stride, mut out),
+    }
+    0
+}

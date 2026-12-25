@@ -1,0 +1,390 @@
+namespace channel_kuwahara
+
+// Square windows. A picture is a frame of f64 planes, row by row: plane p of
+// row y begins at (y * planes + p) * w. `values` planes are averaged (and
+// alpha, the last one, unless the picture is opaque); from plane `squared` on
+// the table also holds the values' squares plus alpha's.
+//
+// The picture is cut into upright strips. A strip keeps only the rows of the
+// summed-area table it still needs, and every box of a size is averaged once
+// and used by the four pixels at its corners.
+
+const SLACK: u64 = 8
+const EPS: f64 = 1e-5
+
+@derive(Copy) pub struct Picture { w: u64, h: u64, values: u64, squared: u64, opaque: bool }
+
+/// Planes of the frame.
+@inline(always) pub fn Picture.planes(p: Picture) -> u64 { p.values + (if p.opaque { 0 } else { 1 }) }
+/// Planes of the table: values, squares, alpha.
+@inline(always) @overflow(wrap) pub fn Picture.sums(p: Picture) -> u64 { p.planes() + p.values - p.squared }
+@inline(always) @overflow(wrap) pub fn Picture.alpha(p: Picture) -> u64 { 2 * p.values - p.squared }
+
+@inline(always) pub fn s4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) pub fn at4(v: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, at) }
+@inline(always) pub fn sel(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+@inline(always) pub fn max4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { sel(a > b, a, b) }
+@inline(always) pub fn min4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { sel(a < b, a, b) }
+
+@inline(always) @overflow(wrap) pub fn powi4(b: simd<f64, 4>, k: u32) -> simd<f64, 4> {
+    let base = b
+    let exp = k
+    let acc = s4(1.0)
+    while exp > 0 {
+        if exp & 1 == 1 { acc = acc * base }
+        base = base * base
+        exp = exp >> 1
+    }
+    acc
+}
+
+@inline(always) @overflow(wrap) pub fn copy_to(src: [f64], mut dst: [f64], at: u64) {
+    let _ = std.slice.copy_from(mut dst[at..at + src.len], src)
+}
+
+/// Rows a, b, c, d as columns.
+@inline(always) pub fn transpose(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>) -> [simd<f64, 4>; 4] {
+    let r: [[f64; 4]; 4] = [a.to_array(), b.to_array(), c.to_array(), d.to_array()]
+    let o: [simd<f64, 4>; 4] = [s4(0.0); 4]
+    for i in 0..4 { o[i] = std.simd.f64x4.from_array([r[0][i], r[1][i], r[2][i], r[3][i]]) }
+    o
+}
+
+/// Pixels x..x + n of row y: values, squares, alpha, `stride` apart from
+/// `out[at]` on.
+@overflow(wrap) pub fn planes_row(p: Picture, frame: [f64], y: u64, x: u64, n: u64, mut out: [f64], at: u64, stride: u64) {
+    let w = p.w
+    let row = frame[y * p.planes() * w..(y + 1) * p.planes() * w]
+    for v in 0..p.values {
+        let src = row[v * w + x..v * w + x + n]
+        copy_to(src, mut out, at + v * stride)
+    }
+    if !p.opaque { copy_to(row[p.values * w + x..p.values * w + x + n], mut out, at + p.alpha() * stride) }
+    for v in p.squared..p.values {
+        let src = row[v * w + x..v * w + x + n]
+        let to = at + (p.values + v - p.squared) * stride
+        let i: u64 = 0
+        if p.opaque {
+            while i + 4 <= n { let a = at4(src, i); std.simd.f64x4.store_slice(a * a + s4(1.0), mut out, to + i); i += 4 }
+            while i < n { out[to + i] = src[i] * src[i] + 1.0; i += 1 }
+        } else {
+            let alpha = row[p.values * w + x..p.values * w + x + n]
+            while i + 4 <= n {
+                let a = at4(src, i)
+                let b = at4(alpha, i)
+                std.simd.f64x4.store_slice(a * a + b * b, mut out, to + i)
+                i += 4
+            }
+            while i < n { out[to + i] = src[i] * src[i] + alpha[i] * alpha[i]; i += 1 }
+        }
+    }
+}
+
+/// The sums of rows y0.. before the columns `starts` (ascending), planes
+/// together: `out[(row * starts + strip) * planes + plane]`, for the strips'
+/// tables. `values`: work space of planes * (last start + SLACK).
+@overflow(wrap) pub fn before(p: Picture, frame: [f64], y0: u64, rows: u64, starts: [u64], mut values: [f64], mut out: [f64]) {
+    let planes = p.sums()
+    let last = starts[starts.len - 1]
+    let stride = last + SLACK
+    let to: u64 = 0
+    for y in y0..y0 + rows {
+        planes_row(p, frame, y, 0, last, mut values, 0, stride)
+        let acc: [f64; 8] = [0.0; 8]
+        let from: u64 = 0
+        for t in 0..starts.len {
+            let i = from
+            while i < starts[t] {
+                for q in 0..planes { acc[q] = acc[q] + values[q * stride + i] }
+                i += 1
+            }
+            from = starts[t]
+            for q in 0..planes { out[to + q] = acc[q] }
+            to += planes
+        }
+    }
+}
+
+/// The strip's rows of the summed-area table: column c is column
+/// x0 - reach + c of the picture's; outside of it the values are 0.
+@derive(Copy) pub struct Strip { x0: u64, n: u64, reach: u64, from: u64, count: u64, left: u64, columns: u64, stride: u64, ring: u64 }
+
+@overflow(wrap) pub fn strip_of(w: u64, x0: u64, n: u64, reach: u64, ring: u64) -> Strip {
+    let columns = (n + 2 * reach + 3) & ~3
+    let left = if x0 < reach { reach - x0 } else { 0 }
+    let from = x0 + left - reach
+    Strip { x0: x0, n: n, reach: reach, from: from, count: std.num.min(n + 2 * reach - left, w - from), left: left, columns: columns, stride: columns + SLACK, ring: ring }
+}
+
+/// Four planes of one row: `cur[i + 1] = above[i + 1] + (acc + v[0] + ... + v[i])`.
+@inline(always) @overflow(wrap) fn sat4(values: [f64], v: u64, acc: [f64; 4], mut table: [f64], above: u64, cur: u64, stride: u64, n: u64) {
+    let sum = std.simd.f64x4.from_array(acc)
+    for q in 0..4 { table[cur + q * stride] = table[above + q * stride] + acc[q] }
+    let r0 = values[v..v + n]
+    let r1 = values[v + stride..v + stride + n]
+    let r2 = values[v + 2 * stride..v + 2 * stride + n]
+    let r3 = values[v + 3 * stride..v + 3 * stride + n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let c = transpose(at4(r0, i), at4(r1, i), at4(r2, i), at4(r3, i))
+        let a0 = sum + c[0]
+        let a1 = a0 + c[1]
+        let a2 = a1 + c[2]
+        sum = a2 + c[3]
+        let s = transpose(a0, a1, a2, sum)
+        for q in 0..4 {
+            let at = q * stride + i + 1
+            std.simd.f64x4.store_slice(at4(table, above + at) + s[q], mut table, cur + at)
+        }
+        i += 4
+    }
+}
+
+/// Adds row `y` of the picture as row y + 1 of the table.
+@overflow(wrap) pub fn grow(p: Picture, frame: [f64], s: Strip, y: u64, sums: [f64], mut values: [f64], mut table: [f64]) {
+    planes_row(p, frame, y, s.from, s.count, mut values, s.left, s.stride)
+    let planes = (p.sums() + 3) & ~3
+    let row = planes * s.stride
+    let g: u64 = 0
+    while g < planes {
+        let acc: [f64; 4] = [0.0; 4]
+        for q in 0..4 { if g + q < p.sums() { acc[q] = sums[g + q] } }
+        sat4(values, g * s.stride, acc, mut table, (y % s.ring) * row + g * s.stride, ((y + 1) % s.ring) * row + g * s.stride, s.stride, s.columns)
+        g += 4
+    }
+}
+
+/// The means of `n` boxes in a row: columns left + i to right + i of the
+/// table's rows at `top` and `bottom`.
+@inline(always) @overflow(wrap) fn mean4(t: [f64], b: [f64], left: u64, right: u64, i: u64, count: simd<f64, 4>) -> simd<f64, 4> {
+    ((at4(b, right + i) - at4(t, right + i)) - (at4(b, left + i) - at4(t, left + i))) / count
+}
+
+@overflow(wrap) pub fn means(table: [f64], top: u64, bottom: u64, left: u64, right: u64, across: [f64], down: f64, mut out: [f64], at: u64, n: u64) {
+    let len = std.num.max(left, right) + n
+    let t = table[top..top + len]
+    let b = table[bottom..bottom + len]
+    let w = across[0..n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(mean4(t, b, left, right, i, at4(w, i) * s4(down)), mut out, at + i)
+        i += 4
+    }
+}
+
+/// Boxes of one size of one job: means of `count` planes from `first` on, and
+/// of alpha, then the variance, each `width` values.
+@derive(Copy) struct Boxes { first: u64, count: u64, value: u64, square: u64, nx: u64, ny: u64, width: u64, at: u64, across: u64 }
+
+/// The boxes of `b` that end in row `y`. The last `width` of `store` are work
+/// space.
+@overflow(wrap) fn boxes_row(p: Picture, s: Strip, b: Boxes, table: [f64], across: [f64], y: u64, mut store: [f64]) {
+    let top = if y < b.ny { 0 } else { y - b.ny }
+    let end = std.num.min(y + 1, p.h)
+    let down = (end - top).to_f64()
+    let row = ((p.sums() + 3) & ~3) * s.stride
+    let t = (top % s.ring) * row
+    let e = (end % s.ring) * row
+    let kinds = b.count + (if p.opaque { 0 } else { 1 })
+    let to = b.at + (y % (b.ny + 1)) * (kinds + 1) * b.width
+    let n = b.width - SLACK
+    let left = s.reach - b.nx
+    let right = s.reach + 1
+    let wide = across[b.across..b.across + n]
+    for k in 0..kinds {
+        let plane = if k < b.count { b.first + k } else { p.alpha() }
+        means(table, t + plane * s.stride, e + plane * s.stride, left, right, wide, down, mut store, to + k * b.width, n)
+    }
+    let value = to
+    if b.value != b.first {
+        value = store.len - b.width
+        means(table, t + b.value * s.stride, e + b.value * s.stride, left, right, wide, down, mut store, value, n)
+    }
+    let len = right + n
+    let tt = table[t + b.square * s.stride..t + b.square * s.stride + len]
+    let bb = table[e + b.square * s.stride..e + b.square * s.stride + len]
+    let alpha = to + (kinds - 1) * b.width
+    let i: u64 = 0
+    while i + 4 <= n {
+        let m = mean4(tt, bb, left, right, i, at4(wide, i) * s4(down))
+        let v = at4(store, value + i)
+        let a = if p.opaque { s4(1.0) } else { at4(store, alpha + i) }
+        std.simd.f64x4.store_slice(max4(m - v * v - a * a, s4(0.0)), mut store, to + kinds * b.width + i)
+        i += 4
+    }
+}
+
+/// Pixels of row `y` from the boxes at their corners: `kinds` rows of
+/// `stride` values from `out[at]` on.
+@overflow(wrap) fn blend_row(b: Boxes, kinds: u64, store: [f64], y: u64, sharpness: u32, mut out: [f64], at: u64, stride: u64) {
+    let u = store[b.at + (y % (b.ny + 1)) * (kinds + 1) * b.width..b.at + (y % (b.ny + 1) + 1) * (kinds + 1) * b.width]
+    let l = store[b.at + ((y + b.ny) % (b.ny + 1)) * (kinds + 1) * b.width..b.at + ((y + b.ny) % (b.ny + 1) + 1) * (kinds + 1) * b.width]
+    let v = kinds * b.width
+    let r = b.nx
+    let i: u64 = 0
+    while i < stride {
+        let va = at4(u, v + i)
+        let vb = at4(u, v + r + i)
+        let vc = at4(l, v + i)
+        let vd = at4(l, v + r + i)
+        let least = min4(min4(va, vb), min4(vc, vd)) + s4(EPS)
+        let wa = powi4(least / (va + s4(EPS)), sharpness)
+        let wb = powi4(least / (vb + s4(EPS)), sharpness)
+        let wc = powi4(least / (vc + s4(EPS)), sharpness)
+        let wd = powi4(least / (vd + s4(EPS)), sharpness)
+        let total = s4(0.0) + wa + wb + wc + wd
+        for k in 0..kinds {
+            let m = k * b.width + i
+            let acc = s4(0.0) + at4(u, m) * wa + at4(u, m + r) * wb + at4(l, m) * wc + at4(l, m + r) * wd
+            std.simd.f64x4.store_slice(acc / total, mut out, at + k * stride + i)
+        }
+        i += 4
+    }
+}
+
+@inline(always) @overflow(wrap) fn lerp(mut v: [f64], a: u64, b: u64, n: u64, t: f64) {
+    let i: u64 = 0
+    while i < n {
+        let x = at4(v, a + i)
+        std.simd.f64x4.store_slice(x + (at4(v, b + i) - x) * s4(t), mut v, a + i)
+        i += 4
+    }
+}
+
+/// Values of work space [`strip`] needs: table, values, boxes, across, mix.
+@export("fx_squares_space") pub fn squares_space(n: u64, reach: u64, down: u64, mut out: [u64]) -> i32 {
+    let stride = ((n + 2 * reach + 3) & ~3) + SLACK
+    let boxes = ((n + reach + 1 + 3) & ~3) + SLACK
+    out[0] = (down + 2) * 8 * stride
+    out[1] = 8 * stride
+    out[2] = 3 * 4 * (down + 1) * 5 * boxes + boxes
+    out[3] = 3 * 4 * boxes
+    out[4] = 2 * 4 * ((n + 3) & ~3)
+    0
+}
+
+/// One strip, columns x0..x0 + n of all rows. A job averages `count` planes;
+/// job j's begin at plane j, its variance is that of plane j + value.
+/// `sizes`: per job across and down, 0 for none. `sums`: see [`before`], with
+/// `strips` strips of which this is number `strip`.
+///
+/// `out`: every row has, for every job, `count` rows of means and one of
+/// alpha unless the picture is opaque, n rounded up to 4 values each.
+@overflow(wrap) pub fn strip(p: Picture, frame: [f64], x0: u64, n: u64, jobs: u64, count: u64, value: u64, sizes: [f64], reach: u64, down: u64, sums: [f64], strips: u64, number: u64, sharpness: u32, mut table: [f64], mut values: [f64], mut store: [f64], mut across: [f64], mut mix: [f64], mut out: [f64]) {
+    let s = strip_of(p.w, x0, n, reach, down + 2)
+    let lanes = (n + 3) & ~3
+    let kinds = count + (if p.opaque { 0 } else { 1 })
+    let none = Boxes { first: 0, count: 0, value: 0, square: 0, nx: 0, ny: 0, width: 0, at: 0, across: 0 }
+    // At most two sizes across and two down per job.
+    let all: [Boxes; 12] = [none; 12]
+    let cols: [u64; 3] = [0; 3]
+    let rows: [u64; 3] = [0; 3]
+    let tx: [f64; 3] = [0.0; 3]
+    let ty: [f64; 3] = [0.0; 3]
+    let at: u64 = 0
+    let wide: u64 = 0
+    for j in 0..jobs {
+        let sx = sizes[2 * j]
+        let sy = sizes[2 * j + 1]
+        if !(sx > 0.0) && !(sy > 0.0) { continue }
+        let x = sx.to_u64()
+        let y = sy.to_u64()
+        tx[j] = sx - x.to_f64()
+        ty[j] = sy - y.to_f64()
+        cols[j] = if tx[j] > 0.0 { 2 } else { 1 }
+        rows[j] = if ty[j] > 0.0 && sx != sy { 2 } else { 1 }
+        for r in 0..rows[j] {
+            for c in 0..cols[j] {
+                let nx = x + c
+                let ny = if sx == sy { nx } else { y + r }
+                let width = ((n + nx + 3) & ~3) + SLACK
+                let first = j
+                all[4 * j + 2 * r + c] = Boxes { first: first, count: count, value: first + value, square: p.values + first + value - p.squared, nx: nx, ny: ny, width: width, at: at, across: wide }
+                for i in 0..width {
+                    let to = std.num.min(x0 + i + 1, p.w)
+                    let px = x0 + i
+                    let start = std.num.min(if px < nx { 0 } else { px - nx }, p.w)
+                    across[wide + i] = (to - start).to_f64()
+                }
+                at += (ny + 1) * (kinds + 1) * width
+                wide += width
+            }
+        }
+    }
+    let row = ((p.sums() + 3) & ~3) * s.stride
+    std.slice.fill(mut table[0..row], 0.0)
+    std.slice.fill(mut values, 0.0)
+    let built: u64 = 0
+    for y in 0..p.h {
+        while built < std.num.min(y + down + 1, p.h) {
+            let from = if sums.len == 0 { 0 } else { (built * strips + number) * p.sums() }
+            if sums.len == 0 {
+                let zero: [f64; 8] = [0.0; 8]
+                grow(p, frame, s, built, zero[0..p.sums()], mut values, mut table)
+            } else {
+                grow(p, frame, s, built, sums[from..from + p.sums()], mut values, mut table)
+            }
+            for b in 0..12 {
+                if built < all[b].ny { boxes_row(p, s, all[b], table, across, built, mut store) }
+            }
+            built += 1
+        }
+        if y == 0 {
+            for b in 0..12 {
+                for late in p.h..all[b].ny { boxes_row(p, s, all[b], table, across, late, mut store) }
+            }
+        }
+        for j in 0..jobs {
+            let to = (y * jobs + j) * kinds * lanes
+            for r in 0..rows[j] {
+                for c in 0..cols[j] {
+                    let b = all[4 * j + 2 * r + c]
+                    // Where this size goes: the result, or a row to mix in.
+                    let part = kinds * lanes
+                    if b.nx + b.ny > 0 { boxes_row(p, s, b, table, across, y + b.ny, mut store) }
+                    if r == 0 && c == 0 {
+                        size_row(p, b, kinds, frame, x0, n, store, y, sharpness, mut out, to, lanes)
+                    } else {
+                        size_row(p, b, kinds, frame, x0, n, store, y, sharpness, mut mix, if c == 0 { 0 } else { part }, lanes)
+                    }
+                    if c == 1 {
+                        if r == 0 { mix_in(mut out, to, mix[part..2 * part], tx[j]) } else { lerp(mut mix, 0, part, part, tx[j]) }
+                    }
+                    if r == 1 && c + 1 == cols[j] { mix_in(mut out, to, mix[0..part], ty[j]) }
+                }
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap) fn mix_in(mut v: [f64], at: u64, b: [f64], t: f64) {
+    let i: u64 = 0
+    while i + 4 <= b.len {
+        let x = at4(v, at + i)
+        std.simd.f64x4.store_slice(x + (at4(b, i) - x) * s4(t), mut v, at + i)
+        i += 4
+    }
+}
+
+/// One size of one job for row `y`; size 0 is the pixels themselves.
+@overflow(wrap) fn size_row(p: Picture, b: Boxes, kinds: u64, frame: [f64], x: u64, n: u64, store: [f64], y: u64, sharpness: u32, mut out: [f64], at: u64, lanes: u64) {
+    if b.nx + b.ny > 0 {
+        blend_row(b, kinds, store, y, sharpness, mut out, at, lanes)
+        return
+    }
+    for k in 0..kinds {
+        let plane = if k < b.count { b.first + k } else { p.values }
+        let from = (y * p.planes() + plane) * p.w + x
+        copy_to(frame[from..from + n], mut out, at + k * lanes)
+    }
+}
+
+@export("fx_before") pub fn fx_before(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], y0: u64, rows: u64, starts: [u64], mut space: [f64], mut out: [f64]) -> i32 {
+    before(Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, y0, rows, starts, mut space, mut out)
+    0
+}
+
+@export("fx_squares") pub fn fx_squares(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], x0: u64, n: u64, jobs: u64, count: u64, value: u64, sizes: [f64], reach: u64, down: u64, sums: [f64], strips: u64, number: u64, sharpness: u32, mut table: [f64], mut row: [f64], mut store: [f64], mut across: [f64], mut mix: [f64], mut out: [f64]) -> i32 {
+    strip(Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, x0, n, jobs, count, value, sizes, reach, down, sums, strips, number, sharpness, mut table, mut row, mut store, mut across, mut mix, mut out)
+    0
+}

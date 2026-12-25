@@ -13,9 +13,13 @@
 #[cfg(feature = "gpu")]
 pub mod frame_gpu;
 pub mod kuwahara;
+pub mod lane;
+pub mod rounds;
 pub mod sector;
 #[cfg(feature = "gpu")]
 pub mod sector_gpu;
+pub mod squares;
+pub mod tensor;
 
 // The re-exports mirror the de-facto API: everything the tracks import
 // through the `kuwahara::` / `sector::` module paths is also available at

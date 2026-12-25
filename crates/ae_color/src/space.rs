@@ -526,7 +526,8 @@ fn scale_saturation(s: f64, k: f64) -> f64 {
 /// Chromaticities of the spectral locus at 700, 520 and 380 nm (CIE 1931
 /// 2°). The locus is convex, so the triangle they span holds only real
 /// colours, and its y stays above 0.005 (xyY divides by y).
-pub(crate) const SPECTRAL_TRIANGLE: [[f64; 2]; 3] = [[0.7347, 0.2653], [0.0743, 0.8338], [0.1741, 0.0050]];
+pub(crate) const SPECTRAL_TRIANGLE: [[f64; 2]; 3] =
+    [[0.7347, 0.2653], [0.0743, 0.8338], [0.1741, 0.0050]];
 
 /// The largest `t >= 0` for which `WHITE_XY + t d` is inside
 /// [`SPECTRAL_TRIANGLE`] (infinite for d = 0).
