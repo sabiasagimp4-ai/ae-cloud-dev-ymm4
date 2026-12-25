@@ -606,7 +606,7 @@ impl Drawing {
         let done = kernels::paint_row_bgra8(mask, &self.kept, row);
         for (px, m) in row.chunks_exact_mut(4).zip(mask).skip(done) {
             let kept = self.kept[(m.load(Ordering::Relaxed) & 7) as usize];
-            let v = u32::from(px[3]) * 0x0101_0101 & kept;
+            let v = (u32::from(px[3]) * 0x0101_0101) & kept;
             px.copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -701,12 +701,14 @@ mod kernels {
     }
 
     /// Returns how many pixels are done.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     pub fn tone_row_bgra8(row: &[u8], plane: Plane, tone: &mut [f32]) -> usize {
         on_avx2!(avx2::tone_row_bgra8(row, plane, tone));
         0
     }
 
     /// Returns how many pixels are done.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     pub fn paint_row_bgra8(mask: &[AtomicU8], kept: &[u32; 8], row: &mut [u8]) -> usize {
         on_avx2!(avx2::paint_row_bgra8(mask, kept, row));
         0
@@ -977,7 +979,7 @@ mod kernels {
             let mut x = 1;
             let set = |v: f32| _mm256_set1_ps(v);
             // The rows hold `w` values.
-            assert!([&*up, mid, down].iter().all(|r| r.len() >= w));
+            assert!([up, mid, down].iter().all(|r| r.len() >= w));
             assert!([&*xx, xy, yy, steep].iter().all(|r| r.len() >= w));
             while x + 8 < w {
                 // SAFETY: x - 1 .. x + 9 is inside the rows.
@@ -1028,7 +1030,7 @@ mod kernels {
             );
             // atan(q) / q by q^2 up to tan(pi/8)^2, a Chebyshev fit.
             const C: [f64; 8] = [
-                0.9999999999992710,
+                0.999_999_999_999_271,
                 -0.33333333278382177,
                 0.1999999318869682,
                 -0.14285391253030177,
