@@ -1951,6 +1951,7 @@ impl Bytes {
         let src = &src[..4 * w];
         // Byte positions and means still to compute.
         let mut exact: (Vec<u32>, Vec<f32>) = Default::default();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut start = 0;
         #[cfg(target_arch = "x86_64")]
         if ae_detmath::x4::available() {
@@ -2072,7 +2073,16 @@ pub fn render_bgra8(
     let source = Source::Bgra8(input, in_stride);
     if s.mix == 0.0 || is_identity(s) {
         let n = workers_for(w * h, DEFAULT_MIN_ELEMENTS, MAX_WORKERS);
+        let opaque = source.opaque(w, h);
         par_rows(output, out_stride, BLOCK, n, |y0, rows| {
+            if opaque {
+                // Bytes survive decoding and encoding.
+                for (i, row) in rows.chunks_mut(out_stride).enumerate() {
+                    let src = &input[(y0 + i) * in_stride..];
+                    row[..4 * w].copy_from_slice(&src[..4 * w]);
+                }
+                return;
+            }
             let mut line = vec![[0.0f32; 4]; w];
             for (i, row) in rows.chunks_mut(out_stride).enumerate() {
                 source.read(y0 + i, &mut line);
