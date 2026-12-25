@@ -52,9 +52,21 @@
 
 use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::image::{finite_or_zero, sanitize, Image};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
-};
+use ae_plugin_kit::parallel::{workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
+
+// Explicit paths: this file is also compiled by other crates through
+// `#[path]`, and all must find the same neighbours.
+#[path = "corners.rs"]
+mod corners;
+#[path = "field.rs"]
+mod field;
+#[path = "lanes.rs"]
+mod lanes;
+#[path = "render.rs"]
+mod render;
+
+use corners::corner_smooth;
+use render::render_frame;
 
 // ---------------------------------------------------------------------
 // Parameters (the original's registered ranges and defaults)
@@ -438,6 +450,14 @@ impl Metric {
             seed,
         }
     }
+
+    /// The site of grid cell (ix, iy), in cells and in pixels.
+    fn site(&self, ix: i32, iy: i32) -> ([f32; 2], [f32; 2]) {
+        let jx = (rand3(ix, iy, self.seed) - 0.5) * 2.0 * self.jitter;
+        let jy = (rand3(ix, iy, self.seed + 977) - 0.5) * 2.0 * self.jitter;
+        let u = [ix as f32 + 0.5 + jx, iy as f32 + 0.5 + jy];
+        (u, [u[0] * self.size_x, u[1] * self.size_y])
+    }
 }
 
 /// The fixed 5x5 site neighbourhood for one Uniform query cell.
@@ -499,12 +519,7 @@ impl MetricUniformTile {
             for i in 0..5 {
                 let ix = tile.origin_x + i;
                 let iy = tile.origin_y + j;
-                let jx = (rand3(ix, iy, v.seed) - 0.5) * 2.0 * v.jitter;
-                let jy = (rand3(ix, iy, v.seed + 977) - 0.5) * 2.0 * v.jitter;
-                tile.ux[k] = ix as f32 + 0.5 + jx;
-                tile.uy[k] = iy as f32 + 0.5 + jy;
-                tile.px[k] = tile.ux[k] * v.size_x;
-                tile.py[k] = tile.uy[k] * v.size_y;
+                ([tile.ux[k], tile.uy[k]], [tile.px[k], tile.py[k]]) = v.site(ix, iy);
                 k += 1;
             }
         }
@@ -1500,6 +1515,32 @@ fn analysis_at_cached(
     lerpf(lerpf(a00, a10, fx), lerpf(a01, a11, fx), fy)
 }
 
+/// [`analysis_at_cached`] over the nodes of the whole frame; `bx`, `by`: the
+/// block of the first node. Subcells lie between nodes that are there.
+fn analysis_between(
+    nodes: &[Vec<f32>],
+    bx: i32,
+    by: i32,
+    wx: f32,
+    wy: f32,
+    pitch_x: f32,
+    pitch_y: f32,
+) -> f32 {
+    let fx_full = wx / pitch_x - 0.5;
+    let fy_full = wy / pitch_y - 0.5;
+    let bx0 = fx_full.floor() as i32;
+    let by0 = fy_full.floor() as i32;
+    let fx = fx_full - bx0 as f32;
+    let fy = fy_full - by0 as f32;
+    let (i, j) = ((bx0 - bx) as usize, (by0 - by) as usize);
+    let (up, down) = (&nodes[j], &nodes[j + 1]);
+    lerpf(
+        lerpf(up[i], up[i + 1], fx),
+        lerpf(down[i], down[i + 1], fx),
+        fy,
+    )
+}
+
 /// Deterministic accept test + jittered position for one scatter
 /// candidate. (gx, gy) is the subcell's absolute index; `prob` is
 /// its survival probability. Returns (accepted, sx, sy) — the
@@ -1522,924 +1563,19 @@ fn scatter_candidate(
 }
 
 // ---------------------------------------------------------------------
-// Corner Smooth (whole-frame post pass)
-//
-// Scoped port of loilo-inc/smooth (Apache-2.0): its "up corner"
-// (mode 3) and "down corner" (mode 5), which are exactly the
-// 1px-staircase shape a Voronoi seam produces. Coverage comes
-// from the counted length of the flat run on each side of the
-// corner (a triangle-area ratio), not a fixed-radius blur. The
-// rarer single-pixel protrusion/notch cases of the original are
-// not ported — Voronoi seams are long diagonals, not spikes.
-// Works on straight RGBA; reads only from `in_rgba`, writes only
-// to `out_rgba` (which starts as a copy of `in_rgba`).
-// ---------------------------------------------------------------------
-
-#[derive(Clone, Copy, Default)]
-struct CornerRun {
-    start: f32,
-    end: f32,
-    length: i32,
-    fill: i32,
-}
-
-/// Two pixels "differ" when their 4-channel straight delta
-/// exceeds ~4% of the maximum — the original smooth tool's
-/// default sensitivity. An exact-equality threshold would treat
-/// near-identical neighbouring cells as separate flat regions,
-/// fragmenting every run length to 0 and silently turning the
-/// whole pass into a no-op on photographic content.
-fn corner_differ(buf: &[[f32; 4]], a: i32, b: i32) -> bool {
-    let pa = buf[a as usize];
-    let pb = buf[b as usize];
-    let d = (pa[0] - pb[0]).abs()
-        + (pa[1] - pb[1]).abs()
-        + (pa[2] - pb[2]).abs()
-        + (pa[3] - pb[3]).abs();
-    d > 0.04
-}
-
-fn corner_same(buf: &[[f32; 4]], a: i32, b: i32) -> bool {
-    !corner_differ(buf, a, b)
-}
-
-/// Straight-colour blend of `target` toward `ref`, weighted by
-/// ratio (1 = pure target), written at `out_target`. A
-/// fully-transparent side contributes no colour, only coverage.
-fn corner_blend_pixel(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    target: i32,
-    ref_: i32,
-    out_target: i32,
-    ratio: f32,
-) {
-    let t = in_rgba[target as usize];
-    let r = in_rgba[ref_ as usize];
-    let inv = 1.0 - ratio;
-    let o = &mut out_rgba[out_target as usize];
-    if t[3] <= 0.0 {
-        o[0] = r[0];
-        o[1] = r[1];
-        o[2] = r[2];
-    } else if r[3] <= 0.0 {
-        o[0] = t[0];
-        o[1] = t[1];
-        o[2] = t[2];
-    } else {
-        o[0] = t[0] * ratio + r[0] * inv;
-        o[1] = t[1] * ratio + r[1] * inv;
-        o[2] = t[2] * ratio + r[2] * inv;
-    }
-    o[3] = t[3] * ratio + r[3] * inv;
-}
-
-// ---- up corner: run lengths ----
-
-#[allow(clippy::too_many_arguments)]
-fn corner_up_left_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 1i32;
-    loop {
-        let ct = in_target - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            core[0].fill = 1;
-            break;
-        }
-        let ct = in_target - width - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct - 1, ct - 1 - width)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i - len;
-                let sj = j - 1;
-                corner_up_left_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if sc[0].length - len == 1 {
-                    core[0].end -= 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if i - len <= 1 {
-            len = i - 1;
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            break;
-        }
-    }
-    core[0].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_up_right_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 0i32;
-    let ct = in_target + width;
-    if corner_differ(buf, ct, ct + 1) && corner_same(buf, in_target + 1, in_target + 1 + width) {
-        core[1].length = 0;
-        return;
-    }
-    len += 1;
-    if (i + 1) + len >= (width - 1) {
-        len = width - 1 - (i + 1);
-        core[1].start = (i + 1) as f32;
-        core[1].end = (i + 1) as f32 + len as f32;
-        core[1].length = len;
-        return;
-    }
-    loop {
-        let ct = in_target + len;
-        if corner_differ(buf, ct, ct + 1) {
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1 + len) as f32;
-            core[1].fill = 1;
-            break;
-        }
-        let ct = in_target + width + len;
-        if corner_differ(buf, ct, ct + 1) {
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1 + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i + len;
-                let sj = j + 1;
-                corner_up_right_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if len - sc[1].length == 1 && sc[1].length != 0 {
-                    core[1].end -= 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if (i + 1) + len >= (width - 1) {
-            len = width - 1 - (i + 1);
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1) as f32 + len as f32;
-            break;
-        }
-    }
-    core[1].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_up_top_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 0i32;
-    let ct = in_target - 1;
-    if corner_differ(buf, ct, ct - width)
-        && corner_same(buf, in_target - width, in_target - 1 - width)
-    {
-        core[2].length = 0;
-        core[2].start = j as f32;
-        core[2].end = core[2].start;
-        return;
-    }
-    len += 1;
-    if j - len <= 1 {
-        len = j - 1;
-        core[2].start = j as f32;
-        core[2].end = (j - len) as f32;
-        core[2].length = len;
-        return;
-    }
-    loop {
-        let ct = in_target - len * width;
-        if corner_differ(buf, ct, ct - width) {
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            core[2].fill = 1;
-            break;
-        }
-        let ct = in_target - len * width - 1;
-        if corner_differ(buf, ct, ct - width) {
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i - 1;
-                let sj = j - len;
-                corner_up_top_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if len - sc[2].length == 1 && sc[2].length != 0 {
-                    core[2].end += 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if j - len <= 1 {
-            len = j - 1;
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            break;
-        }
-    }
-    core[2].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_up_bottom_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 1i32;
-    loop {
-        let ct = in_target + (len - 1) * width;
-        if corner_differ(buf, ct, ct + width) {
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            core[3].fill = 1;
-            break;
-        }
-        let ct = in_target + (len - 1) * width + 1;
-        if corner_differ(buf, ct, ct + width) {
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct + width, ct + width + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i + 1;
-                let sj = j + len;
-                corner_up_bottom_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if sc[3].length - len == 1 {
-                    core[3].end += 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if j + len >= height - 1 {
-            len = height - 1 - j;
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            break;
-        }
-    }
-    core[3].length = len;
-}
-
-// ---- down corner: run lengths ----
-
-#[allow(clippy::too_many_arguments)]
-fn corner_down_left_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 1i32;
-    loop {
-        let ct = in_target - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            core[0].fill = 1;
-            break;
-        }
-        let ct = in_target + width - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct - 1, ct - 1 + width)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i - len;
-                let sj = j + 1;
-                corner_down_left_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if sc[0].length - len == 1 {
-                    core[0].end -= 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if i - len <= 1 {
-            len = i - 1;
-            core[0].start = (i + 1) as f32;
-            core[0].end = (i + 1) as f32 - len as f32;
-            break;
-        }
-    }
-    core[0].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_down_right_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 0i32;
-    let ct = in_target - width;
-    if corner_differ(buf, ct, ct + 1) && corner_same(buf, ct + 1, ct + 1 + width) {
-        core[1].length = 0;
-        return;
-    }
-    len += 1;
-    if (i + 1) + len >= (width - 1) {
-        len = width - 1 - (i + 1);
-        core[1].start = (i + 1) as f32;
-        core[1].end = (i + 1) as f32 + len as f32;
-        core[1].length = len;
-        return;
-    }
-    loop {
-        let ct = in_target + len;
-        if corner_differ(buf, ct, ct + 1) {
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1 + len) as f32;
-            core[1].fill = 1;
-            break;
-        }
-        let ct = in_target - width + len;
-        if corner_differ(buf, ct, ct + 1) {
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1 + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i + len;
-                let sj = j - 1;
-                corner_down_right_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if len - sc[1].length == 1 && sc[1].length != 0 {
-                    core[1].end -= 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if (i + 1) + len >= (width - 1) {
-            len = width - 1 - (i + 1);
-            core[1].start = (i + 1) as f32;
-            core[1].end = (i + 1) as f32 + len as f32;
-            break;
-        }
-    }
-    core[1].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_down_top_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 1i32;
-    loop {
-        let ct = in_target - (len - 1) * width;
-        if corner_differ(buf, ct, ct - width) {
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            core[2].fill = 1;
-            break;
-        }
-        let ct = in_target - (len - 1) * width + 1;
-        if corner_differ(buf, ct, ct - width) {
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct - width, ct - width + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i + 1;
-                let sj = j - len;
-                corner_down_top_count(buf, width, height, si, sj, sj * width + si, &mut sc, true);
-                if len - sc[2].length == 1 {
-                    core[2].end += 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if (j + 1) - len <= 1 {
-            len = j;
-            core[2].start = j as f32;
-            core[2].end = (j - len) as f32;
-            break;
-        }
-    }
-    core[2].length = len;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn corner_down_bottom_count(
-    buf: &[[f32; 4]],
-    width: i32,
-    height: i32,
-    i: i32,
-    j: i32,
-    in_target: i32,
-    core: &mut [CornerRun; 4],
-    recheck: bool,
-) {
-    let mut len = 0i32;
-    let ct = in_target - 1;
-    if corner_differ(buf, ct, ct + width) && corner_same(buf, ct + width, ct + 1 + width) {
-        core[3].length = 0;
-        return;
-    }
-    len += 1;
-    if (j + 1) + len >= height - 1 {
-        len = height - 1 - (j + 1);
-        core[3].start = j as f32;
-        core[3].end = (j + len) as f32;
-        core[3].length = len;
-        return;
-    }
-    loop {
-        let ct = in_target + (len - 1) * width;
-        if corner_differ(buf, ct, ct + width) {
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            core[3].fill = 1;
-            break;
-        }
-        let ct = in_target + len * width - 1;
-        if corner_differ(buf, ct, ct + width) {
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
-                let mut sc = [CornerRun::default(); 4];
-                let si = i - 1;
-                let sj = j + len;
-                corner_down_bottom_count(
-                    buf,
-                    width,
-                    height,
-                    si,
-                    sj,
-                    sj * width + si,
-                    &mut sc,
-                    true,
-                );
-                if sc[3].length - len == 1 {
-                    core[3].end += 0.5;
-                }
-            }
-            break;
-        }
-        len += 1;
-        if (j + 1) + len >= height - 1 {
-            len = height - 1 - (j + 1);
-            core[3].start = j as f32;
-            core[3].end = (j + len) as f32;
-            break;
-        }
-    }
-    core[3].length = len;
-}
-
-/// End-value correction (leftover-half-pixel snap) + weight
-/// application, shared between the up and down cases.
-fn corner_adjust_ends(core: &mut [CornerRun; 4], line_weight: f32) {
-    if core[0].length - core[1].length == 1 {
-        core[0].start -= 0.5;
-        core[1].start -= 0.5;
-    }
-    {
-        let weight = if core[0].fill != 0 || core[1].fill != 0 {
-            0.5
-        } else {
-            line_weight
-        };
-        core[0].end = core[0].start - (core[0].start - core[0].end) * weight;
-        core[1].end = core[1].start + (core[1].end - core[1].start) * weight;
-    }
-    if core[3].length - core[2].length == 1 {
-        core[2].start += 0.5;
-        core[3].start += 0.5;
-    }
-    {
-        let weight = if core[2].fill != 0 || core[3].fill != 0 {
-            0.5
-        } else {
-            line_weight
-        };
-        core[2].end = core[2].start - (core[2].start - core[2].end) * weight;
-        core[3].end = core[3].start + (core[3].end - core[3].start) * weight;
-    }
-}
-
-// ---- blending ----
-
-fn corner_up_left_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    i: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    let start = core[0].start;
-    let end = core[0].end;
-    let len = start - end;
-    if len <= 0.0 {
-        return;
-    }
-    let end_p = end as i32;
-    let blend_count = ((i + 1) as f32 - end).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target - (blend_count - 1);
-    for _t in 0..blend_count {
-        let l = (end_p + 1) as f32 - end + _t as f32;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(
-            in_rgba,
-            out_rgba,
-            bt,
-            bt - width,
-            bt,
-            1.0 - (ratio - pre_ratio),
-        );
-        pre_ratio = ratio;
-        bt += 1;
-    }
-}
-
-fn corner_up_right_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    i: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    let start = core[1].start;
-    let end = core[1].end;
-    if core[1].length <= 0 {
-        return;
-    }
-    let len = end - start;
-    let end_p = (end - 0.000001) as i32;
-    let blend_count = (end - (i + 1) as f32).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target + blend_count;
-    for t in 0..blend_count {
-        let l = end - (end_p - t) as f32;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(
-            in_rgba,
-            out_rgba,
-            bt,
-            bt + width,
-            bt,
-            1.0 - (ratio - pre_ratio),
-        );
-        pre_ratio = ratio;
-        bt -= 1;
-    }
-}
-
-fn corner_up_top_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    j: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    if core[2].length <= 0 {
-        return;
-    }
-    let start = core[2].start;
-    let end = core[2].end;
-    let len = start - end;
-    let end_p = end as i32;
-    let blend_count = (j as f32 - end).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target - blend_count * width;
-    for t in 0..blend_count {
-        let l = (end_p + 1 + t) as f32 - end;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(in_rgba, out_rgba, bt, bt - 1, bt, 1.0 - (ratio - pre_ratio));
-        pre_ratio = ratio;
-        bt += width;
-    }
-}
-
-fn corner_up_bottom_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    j: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    let start = core[3].start;
-    let end = core[3].end;
-    let len = end - start;
-    let end_p = (end - 0.00001) as i32;
-    let blend_count = (end - j as f32).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target + (blend_count - 1) * width;
-    for t in 0..blend_count {
-        let l = end - (end_p - t) as f32;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(in_rgba, out_rgba, bt, bt + 1, bt, 1.0 - (ratio - pre_ratio));
-        pre_ratio = ratio;
-        bt -= width;
-    }
-}
-
-fn corner_down_left_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    i: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    let start = core[0].start;
-    let end = core[0].end;
-    let len = start - end;
-    if len <= 0.0 {
-        return;
-    }
-    let end_p = end as i32;
-    let blend_count = ((i + 1) as f32 - end).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target - (blend_count - 1);
-    for t in 0..blend_count {
-        let l = (end_p + 1 + t) as f32 - end;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(
-            in_rgba,
-            out_rgba,
-            bt,
-            bt + width,
-            bt,
-            1.0 - (ratio - pre_ratio),
-        );
-        pre_ratio = ratio;
-        bt += 1;
-    }
-}
-
-fn corner_down_right_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    i: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    if core[1].length <= 0 {
-        return;
-    }
-    let start = core[1].start;
-    let end = core[1].end;
-    let len = end - start;
-    let end_p = (end - 0.000001) as i32;
-    let blend_count = (end - (i + 1) as f32).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target + blend_count;
-    for t in 0..blend_count {
-        let l = end - (end_p - t) as f32;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(
-            in_rgba,
-            out_rgba,
-            bt,
-            bt - width,
-            bt,
-            1.0 - (ratio - pre_ratio),
-        );
-        pre_ratio = ratio;
-        bt -= 1;
-    }
-}
-
-fn corner_down_top_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    j: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    let start = core[2].start;
-    let end = core[2].end;
-    let len = start - end;
-    let end_p = end as i32;
-    let blend_count = (j as f32 - end).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target - (blend_count - 1) * width;
-    for t in 0..blend_count {
-        let l = (end_p + 1 + t) as f32 - end;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(in_rgba, out_rgba, bt, bt + 1, bt, 1.0 - (ratio - pre_ratio));
-        pre_ratio = ratio;
-        bt += width;
-    }
-}
-
-fn corner_down_bottom_blend(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    j: i32,
-    target: i32,
-    core: &[CornerRun; 4],
-) {
-    if core[3].length <= 0 {
-        return;
-    }
-    let start = core[3].start;
-    let end = core[3].end;
-    let len = end - start;
-    let end_p = (end - 0.00001) as i32;
-    let blend_count = (end - j as f32).ceil() as i32;
-    let mut pre_ratio = 0.0f32;
-    let mut bt = target + blend_count * width;
-    for t in 0..blend_count {
-        let l = end - (end_p - t) as f32;
-        let ratio = (l * l * 0.25) / len;
-        corner_blend_pixel(in_rgba, out_rgba, bt, bt - 1, bt, 1.0 - (ratio - pre_ratio));
-        pre_ratio = ratio;
-        bt -= width;
-    }
-}
-
-/// The Corner Smooth driver: remove the staircase along cell
-/// boundaries over the whole completed frame. Not splittable
-/// into row-parallel tasks — a blend can extend several pixels
-/// into a neighbouring row/column depending on the run length.
-fn corner_smooth(
-    in_rgba: &[[f32; 4]],
-    out_rgba: &mut [[f32; 4]],
-    width: i32,
-    height: i32,
-    strength: f32,
-) {
-    out_rgba.copy_from_slice(in_rgba);
-    if strength <= 0.0 || width < 5 || height < 5 {
-        return;
-    }
-    let line_weight = strength * 0.5 + 0.5;
-    for j in 1..height - 1 {
-        for i in 1..width - 1 {
-            let t = j * width + i;
-            let mut mode_flg = 0u32;
-            if corner_differ(in_rgba, t, t + 1) {
-                mode_flg |= 1 << 0;
-            }
-            if corner_differ(in_rgba, t, t - width) {
-                mode_flg |= 1 << 1;
-            }
-            if corner_differ(in_rgba, t, t + width) {
-                mode_flg |= 1 << 2;
-            }
-            if corner_differ(in_rgba, t, t - 1) {
-                mode_flg |= 1 << 3;
-            }
-            if mode_flg != 3 && mode_flg != 5 {
-                continue;
-            }
-            let mut core = [CornerRun::default(); 4];
-            if mode_flg == 3 {
-                if corner_same(in_rgba, t - width, t + 1)
-                    && corner_differ(in_rgba, t - width + 1, t - width)
-                    && corner_differ(in_rgba, t - width + 1, t + 1)
-                {
-                    continue;
-                }
-                corner_up_left_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_up_right_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_up_top_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_up_bottom_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_adjust_ends(&mut core, line_weight);
-                if core[1].length > 0 {
-                    corner_up_left_blend(in_rgba, out_rgba, width, i, t, &core);
-                    corner_up_right_blend(in_rgba, out_rgba, width, i, t, &core);
-                    if core[2].length > 1 {
-                        corner_up_top_blend(in_rgba, out_rgba, width, j, t, &core);
-                        corner_up_bottom_blend(in_rgba, out_rgba, width, j, t, &core);
-                    }
-                } else if core[2].length > 0 {
-                    corner_up_top_blend(in_rgba, out_rgba, width, j, t, &core);
-                    corner_up_bottom_blend(in_rgba, out_rgba, width, j, t, &core);
-                }
-            } else {
-                if corner_same(in_rgba, t + width, t + 1)
-                    && corner_differ(in_rgba, t + width + 1, t + width)
-                    && corner_differ(in_rgba, t + width + 1, t + 1)
-                {
-                    continue;
-                }
-                corner_down_left_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_down_right_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_down_top_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_down_bottom_count(in_rgba, width, height, i, j, t, &mut core, false);
-                corner_adjust_ends(&mut core, line_weight);
-                if core[1].length > 0 {
-                    corner_down_left_blend(in_rgba, out_rgba, width, i, t, &core);
-                    corner_down_right_blend(in_rgba, out_rgba, width, i, t, &core);
-                    if core[3].length > 1 {
-                        corner_down_top_blend(in_rgba, out_rgba, width, j, t, &core);
-                        corner_down_bottom_blend(in_rgba, out_rgba, width, j, t, &core);
-                    }
-                } else if core[3].length > 0 {
-                    corner_down_top_blend(in_rgba, out_rgba, width, j, t, &core);
-                    corner_down_bottom_blend(in_rgba, out_rgba, width, j, t, &core);
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
 // Sampling
 // ---------------------------------------------------------------------
+
+/// An input pixel cleaned and premultiplied.
+fn premultiplied(p: &[f32; 4]) -> [f32; 4] {
+    let a = sanitize(p[3], 0.0, 1.0, 0.0);
+    [
+        finite_or_zero(p[0]) * a,
+        finite_or_zero(p[1]) * a,
+        finite_or_zero(p[2]) * a,
+        a,
+    ]
+}
 
 /// Premultiplied sample of `buf`, (0, 0, 0, 0) outside.
 fn sample_zero(
@@ -2456,7 +1592,7 @@ fn sample_zero(
     if ix < 0 || iy < 0 || ix as usize >= buf_w || iy as usize >= buf_h {
         return [0.0; 4];
     }
-    buf[iy as usize * buf_w + ix as usize]
+    premultiplied(&buf[iy as usize * buf_w + ix as usize])
 }
 
 /// Premultiplied sample of `buf` with edge clamp.
@@ -2476,7 +1612,7 @@ fn sample_clamp(
     let mut iy = y - origin_y;
     ix = clampi(ix, 0, buf_w as i32 - 1);
     iy = clampi(iy, 0, buf_h as i32 - 1);
-    buf[iy as usize * buf_w + ix as usize]
+    premultiplied(&buf[iy as usize * buf_w + ix as usize])
 }
 
 /// Resolve the UI settings into render units: downsample scaling
@@ -2542,17 +1678,18 @@ impl FrameSetup {
     }
 }
 
-/// The render context: premultiplied source and map buffers plus
+/// The render context: source and map (samples are cleaned and
+/// premultiplied as they are read) plus
 /// the resolved geometry the row renderers share.
-struct Ctx {
+struct Ctx<'a> {
     s: Settings,
     r: Resolved,
-    src: Vec<[f32; 4]>,
+    src: &'a [[f32; 4]],
     src_w: usize,
     src_h: usize,
     origin_x: i32,
     origin_y: i32,
-    map: Vec<[f32; 4]>,
+    map: &'a [[f32; 4]],
     map_w: usize,
     map_h: usize,
     map_origin_x: i32,
@@ -2563,47 +1700,24 @@ struct Ctx {
     density_max: f32,
 }
 
-impl Ctx {
-    fn new(s: Settings, input: &Image, map: Option<&Image>, setup: FrameSetup) -> Self {
+impl<'a> Ctx<'a> {
+    fn new(s: Settings, input: &'a Image, map: Option<&'a Image>, setup: FrameSetup) -> Self {
         let r = Resolved::from(&s);
-        // Clean + premultiply the input once.
-        let mut src = Vec::with_capacity(input.pixels.len());
-        for p in &input.pixels {
-            let a = sanitize(p[3], 0.0, 1.0, 0.0);
-            src.push([
-                finite_or_zero(p[0]) * a,
-                finite_or_zero(p[1]) * a,
-                finite_or_zero(p[2]) * a,
-                a,
-            ]);
-        }
-        let (map_pixels, map_w, map_h, map_origin) = match map {
-            Some(m) => {
-                let mut pixels = Vec::with_capacity(m.pixels.len());
-                for p in &m.pixels {
-                    let a = sanitize(p[3], 0.0, 1.0, 0.0);
-                    pixels.push([
-                        finite_or_zero(p[0]) * a,
-                        finite_or_zero(p[1]) * a,
-                        finite_or_zero(p[2]) * a,
-                        a,
-                    ]);
-                }
-                (pixels, m.width, m.height, setup.map_origin)
-            }
-            None => (src.clone(), input.width, input.height, setup.origin),
+        let (map, map_origin) = match map {
+            Some(m) => (m, setup.map_origin),
+            None => (input, setup.origin),
         };
         let mut ctx = Self {
             s,
             r,
-            src,
+            src: &input.pixels,
             src_w: input.width,
             src_h: input.height,
             origin_x: setup.origin.0,
             origin_y: setup.origin.1,
-            map: map_pixels,
-            map_w,
-            map_h,
+            map: &map.pixels,
+            map_w: map.width,
+            map_h: map.height,
             map_origin_x: map_origin.0,
             map_origin_y: map_origin.1,
             cx: setup.layer_size.0 as f32 * 0.5,
@@ -2617,7 +1731,7 @@ impl Ctx {
 
     fn map_sample_clamp(&self, x: i32, y: i32) -> [f32; 4] {
         sample_clamp(
-            &self.map,
+            self.map,
             self.map_w,
             self.map_h,
             self.map_origin_x,
@@ -2629,7 +1743,7 @@ impl Ctx {
 
     fn src_sample_zero(&self, x: i32, y: i32) -> [f32; 4] {
         sample_zero(
-            &self.src,
+            self.src,
             self.src_w,
             self.src_h,
             self.origin_x,
@@ -2641,7 +1755,7 @@ impl Ctx {
 
     fn src_sample_clamp(&self, x: i32, y: i32) -> [f32; 4] {
         sample_clamp(
-            &self.src,
+            self.src,
             self.src_w,
             self.src_h,
             self.origin_x,
@@ -3060,31 +2174,19 @@ impl Ctx {
 
     fn finish_pixel(
         &self,
-        x: i32,
-        y: i32,
         own: [f32; 4],
         nbr: [f32; 4],
         border: f32,
         d1: f32,
         feat_size: f32,
     ) -> [f32; 4] {
-        let mut out = match self.s.output_mode {
+        match self.s.output_mode {
             OutputMode::Borders => {
-                let w = if self.r.edge_width > 0.0 {
-                    self.r.edge_width
-                } else {
-                    1.5
-                };
-                let v = band(border, w, self.s.hard_edge, 0.0);
+                let v = band(border, self.border_width(), self.s.hard_edge, 0.0);
                 [v, v, v, 1.0]
             }
             OutputMode::Distance => {
-                let denom = if feat_size * 0.45 > 1.0 {
-                    feat_size * 0.45
-                } else {
-                    1.0
-                };
-                let v = clamp01(border / denom);
+                let v = clamp01(border / self.distance_scale(feat_size));
                 [v, v, v, 1.0]
             }
             OutputMode::Seeds => {
@@ -3114,220 +2216,169 @@ impl Ctx {
                 }
                 out
             }
-        };
-        if self.r.amount < 1.0 {
-            let src_px = self.src_sample_zero(x + self.origin_x, y + self.origin_y);
-            for c in 0..4 {
-                out[c] = lerpf(src_px[c], out[c], self.r.amount);
-            }
-        }
-        out
-    }
-
-    /// Scalar rows: Uniform uses the jittered hash grid; any
-    /// density mode uses the bounded scatter. Pixels are grouped
-    /// by query cell/block (the tile is a pure function of the
-    /// query index, computed per pixel exactly as the ungrouped
-    /// scan did), so each tile is built once per group — the
-    /// original's structure, and what keeps density modes fast.
-    fn render_rows_legacy(&self, out: &mut [[f32; 4]], width: usize, y0: usize, y1: usize) {
-        let cell = self.r.cell_x;
-        let jitter = clampf(self.s.jitter * JITTER_MAX, 0.0, JITTER_MAX);
-        if self.s.density_mode == DensityMode::Uniform {
-            let v = Voronize::new(cell, jitter, self.s.seed);
-            let mut y = y0;
-            while y < y1 {
-                let qy = ((y as f32 + 0.5 - self.cy) / cell).floor() as i32;
-                let mut y_end = y + 1;
-                while y_end < y1 && ((y_end as f32 + 0.5 - self.cy) / cell).floor() as i32 == qy {
-                    y_end += 1;
-                }
-                let qx0 = ((0.5 - self.cx) / cell).floor() as i32;
-                let qx1 = (((width - 1) as f32 + 0.5 - self.cx) / cell).floor() as i32;
-                let tiles: Vec<UniformTile> =
-                    (qx0..=qx1).map(|qx| UniformTile::new(&v, qx, qy)).collect();
-                for yy in y..y_end {
-                    let ly = yy as f32 + 0.5 - self.cy;
-                    for x in 0..width {
-                        let lx = x as f32 + 0.5 - self.cx;
-                        let qx = (lx / cell).floor() as i32;
-                        let g = edge_from_uniform_tile(&tiles[(qx - qx0) as usize], lx, ly);
-                        let own = self.sample_at(g.sx, g.sy, cell);
-                        let nbr = self.sample_at(g.nx, g.ny, cell);
-                        out[(yy - y0) * width + x] =
-                            self.finish_pixel(x as i32, yy as i32, own, nbr, g.border, g.d1, cell);
-                    }
-                }
-                y = y_end;
-            }
-            return;
-        }
-        let block_pitch = cell * DENSITY_BLOCK_MULT;
-        let subcell = block_pitch / SCATTER_SUBDIV as f32;
-        let mut y = y0;
-        while y < y1 {
-            let qby = ((y as f32 + 0.5 - self.cy) / block_pitch).floor() as i32;
-            let mut y_end = y + 1;
-            while y_end < y1 && ((y_end as f32 + 0.5 - self.cy) / block_pitch).floor() as i32 == qby
-            {
-                y_end += 1;
-            }
-            let qbx0 = ((0.5 - self.cx) / block_pitch).floor() as i32;
-            let qbx1 = (((width - 1) as f32 + 0.5 - self.cx) / block_pitch).floor() as i32;
-            let tiles: Vec<ScatterTile> = (qbx0..=qbx1)
-                .map(|qbx| self.scatter_tile(qbx, qby, cell, jitter, subcell))
-                .collect();
-            for yy in y..y_end {
-                let ly = yy as f32 + 0.5 - self.cy;
-                for x in 0..width {
-                    let lx = x as f32 + 0.5 - self.cx;
-                    let qbx = (lx / block_pitch).floor() as i32;
-                    let tile = &tiles[(qbx - qbx0) as usize];
-                    let qgx = (lx / subcell).floor() as i32;
-                    let qgy = (ly / subcell).floor() as i32;
-                    let g = edge_from_scatter_tile(tile, qgx, qgy, lx, ly);
-                    let own = self.sample_at(g.sx, g.sy, cell);
-                    let nbr = self.sample_at(g.nx, g.ny, cell);
-                    out[(yy - y0) * width + x] =
-                        self.finish_pixel(x as i32, yy as i32, own, nbr, g.border, g.d1, cell);
-                }
-            }
-            y = y_end;
         }
     }
 
-    /// Metric rows (Independent Width/Height on), grouped the
-    /// same way.
-    fn render_rows_metric(&self, out: &mut [[f32; 4]], width: usize, y0: usize, y1: usize) {
-        let cell_x = self.r.cell_x;
-        let cell_y = self.r.cell_y;
-        let feat = feature_scale(cell_x, cell_y);
-        let jitter = clampf(self.s.jitter * JITTER_MAX, 0.0, JITTER_MAX);
-        if self.s.density_mode == DensityMode::Uniform {
-            let mv = Metric::new(cell_x, cell_y, jitter, self.s.seed);
-            let mut y = y0;
-            while y < y1 {
-                let qy = ((y as f32 + 0.5 - self.cy) / cell_y).floor() as i32;
-                let mut y_end = y + 1;
-                while y_end < y1 && ((y_end as f32 + 0.5 - self.cy) / cell_y).floor() as i32 == qy {
-                    y_end += 1;
-                }
-                let qx0 = ((0.5 - self.cx) / cell_x).floor() as i32;
-                let qx1 = (((width - 1) as f32 + 0.5 - self.cx) / cell_x).floor() as i32;
-                let tiles: Vec<MetricUniformTile> = (qx0..=qx1)
-                    .map(|qx| MetricUniformTile::new(&mv, qx, qy))
-                    .collect();
-                for yy in y..y_end {
-                    let ly = yy as f32 + 0.5 - self.cy;
-                    for x in 0..width {
-                        let lx = x as f32 + 0.5 - self.cx;
-                        let qx = (lx / cell_x).floor() as i32;
-                        let g =
-                            edge_from_metric_uniform_tile(&mv, &tiles[(qx - qx0) as usize], lx, ly);
-                        let own = self.sample_at_metric(g.sx, g.sy, cell_x, cell_y);
-                        let nbr = self.sample_at_metric(g.nx, g.ny, cell_x, cell_y);
-                        out[(yy - y0) * width + x] =
-                            self.finish_pixel(x as i32, yy as i32, own, nbr, g.border, g.d1, feat);
-                    }
-                }
-                y = y_end;
-            }
-            return;
-        }
-        let block_x = cell_x * DENSITY_BLOCK_MULT;
-        let block_y = cell_y * DENSITY_BLOCK_MULT;
-        let sub_x = block_x / SCATTER_SUBDIV as f32;
-        let sub_y = block_y / SCATTER_SUBDIV as f32;
-        let mut y = y0;
-        while y < y1 {
-            let qby = ((y as f32 + 0.5 - self.cy) / block_y).floor() as i32;
-            let mut y_end = y + 1;
-            while y_end < y1 && ((y_end as f32 + 0.5 - self.cy) / block_y).floor() as i32 == qby {
-                y_end += 1;
-            }
-            let qbx0 = ((0.5 - self.cx) / block_x).floor() as i32;
-            let qbx1 = (((width - 1) as f32 + 0.5 - self.cx) / block_x).floor() as i32;
-            let tiles: Vec<MetricScatterTile> = (qbx0..=qbx1)
-                .map(|qbx| self.metric_scatter_tile(qbx, qby, cell_x, cell_y, jitter, sub_x, sub_y))
-                .collect();
-            for yy in y..y_end {
-                let ly = yy as f32 + 0.5 - self.cy;
-                for x in 0..width {
-                    let lx = x as f32 + 0.5 - self.cx;
-                    let qbx = (lx / block_x).floor() as i32;
-                    let tile = &tiles[(qbx - qbx0) as usize];
-                    let qgx = (lx / sub_x).floor() as i32;
-                    let qgy = (ly / sub_y).floor() as i32;
-                    let g = edge_from_metric_scatter_tile(tile, qgx, qgy, lx, ly);
-                    let own = self.sample_at_metric(g.sx, g.sy, cell_x, cell_y);
-                    let nbr = self.sample_at_metric(g.nx, g.ny, cell_x, cell_y);
-                    out[(yy - y0) * width + x] =
-                        self.finish_pixel(x as i32, yy as i32, own, nbr, g.border, g.d1, feat);
-                }
-            }
-            y = y_end;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Frame assembly and public entry points
-// ---------------------------------------------------------------------
-
-fn render_frame(
-    s: &Settings,
-    input: &Image,
-    map: Option<&Image>,
-    setup: FrameSetup,
-    workers: usize,
-) -> Image {
-    let ctx = Ctx::new(*s, input, map, setup);
-    let width = input.width;
-    let height = input.height;
-    let mut out = vec![[0.0f32; 4]; width * height];
-    let metric = use_metric_path(s.independent_size);
-    for_each_row_chunk(&mut out, width, workers, |y0, chunk| {
-        let y1 = y0 + chunk.len() / width;
-        if metric {
-            ctx.render_rows_metric(chunk, width, y0, y1);
+    /// The width of the lines of the Borders view.
+    fn border_width(&self) -> f32 {
+        if self.r.edge_width > 0.0 {
+            self.r.edge_width
         } else {
-            ctx.render_rows_legacy(chunk, width, y0, y1);
-        }
-    });
-    // Corner Smooth runs on the completed frame, in straight
-    // space, exactly like the original's post pass.
-    if ctx.r.corner_smooth > 0.0 && width >= 5 && height >= 5 {
-        let straight: Vec<[f32; 4]> = out
-            .iter()
-            .map(|p| {
-                let mut q = *p;
-                unpremul(&mut q);
-                q
-            })
-            .collect();
-        let mut smoothed = straight.clone();
-        corner_smooth(
-            &straight,
-            &mut smoothed,
-            width as i32,
-            height as i32,
-            ctx.r.corner_smooth,
-        );
-        for (o, p) in out.iter_mut().zip(smoothed.iter()) {
-            *o = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
+            1.5
         }
     }
-    // Back to straight RGBA with the sa_unpremul rule.
-    let pixels: Vec<[f32; 4]> = out
-        .iter()
-        .map(|p| {
-            let mut q = *p;
-            unpremul(&mut q);
-            q
-        })
-        .collect();
-    Image::new(width, height, pixels)
+
+    /// The distance that is white in the Distance view.
+    fn distance_scale(&self, feat_size: f32) -> f32 {
+        if feat_size * 0.45 > 1.0 {
+            feat_size * 0.45
+        } else {
+            1.0
+        }
+    }
+
+    /// From a finished premultiplied pixel to the output: blended with the
+    /// source by Amount, then straight.
+    #[inline(always)]
+    fn leave(&self, mut px: [f32; 4], x: usize, y: usize) -> [f32; 4] {
+        if self.r.amount < 1.0 {
+            let from = premultiplied(&self.src[y * self.src_w + x]);
+            px = std::array::from_fn(|c| lerpf(from[c], px[c], self.r.amount));
+        }
+        unpremul(&mut px);
+        px
+    }
+
+    /// One pixel on its own, with the searches of the original: what every
+    /// pixel is defined to be.
+    fn pixel(&self, x: usize, y: usize, feat_size: f32) -> [f32; 4] {
+        let (cell_x, cell_y) = (self.r.cell_x, self.r.cell_y);
+        let jitter = clampf(self.s.jitter * JITTER_MAX, 0.0, JITTER_MAX);
+        let lx = x as f32 + 0.5 - self.cx;
+        let ly = y as f32 + 0.5 - self.cy;
+        let cell = |l: f32, size: f32| (l / size).floor() as i32;
+        let uniform = self.s.density_mode == DensityMode::Uniform;
+        let (g, own, nbr) = if use_metric_path(self.s.independent_size) {
+            let g = if uniform {
+                let v = Metric::new(cell_x, cell_y, jitter, self.s.seed);
+                let tile = MetricUniformTile::new(&v, cell(lx, cell_x), cell(ly, cell_y));
+                edge_from_metric_uniform_tile(&v, &tile, lx, ly)
+            } else {
+                let block = (cell_x * DENSITY_BLOCK_MULT, cell_y * DENSITY_BLOCK_MULT);
+                let sub = SCATTER_SUBDIV as f32;
+                let (sub_x, sub_y) = (block.0 / sub, block.1 / sub);
+                let (bx, by) = (cell(lx, block.0), cell(ly, block.1));
+                let tile = self.metric_scatter_tile(bx, by, cell_x, cell_y, jitter, sub_x, sub_y);
+                edge_from_metric_scatter_tile(&tile, cell(lx, sub_x), cell(ly, sub_y), lx, ly)
+            };
+            (
+                g,
+                self.sample_at_metric(g.sx, g.sy, cell_x, cell_y),
+                self.sample_at_metric(g.nx, g.ny, cell_x, cell_y),
+            )
+        } else {
+            let g = if uniform {
+                let v = Voronize::new(cell_x, jitter, self.s.seed);
+                let tile = UniformTile::new(&v, cell(lx, cell_x), cell(ly, cell_x));
+                edge_from_uniform_tile(&tile, lx, ly)
+            } else {
+                let block = cell_x * DENSITY_BLOCK_MULT;
+                let sub = block / SCATTER_SUBDIV as f32;
+                let tile = self.scatter_tile(cell(lx, block), cell(ly, block), cell_x, jitter, sub);
+                edge_from_scatter_tile(&tile, cell(lx, sub), cell(ly, sub), lx, ly)
+            };
+            (
+                g,
+                self.sample_at(g.sx, g.sy, cell_x),
+                self.sample_at(g.nx, g.ny, cell_x),
+            )
+        };
+        let px = self.finish_pixel(own, nbr, g.border, g.d1, feat_size);
+        self.leave(px, x, y)
+    }
+
+    /// The scatter's sites in rows of subcells, `x0` + column and `y0` + row
+    /// (whole blocks): what the tiles hold, each subcell worked out once.
+    fn scatter(
+        &self,
+        (x0, nx): (i32, usize),
+        (y0, ny): (i32, usize),
+        (cell_x, cell_y): (f32, f32),
+        jitter: f32,
+        metric: bool,
+        workers: usize,
+    ) -> Vec<Vec<Option<([f32; 2], [f32; 2])>>> {
+        let sub = SCATTER_SUBDIV as usize;
+        let (bx0, by0) = (x0 / SCATTER_SUBDIV, y0 / SCATTER_SUBDIV);
+        let (pitch_x, pitch_y) = (cell_x * DENSITY_BLOCK_MULT, cell_y * DENSITY_BLOCK_MULT);
+        let (sub_x, sub_y) = (
+            pitch_x / SCATTER_SUBDIV as f32,
+            pitch_y / SCATTER_SUBDIV as f32,
+        );
+        // The analysis at the block centres, one block more on every side.
+        let (nodes_x, nodes_y) = (nx / sub + 2, ny / sub + 2);
+        let nodes: Vec<Vec<f32>> = render::by_blocks(nodes_y, workers, |j| {
+            let by = by0 - 1 + j as i32;
+            let node = |i: usize| {
+                let bx = bx0 - 1 + i as i32;
+                if metric {
+                    self.block_analysis_metric(bx, by, pitch_x, pitch_y)
+                } else {
+                    self.block_analysis(bx, by, pitch_x)
+                }
+            };
+            (0..nodes_x).map(node).collect()
+        });
+        // Per subcell of a block row: its probability and its site.
+        let per_block = render::by_blocks(ny / sub, workers, |j| {
+            let mut rows = vec![vec![None; nx]; sub];
+            for i in 0..nx / sub {
+                let mut fallback = (-1.0f32, 0, 0, None);
+                let mut any = false;
+                for sy in 0..sub {
+                    for sx in 0..sub {
+                        let (c, r) = (i * sub + sx, j * sub + sy);
+                        let (gx, gy) = (x0 + c as i32, y0 + r as i32);
+                        let wx = (gx as f32 + 0.5) * sub_x;
+                        let wy = (gy as f32 + 0.5) * sub_y;
+                        let a =
+                            analysis_between(&nodes, bx0 - 1, by0 - 1, wx, wy, pitch_x, pitch_y);
+                        let prob = density_probability(a, self.r.strength, self.r.min_density);
+                        let seed = self.s.seed;
+                        let (accepted, site) = if metric {
+                            let u = rand3(gx, gy, seed + 2003);
+                            let jx = rand3(gx, gy, seed + 3001) - 0.5;
+                            let jy = rand3(gx, gy, seed + 4001) - 0.5;
+                            let ux = gx as f32 + 0.5 + jx * (jitter * 2.0);
+                            let uy = gy as f32 + 0.5 + jy * (jitter * 2.0);
+                            (u < prob, ([ux, uy], [ux * sub_x, uy * sub_y]))
+                        } else {
+                            let (accepted, x, y) =
+                                scatter_candidate(sub_x, jitter, seed, gx, gy, prob);
+                            (accepted, ([x, y], [x, y]))
+                        };
+                        if prob > fallback.0 {
+                            fallback = (prob, c, sy, Some(site));
+                        }
+                        if accepted {
+                            rows[sy][c] = Some(site);
+                            any = true;
+                        }
+                    }
+                }
+                if !any {
+                    rows[fallback.2][fallback.1] = fallback.3;
+                }
+            }
+            rows
+        });
+        per_block.into_iter().flatten().collect()
+    }
 }
+
+// ---------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------
 
 /// Render the whole input (the map defaults to the input itself).
 pub fn render(s: &Settings, input: &Image) -> Image {
@@ -3909,7 +2960,8 @@ mod tests {
         // Strength 0 and tiny images are exact copies.
         let img: Vec<[f32; 4]> = (0..64).map(|i| [i as f32 / 64.0, 0.2, 0.4, 1.0]).collect();
         let mut out = vec![[0.0; 4]; 64];
-        corner_smooth(&img, &mut out, 8, 8, 0.0);
+        out.copy_from_slice(&img);
+        corner_smooth(&mut out, 8, 8, 0.0, 1, |_| {});
         assert_eq!(img, out);
         // A staircase corner gets blended somewhere.
         let (w, h) = (16, 16);
@@ -3921,7 +2973,7 @@ mod tests {
             }
         }
         let mut smoothed = px.clone();
-        corner_smooth(&px, &mut smoothed, w as i32, h as i32, 0.5);
+        corner_smooth(&mut smoothed, w, h, 0.5, 1, |_| {});
         assert_ne!(px, smoothed, "the step corner should be smoothed");
         // A straight vertical edge has no corners: unchanged.
         let mut px2 = vec![[1.0, 1.0, 1.0, 1.0]; w * h];
@@ -3931,7 +2983,54 @@ mod tests {
             }
         }
         let mut smoothed2 = px2.clone();
-        corner_smooth(&px2, &mut smoothed2, w as i32, h as i32, 0.5);
+        corner_smooth(&mut smoothed2, w, h, 0.5, 1, |_| {});
         assert_eq!(px2, smoothed2);
+    }
+
+    /// The frame drawn by boxes is what `Ctx::pixel` gives for each pixel.
+    #[test]
+    fn boxes_match_single_pixels() {
+        let mut n = 0;
+        for (w, h) in [(61usize, 43usize), (5, 9), (1, 1)] {
+            let img = gradient_image(w, h);
+            for density in [DensityMode::Uniform, DensityMode::Luminance] {
+                for (size, metric) in [(1.0, false), (3.0, false), (11.5, false), (7.0, true)] {
+                    for (jitter, edge_width) in [(1.0, 1.0), (0.0, 2.5), (0.6, 30.0)] {
+                        for output in 1..=4 {
+                            n += 1;
+                            let s = Settings {
+                                density_mode: density,
+                                cell_size: size,
+                                independent_size: metric,
+                                cell_width: size,
+                                cell_height: size * 2.3,
+                                jitter,
+                                seed: n,
+                                edge_on: true,
+                                edge_width,
+                                hard_edge: n % 5 == 0,
+                                output_mode: OutputMode::from_popup(output),
+                                amount: if n % 3 == 0 { 0.4 } else { 1.0 },
+                                corner_smooth: 0.0,
+                                ..Settings::default()
+                            };
+                            let setup = FrameSetup::new((w, h));
+                            let ctx = Ctx::new(s, &img, None, setup);
+                            let feat = if metric {
+                                feature_scale(ctx.r.cell_x, ctx.r.cell_y)
+                            } else {
+                                ctx.r.cell_x
+                            };
+                            let all =
+                                render_with_workers(&s, &img, None, setup, 1 + n as usize % 3);
+                            for (i, p) in all.pixels.iter().enumerate() {
+                                let one = ctx.pixel(i % w, i / w, feat);
+                                assert_eq!(p.map(f32::to_bits), one.map(f32::to_bits), "{i} {s:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
