@@ -565,6 +565,71 @@ pub fn render_bgra8(
     });
 }
 
+/// What an f32 version of the formula needs for opaque pixels. It places
+/// the edge between ink and paper to within `margin` widths, so that only
+/// bytes of pixels on an edge that are closer than `near` to rounding
+/// differently need the exact formula. Off the edge both give the same bits.
+#[cfg(target_arch = "x86_64")]
+struct Quick {
+    /// Half the edge's width, in cells, and the inverse of its width.
+    half: f32,
+    inv: f32,
+    margin: f32,
+    near: f32,
+    /// The edge's start for white and black in Luminance mode.
+    white: f32,
+    black: f32,
+    /// The edge's start for each byte in RGB mode.
+    starts: [f32; 256],
+    /// `Press::rad`.
+    rad: [[f32; 2]; 128],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Quick {
+    /// `edge` gives the exact edge of a tone. `None` for ink or paper that
+    /// bytes do not hold.
+    fn new(
+        s: &Settings,
+        soft: f64,
+        rad: &[[f64; 2]; 128],
+        edge: impl Fn(f32) -> [f64; 2],
+    ) -> Option<Self> {
+        if !s
+            .ink
+            .iter()
+            .chain(&s.paper)
+            .all(|c| (0.0..=1.0).contains(c))
+        {
+            return None;
+        }
+        // A hard edge becomes a very steep one, on which nothing is certain.
+        let half = soft.max(5e-6);
+        // How much the size of the shape follows an error of the luminance.
+        let slope = match s.shape {
+            _ if s.channel == Channel::Rgb => 0.3,
+            Shape::Line | Shape::Cross => 1.0,
+            // Of the square root at the brightest colour below white.
+            Shape::Square => 15.0,
+            Shape::Dot => rad.iter().fold(0.0, |m, r| r[1].max(m)) * LUT as f64,
+        };
+        // The errors of the position in the cell and of the luminance.
+        let margin = (4e-7 + slope * 3e-7) / (2.0 * half) + 3e-7;
+        let start = |tone: f32| (edge(tone)[0] + (soft - half)).clamp(-1e6, 1e6) as f32;
+        Some(Self {
+            half: half as f32,
+            inv: (0.5 / half) as f32,
+            margin: margin as f32,
+            // The smoothstep is at most 1.5 times as steep as its edge.
+            near: (255.0 * 1.5 * margin + 3e-4) as f32,
+            white: start(LUMA_WEIGHTS[0] + LUMA_WEIGHTS[1] + LUMA_WEIGHTS[2]),
+            black: start(0.0),
+            starts: std::array::from_fn(|c| start(c as f32 / 255.0)),
+            rad: rad.map(|r| r.map(|v| v as f32)),
+        })
+    }
+}
+
 /// The settings prepared for rows of pixels.
 struct Press {
     settings: Settings,
@@ -575,6 +640,8 @@ struct Press {
     /// Start and width of the screen's edge for each byte of an opaque
     /// pixel in RGB mode; the three screens differ in their angle only.
     edges: [[f64; 2]; 256],
+    #[cfg(target_arch = "x86_64")]
+    quick: Option<Quick>,
 }
 
 impl Press {
@@ -583,8 +650,8 @@ impl Press {
         let screens = s.screens();
         let r = &screens[0].rad;
         let soft = screens[0].soft;
-        let edge = |c: usize| {
-            let area = 1.0 - clamp01((c as f32 / 255.0) as f64);
+        let edge = |tone: f32| {
+            let area = 1.0 - clamp01(tone as f64);
             // An edge at the end of the world: all paper or all ink.
             if area <= 0.0 {
                 return [f64::NEG_INFINITY, 1.0];
@@ -600,13 +667,16 @@ impl Press {
             };
             [t - soft, (t + soft) - (t - soft)]
         };
+        let rad = std::array::from_fn(|i| {
+            let at = |i: usize| r[i.min(LUT)];
+            [at(i), at(i + 1) - at(i)]
+        });
         Self {
             settings: s,
-            rad: std::array::from_fn(|i| {
-                let at = |i: usize| r[i.min(LUT)];
-                [at(i), at(i + 1) - at(i)]
-            }),
-            edges: std::array::from_fn(edge),
+            #[cfg(target_arch = "x86_64")]
+            quick: Quick::new(&s, soft, &rad, edge),
+            rad,
+            edges: std::array::from_fn(|c| edge(c as f32 / 255.0)),
             screens,
         }
     }
@@ -632,7 +702,7 @@ impl Press {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is present.
-            return unsafe { avx2::row_bgra8(self, ly, src, dst) };
+            return unsafe { avx2::row_bgra8(self, 0.5, ly, src, dst) };
         }
         self.row_bgra8_scalar(ly, src, dst);
     }
@@ -651,7 +721,7 @@ impl Press {
 /// that of [`render_pixel`], `from_bgra8` and `to_bgra8`.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Channel, Press, Screen, Shape, ALPHA_EPSILON, LUMA_WEIGHTS, LUT};
+    use super::{Channel, Press, Quick, Screen, Shape, ALPHA_EPSILON, LUMA_WEIGHTS, LUT};
     use std::arch::x86_64::*;
 
     /// R, G, B and A of eight pixels.
@@ -748,7 +818,7 @@ mod avx2 {
     /// a buffer.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn map_bgra8(src: &[u8], dst: &mut [u8], f: impl Fn(usize, __m256i) -> __m256i) {
+    fn map_bgra8(src: &[u8], dst: &mut [u8], mut f: impl FnMut(usize, __m256i) -> __m256i) {
         assert_eq!(src.len(), dst.len());
         let mut tail = [0u8; 32];
         for i in (0..src.len()).step_by(32) {
@@ -1037,16 +1107,33 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub fn row_bgra8(p: &Press, ly: f64, src: &[u8], dst: &mut [u8]) {
-        per_screen!(p.settings, bytes(p, ly, src, dst));
+    pub fn row_bgra8(p: &Press, lx: f64, ly: f64, src: &[u8], dst: &mut [u8]) {
+        let Some(quick) = &p.quick else {
+            return per_screen!(p.settings, bytes(p, lx, ly, src, dst));
+        };
+        let same = |c: [f32; 3]| c[0] == c[1] && c[0] == c[2];
+        let grey = same(p.settings.ink) && same(p.settings.paper);
+        if p.settings.amount < 1.0 {
+            per_screen!(p.settings, quick_mixed(p, quick, lx, ly, src, dst));
+        } else if grey && p.settings.channel == Channel::Luminance {
+            per_screen!(p.settings, quick_grey(p, quick, lx, ly, src, dst));
+        } else {
+            per_screen!(p.settings, quick_plain(p, quick, lx, ly, src, dst));
+        }
     }
 
     #[target_feature(enable = "avx2")]
-    fn bytes<const SHAPE: i32, const RGB: bool>(p: &Press, ly: f64, src: &[u8], dst: &mut [u8]) {
+    fn bytes<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        lx: f64,
+        ly: f64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
         let lines = p.screens.each_ref().map(|s| Line::new(s, ly));
         let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
         map_bgra8(src, dst, |x, v| {
-            let px = x as f64 + 0.5;
+            let px = lx + x as f64;
             if _mm256_testc_si256(v, alpha) == 1 {
                 opaque::<SHAPE, RGB>(p, &lines, px, v)
             } else if _mm256_testz_si256(v, alpha) == 1 {
@@ -1055,6 +1142,269 @@ mod avx2 {
                 encode(pixels::<SHAPE, RGB>(p, &lines, px, decode(v, false)), false)
             }
         });
+    }
+
+    /// The positions of eight pixels in the cells of one screen: distances
+    /// from the middle, as signed fractions of 2^32 which wrap at the cell's
+    /// border.
+    #[derive(Clone, Copy)]
+    struct Phases {
+        x: __m256i,
+        y: __m256i,
+        dx: __m256i,
+        dy: __m256i,
+    }
+
+    /// Pixels between two exact positions; the phases' error grows by up to
+    /// 2^-32 cells per step.
+    const SPAN: usize = 256;
+
+    impl Phases {
+        /// From the pixel centre `px` on.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn new(l: &Line, px: f64) -> Self {
+            // From positions in cells; truncating a u64 wraps it.
+            let turn = |v: f64| ((v - v.floor()) * (1u64 << 32) as f64) as u64 as i32;
+            let steps = |v: f64| {
+                let k = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                _mm256_mullo_epi32(k, _mm256_set1_epi32(turn(v)))
+            };
+            let (right, down) = (l.cs * l.inv_cell, -l.sn * l.inv_cell);
+            let x = (px * l.cs + l.py_sn) * l.inv_cell - 0.5;
+            let y = (l.py_cs - px * l.sn) * l.inv_cell - 0.5;
+            Self {
+                x: _mm256_add_epi32(_mm256_set1_epi32(turn(x)), steps(right)),
+                y: _mm256_add_epi32(_mm256_set1_epi32(turn(y)), steps(down)),
+                dx: _mm256_set1_epi32(turn(8.0 * right)),
+                dy: _mm256_set1_epi32(turn(8.0 * down)),
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn step(&mut self) {
+            self.x = _mm256_add_epi32(self.x, self.dx);
+            self.y = _mm256_add_epi32(self.y, self.dy);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn abs(v: __m256) -> __m256 {
+        _mm256_andnot_ps(_mm256_set1_ps(-0.0), v)
+    }
+
+    /// `screen` in f32 given the start of each pixel's edge, and where the
+    /// pixel may be on the edge.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn quick_screen<const SHAPE: i32>(q: &Quick, at: &Phases, start: __m256) -> (__m256, __m256) {
+        let num = |v: f32| _mm256_set1_ps(v);
+        let local =
+            |v: __m256i| _mm256_mul_ps(_mm256_cvtepi32_ps(v), num(1.0 / (1u64 << 32) as f32));
+        let y = local(at.y);
+        let g = match SHAPE {
+            LINE => abs(y),
+            // The smaller of the two steps is that of the smaller distance.
+            CROSS => _mm256_min_ps(abs(local(at.x)), abs(y)),
+            SQUARE => _mm256_max_ps(abs(local(at.x)), abs(y)),
+            _ => {
+                let x = local(at.x);
+                _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y)))
+            }
+        };
+        let t = _mm256_mul_ps(_mm256_sub_ps(g, start), num(q.inv));
+        let off = abs(_mm256_sub_ps(t, num(0.5)));
+        let edge = _mm256_cmp_ps::<_CMP_LE_OQ>(off, num(0.5 + q.margin));
+        let t = _mm256_min_ps(_mm256_max_ps(t, _mm256_setzero_ps()), num(1.0));
+        let curve = _mm256_sub_ps(num(3.0), _mm256_mul_ps(num(2.0), t));
+        (_mm256_mul_ps(_mm256_mul_ps(t, t), curve), edge)
+    }
+
+    /// The start of the edge for the luminance of opaque pixels.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn quick_start<const SHAPE: i32>(q: &Quick, px: __m256i, [r, g, b]: [__m256; 3]) -> __m256 {
+        let num = |v: f32| _mm256_set1_ps(v);
+        let part = |c: __m256, k: usize| _mm256_mul_ps(c, num(LUMA_WEIGHTS[k]));
+        let tone = _mm256_add_ps(_mm256_add_ps(part(r, 0), part(g, 1)), part(b, 2));
+        // Of white it may be negative.
+        let area = _mm256_max_ps(_mm256_sub_ps(num(1.0), tone), _mm256_setzero_ps());
+        let size = match SHAPE {
+            LINE => _mm256_mul_ps(area, num(0.5)),
+            CROSS => _mm256_sub_ps(num(0.5), _mm256_mul_ps(_mm256_sqrt_ps(tone), num(0.5))),
+            SQUARE => _mm256_mul_ps(_mm256_sqrt_ps(area), num(0.5)),
+            _ => {
+                let at = _mm256_mul_ps(area, num(LUT as f32));
+                let i = _mm256_cvttps_epi32(at);
+                let f = _mm256_sub_ps(at, _mm256_cvtepi32_ps(i));
+                let mut index = [0u32; 8];
+                // SAFETY: eight values, then two of each pair.
+                let pair = |i: u32| unsafe {
+                    _mm_castpd_ps(_mm_load_sd(q.rad[i as usize & 127].as_ptr().cast()))
+                };
+                unsafe { _mm256_storeu_si256(index.as_mut_ptr().cast(), i) };
+                let four = |k: usize| {
+                    let (a, b) = (index[k], index[k + 1]);
+                    let (c, d) = (index[k + 4], index[k + 5]);
+                    let lo = _mm_unpacklo_ps(pair(a), pair(b));
+                    _mm256_set_m128(_mm_unpacklo_ps(pair(c), pair(d)), lo)
+                };
+                let (lo, hi) = (_mm256_castps_pd(four(0)), _mm256_castps_pd(four(2)));
+                let r = _mm256_castpd_ps(_mm256_unpacklo_pd(lo, hi));
+                let step = _mm256_castpd_ps(_mm256_unpackhi_pd(lo, hi));
+                _mm256_add_ps(r, _mm256_mul_ps(step, f))
+            }
+        };
+        let start = _mm256_sub_ps(size, num(q.half));
+        // White and black are at the ends of the ramp, where it jumps.
+        let is = |c: i32| _mm256_castsi256_ps(_mm256_cmpeq_epi32(px, _mm256_set1_epi32(c)));
+        let start = _mm256_blendv_ps(start, num(q.white), is(-1));
+        _mm256_blendv_ps(start, num(q.black), is(0xff00_0000u32 as i32))
+    }
+
+    /// Entries of a table for eight bytes, each the lowest of `step` bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn lookup(table: &[f32; 256], bytes: &[u8; 32], first: usize) -> __m256 {
+        let at = |i: usize| table[bytes[4 * i + first] as usize];
+        _mm256_setr_ps(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7))
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn quick_mixed<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        q: &Quick,
+        lx: f64,
+        ly: f64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        quick_bytes::<SHAPE, RGB, true, false>(p, q, lx, ly, src, dst);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn quick_plain<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        q: &Quick,
+        lx: f64,
+        ly: f64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        quick_bytes::<SHAPE, RGB, false, false>(p, q, lx, ly, src, dst);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn quick_grey<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        q: &Quick,
+        lx: f64,
+        ly: f64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        quick_bytes::<SHAPE, RGB, false, true>(p, q, lx, ly, src, dst);
+    }
+
+    /// A row in f32 where that decides every byte (see [`Quick`]). `MIXED`:
+    /// Amount below 1. `GREY`: Luminance mode with ink and paper without
+    /// colour.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn quick_bytes<const SHAPE: i32, const RGB: bool, const MIXED: bool, const GREY: bool>(
+        p: &Press,
+        q: &Quick,
+        lx: f64,
+        ly: f64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        let num = |v: f32| _mm256_set1_ps(v);
+        let lines = p.screens.each_ref().map(|s| Line::new(s, ly));
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        let screens = if RGB { 3 } else { 1 };
+        // Groups for the exact formula.
+        let mut redo = [0u32; SPAN / 8];
+        for (i, (src, dst)) in src
+            .chunks(SPAN * 4)
+            .zip(dst.chunks_mut(SPAN * 4))
+            .enumerate()
+        {
+            let lx = lx + (i * SPAN) as f64;
+            let mut at = lines.each_ref().map(|l| Phases::new(l, lx));
+            let mut count = 0;
+            let mut again = |x: usize| {
+                redo[count] = x as u32;
+                count += 1;
+            };
+            map_bgra8(src, dst, |x, px| {
+                let here = at;
+                at[..screens].iter_mut().for_each(|a| a.step());
+                if _mm256_testc_si256(px, alpha) == 0 {
+                    if _mm256_testz_si256(px, alpha) == 0 {
+                        again(x);
+                    }
+                    return _mm256_setzero_si256();
+                }
+                let mut own = [_mm256_setzero_ps(); 3];
+                if !RGB || MIXED {
+                    let [r, g, b, _] = decode(px, true);
+                    own = [r, g, b];
+                }
+                let mut cover = [(_mm256_setzero_ps(), _mm256_setzero_ps()); 3];
+                if RGB {
+                    let mut bytes = [0u8; 32];
+                    // SAFETY: 32 bytes.
+                    unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), px) };
+                    cover = std::array::from_fn(|k| {
+                        let start = lookup(&q.starts, &bytes, 2 - k);
+                        quick_screen::<SHAPE>(q, &here[k], start)
+                    });
+                } else {
+                    let start = quick_start::<SHAPE>(q, px, own);
+                    cover[0] = quick_screen::<SHAPE>(q, &here[0], start);
+                }
+                let mut unsure = _mm256_setzero_ps();
+                let mut byte = |k: usize| {
+                    let (f, edge) = cover[if RGB { k } else { 0 }];
+                    // From here on the operations of `render_pixel`.
+                    let mut v = f;
+                    if !RGB {
+                        let (ink, paper) = (p.settings.ink[k], p.settings.paper[k]);
+                        v = _mm256_add_ps(num(ink), _mm256_mul_ps(num(paper - ink), f));
+                    }
+                    if MIXED {
+                        v = fade(own[k], v, p.settings.amount);
+                    }
+                    let v = _mm256_add_ps(_mm256_mul_ps(v, num(255.0)), num(0.5));
+                    let whole = _mm256_cvttps_epi32(v);
+                    let rest = _mm256_sub_ps(v, _mm256_cvtepi32_ps(whole));
+                    let off = abs(_mm256_sub_ps(rest, num(0.5)));
+                    let close = _mm256_cmp_ps::<_CMP_GT_OQ>(off, num(0.5 - q.near));
+                    unsure = _mm256_or_ps(unsure, _mm256_and_ps(close, edge));
+                    whole
+                };
+                let rgb = if GREY {
+                    _mm256_mullo_epi32(byte(0), _mm256_set1_epi32(0x0001_0101))
+                } else {
+                    let (r, g, b) = (byte(0), byte(1), byte(2));
+                    let bg = _mm256_or_si256(b, _mm256_slli_epi32::<8>(g));
+                    _mm256_or_si256(bg, _mm256_slli_epi32::<16>(r))
+                };
+                if _mm256_testz_ps(unsure, unsure) == 0 {
+                    again(x);
+                }
+                _mm256_or_si256(rgb, alpha)
+            });
+            for x in &redo[..count] {
+                let x = *x as usize;
+                let group = 4 * x..src.len().min(4 * x + 32);
+                let lx = lx + x as f64;
+                bytes::<SHAPE, RGB>(p, lx, ly, &src[group.clone()], &mut dst[group]);
+            }
+        }
     }
 
     #[target_feature(enable = "avx2")]
@@ -1784,6 +2134,48 @@ mod tests {
                     assert_eq!(a, b, "{s:?}");
                 }
             }
+        }
+    }
+
+    /// Opaque rows of all bytes, over several spans of the f32 formula, with
+    /// settings all over their ranges and values between two bytes.
+    #[test]
+    fn quick_bytes_equal_the_pixel_formula() {
+        let mut seed = 1u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let (mut a, mut b) = (vec![9; 4 * 1501], vec![0; 4 * 1501]);
+        for round in 0..1500 {
+            let mut pick = |from: &[f32]| from[next() as usize % from.len()];
+            let mut colour = || std::array::from_fn(|_| pick(&[0.0, 1.0, 0.5, 0.1, 1.0 / 3.0]));
+            let (ink, paper) = (colour(), colour());
+            let grey = round % 3 == 0;
+            let s = Settings {
+                shape: SHAPES[round % 4],
+                channel: [Channel::Luminance, Channel::Rgb][round / 4 % 2],
+                ink: if grey { [ink[0]; 3] } else { ink },
+                paper: if grey { [paper[0]; 3] } else { paper },
+                cell: pick(&[1.0, 2.0, 7.3, 8.0, 40.0, 1000.0]),
+                angle: pick(&[0.0, 45.0, 90.0, 33.3, -720.1, 1e6]),
+                soft: pick(&[0.0, 1e-4, 0.01, 0.5, 1.0, 4.0, 50.0]),
+                amount: pick(&[1.0, 1.0, 0.5, 0.25, 0.3, 0.0]),
+            };
+            // Noise, or flat steps down to black and up to white.
+            let bytes: Vec<u8> = (0..a.len())
+                .map(|i| match (i % 4, round % 2) {
+                    (3, _) => 255,
+                    (_, 0) => next() as u8,
+                    _ => (i / 4 / 5) as u8,
+                })
+                .collect();
+            let ly = (next() % 2160) as f64 + 0.5;
+            let press = Press::new(s);
+            press.row_bgra8(ly, &bytes, &mut a);
+            press.row_bgra8_scalar(ly, &bytes, &mut b);
+            let differs = a.iter().zip(&b).position(|(a, b)| a != b);
+            assert_eq!(differs, None, "{s:?} {ly}");
         }
     }
 }

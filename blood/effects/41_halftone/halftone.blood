@@ -4,6 +4,9 @@ namespace halftone
 // The arithmetic per value is that of the Rust core (decode, `render_pixel`,
 // encode): colours in f32, screen geometry in f64. `shape` is the 1-based
 // popup value.
+//
+// Before that, `fx_halftone_quick` computes opaque pixels in f32 with an
+// error bound and lists the groups for which that does not decide every byte.
 
 // c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
 const K0: f32 = 0.00390625
@@ -172,26 +175,26 @@ struct Look { soft: f64, amount: f32, ink: [f32; 3], paper: [f32; 3] }
     (a8 << u8s(24)) | (byte(out[0]) << u8s(16)) | (byte(out[1]) << u8s(8)) | byte(out[2])
 }
 
-@inline(always) fn row(shape: i32, rgb: bool, src: [u8], mut dst: [u8], g: [Grid; 3], look: Look, rad: [f64], edges: [f64]) {
+@inline(always) fn row(shape: i32, rgb: bool, src: [u8], mut dst: [u8], first: f64, g: [Grid; 3], look: Look, rad: [f64], edges: [f64]) {
     let n = src.len()
     let i: u64 = 0
     while i + 32 <= n {
-        eight(shape, rgb, src, i, (i / 4).to_f64() + 0.5, g, look, rad, edges).store(mut dst, i)
+        eight(shape, rgb, src, i, first + (i / 4).to_f64(), g, look, rad, edges).store(mut dst, i)
         i += 32
     }
     if i < n {
         let tmp: [u8; 32] = [0; 32]
         for k in 0..n - i { tmp[k] = src[i + k] }
-        eight(shape, rgb, tmp, 0, (i / 4).to_f64() + 0.5, g, look, rad, edges).store(mut tmp, 0)
+        eight(shape, rgb, tmp, 0, first + (i / 4).to_f64(), g, look, rad, edges).store(mut tmp, 0)
         for k in 0..n - i { dst[i + k] = tmp[k] }
     }
 }
 
-/// One row. `grid` has cos and sin of the three screens; `rad` 65 pairs
+/// One row from the pixel centre `first` on. `grid` has cos and sin of the three screens; `rad` 65 pairs
 /// (radius, step to the next); `edges` 256 pairs (edge start, width) for
 /// opaque bytes in RGB mode.
 @export("fx_halftone_row") pub fn halftone_row(
-    src: [u8], mut dst: [u8], shape: i32, rgb: bool, py: f64, inv: f64, grid: [f64],
+    src: [u8], mut dst: [u8], shape: i32, rgb: bool, first: f64, py: f64, inv: f64, grid: [f64],
     soft: f64, amount: f32, colors: [f32], rad: [f64], edges: [f64]) -> i32 {
     let g = [
         Grid { cs: grid[0], sn: grid[1], py_sn: py * grid[1], py_cs: py * grid[0], inv: inv },
@@ -201,14 +204,195 @@ struct Look { soft: f64, amount: f32, ink: [f32; 3], paper: [f32; 3] }
     let rad = rad[0..130]
     let edges = edges[0..512]
     match (shape, rgb) {
-        (2, false) => row(2, false, src, mut dst, g, look, rad, edges),
-        (3, false) => row(3, false, src, mut dst, g, look, rad, edges),
-        (4, false) => row(4, false, src, mut dst, g, look, rad, edges),
-        (_, false) => row(1, false, src, mut dst, g, look, rad, edges),
-        (2, true) => row(2, true, src, mut dst, g, look, rad, edges),
-        (3, true) => row(3, true, src, mut dst, g, look, rad, edges),
-        (4, true) => row(4, true, src, mut dst, g, look, rad, edges),
-        (_, true) => row(1, true, src, mut dst, g, look, rad, edges),
+        (2, false) => row(2, false, src, mut dst, first, g, look, rad, edges),
+        (3, false) => row(3, false, src, mut dst, first, g, look, rad, edges),
+        (4, false) => row(4, false, src, mut dst, first, g, look, rad, edges),
+        (_, false) => row(1, false, src, mut dst, first, g, look, rad, edges),
+        (2, true) => row(2, true, src, mut dst, first, g, look, rad, edges),
+        (3, true) => row(3, true, src, mut dst, first, g, look, rad, edges),
+        (4, true) => row(4, true, src, mut dst, first, g, look, rad, edges),
+        (_, true) => row(1, true, src, mut dst, first, g, look, rad, edges),
     }
     0
+}
+
+@inline(always) fn i8s(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Fractions of a turn as signed 32-bit integers: positions in the cell wrap for free.
+@inline(always) fn turn(x: f64) -> i32 {
+    let r = x - x.floor()
+    ((if r < 0.5 { r } else { r - 1.0 }) * 4294967296.0).to_i32()
+}
+
+/// Eight phases from `start` on.
+@inline(always) fn phases(start: f64, step: f64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([turn(start), turn(start + step), turn(start + 2.0 * step), turn(start + 3.0 * step),
+        turn(start + 4.0 * step), turn(start + 5.0 * step), turn(start + 6.0 * step), turn(start + 7.0 * step)])
+}
+
+/// Distance from the middle of the cell, -0.5..0.5, of a phase that starts
+/// half a turn late.
+@inline(always) fn centred(p: simd<i32, 8>) -> simd<f32, 8> { p.to_f32() * f8(0.00000000023283064365386963) }
+
+/// The coverage at eight pixels, and where it is neither surely 0 nor surely
+/// 1. `e0` start and `inv` inverse width of the edge, `wide` half its width
+/// with the margin of error, in widths.
+@inline(always) fn cover(shape: i32, gx: simd<f32, 8>, gy: simd<f32, 8>, e0: simd<f32, 8>, inv: f32, wide: f32) -> (simd<f32, 8>, simd<bool, 8>) {
+    let a = gx.abs()
+    let b = gy.abs()
+    let g = if shape == 2 { b }
+        else if shape == 3 { sel(a < b, a, b) }
+        else if shape == 4 { sel(a > b, a, b) }
+        else { (gx * gx + gy * gy).sqrt() }
+    let t = (g - e0) * f8(inv)
+    let edge = (t - f8(0.5)).abs() <= f8(wide)
+    let lo = sel(t > f8(0.0), t, f8(0.0))
+    let c = sel(lo < f8(1.0), lo, f8(1.0))
+    (c * c * (f8(3.0) - f8(2.0) * c), edge)
+}
+
+/// The byte of a value in 0..=1 as the encoder rounds it, and whether it is
+/// within `near` of rounding differently.
+@inline(always) fn rounded(v: simd<f32, 8>, near: f32) -> (simd<u32, 8>, simd<bool, 8>) {
+    let q = v * f8(255.0) + f8(0.5)
+    let m = q + f8(MAGIC)
+    let fl = sel(m - f8(MAGIC) > q, m - f8(1.0), m)
+    let tmp: [u8; 32] = [0; 32]
+    fl.store(mut tmp, 0)
+    let fr = q - (fl - f8(MAGIC))
+    (std.simd.u32x8.load(tmp, 0) & u8s(255), (fr - f8(0.5)).abs() > f8(0.5 - near))
+}
+
+@overflow(wrap) @inline(always) fn quick(shape: i32, rgb: bool, grey: bool, mixed: bool, src: [u8], mut dst: [u8], grid: [f64], py: f64, look: [f32], start: [f32], mut redo: [u32]) -> i32 {
+    let n = src.len()
+    let count: u64 = 0
+    let inv = look[0]
+    let wide = look[1]
+    let near = look[2]
+    let amount = look[3]
+    let start = start[0..258]
+    let i: u64 = 0
+    let screens: u64 = if rgb { 3 } else { 1 }
+    while i + 32 <= n {
+        // Phases start anew every 256 pixels, before their error adds up.
+        let gx = [i8s(0), i8s(0), i8s(0)]
+        let gy = [i8s(0), i8s(0), i8s(0)]
+        let dx = [i8s(0), i8s(0), i8s(0)]
+        let dy = [i8s(0), i8s(0), i8s(0)]
+        let px = (i / 4).to_f64() + 0.5
+        for k in 0..screens {
+            let cs = grid[2 * k]
+            let sn = grid[2 * k + 1]
+            let cell = grid[6]
+            gx[k] = phases((px * cs + py * sn) * cell + 0.5, cs * cell)
+            gy[k] = phases((py * cs - px * sn) * cell + 0.5, -sn * cell)
+            dx[k] = i8s(turn(8.0 * cs * cell))
+            dy[k] = i8s(turn(-8.0 * sn * cell))
+        }
+        let end = std.num.min(i + 1024, n / 32 * 32)
+        while i < end {
+            let bytes = std.simd.u32x8.load(src, i)
+            let out = u8s(0)
+            let again = false
+            if (bytes >= u8s(0xff000000)).all() {
+                let c = [(bytes >> u8s(16)) & u8s(255), (bytes >> u8s(8)) & u8s(255), bytes & u8s(255)]
+                let own = [f8(0.0), f8(0.0), f8(0.0)]
+                if !rgb || mixed { for k in 0..3 { own[k] = unit(c[k]) } }
+                let cov = [f8(0.0), f8(0.0), f8(0.0)]
+                let edge = [std.simd.boolx8.splat(false), std.simd.boolx8.splat(false), std.simd.boolx8.splat(false)]
+                if rgb {
+                    for k in 0..3 {
+                        let at = c[k].to_array()
+                        let e: [f32; 8] = [0.0; 8]
+                        for j in 0..8 { e[j] = start[at[j].to_u64()] }
+                        let r = cover(shape, centred(gx[k]), centred(gy[k]), std.simd.f32x8.from_array(e), inv, wide)
+                        cov[k] = r.0
+                        edge[k] = r.1
+                    }
+                } else {
+                    let tone = own[0] * f8(0.2126) + own[1] * f8(0.7152) + own[2] * f8(0.0722)
+                    let area = f8(1.0) - tone
+                    let area = sel(area > f8(0.0), area, f8(0.0))
+                    let s = f8(look[4])
+                    let t = if shape == 2 { area * f8(0.5) }
+                        else if shape == 3 { f8(0.5) - tone.sqrt() * f8(0.5) }
+                        else if shape == 4 { area.sqrt() * f8(0.5) }
+                        else {
+                            let at = area * f8(64.0)
+                            let a = at.to_array()
+                            let r: [f32; 8] = [0.0; 8]
+                            let up: [f32; 8] = [0.0; 8]
+                            let fl: [f32; 8] = [0.0; 8]
+                            for j in 0..8 {
+                                let k = a[j].to_u64() & 63
+                                r[j] = start[2 * k]
+                                up[j] = start[2 * k + 1]
+                                fl[j] = k.to_f32()
+                            }
+                            std.simd.f32x8.from_array(r) + std.simd.f32x8.from_array(up) * (at - std.simd.f32x8.from_array(fl))
+                        }
+                    // White and black are at the ends of the ramp.
+                    let e0 = sel(bytes == u8s(0xffffffff), f8(look[5]), sel(bytes == u8s(0xff000000), f8(look[6]), t - s))
+                    let r = cover(shape, centred(gx[0]), centred(gy[0]), e0, inv, wide)
+                    cov[0] = r.0
+                    edge[0] = r.1
+                }
+                out = u8s(0xff000000)
+                for k in 0..3 {
+                    if grey && k > 0 { continue }
+                    let v = if rgb { cov[k] } else { f8(look[7 + k]) + f8(look[10 + k]) * cov[0] }
+                    if mixed { v = own[k] + (v - own[k]) * f8(amount) }
+                    let r = rounded(v, near)
+                    if (r.1 & (if rgb { edge[k] } else { edge[0] })).any() { again = true }
+                    out = out | (if grey { r.0 * u8s(0x00010101) } else { r.0 << u8s(16 - 8 * k.to_u32()) })
+                }
+            } else if !(bytes < u8s(0x01000000)).all() {
+                again = true
+            }
+            out.store(mut dst, i)
+            if again {
+                redo[count] = (i / 4).to_u32()
+                count += 1
+            }
+            for k in 0..screens {
+                gx[k] = gx[k] + dx[k]
+                gy[k] = gy[k] + dy[k]
+            }
+            i += 32
+        }
+    }
+    count.to_i32()
+}
+
+/// Whole groups of eight pixels of a row; those that need the exact kernel
+/// are listed in `redo`; returns how many. `grid`: cos and sin of the three
+/// screens and the inverse cell size. `look`: inverse width of the edge, half
+/// the unsure zone in widths, the error of a byte's value, Amount, half the
+/// edge's width in cells, edge starts of white and black, ink (3), paper
+/// minus ink (3). `start`: in RGB mode the edge start per byte, else pairs of
+/// dot radius and step to the next. `grey`: ink and paper without colour.
+@export("fx_halftone_quick") pub fn halftone_quick(src: [u8], mut dst: [u8], shape: i32, rgb: bool, grey: bool, mixed: bool, grid: [f64], py: f64, look: [f32], start: [f32], mut redo: [u32]) -> i32 {
+    match (shape, rgb, grey, mixed) {
+        (1, false, true, false) => quick(1, false, true, false, src, mut dst, grid, py, look, start, mut redo),
+        (1, false, false, false) => quick(1, false, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (1, false, false, true) => quick(1, false, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (1, true, false, false) => quick(1, true, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (1, true, false, true) => quick(1, true, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (2, false, true, false) => quick(2, false, true, false, src, mut dst, grid, py, look, start, mut redo),
+        (2, false, false, false) => quick(2, false, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (2, false, false, true) => quick(2, false, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (2, true, false, false) => quick(2, true, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (2, true, false, true) => quick(2, true, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (3, false, true, false) => quick(3, false, true, false, src, mut dst, grid, py, look, start, mut redo),
+        (3, false, false, false) => quick(3, false, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (3, false, false, true) => quick(3, false, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (3, true, false, false) => quick(3, true, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (3, true, false, true) => quick(3, true, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (4, false, true, false) => quick(4, false, true, false, src, mut dst, grid, py, look, start, mut redo),
+        (4, false, false, false) => quick(4, false, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (4, false, false, true) => quick(4, false, false, true, src, mut dst, grid, py, look, start, mut redo),
+        (4, true, false, false) => quick(4, true, false, false, src, mut dst, grid, py, look, start, mut redo),
+        (4, true, false, true) => quick(4, true, false, true, src, mut dst, grid, py, look, start, mut redo),
+        _ => 0,
+    }
 }
