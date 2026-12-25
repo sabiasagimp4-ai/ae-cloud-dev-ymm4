@@ -1,0 +1,163 @@
+namespace stitch
+
+// Cross stitch straight from premultiplied BGRA8 to premultiplied BGRA8, in
+// two steps: the threads of a row depend on its height inside the cell alone
+// and serve every row at the same height; the row kernel then colours them.
+// The arithmetic per value is that of the Rust core.
+
+// c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
+const K0: f32 = 0.00390625
+const K1: f32 = 0.000015318627450980392
+const MAGIC: f32 = 8388608.0
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn sel4(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
+    let f = c.to_f32()
+    f * f8(K0) + f * f8(K1)
+}
+
+/// The byte of a premultiplied value; NaN is 0.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let lo = sel(v > f8(0.0), v, f8(0.0))
+    let q = sel(lo < f8(1.0), lo, f8(1.0)) * f8(255.0) + f8(0.5)
+    let m = q + f8(MAGIC)
+    let tmp: [u8; 32] = [0; 32]
+    sel(m - f8(MAGIC) > q, m - f8(1.0), m).store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0) & u8s(255)
+}
+
+@inline(always) fn clamp01(v: simd<f64, 4>) -> simd<f64, 4> {
+    let lo = sel4(v < d4(0.0), d4(0.0), v)
+    sel4(lo > d4(1.0), d4(1.0), lo)
+}
+
+@inline(always) fn smoothstep(e0: simd<f64, 4>, d: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let t = clamp01((x - e0) / d)
+    let hard = sel4(x < e0, d4(0.0), d4(1.0))
+    sel4(d == d4(0.0), hard, t * t * (d4(3.0) - d4(2.0) * t))
+}
+
+@inline(always) fn halves(v: simd<f32, 8>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let a = v.to_array()
+    (std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+        std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]))
+}
+
+@inline(always) fn joined(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+/// Coverage and shade of the threads at height `v` of the cell for every
+/// position in `u` (a multiple of four).
+@export("fx_stitch_threads") pub fn stitch_threads(u: [f64], mut cov: [f64], mut shade: [f64], v: f64, hw: f64, soft: f64, relief: f64, toplift: f64) -> i32 {
+    let one = d4(1.0)
+    let zero = d4(0.0)
+    let half = d4(0.7071067811865476)
+    let lo = hw - soft
+    let i: u64 = 0
+    while i + 4 <= u.len() {
+        let x = std.simd.f64x4.load_slice(u, i)
+        let back = (x - d4(v)).abs() * half
+        let slash = (x + d4(v) - one).abs() * half
+        let cb = one - smoothstep(d4(lo), d4(hw - lo), back)
+        let cs = one - smoothstep(d4(lo), d4(hw - lo), slash)
+        let c = if hw <= 0.0 { zero } else { clamp01(sel4(cb > cs, cb, cs)) }
+        let top = slash <= back
+        let t = if hw > 0.0 { clamp01(sel4(top, slash, back) / d4(hw)) } else { zero }
+        let round = (one - t * t).sqrt()
+        let dark = 1.0 - relief
+        let sh = d4(dark) + d4(1.0 - dark) * round
+        sh = sel4(top, sh + d4(toplift) * round, sh)
+        c.store_slice(mut cov, i)
+        clamp01(sh).store_slice(mut shade, i)
+        i += 4
+    }
+    0
+}
+
+struct Look { fabric: [f64; 4], amount: f64 }
+
+/// Four pixels, premultiplied in f64: `q` the stitch's colour, `o` the own one.
+@inline(always) fn four(look: Look, cov: simd<f64, 4>, shade: simd<f64, 4>, q: [simd<f64, 4>; 4], o: [simd<f64, 4>; 4]) -> [simd<f64, 4>; 4] {
+    let ta = q[3] * cov
+    let ia = d4(1.0) - clamp01(ta)
+    let bare = !(cov > d4(0.0))
+    let p = q
+    for k in 0..3 {
+        p[k] = sel4(bare, d4(look.fabric[k]), q[k] * q[3] * cov * shade + d4(look.fabric[k]) * ia)
+    }
+    p[3] = sel4(bare, d4(look.fabric[3]), clamp01(ta + d4(look.fabric[3]) * ia))
+    if look.amount < 1.0 {
+        for k in 0..3 {
+            let v = o[k] * o[3]
+            p[k] = v + (p[k] - v) * d4(look.amount)
+        }
+        p[3] = o[3] + (p[3] - o[3]) * d4(look.amount)
+    }
+    p
+}
+
+@inline(always) fn eight(look: Look, px: simd<u32, 8>, cov: [f64], shade: [f64], q: [f32], at: u64, w: u64) -> simd<u32, 8> {
+    let z = d4(0.0)
+    let o = [f8(0.0), f8(0.0), f8(0.0), f8(0.0)]
+    if look.amount < 1.0 {
+        let a = unit(px >> u8s(24))
+        let some = a > f8(0.0)
+        o = [
+            sel(some, unit((px >> u8s(16)) & u8s(255)) / a, f8(0.0)),
+            sel(some, unit((px >> u8s(8)) & u8s(255)) / a, f8(0.0)),
+            sel(some, unit(px & u8s(255)) / a, f8(0.0)), a]
+    }
+    let q0 = [z, z, z, z]
+    let q1 = [z, z, z, z]
+    let o0 = [z, z, z, z]
+    let o1 = [z, z, z, z]
+    for k in 0..4 {
+        let h = halves(std.simd.f32x8.load_slice(q, k * w + at))
+        q0[k] = h.0
+        q1[k] = h.1
+        let h = halves(o[k])
+        o0[k] = h.0
+        o1[k] = h.1
+    }
+    let p0 = four(look, std.simd.f64x4.load_slice(cov, at), std.simd.f64x4.load_slice(shade, at), q0, o0)
+    let p1 = four(look, std.simd.f64x4.load_slice(cov, at + 4), std.simd.f64x4.load_slice(shade, at + 4), q1, o1)
+    if ((p0[3] == d4(1.0)) & (p1[3] == d4(1.0))).all() {
+        return u8s(0xff000000) | (byte(joined(p0[0], p1[0])) << u8s(16)) | (byte(joined(p0[1], p1[1])) << u8s(8)) | byte(joined(p0[2], p1[2]))
+    }
+    let a = joined(p0[3], p1[3])
+    let c = [f8(0.0), f8(0.0), f8(0.0)]
+    for k in 0..3 {
+        c[k] = joined(sel4(p0[3] > z, p0[k] / p0[3], z), sel4(p1[3] > z, p1[k] / p1[3], z)) * a
+    }
+    (byte(a) << u8s(24)) | (byte(c[0]) << u8s(16)) | (byte(c[1]) << u8s(8)) | byte(c[2])
+}
+
+/// One row. `cov`, `shade` and the four planes of `q` (each pixel's stitch
+/// colour, straight) are padded to a multiple of eight.
+@export("fx_stitch_row") pub fn stitch_row(src: [u8], mut dst: [u8], cov: [f64], shade: [f64], q: [f32], fr: f64, fg: f64, fb: f64, fa: f64, amount: f64) -> i32 {
+    let look = Look { fabric: [fr, fg, fb, fa], amount: amount }
+    let n = src.len()
+    let w = cov.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        eight(look, std.simd.u32x8.load(src, i), cov, shade, q, i / 4, w).store(mut dst, i)
+        i += 32
+    }
+    if i < n {
+        let tmp: [u8; 32] = [0; 32]
+        for k in 0..n - i { tmp[k] = src[i + k] }
+        eight(look, std.simd.u32x8.load(tmp, 0), cov, shade, q, i / 4, w).store(mut tmp, 0)
+        for k in 0..n - i { dst[i + k] = tmp[k] }
+    }
+    0
+}

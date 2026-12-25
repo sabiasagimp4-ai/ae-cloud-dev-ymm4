@@ -1,0 +1,5 @@
+Package {
+    name: "stitch"
+    ffi: Ffi { symbols: ["fx_*"] }
+    deps: [Dep { name: "shared", source: .Path { path: "../../shared" } }]
+}

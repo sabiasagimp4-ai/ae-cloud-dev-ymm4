@@ -49,10 +49,11 @@
 //! PreRender scaling), i.e. in buffer pixels.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_range, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 
 /// Smallest Stitch Size in pixels (the original's SA_STITCH_SIZE_MIN).
@@ -286,34 +287,51 @@ fn clean(p: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Edge-clamped fetch in the buffer's own coordinates (the
-/// original's `sa_sample_clamp`).
-fn sample_clamp(input: &Image, x: i64, y: i64) -> [f32; 4] {
-    let sx = x.clamp(0, input.width as i64 - 1) as usize;
-    let sy = y.clamp(0, input.height as i64 - 1) as usize;
-    clean(input.pixels[sy * input.width + sx])
+/// The pixels of the input, which is an [`Image`] or a BGRA8 frame.
+struct Source<G> {
+    width: usize,
+    height: usize,
+    /// Layer position of the top-left pixel.
+    origin: (i32, i32),
+    /// The pixel at (x, y), straight.
+    get: G,
+}
+
+impl<G: Fn(usize, usize) -> [f32; 4]> Source<G> {
+    /// Edge-clamped position in the buffer (the original's
+    /// `sa_sample_clamp`) of a layer position.
+    fn column(&self, cx: f64) -> usize {
+        (cx.floor() as i64 - self.origin.0 as i64).clamp(0, self.width as i64 - 1) as usize
+    }
+
+    fn line(&self, cy: f64) -> usize {
+        (cy.floor() as i64 - self.origin.1 as i64).clamp(0, self.height as i64 - 1) as usize
+    }
+
+    /// Layer coordinates of a pixel's centre.
+    fn layer_x(&self, bx: usize) -> f64 {
+        (self.origin.0 + bx as i32) as f64 + 0.5
+    }
+
+    fn layer_y(&self, by: usize) -> f64 {
+        (self.origin.1 + by as i32) as f64 + 0.5
+    }
 }
 
 /// One pixel, the original's inner loop. (`bx`, `by`) is the
-/// pixel's buffer position; `origin` is the layer position of
-/// the buffer's top-left pixel, so the pixel's centre in layer
-/// coordinates is `origin + (bx, by) + 0.5`. All compositing is
+/// pixel's buffer position. All compositing is
 /// premultiplied, as in the C++; the result is converted back
 /// to the kit's straight alpha at the end (a fully transparent
 /// pixel outputs rgb 0 — its premultiplied value is 0 anyway,
 /// so nothing is lost).
-fn render_pixel(
+fn render_pixel<G: Fn(usize, usize) -> [f32; 4]>(
     s: &Settings,
     st: &Stitch,
-    input: &Image,
+    input: &Source<G>,
     bx: usize,
     by: usize,
-    origin: (i32, i32),
 ) -> [f32; 4] {
-    let lx = (origin.0 + bx as i32) as f64 + 0.5;
-    let ly = (origin.1 + by as i32) as f64 + 0.5;
-
-    let (cx, cy, u, v) = st.cell(lx, ly);
+    let (cx, cy, u, v) = st.cell(input.layer_x(bx), input.layer_y(by));
     let (cov, shade, _) = st.thread(u, v);
 
     // The fabric, premultiplied once (the original stores it so
@@ -330,11 +348,7 @@ fn render_pixel(
         // The cell centre's colour, sampled in buffer
         // coordinates: the centre is a layer position, the
         // buffer sits at `origin` within the layer.
-        let q = sample_clamp(
-            input,
-            cx.floor() as i64 - origin.0 as i64,
-            cy.floor() as i64 - origin.1 as i64,
-        );
+        let q = clean((input.get)(input.column(cx), input.line(cy)));
         // `q` is straight; the original loads premultiplied.
         let sp = [
             q[0] as f64 * q[3] as f64,
@@ -354,7 +368,7 @@ fn render_pixel(
     }
 
     if s.amount < 1.0 {
-        let o = clean(input.pixels[by * input.width + bx]);
+        let o = clean((input.get)(bx, by));
         let op = [
             o[0] as f64 * o[3] as f64,
             o[1] as f64 * o[3] as f64,
@@ -433,23 +447,531 @@ fn render_inner(
     origin: (i32, i32),
     workers: usize,
 ) -> Image {
-    let s = settings.sanitized();
     let (w, h) = (region.width, region.height);
     if w == 0 || h == 0 || input.width == 0 || input.height == 0 {
         return Image::new(w, h, vec![[0.0; 4]; w * h]);
     }
+    let s = settings.sanitized();
+    let source = Source {
+        width: input.width,
+        height: input.height,
+        origin,
+        get: |x, y| input.pixels[y * input.width + x],
+    };
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let mut out: Vec<[f32; 4]> = Vec::with_capacity(w * h);
+        let rows = Rows::new(out.as_mut_ptr(), w);
+        weave(&s, &source, region, workers, |y, row| {
+            let own = &input.pixels[(region.y + y) * input.width + region.x..][..w];
+            // SAFETY: AVX2 is present. `out` has room for `h` rows, and
+            // `weave` hands out each `y < h` once.
+            unsafe { avx2::row(&s, row, own, rows.get(y, w)) }
+        });
+        // SAFETY: every row was written.
+        unsafe { out.set_len(w * h) };
+        return Image::new(w, h, out);
+    }
     let st = s.stitch();
     let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = region.y + y0 + dy;
-            for (dx, cell) in row.iter_mut().enumerate() {
-                let x = region.x + dx;
-                *cell = render_pixel(&s, &st, input, x, y, origin);
-            }
+    par_rows(&mut out, w, 16, workers, |y0, rows| {
+        for (i, d) in rows.iter_mut().enumerate() {
+            *d = render_pixel(&s, &st, &source, region.x + i % w, region.y + y0 + i / w);
         }
     });
     Image::new(w, h, out)
+}
+
+/// [`render`] of a premultiplied BGRA8 frame (`stride` bytes per row)
+/// straight into another one: the bytes of decoding, rendering and
+/// encoding it with `ae_plugin_kit::host_pixels`, without the images in
+/// between.
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let s = settings.sanitized();
+    let source = Source {
+        width,
+        height,
+        origin: (0, 0),
+        get: |x: usize, y: usize| {
+            let p = &input[y * in_stride + 4 * x..][..4];
+            from_bgra8([p[0], p[1], p[2], p[3]])
+        },
+    };
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        assert!(out.len() >= out_stride * (height - 1) + width * 4 && out_stride >= width * 4);
+        let rows = Rows::new(out.as_mut_ptr(), out_stride);
+        weave(
+            &s,
+            &source,
+            Region::full(width, height),
+            workers,
+            |y, row| {
+                let own = &input[y * in_stride..][..width * 4];
+                // SAFETY: AVX2 is present. `out` has `height` rows (checked
+                // above), and `weave` hands out each `y < height` once.
+                unsafe { avx2::row_bgra8(&s, row, own, rows.get(y, width * 4)) }
+            },
+        );
+        return;
+    }
+    let st = s.stitch();
+    par_rows(out, out_stride, 16, workers, |y0, rows| {
+        for (y, row) in (y0..height).zip(rows.chunks_mut(out_stride)) {
+            for (x, d) in row.chunks_exact_mut(4).take(width).enumerate() {
+                d.copy_from_slice(&to_bgra8(render_pixel(&s, &st, &source, x, y)));
+            }
+        }
+    });
+}
+
+/// Rows of a buffer that several threads write in no fixed order.
+#[cfg(target_arch = "x86_64")]
+struct Rows<T> {
+    start: *mut T,
+    stride: usize,
+}
+
+// SAFETY: `get` requires that no two threads take the same row.
+#[cfg(target_arch = "x86_64")]
+unsafe impl<T: Send> Sync for Rows<T> {}
+
+#[cfg(target_arch = "x86_64")]
+impl<T> Rows<T> {
+    fn new(start: *mut T, stride: usize) -> Self {
+        Self { start, stride }
+    }
+
+    /// The first `len` items of row `y`.
+    ///
+    /// # Safety
+    /// The row is inside the buffer and nobody else holds it.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, y: usize, len: usize) -> &mut [T] {
+        // SAFETY: the caller's promise.
+        unsafe { std::slice::from_raw_parts_mut(self.start.add(y * self.stride), len) }
+    }
+}
+
+/// What a row of pixels needs besides itself, padded to whole groups of
+/// eight pixels.
+#[cfg(target_arch = "x86_64")]
+struct Row {
+    /// Coverage and shade of the threads.
+    cov: Vec<f64>,
+    shade: Vec<f64>,
+    /// The stitch each pixel belongs to: R, G, B and A planes.
+    colour: [Vec<f32>; 4],
+}
+
+/// Runs `f(y, row)` for every row of `region`. The threads depend on a
+/// row's height inside its cell alone, and with a whole number of pixels
+/// per stitch few heights exist (they repeat but for rounding), so the rows
+/// are taken in the order of that height and share the threads.
+#[cfg(target_arch = "x86_64")]
+fn weave<G: Fn(usize, usize) -> [f32; 4] + Sync>(
+    s: &Settings,
+    input: &Source<G>,
+    region: Region,
+    workers: usize,
+    f: impl Fn(usize, &Row) + Sync,
+) {
+    let st = s.stitch();
+    let n = region.width.next_multiple_of(8);
+    let mut u = Vec::with_capacity(n);
+    // Pixels coloured by the same column of the input: (end, column).
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for x in 0..n {
+        let (cx, _, ux, _) = st.cell(input.layer_x(region.x + x), 0.0);
+        u.push(ux);
+        let column = input.column(cx);
+        match runs.last_mut() {
+            Some(run) if run.1 == column => run.0 = x + 1,
+            _ => runs.push((x + 1, column)),
+        }
+    }
+    let mut order: Vec<(u64, usize, usize)> = (0..region.height)
+        .map(|y| {
+            let (_, cy, _, v) = st.cell(0.0, input.layer_y(region.y + y));
+            (v.to_bits(), y, input.line(cy))
+        })
+        .collect();
+    order.sort_unstable();
+    for_each_row_range(region.height, workers, |rows| {
+        let mut row = Row {
+            cov: vec![0.0; n],
+            shade: vec![0.0; n],
+            colour: std::array::from_fn(|_| vec![0.0; n]),
+        };
+        let mut height = None;
+        for &(v, y, line) in &order[rows] {
+            if height != Some(v) {
+                height = Some(v);
+                // SAFETY: `weave` only runs with AVX2.
+                unsafe { avx2::threads(&st, &u, f64::from_bits(v), &mut row) };
+            }
+            let mut x = 0;
+            for &(end, column) in &runs {
+                let q = clean((input.get)(column, line));
+                for (plane, q) in row.colour.iter_mut().zip(q) {
+                    // Eight at a time, over the end: the next run follows.
+                    for at in (x..end).step_by(8) {
+                        match plane.get_mut(at..at + 8) {
+                            Some(eight) => eight.copy_from_slice(&[q; 8]),
+                            None => plane[at..].fill(q),
+                        }
+                    }
+                }
+                x = end;
+            }
+            f(y, &row);
+        }
+    });
+}
+
+/// Eight pixels per step, designed in `blood/effects/43_stitch/stitch.blood`;
+/// the arithmetic per value is that of [`Stitch::thread`], [`render_pixel`],
+/// `from_bgra8` and `to_bgra8`.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Row, Settings, Stitch};
+    use std::arch::x86_64::*;
+
+    /// R, G, B and A of eight pixels.
+    type Px = [__m256; 4];
+
+    /// Four of them in f64.
+    type Half = [__m256d; 4];
+
+    /// `c / 255` of bytes: rounding `c / 256 + c * (1 / 255 - 1 / 256)`,
+    /// whose first term is exact, gives the quotient for every byte (tested).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn unit(c: __m256i) -> __m256 {
+        let c = _mm256_cvtepi32_ps(c);
+        _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(1.0 / 256.0)),
+            _mm256_mul_ps(c, _mm256_set1_ps((1.0f64 / 255.0 - 1.0 / 256.0) as f32)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn decode(px: __m256i, opaque: bool) -> Px {
+        let byte = _mm256_set1_epi32(255);
+        let rgb = [
+            unit(_mm256_and_si256(_mm256_srli_epi32::<16>(px), byte)),
+            unit(_mm256_and_si256(_mm256_srli_epi32::<8>(px), byte)),
+            unit(_mm256_and_si256(px, byte)),
+        ];
+        if opaque {
+            return [rgb[0], rgb[1], rgb[2], _mm256_set1_ps(1.0)];
+        }
+        let a = unit(_mm256_srli_epi32::<24>(px));
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let [r, g, b] = rgb.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+        [r, g, b, a]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn encode([r, g, b, a]: Px, opaque: bool) -> __m256i {
+        let one = _mm256_set1_ps(1.0);
+        let byte = |v: __m256| {
+            // `max` gives its second operand for NaN: 0.
+            let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), one);
+            let v = _mm256_mul_ps(v, _mm256_set1_ps(255.0));
+            _mm256_cvttps_epi32(_mm256_add_ps(v, _mm256_set1_ps(0.5)))
+        };
+        let [r, g, b] = [r, g, b].map(|c| byte(if opaque { c } else { _mm256_mul_ps(c, a) }));
+        let bg = _mm256_or_si256(b, _mm256_slli_epi32::<8>(g));
+        let ra = _mm256_or_si256(r, _mm256_slli_epi32::<8>(byte(a)));
+        _mm256_or_si256(bg, _mm256_slli_epi32::<16>(ra))
+    }
+
+    /// Eight pixels, R G B A R G B A .. to planes, and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn planes(p: [__m256; 4]) -> Px {
+        // Pixels 0 4 | 1 5 | 2 6 | 3 7 in registers of two.
+        let (lo01, hi01) = (
+            _mm256_unpacklo_ps(p[0], p[1]),
+            _mm256_unpackhi_ps(p[0], p[1]),
+        );
+        let (lo23, hi23) = (
+            _mm256_unpacklo_ps(p[2], p[3]),
+            _mm256_unpackhi_ps(p[2], p[3]),
+        );
+        [
+            _mm256_shuffle_ps::<0x44>(lo01, lo23),
+            _mm256_shuffle_ps::<0xee>(lo01, lo23),
+            _mm256_shuffle_ps::<0x44>(hi01, hi23),
+            _mm256_shuffle_ps::<0xee>(hi01, hi23),
+        ]
+    }
+
+    /// Finite values (NaN and infinities are 0) with alpha in 0..=1.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clean(p: Px) -> Px {
+        let [r, g, b, a] = p.map(|v| {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+            _mm256_and_ps(
+                v,
+                _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(f32::INFINITY)),
+            )
+        });
+        let a = _mm256_max_ps(_mm256_setzero_ps(), a);
+        [r, g, b, _mm256_min_ps(_mm256_set1_ps(1.0), a)]
+    }
+
+    /// Runs `f(x, pixels at x..x + 8)` over a row; a short tail goes through
+    /// a buffer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_bgra8(src: &[u8], dst: &mut [u8], f: impl Fn(usize, __m256i) -> __m256i) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [0u8; 32];
+        for i in (0..src.len()).step_by(32) {
+            let left = (src.len() - i).min(32);
+            // SAFETY: `left` bytes are inside both slices, 32 in `tail`.
+            unsafe {
+                let mut from = src.as_ptr().add(i);
+                if left < 32 {
+                    tail[..left].copy_from_slice(&src[i..]);
+                    from = tail.as_ptr();
+                }
+                let v = f(i / 4, _mm256_loadu_si256(from.cast()));
+                if left == 32 {
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
+                } else {
+                    _mm256_storeu_si256(tail.as_mut_ptr().cast(), v);
+                    dst[i..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    /// [`map_bgra8`] for float pixels.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_floats(src: &[[f32; 4]], dst: &mut [[f32; 4]], f: impl Fn(usize, Px) -> Px) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [[0.0f32; 4]; 8];
+        for x in (0..src.len()).step_by(8) {
+            let left = (src.len() - x).min(8);
+            // SAFETY: `left` pixels are inside both slices, eight in `tail`.
+            unsafe {
+                let (mut from, mut to) = (src.as_ptr().add(x), dst.as_mut_ptr().add(x));
+                if left < 8 {
+                    tail[..left].copy_from_slice(&src[x..]);
+                    (from, to) = (tail.as_ptr(), tail.as_mut_ptr());
+                }
+                let two = |i: usize| _mm256_loadu2_m128(from.add(i + 4).cast(), from.add(i).cast());
+                let [r, g, b, a] = f(x, planes([two(0), two(1), two(2), two(3)]));
+                let (lrg, hrg) = (_mm256_unpacklo_ps(r, g), _mm256_unpackhi_ps(r, g));
+                let (lba, hba) = (_mm256_unpacklo_ps(b, a), _mm256_unpackhi_ps(b, a));
+                let out = [
+                    _mm256_shuffle_ps::<0x44>(lrg, lba),
+                    _mm256_shuffle_ps::<0xee>(lrg, lba),
+                    _mm256_shuffle_ps::<0x44>(hrg, hba),
+                    _mm256_shuffle_ps::<0xee>(hrg, hba),
+                ];
+                for (i, v) in out.into_iter().enumerate() {
+                    _mm256_storeu2_m128(to.add(i + 4).cast(), to.add(i).cast(), v);
+                }
+                if left < 8 {
+                    dst[x..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn num(v: f64) -> __m256d {
+        _mm256_set1_pd(v)
+    }
+
+    /// `clamp01`: `max(0, v)` and `min(1, v)` keep `v` when it is equal.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp01(v: __m256d) -> __m256d {
+        _mm256_min_pd(num(1.0), _mm256_max_pd(_mm256_setzero_pd(), v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn gt(a: __m256d, b: __m256d) -> __m256d {
+        _mm256_cmp_pd::<_CMP_GT_OQ>(a, b)
+    }
+
+    /// `Stitch::thread` at height `v` for every position in `u`.
+    #[target_feature(enable = "avx2")]
+    pub fn threads(st: &Stitch, u: &[f64], v: f64, row: &mut Row) {
+        let abs = |v: __m256d| _mm256_andnot_pd(num(-0.0), v);
+        let (hw, lo) = (st.half_w, st.half_w - st.soft);
+        let (v, one) = (num(v), num(1.0));
+        // 1 - smoothstep(lo, hw, x).
+        let cover = |x: __m256d| {
+            let d = num(hw - lo);
+            let t = clamp01(_mm256_div_pd(_mm256_sub_pd(x, num(lo)), d));
+            let curve = _mm256_sub_pd(num(3.0), _mm256_mul_pd(num(2.0), t));
+            let soft = _mm256_mul_pd(_mm256_mul_pd(t, t), curve);
+            let hard = _mm256_andnot_pd(gt(num(lo), x), one);
+            let zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(d, _mm256_setzero_pd());
+            _mm256_sub_pd(one, _mm256_blendv_pd(soft, hard, zero))
+        };
+        let steps = u.chunks_exact(4).zip(row.cov.chunks_exact_mut(4));
+        for ((u, cov), shade) in steps.zip(row.shade.chunks_exact_mut(4)) {
+            // SAFETY: four values.
+            let u = unsafe { _mm256_loadu_pd(u.as_ptr()) };
+            let half = num(std::f64::consts::FRAC_1_SQRT_2);
+            let back = _mm256_mul_pd(abs(_mm256_sub_pd(u, v)), half);
+            let slash = _mm256_mul_pd(abs(_mm256_sub_pd(_mm256_add_pd(u, v), one)), half);
+            let mut c = clamp01(_mm256_max_pd(cover(back), cover(slash)));
+            let top = _mm256_cmp_pd::<_CMP_LE_OQ>(slash, back);
+            let mut t = clamp01(_mm256_div_pd(_mm256_blendv_pd(back, slash, top), num(hw)));
+            if hw <= 0.0 {
+                (c, t) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            }
+            let round = _mm256_sqrt_pd(_mm256_sub_pd(one, _mm256_mul_pd(t, t)));
+            let dark = 1.0 - st.relief;
+            let sh = _mm256_add_pd(num(dark), _mm256_mul_pd(num(1.0 - dark), round));
+            let lift = _mm256_add_pd(sh, _mm256_mul_pd(num(st.toplift), round));
+            let sh = clamp01(_mm256_blendv_pd(sh, lift, top));
+            // SAFETY: four values each.
+            unsafe {
+                _mm256_storeu_pd(cov.as_mut_ptr(), c);
+                _mm256_storeu_pd(shade.as_mut_ptr(), sh);
+            }
+        }
+    }
+
+    /// Fabric (premultiplied) and Amount.
+    struct Look {
+        fabric: [f64; 4],
+        amount: f64,
+    }
+
+    impl Look {
+        fn new(s: &Settings) -> Self {
+            let fa = super::clamp01(s.fabric_opacity as f64);
+            let [r, g, b] = s.fabric.map(|c| c as f64 * fa);
+            Self {
+                fabric: [r, g, b, fa],
+                amount: s.amount as f64,
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn halves(p: Px) -> [Half; 2] {
+        [
+            p.map(|v| _mm256_cvtps_pd(_mm256_castps256_ps128(v))),
+            p.map(|v| _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v))),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn joined(lo: __m256d, hi: __m256d) -> __m256 {
+        _mm256_set_m128(_mm256_cvtpd_ps(hi), _mm256_cvtpd_ps(lo))
+    }
+
+    /// Thread over fabric, faded to the own pixel `o`; premultiplied.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn four(look: &Look, cov: __m256d, shade: __m256d, q: Half, o: Half) -> Half {
+        let ta = _mm256_mul_pd(q[3], cov);
+        let ia = _mm256_sub_pd(num(1.0), clamp01(ta));
+        let thread = gt(cov, _mm256_setzero_pd());
+        std::array::from_fn(|k| {
+            let fabric = num(look.fabric[k]);
+            let under = _mm256_mul_pd(fabric, ia);
+            let (over, own) = if k < 3 {
+                let c = _mm256_mul_pd(_mm256_mul_pd(q[k], q[3]), cov);
+                let c = _mm256_add_pd(_mm256_mul_pd(c, shade), under);
+                (c, _mm256_mul_pd(o[k], o[3]))
+            } else {
+                (clamp01(_mm256_add_pd(ta, under)), o[3])
+            };
+            let p = _mm256_blendv_pd(fabric, over, thread);
+            if look.amount < 1.0 {
+                let step = _mm256_mul_pd(_mm256_sub_pd(p, own), num(look.amount));
+                _mm256_add_pd(own, step)
+            } else {
+                p
+            }
+        })
+    }
+
+    /// Pixels `x..x + 8` of a row, premultiplied.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn eight(look: &Look, row: &Row, x: usize, own: Px) -> [Half; 2] {
+        let (cov, shade) = (&row.cov[x..x + 8], &row.shade[x..x + 8]);
+        let colour: Px = std::array::from_fn(|k| {
+            // SAFETY: eight values.
+            unsafe { _mm256_loadu_ps(row.colour[k][x..x + 8].as_ptr()) }
+        });
+        let (q, o) = (halves(colour), halves(own));
+        std::array::from_fn(|i| {
+            // SAFETY: four of eight values.
+            let at = |v: &[f64]| unsafe { _mm256_loadu_pd(v.as_ptr().add(4 * i)) };
+            four(look, at(cov), at(shade), q[i], o[i])
+        })
+    }
+
+    /// Back to straight colours.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn straight([lo, hi]: [Half; 2]) -> Px {
+        let part = |p: &Half, k: usize| {
+            if k == 3 {
+                return p[3];
+            }
+            _mm256_and_pd(_mm256_div_pd(p[k], p[3]), gt(p[3], _mm256_setzero_pd()))
+        };
+        std::array::from_fn(|k| joined(part(&lo, k), part(&hi, k)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row(s: &Settings, row: &Row, own: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        let look = Look::new(s);
+        map_floats(own, dst, |x, o| straight(eight(&look, row, x, clean(o))));
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row_bgra8(s: &Settings, row: &Row, own: &[u8], dst: &mut [u8]) {
+        let look = Look::new(s);
+        map_bgra8(own, dst, |x, v| {
+            let o = if look.amount < 1.0 {
+                decode(v, false)
+            } else {
+                [_mm256_setzero_ps(); 4]
+            };
+            let [lo, hi] = eight(&look, row, x, o);
+            // Nothing to divide by where the result is opaque.
+            let solid = |p: &Half| _mm256_cmp_pd::<_CMP_EQ_OQ>(p[3], num(1.0));
+            if _mm256_movemask_pd(_mm256_and_pd(solid(&lo), solid(&hi))) == 15 {
+                encode(std::array::from_fn(|k| joined(lo[k], hi[k])), true)
+            } else {
+                encode(straight([lo, hi]), false)
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -980,6 +1502,87 @@ mod tests {
         ] {
             let out = render(s, &img);
             assert!(out.pixels.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+    }
+
+    #[test]
+    fn fast_frames_equal_the_pixel_formula_for_any_value() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            -0.0,
+            0.0,
+            1e-7,
+            3e30,
+            -2.0,
+            1.0,
+        ];
+        let src: Vec<[f32; 4]> = (0..1003usize)
+            .map(|i| {
+                std::array::from_fn(|c| match (i * 7 + c * 3) % 13 {
+                    k @ 0..=8 if i % 3 == 0 => odd[k],
+                    _ => (i * 13 + c * 101) as f32 % 1021.0 / 900.0,
+                })
+            })
+            .collect();
+        // Groups without, with some and with full alpha.
+        let bytes: Vec<u8> = (0..4012usize)
+            .map(|i| match (i / 32 % 4, i % 4) {
+                (0..=1, 3) => 255,
+                (2, 3) => 0,
+                _ => (i * 31 + i / 251) as u8,
+            })
+            .collect();
+        let (w, h) = (59, 17);
+        let img = Image::new(w, h, src);
+        for (size, thickness, relief) in [(3.0, 0.38, 0.55), (12.5, 0.0, 0.5), (7.0, 1.0, 1.0)] {
+            for (fabric_opacity, amount) in [(1.0, 1.0), (0.0, 1.0), (0.4, 0.3), (1.0, 0.0)] {
+                let s = Settings {
+                    size,
+                    thickness,
+                    relief,
+                    fabric_opacity,
+                    amount,
+                    ..Default::default()
+                };
+                let st = s.stitch();
+                let get = |x: usize, y: usize| img.pixels[y * w + x];
+                let source = Source {
+                    width: w,
+                    height: h,
+                    origin: (-7, 5),
+                    get,
+                };
+                let region = Region {
+                    x: 2,
+                    y: 1,
+                    width: w - 3,
+                    height: h - 1,
+                };
+                let out = render_inner(s, &img, region, (-7, 5), 3);
+                for (i, p) in out.pixels.iter().enumerate() {
+                    let (x, y) = (2 + i % region.width, 1 + i / region.width);
+                    let want = render_pixel(&s, &st, &source, x, y);
+                    assert_eq!(p.map(f32::to_bits), want.map(f32::to_bits), "{s:?} {x} {y}");
+                }
+                let get = |x: usize, y: usize| {
+                    let p = &bytes[4 * (y * w + x)..][..4];
+                    from_bgra8([p[0], p[1], p[2], p[3]])
+                };
+                let source = Source {
+                    width: w,
+                    height: h,
+                    origin: (0, 0),
+                    get,
+                };
+                let mut out = vec![9; 4 * w * h];
+                render_bgra8(s, (&bytes, 4 * w), (&mut out, 4 * w), w, h);
+                for (i, p) in out.chunks_exact(4).enumerate() {
+                    let want = to_bgra8(render_pixel(&s, &st, &source, i % w, i / w));
+                    assert_eq!(p, want, "{s:?} {i}");
+                }
+            }
         }
     }
 }

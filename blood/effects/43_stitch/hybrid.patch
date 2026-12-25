@@ -1,0 +1,105 @@
+diff --git a/tracks/43_stitch/crates/stitch_ffi/src/lib.rs b/tracks/43_stitch/crates/stitch_ffi/src/lib.rs
+index 2611f97..6b2a309 100644
+--- a/tracks/43_stitch/crates/stitch_ffi/src/lib.rs
++++ b/tracks/43_stitch/crates/stitch_ffi/src/lib.rs
+@@ -260,6 +260,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: as for the input; the two do not overlap.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::blood_rows(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/43_stitch/crates/stitch_plugin/src/effect.rs b/tracks/43_stitch/crates/stitch_plugin/src/effect.rs
+index 353bc18..4adcffc 100644
+--- a/tracks/43_stitch/crates/stitch_plugin/src/effect.rs
++++ b/tracks/43_stitch/crates/stitch_plugin/src/effect.rs
+@@ -452,6 +452,81 @@ fn render_inner(
+     Image::new(w, h, out)
+ }
+ 
++// blood/effects/43_stitch/stitch.blood
++#[link(name = "blood_stitch")]
++extern "C" {
++    fn fx_stitch_threads(
++        u: *const f64, u_len: usize, cov: *mut f64, cov_len: usize, shade: *mut f64, shade_len: usize,
++        v: f64, hw: f64, soft: f64, relief: f64, toplift: f64,
++    ) -> i32;
++    fn fx_stitch_row(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        cov: *const f64, cov_len: usize, shade: *const f64, shade_len: usize, q: *const f32, q_len: usize,
++        fr: f64, fg: f64, fb: f64, fa: f64, amount: f64,
++    ) -> i32;
++}
++
++struct Out(*mut u8);
++// SAFETY: every row is written by one thread.
++unsafe impl Sync for Out {}
++
++pub fn blood_rows(s: Settings, src: &[u8], src_stride: usize, dst: &mut [u8], stride: usize, w: usize, h: usize) {
++    let s = s.sanitized();
++    let st = s.stitch();
++    let n = w.next_multiple_of(8);
++    let xs: Vec<(f64, f64)> = (0..n)
++        .map(|x| {
++            let (cx, _, u, _) = st.cell(x as f64 + 0.5, 0.5);
++            (u, cx)
++        })
++        .collect();
++    let u: Vec<f64> = xs.iter().map(|p| p.0).collect();
++    let sx: Vec<usize> = xs.iter().map(|p| (p.1.floor() as i64).clamp(0, w as i64 - 1) as usize).collect();
++    // Rows at the same height inside their cell have the same threads.
++    let mut order: Vec<(u64, usize)> = (0..h)
++        .map(|y| (st.cell(0.5, y as f64 + 0.5).3.to_bits(), y))
++        .collect();
++    order.sort_unstable();
++    let fa = clamp01(s.fabric_opacity as f64);
++    let [fr, fg, fb] = s.fabric.map(|c| c as f64 * fa);
++    let workers = (w * h / 65_536).clamp(1, std::thread::available_parallelism().map_or(1, usize::from));
++    let out = Out(dst.as_mut_ptr());
++    let out = &out;
++    ae_plugin_kit::parallel::for_each_row_range(h, workers, |rows| {
++        let (mut cov, mut shade, mut q) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f32; 4 * n]);
++        let mut last = None;
++        for &(v, y) in &order[rows] {
++            // SAFETY: lengths as passed; each row is in `order` once.
++            unsafe {
++                if last != Some(v) {
++                    last = Some(v);
++                    fx_stitch_threads(
++                        u.as_ptr(), n, cov.as_mut_ptr(), n, shade.as_mut_ptr(), n,
++                        f64::from_bits(v), st.half_w, st.soft, st.relief, st.toplift,
++                    );
++                }
++                let sy = (st.cell(0.5, y as f64 + 0.5).1.floor() as i64).clamp(0, h as i64 - 1) as usize;
++                let mut from = usize::MAX;
++                let mut c = [0.0; 4];
++                for x in 0..n {
++                    if sx[x] != from {
++                        from = sx[x];
++                        let p = &src[sy * src_stride + 4 * from..][..4];
++                        c = ae_plugin_kit::host_pixels::from_bgra8([p[0], p[1], p[2], p[3]]);
++                    }
++                    for k in 0..4 {
++                        q[k * n + x] = c[k];
++                    }
++                }
++                fx_stitch_row(
++                    src[y * src_stride..].as_ptr(), w * 4, out.0.add(y * stride), w * 4,
++                    cov.as_ptr(), n, shade.as_ptr(), n, q.as_ptr(), 4 * n, fr, fg, fb, fa, s.amount as f64,
++                );
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
