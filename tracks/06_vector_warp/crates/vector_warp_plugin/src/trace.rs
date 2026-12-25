@@ -13,8 +13,13 @@
 //! region with the smaller id is on its left; the outside is `NONE`, the
 //! largest id. Directions: 0 = +x, 1 = +y, 2 = -x, 3 = -y.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use ae_plugin_kit::parallel::{new_rows, par_map};
+use ae_plugin_kit::pool::pieces;
+
+use super::kernels;
 use super::regions::NONE;
-use std::collections::BTreeMap;
 
 pub type Pt = [f64; 2];
 
@@ -39,6 +44,9 @@ pub struct Chain {
     pub first_dir: u8,
     pub end_v: u32,
     pub last_dir: u8,
+    /// Which junctions (in raster order) an open chain runs between.
+    pub start_j: u32,
+    pub end_j: u32,
     /// Sum of `x_i * y_j - x_j * y_i` over the chain's edges.
     pub cross: i64,
     /// Where the chain's first and last point are drawn. The lattice vertices
@@ -51,147 +59,229 @@ pub struct Chain {
     pub anchors: Vec<Anchor>,
 }
 
-const DX: [i64; 4] = [1, 0, -1, 0];
-const DY: [i64; 4] = [0, 1, 0, -1];
+const DX: [i32; 4] = [1, 0, -1, 0];
+const DY: [i32; 4] = [0, 1, 0, -1];
 
-/// Follow all region boundaries of the component map `comp` into chains.
+/// Three or more boundary edges meet at the vertex (see `kernels::corner_row`).
+const JUNCTION: u8 = 16;
+
+/// Follow all region boundaries of the component map `comp` into chains: first
+/// those that start at a junction, then the closed loops without one, each in
+/// raster order of the start.
 pub fn trace(comp: &[u32], w: usize, h: usize, workers: usize) -> Vec<Chain> {
     let vw = w + 1;
-    let nv = vw * (h + 1);
-    let at = |x: i64, y: i64| -> u32 {
-        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+    let workers = workers.max(1);
+    let per = (h + 1).div_ceil(pieces(workers));
+    // Per lattice vertex the boundary edges that leave it, and whether it is a
+    // junction.
+    // SAFETY: every element is written, none is read.
+    let mut flags: Vec<u8> = unsafe {
+        new_rows(vw * (h + 1), vw, per, workers, |first, chunk| {
+            // The rows above and below the vertices, with the outside around.
+            let mut rows = [vec![NONE; w + 2], vec![NONE; w + 2]];
+            if first > 0 {
+                rows[1][1..=w].copy_from_slice(&comp[(first - 1) * w..][..w]);
+            }
+            for (y, line) in (first..).zip(chunk.chunks_mut(vw)) {
+                rows.swap(0, 1);
+                if y < h {
+                    rows[1][1..=w].copy_from_slice(&comp[y * w..][..w]);
+                } else {
+                    rows[1].fill(NONE);
+                }
+                kernels::corner_row(&rows[0], &rows[1], line);
+            }
+        })
+    };
+    let starts: Vec<Vec<u32>> = par_map((h + 1).div_ceil(per), workers, |b| {
+        let from = b * per * vw;
+        let to = ((b + 1) * per * vw).min(flags.len());
+        let mut out = Vec::new();
+        find_flags(&flags[from..to], JUNCTION, |i| out.push((from + i) as u32));
+        out
+    });
+    let junctions = starts.concat();
+    let mut row_first = vec![0u32; h + 2];
+    for &v in &junctions {
+        row_first[v as usize / vw + 1] += 1;
+    }
+    for y in 0..=h {
+        row_first[y + 1] += row_first[y];
+    }
+    // SAFETY: same layout, and the bytes are only used through this until the
+    // last use of it.
+    let cells =
+        unsafe { std::slice::from_raw_parts(flags.as_mut_ptr().cast::<AtomicU8>(), flags.len()) };
+    let walk = Walk {
+        comp,
+        flags: cells,
+        w,
+        h,
+        junctions: &junctions,
+        row_first: &row_first,
+    };
+    // Every boundary edge belongs to one chain, so the chains that leave the
+    // junctions can be followed side by side.
+    let block = junctions.len().div_ceil(8 * pieces(workers)).max(64);
+    let parts = par_map(junctions.len().div_ceil(block), workers, |b| {
+        let first = b * block;
+        let mut out = Vec::new();
+        for (j, &v) in (first..).zip(junctions[first..].iter().take(block)) {
+            let dirs = cells[v as usize].load(Ordering::Relaxed);
+            for d in (0..4u8).filter(|d| dirs >> d & 1 == 1) {
+                out.push(walk.follow(v, d, Some(j as u32)));
+            }
+        }
+        out
+    });
+    let mut chains = Vec::with_capacity(parts.iter().map(Vec::len).sum::<usize>() + 1024);
+    for p in parts {
+        chains.extend(p);
+    }
+    // What is left are loops; only their first vertex is known.
+    let mut at = 0;
+    while let Some(v) = walk.next_loop(at) {
+        let d = cells[v].load(Ordering::Relaxed).trailing_zeros() as u8;
+        chains.push(walk.follow(v as u32, d, None));
+        at = v;
+    }
+    chains
+}
+
+/// Calls `found` with the places of all bytes that have a bit of `mask`.
+fn find_flags(bytes: &[u8], mask: u8, mut found: impl FnMut(usize)) {
+    let wide = u64::from_ne_bytes([mask; 8]);
+    let words = bytes.chunks_exact(8);
+    let tail = bytes.len() - words.remainder().len();
+    for (i, word) in words.enumerate() {
+        if u64::from_ne_bytes(word.try_into().expect("eight bytes")) & wide != 0 {
+            for (k, _) in word.iter().enumerate().filter(|(_, &b)| b & mask != 0) {
+                found(8 * i + k);
+            }
+        }
+    }
+    for (k, _) in (tail..).zip(&bytes[tail..]).filter(|(_, &b)| b & mask != 0) {
+        found(k);
+    }
+}
+
+struct Walk<'a> {
+    comp: &'a [u32],
+    /// Per vertex: the edges that leave it and `JUNCTION`; 0 once a chain has
+    /// run through it. No two chains visit the same vertex other than a
+    /// junction, and those stay as they are.
+    flags: &'a [AtomicU8],
+    w: usize,
+    h: usize,
+    junctions: &'a [u32],
+    row_first: &'a [u32],
+}
+
+impl Walk<'_> {
+    /// The first vertex from `at` on that no chain has run through.
+    fn next_loop(&self, mut at: usize) -> Option<usize> {
+        let open = |i: usize| {
+            let f = self.flags[i].load(Ordering::Relaxed);
+            f != 0 && f & JUNCTION == 0
+        };
+        while at < self.flags.len() {
+            if at + 8 <= self.flags.len() {
+                let word: [u8; 8] =
+                    std::array::from_fn(|k| self.flags[at + k].load(Ordering::Relaxed));
+                if u64::from_ne_bytes(word) == 0 {
+                    at += 8;
+                    continue;
+                }
+            }
+            if open(at) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn region(&self, x: i32, y: i32) -> u32 {
+        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
             NONE
         } else {
-            comp[y as usize * w + x as usize]
+            self.comp[y as usize * self.w + x as usize]
         }
-    };
-    // Every lattice vertex on its own, from the four pixels around it (tl, tr,
-    // bl, br): the boundary edges that leave it (`out`, a bit per direction;
-    // an edge is directed with the smaller id on its left) and how many
-    // boundary edges meet there (`deg`).
-    let vertex = |x: i64, y: i64| -> (u8, u8) {
-        let (tl, tr) = (at(x - 1, y - 1), at(x, y - 1));
-        let (bl, br) = (at(x - 1, y), at(x, y));
-        let mut out = 0u8;
-        let mut deg = 0u8;
-        if tr != br {
-            deg += 1;
-            out |= u8::from(tr < br); // +x
-        }
-        if bl != br {
-            deg += 1;
-            out |= u8::from(br < bl) << 1; // +y
-        }
-        if tl != bl {
-            deg += 1;
-            out |= u8::from(tl > bl) << 2; // -x
-        }
-        if tl != tr {
-            deg += 1;
-            out |= u8::from(tr > tl) << 3; // -y
-        }
-        (out, deg)
-    };
-    let mut out = vec![0u8; nv];
-    let mut deg = vec![0u8; nv];
-    let workers = workers.max(1);
-    ae_plugin_kit::parallel::for_each_row_chunk(&mut out, vw, workers, |first_row, chunk| {
-        for (row, line) in chunk.chunks_mut(vw).enumerate() {
-            for (x, o) in line.iter_mut().enumerate() {
-                *o = vertex(x as i64, (first_row + row) as i64).0;
-            }
-        }
-    });
-    ae_plugin_kit::parallel::for_each_row_chunk(&mut deg, vw, workers, |first_row, chunk| {
-        for (row, line) in chunk.chunks_mut(vw).enumerate() {
-            for (x, d) in line.iter_mut().enumerate() {
-                *d = vertex(x as i64, (first_row + row) as i64).1;
-            }
-        }
-    });
+    }
 
-    let sides = |v: usize, d: u8| -> (u32, u32) {
-        let (x, y) = ((v % vw) as i64, (v / vw) as i64);
-        match d {
-            0 => (at(x, y - 1), at(x, y)),
-            1 => (at(x, y), at(x - 1, y)),
-            2 => (at(x - 1, y), at(x - 1, y - 1)),
-            _ => (at(x - 1, y - 1), at(x, y - 1)),
-        }
-    };
-    let step = |v: usize, d: u8| -> usize {
-        let (x, y) = (
-            (v % vw) as i64 + DX[d as usize],
-            (v / vw) as i64 + DY[d as usize],
-        );
-        y as usize * vw + x as usize
-    };
+    fn junction_at(&self, v: usize) -> u32 {
+        let y = v / (self.w + 1);
+        let (a, b) = (self.row_first[y] as usize, self.row_first[y + 1] as usize);
+        (a + self.junctions[a..b].partition_point(|&j| (j as usize) < v)) as u32
+    }
 
-    let mut unused = out.clone();
-    let mut chains = Vec::new();
-    let follow = |v0: usize, d0: u8, unused: &mut [u8]| -> Chain {
-        let (left, right) = sides(v0, d0);
-        let mut pts = vec![((v0 % vw) as i32, (v0 / vw) as i32)];
+    /// The chain that leaves vertex `v0` in direction `d0`. `junction`: which
+    /// one `v0` is, if any.
+    fn follow(&self, v0: u32, d0: u8, junction: Option<u32>) -> Chain {
+        let vw = self.w + 1;
+        let v0 = v0 as usize;
+        let (x0, y0) = ((v0 % vw) as i32, (v0 / vw) as i32);
+        let (left, right) = {
+            let (tl, tr) = ((x0 - 1, y0 - 1), (x0, y0 - 1));
+            let (bl, br) = ((x0 - 1, y0), (x0, y0));
+            let (a, b) = match d0 {
+                0 => (tr, br),
+                1 => (br, bl),
+                2 => (bl, tl),
+                _ => (tl, tr),
+            };
+            (self.region(a.0, a.1), self.region(b.0, b.1))
+        };
+        let step = [1isize, vw as isize, -1, -(vw as isize)];
+        let mut pts = Vec::with_capacity(16);
+        pts.push((x0, y0));
         let (mut v, mut d) = (v0, d0);
+        let (mut x, mut y) = (x0, y0);
         let mut cross = 0i64;
-        let last_dir;
+        if junction.is_none() {
+            self.flags[v0].store(0, Ordering::Relaxed);
+        }
         loop {
-            unused[v] &= !(1 << d);
-            let nv_ = step(v, d);
-            let (x0, y0) = *pts.last().unwrap();
-            let (x1, y1) = ((nv_ % vw) as i32, (nv_ / vw) as i32);
-            cross += x0 as i64 * y1 as i64 - x1 as i64 * y0 as i64;
-            pts.push((x1, y1));
-            v = nv_;
-            if deg[v] >= 3 || v == v0 {
-                last_dir = d;
+            // `x0 * y1 - x1 * y0` of a unit step.
+            let (dx, dy) = (DX[d as usize], DY[d as usize]);
+            cross += x as i64 * dy as i64 - dx as i64 * y as i64;
+            (x, y) = (x + dx, y + dy);
+            v = v.wrapping_add_signed(step[d as usize]);
+            pts.push((x, y));
+            if v == v0 {
                 break;
             }
-            debug_assert_eq!(out[v].count_ones(), 1);
-            d = out[v].trailing_zeros() as u8;
+            let out = self.flags[v].load(Ordering::Relaxed);
+            if out & JUNCTION != 0 {
+                break;
+            }
+            debug_assert_eq!(out.count_ones(), 1);
+            self.flags[v].store(0, Ordering::Relaxed);
+            d = out.trailing_zeros() as u8;
         }
-        let closed = deg[v0] < 3;
         // A loop through a junction keeps its closing point (it is a vertex
         // the other chains meet at); a loop with no junction does not repeat it.
-        if v == v0 && closed {
+        if junction.is_none() {
             pts.pop();
         }
         Chain {
             left,
             right,
             pts,
-            closed,
+            closed: junction.is_none(),
             start_v: v0 as u32,
             first_dir: d0,
             end_v: v as u32,
-            last_dir,
+            last_dir: d,
+            start_j: junction.unwrap_or(NONE),
+            end_j: junction.map_or(NONE, |_| self.junction_at(v)),
             cross,
-            start_pos: [(v0 % vw) as f64, (v0 / vw) as f64],
-            end_pos: [(v % vw) as f64, (v / vw) as f64],
+            start_pos: [x0 as f64, y0 as f64],
+            end_pos: [x as f64, y as f64],
             collapsed: false,
             anchors: Vec::new(),
         }
-    };
-    for v in 0..nv {
-        if deg[v] >= 3 {
-            for d in 0..4u8 {
-                if unused[v] >> d & 1 == 1 {
-                    chains.push(follow(v, d, &mut unused));
-                }
-            }
-        }
     }
-    for v in 0..nv {
-        if unused[v] == 0 {
-            continue;
-        }
-        for d in 0..4u8 {
-            if unused[v] >> d & 1 == 1 {
-                chains.push(follow(v, d, &mut unused));
-            }
-        }
-    }
-    chains
 }
 
 // ---------------------------------------------------------------------------
@@ -595,12 +685,6 @@ pub fn fit(chain: &Chain, p: &FitParams) -> Vec<Anchor> {
 // Clusters of junctions
 // ---------------------------------------------------------------------------
 
-fn polyline_len(pts: &[(i32, i32)]) -> f64 {
-    pts.windows(2)
-        .map(|w| (((w[1].0 - w[0].0).pow(2) + (w[1].1 - w[0].1).pow(2)) as f64).sqrt())
-        .sum()
-}
-
 /// Several junctions a few pixels apart (where noise makes many tiny regions
 /// meet) leave a cluster of anchors. Short chains between two junctions are
 /// contracted: the junctions are drawn at the centre of their cluster and the
@@ -614,76 +698,64 @@ pub fn collapse_clusters(chains: &mut [Chain], radius: f64, size: (usize, usize)
     }
     let (w, h) = (size.0 as f64, size.1 as f64);
     let on_border = |p: Pt| p[0] <= 0.0 || p[0] >= w || p[1] <= 0.0 || p[1] >= h;
-    let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
-    // Bounding box of each cluster root: (min x, min y, max x, max y).
-    let mut bbox: BTreeMap<u32, (f64, f64, f64, f64)> = BTreeMap::new();
-    for c in chains.iter().filter(|c| !c.closed) {
-        for (v, p) in [(c.start_v, c.start_pos), (c.end_v, c.end_pos)] {
-            parent.entry(v).or_insert(v);
-            bbox.entry(v).or_insert((p[0], p[1], p[0], p[1]));
-        }
-    }
-    fn find(parent: &mut BTreeMap<u32, u32>, v: u32) -> u32 {
-        let mut r = v;
-        while parent[&r] != r {
-            r = parent[&r];
-        }
-        let mut c = v;
-        while parent[&c] != r {
-            let next = parent[&c];
-            parent.insert(c, r);
-            c = next;
-        }
-        r
-    }
-    let mut order: Vec<(f64, usize)> = chains
+    let count = chains
         .iter()
-        .enumerate()
-        .filter(|(_, c)| !c.closed && c.start_v != c.end_v)
-        .map(|(i, c)| (polyline_len(&c.pts), i))
-        .filter(|&(l, _)| l <= radius)
-        .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        .filter(|c| !c.closed)
+        .map(|c| c.start_j.max(c.end_j) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut parent: Vec<u32> = (0..count as u32).collect();
+    // Bounding box of each cluster root: (min x, min y, max x, max y).
+    let mut bbox = vec![(0.0f64, 0.0f64, 0.0f64, 0.0f64); count];
+    // A chain is made of unit steps, so its length is their number.
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in chains.iter().enumerate().filter(|(_, c)| !c.closed) {
+        for (j, p) in [(c.start_j, c.start_pos), (c.end_j, c.end_pos)] {
+            bbox[j as usize] = (p[0], p[1], p[0], p[1]);
+        }
+        let len = c.pts.len() - 1;
+        if c.start_j != c.end_j && len as f64 <= radius {
+            order.push((len, i));
+        }
+    }
+    fn find(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            let up = parent[parent[v as usize] as usize];
+            parent[v as usize] = up;
+            v = up;
+        }
+        v
+    }
+    order.sort_unstable();
     for (_, i) in order {
         let c = &chains[i];
         if on_border(c.start_pos) || on_border(c.end_pos) {
             continue;
         }
-        let ra = find(&mut parent, c.start_v);
-        let rb = find(&mut parent, c.end_v);
+        let ra = find(&mut parent, c.start_j);
+        let rb = find(&mut parent, c.end_j);
         if ra == rb {
             continue;
         }
-        let (a, b) = (bbox[&ra], bbox[&rb]);
+        let (a, b) = (bbox[ra as usize], bbox[rb as usize]);
         let m = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
         if (m.2 - m.0).max(m.3 - m.1) > radius {
             continue;
         }
         let (keep, drop) = (ra.min(rb), ra.max(rb));
-        parent.insert(drop, keep);
-        bbox.insert(keep, m);
+        parent[drop as usize] = keep;
+        bbox[keep as usize] = m;
     }
     for c in chains.iter_mut().filter(|c| !c.closed) {
-        let (ra, rb) = (find(&mut parent, c.start_v), find(&mut parent, c.end_v));
+        let (ra, rb) = (find(&mut parent, c.start_j), find(&mut parent, c.end_j));
+        // A junction in no cluster stays: the centre of its box is itself.
         let centre = |r: u32| {
-            let b = bbox[&r];
+            let b = bbox[r as usize];
             [(b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5]
         };
-        if ra != c.start_v
-            || bbox[&ra]
-                != (
-                    c.start_pos[0],
-                    c.start_pos[1],
-                    c.start_pos[0],
-                    c.start_pos[1],
-                )
-        {
-            c.start_pos = centre(ra);
-        }
-        if rb != c.end_v || bbox[&rb] != (c.end_pos[0], c.end_pos[1], c.end_pos[0], c.end_pos[1]) {
-            c.end_pos = centre(rb);
-        }
-        c.collapsed = ra == rb && c.start_v != c.end_v;
+        c.start_pos = centre(ra);
+        c.end_pos = centre(rb);
+        c.collapsed = ra == rb && c.start_j != c.end_j;
     }
 }
 
@@ -1127,17 +1199,17 @@ pub fn contours(chains: &[Chain]) -> Vec<Contour> {
     let start_of = |t: usize| {
         let c = &chains[t / 2];
         if t % 2 == 0 {
-            c.start_v
+            c.start_j
         } else {
-            c.end_v
+            c.end_j
         }
     };
     let end_of = |t: usize| {
         let c = &chains[t / 2];
         if t % 2 == 0 {
-            c.end_v
+            c.end_j
         } else {
-            c.start_v
+            c.start_j
         }
     };
     let first_dir = |t: usize| {
@@ -1156,64 +1228,69 @@ pub fn contours(chains: &[Chain]) -> Vec<Contour> {
             (c.first_dir + 2) % 4
         }
     };
-    let mut by_start: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
-    for t in 0..chains.len() * 2 {
-        if comp_of(t) != NONE {
-            by_start
-                .entry((comp_of(t), start_of(t)))
-                .or_default()
-                .push(t);
-        }
+    // The traversal that leaves each junction in each direction: an edge end
+    // belongs to one chain, so there is at most one.
+    let count = chains
+        .iter()
+        .filter(|c| !c.closed)
+        .map(|c| c.start_j.max(c.end_j) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let total = chains.len() * 2;
+    let mut leaving = vec![[NONE; 4]; count];
+    for t in (0..total).filter(|t| !chains[t / 2].closed) {
+        leaving[start_of(t) as usize][first_dir(t) as usize] = t as u32;
     }
-    let mut used = vec![false; chains.len() * 2];
-    let mut best: BTreeMap<u32, (f64, Vec<usize>)> = BTreeMap::new();
-    for t0 in 0..chains.len() * 2 {
-        if comp_of(t0) == NONE || used[t0] {
+    let mut used = vec![false; total];
+    let comps = (0..total).map(comp_of).filter(|&c| c != NONE).max();
+    // Per region its loop with the largest area: that (negative), and where
+    // the loop is in `seqs`.
+    let mut best = vec![(0.0f64, 0usize, 0usize); comps.map_or(0, |c| c as usize + 1)];
+    let mut seqs: Vec<u32> = Vec::with_capacity(total);
+    for t0 in 0..total {
+        let comp = comp_of(t0);
+        if comp == NONE || used[t0] {
             continue;
         }
-        let comp = comp_of(t0);
-        let mut seq = Vec::new();
+        let from = seqs.len();
+        let mut cross = 0i64;
         let mut cur = t0;
         loop {
             used[cur] = true;
-            seq.push(cur);
+            seqs.push(cur as u32);
+            let c = &chains[cur / 2];
+            cross += if cur % 2 == 0 { c.cross } else { -c.cross };
+            if c.closed {
+                break;
+            }
             let ld = last_dir(cur);
-            let cands = by_start.get(&(comp, end_of(cur)));
-            let next = cands.and_then(|c| {
-                [(ld + 3) % 4, ld, (ld + 1) % 4]
-                    .iter()
-                    .find_map(|&d| c.iter().copied().find(|&t| first_dir(t) == d))
-            });
+            let ways = &leaving[end_of(cur) as usize];
+            // The turn to the left first.
+            let next = [(ld + 3) % 4, ld, (ld + 1) % 4]
+                .iter()
+                .map(|&d| ways[d as usize])
+                .find(|&t| t != NONE && comp_of(t as usize) == comp);
             match next {
-                Some(n) if n == t0 => break,
-                Some(n) if !used[n] => cur = n,
+                Some(n) if !used[n as usize] => cur = n as usize,
                 _ => break,
             }
         }
-        let signed: f64 = seq
-            .iter()
-            .map(|&t| {
-                let c = chains[t / 2].cross as f64;
-                if t % 2 == 0 {
-                    c
-                } else {
-                    -c
-                }
-            })
-            .sum::<f64>()
-            / 2.0;
-        if signed < 0.0 {
-            let e = best.entry(comp).or_insert((0.0, Vec::new()));
-            if signed < e.0 {
-                *e = (signed, seq);
-            }
+        let signed = cross as f64 / 2.0;
+        let e = &mut best[comp as usize];
+        if signed < e.0 {
+            *e = (signed, from, seqs.len());
         }
     }
-    best.into_iter()
-        .map(|(comp, (signed, seq))| Contour {
+    (0..)
+        .zip(best)
+        .filter(|(_, e)| e.0 < 0.0)
+        .map(|(comp, (signed, from, to))| Contour {
             comp,
             area: -signed,
-            chains: seq.iter().map(|&t| ((t / 2) as u32, t % 2 == 1)).collect(),
+            chains: seqs[from..to]
+                .iter()
+                .map(|&t| (t / 2, t % 2 == 1))
+                .collect(),
         })
         .collect()
 }
