@@ -2471,7 +2471,18 @@ mod tests {
             })
             .collect();
         let grad = |_: usize, _: usize| [1.0f32, 0.0];
-        let pts = trace_stroke(&ref_img, grad, w, h, 20, 20, 2.0, [0.5, 0.5, 0.5], 10, 10.0);
+        let pts = trace_stroke(
+            |x, y| ref_img[y * w + x],
+            grad,
+            w,
+            h,
+            20,
+            20,
+            2.0,
+            [0.5, 0.5, 0.5],
+            10,
+            10.0,
+        );
         assert!(pts.len() > 2);
         for &(px, _) in &pts {
             assert!((px - 20.0).abs() < 0.01, "x stays: {px}");
