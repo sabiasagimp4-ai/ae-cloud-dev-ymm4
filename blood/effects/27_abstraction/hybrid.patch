@@ -1,8 +1,8 @@
 diff --git a/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs b/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
-index 2673823..575d575 100644
+index 2673823..462bf53 100644
 --- a/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
 +++ b/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
-@@ -316,40 +316,64 @@ fn bilateral_into(src: &[f32], out: &mut [f32], w: usize, h: usize, workers: usi
+@@ -316,40 +316,73 @@ fn bilateral_into(src: &[f32], out: &mut [f32], w: usize, h: usize, workers: usi
          }
      }
      let lut = range_weight_lut();
@@ -40,7 +40,8 @@ index 2673823..575d575 100644
 -                    let center = rows[r as usize][x];
 -                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
 -                }
-+        let (mut ring, mut kept) = (vec![0.0f32; 9 * 160], vec![0.0f32; 130 * 160]);
++        let (mut ring, mut kept) = (vec![0.0f32; 13 * 160], vec![0.0f32; 10 * 160]);
++        let (mut sums, mut ends) = (vec![0.0f32; 5 * 256], vec![0.0f32; 13 * 18]);
 +        for x0 in (0..w).step_by(128) {
 +            // SAFETY: pointers and lengths of live slices, disjoint.
 +            unsafe {
@@ -62,6 +63,10 @@ index 2673823..575d575 100644
 +                    ring.len(),
 +                    kept.as_mut_ptr(),
 +                    kept.len(),
++                    sums.as_mut_ptr(),
++                    sums.len(),
++                    ends.as_mut_ptr(),
++                    ends.len(),
 +                );
              }
          }
@@ -89,6 +94,10 @@ index 2673823..575d575 100644
 +        ring_len: usize,
 +        kept: *mut f32,
 +        kept_len: usize,
++        sums: *mut f32,
++        sums_len: usize,
++        ends: *mut f32,
++        ends_len: usize,
 +    ) -> i32;
 +}
 +

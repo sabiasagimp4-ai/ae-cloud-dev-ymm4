@@ -315,7 +315,7 @@ fn range_weight(lut: &[[f32; 2]; RANGE_LUT_STEPS], d: f32) -> f32 {
     lut[i][0] + lut[i][1] * f
 }
 
-// The pass; blood/effects/27_abstraction/bilateral.blood is a simpler form.
+// The pass, as in blood/effects/27_abstraction/bilateral.blood.
 //
 // The weight of a pair of pixels is the same seen from both ends (the
 // range weight depends on the squared difference), so only the 40
