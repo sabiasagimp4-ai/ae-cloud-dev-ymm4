@@ -756,13 +756,53 @@ const COLS: usize = 16;
 /// Pixels handed out at a time by [`Rfft2::inverse_rows`].
 const CHUNK: usize = 128;
 
+/// Samples that start at a cache line: vectors that straddle two lines make
+/// the transforms a third slower.
+pub struct Buffer<T> {
+    lines: Vec<Line>,
+    of: std::marker::PhantomData<T>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Line([u8; 64]);
+
+impl<T: Sample> Buffer<T> {
+    pub const EMPTY: Self = Self {
+        lines: Vec::new(),
+        of: std::marker::PhantomData,
+    };
+
+    /// Room for `len` samples, not cleared; what was there is lost.
+    pub fn room(&mut self, len: usize) -> *mut T {
+        self.lines.clear();
+        self.lines.reserve(len.div_ceil(64 / size_of::<T>()));
+        self.lines.as_mut_ptr().cast()
+    }
+
+    fn zeroed(len: usize) -> Self {
+        Self {
+            lines: vec![Line([0; 64]); len.div_ceil(64 / size_of::<T>())],
+            of: std::marker::PhantomData,
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.lines.as_mut_ptr().cast()
+    }
+
+    fn as_ptr(&self) -> *const T {
+        self.lines.as_ptr().cast()
+    }
+}
+
 /// A half spectrum in strips: element (`y`, `kx`) of strip `kx / COLS` is
 /// [`COLS`] real parts and then [`COLS`] imaginary parts.
-pub struct Spectrum<T>(Vec<T>);
+pub struct Spectrum<T>(Buffer<T>);
 
 /// Per-thread work space.
 pub struct Scratch<T> {
-    buf: [Vec<T>; 3],
+    buf: [Buffer<T>; 3],
     rows: Vec<f32>,
 }
 
@@ -897,7 +937,7 @@ impl<T: Sample> Rfft2<T> {
         let s = s.unwrap_or_else(|| {
             let n = (self.row_len() * 2 * LANES).max(self.py * 2 * COLS);
             Scratch {
-                buf: std::array::from_fn(|_| vec![T::ZERO; n]),
+                buf: std::array::from_fn(|_| Buffer::zeroed(n)),
                 rows: vec![0.0; ROWS * self.row_len().max(CHUNK)],
             }
         });
@@ -931,8 +971,9 @@ impl<T: Sample> Rfft2<T> {
     pub fn forward(&self, src: Padded, workers: usize) -> Spectrum<T> {
         assert!(src.pad_x + src.w <= self.px && src.pad_y + src.h <= self.py);
         assert_eq!(src.plane.len(), src.w * src.h);
-        let mut out = Vec::with_capacity(self.columns_len(self.py));
-        let p = SyncPtr(out.as_mut_ptr());
+        // The row batches write every row of every strip.
+        let mut out = Buffer::EMPTY;
+        let p = SyncPtr(out.room(self.columns_len(self.py)));
         par_for(
             self.py.div_ceil(ROWS),
             workers,
@@ -955,8 +996,6 @@ impl<T: Sample> Rfft2<T> {
             || self.scratch(),
             |s, strip| self.forward_cols(strip, p, s),
         );
-        // SAFETY: the row batches write every row of every strip.
-        unsafe { out.set_len(self.columns_len(self.py)) };
         Spectrum(out)
     }
 
@@ -1101,8 +1140,8 @@ unsafe fn filter_cols<V: Vector>(
 ) {
     let (px, py) = (f.px, f.py);
     let [a, b, c] = &mut s.buf;
-    a[..py * 2 * COLS].fill(V::T::ZERO);
     let (a, b, c) = (a.as_mut_ptr(), b.as_mut_ptr(), c.as_mut_ptr());
+    std::slice::from_raw_parts_mut(a, py * 2 * COLS).fill(V::T::ZERO);
     // Along x: sum_dx k(dx, dy) cos(2 pi kx dx / px), all dy at once. The
     // second strip is the imaginary part.
     for lane in 0..2 * COLS {
@@ -1331,7 +1370,7 @@ mod tests {
     ) -> Vec<f32> {
         let mut s = f.scratch();
         let wanted = f.wanted(rows.to_vec());
-        let mut spectrum = vec![V::T::ZERO; f.columns_len(f.py)];
+        let mut spectrum = Buffer::zeroed(f.columns_len(f.py));
         let mut cols = vec![V::T::ZERO; f.columns_len(rows.len())];
         let mut out = vec![0.0; rows.len() * src.w];
         // SAFETY: the callers check the CPU.

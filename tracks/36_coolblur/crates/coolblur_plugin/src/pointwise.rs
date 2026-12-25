@@ -235,25 +235,16 @@ fn accumulate_scalar(
 
 /// What [`accumulate`] over all bins gives for layers that are all `v`.
 pub fn accumulate_constant(dst: &mut [f32], v: f32, amount: &[f32], bins: &[f32], tap: Tap) {
-    ae_plugin_kit::simd::with_avx2(|| {
-        dst.fill(0.0);
-        if bins.len() < 2 {
-            dst.fill(v);
-            return;
-        }
-        // Per segment, so that the loop has no search in it.
-        let last = bins.len() - 2;
-        for s in 0..=last {
-            let (lo, hi) = (bins[s], bins[s + 1]);
-            let span = hi - lo;
-            for (d, &a) in dst.iter_mut().zip(amount) {
-                let r = tap.radius(a);
-                let t = ((r - lo) / span).min(1.0);
-                let mine = (s == 0 || r > lo) & (s == last || r <= hi);
-                *d = if mine { (1.0 - t) * v + t * v } else { *d };
-            }
-        }
-    })
+    let amount = &amount[..dst.len()];
+    fast!(accumulate_constant(dst, v, amount, bins, tap));
+    accumulate_constant_scalar(dst, v, amount, bins, tap);
+}
+
+fn accumulate_constant_scalar(dst: &mut [f32], v: f32, amount: &[f32], bins: &[f32], tap: Tap) {
+    for (d, &a) in dst.iter_mut().zip(amount) {
+        let (_, t) = bracket(tap.radius(a), bins);
+        *d = (1.0 - t) * v + t * v;
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -478,6 +469,9 @@ mod x86 {
     fn curve(v: __m256, pivot: f32, y: f32) -> __m256 {
         // The second operand, 0, for NaN.
         let v = _mm256_max_ps(v, _mm256_setzero_ps());
+        if _mm256_testz_si256(_mm256_castps_si256(v), _mm256_castps_si256(v)) != 0 {
+            return v;
+        }
         _mm256_mul_ps(set(pivot), powf(_mm256_div_ps(v, set(pivot)), y))
     }
 
@@ -589,15 +583,70 @@ mod x86 {
         }
     }
 
+    /// `bracket` for eight radii, with the bins in registers and memory.
+    struct Bins<'a> {
+        edges: &'a [f32],
+        spans: [f32; 64],
+    }
+
+    impl<'a> Bins<'a> {
+        /// `None` if there are too few or too many bins for this.
+        fn new(edges: &'a [f32]) -> Option<Self> {
+            let mut spans = [0.0f32; 64];
+            for (s, b) in spans.iter_mut().zip(edges.windows(2)) {
+                *s = b[1] - b[0];
+            }
+            (2..=64)
+                .contains(&edges.len())
+                .then_some(Self { edges, spans })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn bracket(&self, r: __m256) -> (__m256i, __m256) {
+            // The lower bin: how many inner edges are below r.
+            let mut k = _mm256_setzero_si256();
+            for &b in &self.edges[1..self.edges.len() - 1] {
+                let above = _mm256_cmp_ps::<_CMP_GT_OQ>(r, set(b));
+                k = _mm256_sub_epi32(k, _mm256_castps_si256(above));
+            }
+            // SAFETY: k is at most the number of inner edges.
+            let (lo, span) = unsafe {
+                (
+                    _mm256_i32gather_ps::<4>(self.edges.as_ptr(), k),
+                    _mm256_i32gather_ps::<4>(self.spans.as_ptr(), k),
+                )
+            };
+            // Past the last bin t is 1.
+            let t = _mm256_div_ps(_mm256_sub_ps(r, lo), span);
+            (k, _mm256_min_ps(t, set(1.0)))
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn accumulate_constant(
+        dst: &mut [f32],
+        v: f32,
+        amount: &[f32],
+        bins: &[f32],
+        tap: Tap,
+    ) {
+        let Some(bins) = Bins::new(bins) else {
+            return accumulate_constant_scalar(dst, v, amount, bins, tap);
+        };
+        let v = set(v);
+        for x in (0..dst.len()).step_by(8) {
+            let (_, t) = bins.bracket(radius(tap, load(amount, x)));
+            let lower = _mm256_mul_ps(_mm256_sub_ps(set(1.0), t), v);
+            store(dst, x, _mm256_add_ps(lower, _mm256_mul_ps(t, v)));
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub unsafe fn used_bins(amount: &[f32], tap: Tap, bins: &[f32]) -> u64 {
-        if bins.len() < 2 || bins.len() > 64 {
+        let Some(bins) = Bins::new(bins) else {
             return used_bins_scalar(amount, tap, bins);
-        }
-        let mut spans = [0.0f32; 64];
-        for (s, b) in spans.iter_mut().zip(bins.windows(2)) {
-            *s = b[1] - b[0];
-        }
+        };
         let one = set(1.0);
         let ones = _mm256_set1_epi64x(1);
         let mut mask = _mm256_setzero_si256();
@@ -610,17 +659,7 @@ mod x86 {
                 t[..amount.len() - x].copy_from_slice(&amount[x..]);
                 _mm256_loadu_ps(t.as_ptr())
             };
-            let r = radius(tap, v);
-            // The bracket's lower bin: how many inner edges are below r.
-            let mut k = _mm256_setzero_si256();
-            for &b in &bins[1..bins.len() - 1] {
-                let above = _mm256_cmp_ps::<_CMP_GT_OQ>(r, set(b));
-                k = _mm256_sub_epi32(k, _mm256_castps_si256(above));
-            }
-            let lo = _mm256_i32gather_ps::<4>(bins.as_ptr(), k);
-            let span = _mm256_i32gather_ps::<4>(spans.as_ptr(), k);
-            // Past the last bin t is 1.
-            let t = _mm256_min_ps(_mm256_div_ps(_mm256_sub_ps(r, lo), span), one);
+            let (k, t) = bins.bracket(radius(tap, v));
             let zero = _mm256_setzero_ps();
             let lower = _mm256_cmp_ps::<_CMP_NEQ_UQ>(_mm256_sub_ps(one, t), zero);
             let upper = _mm256_cmp_ps::<_CMP_NEQ_UQ>(t, zero);

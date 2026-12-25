@@ -54,7 +54,7 @@ mod layer_fft;
 #[path = "pointwise.rs"]
 mod pointwise;
 use gather::{gather_row, Field, Shape, TapCache, ZeroSat};
-use layer_fft::{par_for, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, ROWS};
+use layer_fft::{par_for, Buffer, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, ROWS};
 use pointwise::{Decoder, Encoder, Tap};
 
 use ae_plugin_kit::geometry::Region;
@@ -1263,7 +1263,7 @@ fn fft_layered_impl<T: Sample>(
             }
         },
     );
-    let mut stores: [Vec<T>; 4] = Default::default();
+    let mut stores = [const { Buffer::<T>::EMPTY }; 4];
     for k in 1..kb {
         let need: Vec<usize> = (0..4)
             .filter(|&c| chan_needs(c, k) && !(c == 3 && flat_alpha.is_some()))
@@ -1322,15 +1322,10 @@ fn fft_layered_impl<T: Sample>(
         let jobs: Vec<Job<T>> = channels
             .iter()
             .zip(&wanted)
-            .map(|(&c, wanted)| {
-                let store = &mut stores[c];
-                store.clear();
-                store.reserve(fft.columns_len(wanted.rows.len()));
-                Job {
-                    spectrum: spectra[c].as_ref().expect("transformed above"),
-                    wanted,
-                    out: SyncPtr(store.as_mut_ptr()),
-                }
+            .map(|(&c, wanted)| Job {
+                spectrum: spectra[c].as_ref().expect("transformed above"),
+                wanted,
+                out: SyncPtr(stores[c].room(fft.columns_len(wanted.rows.len()))),
             })
             .collect();
         let quad = Quadrant::new(&kd.quad);
@@ -1599,7 +1594,7 @@ pub fn render_with_workers(
             })
         };
         // Footprints that see no highlight are exactly zero.
-        let zeros = ZeroSat::new([&r, &g, &b], w, h);
+        let zeros = ZeroSat::new([&r, &g, &b], w, h, workers);
         gather_blur(
             [&r, &g, &b, &[]],
             &amount,

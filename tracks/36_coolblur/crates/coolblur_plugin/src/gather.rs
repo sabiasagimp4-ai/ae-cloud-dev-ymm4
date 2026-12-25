@@ -12,7 +12,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::{clampf, clampi, edge_weight, Patterns, WeightedSample};
+use super::{clampf, clampi, edge_weight, par_for, par_rows, Patterns, SyncPtr, WeightedSample};
 
 /// Tap boxes up to this many pixels are summed exactly.
 const EXACT_AREA: i32 = 169;
@@ -271,18 +271,38 @@ pub struct ZeroSat {
 }
 
 impl ZeroSat {
-    pub fn new(rgb: [&[f32]; 3], w: usize, h: usize) -> Self {
+    pub fn new(rgb: [&[f32]; 3], w: usize, h: usize, workers: usize) -> Self {
         let w1 = w + 1;
         let mut s = vec![0u32; (h + 1) * w1];
-        for y in 0..h {
-            let (above, row) = s[y * w1..].split_at_mut(w1);
-            let mut run = 0u32;
-            let [r, g, b] = rgb.map(|p| &p[y * w..(y + 1) * w]);
-            for x in 0..w {
-                run += ((r[x] != 0.0) | (g[x] != 0.0) | (b[x] != 0.0)) as u32;
-                row[x + 1] = above[x + 1] + run;
+        // Along the rows, then down the columns, in blocks of them.
+        par_rows(&mut s[w1..], w1, 32, workers, |first, out| {
+            for (i, out) in out.chunks_exact_mut(w1).enumerate() {
+                let at = (first + i) * w;
+                let [r, g, b] = rgb.map(|p| &p[at..at + w]);
+                let mut run = 0u32;
+                for x in 0..w {
+                    run += ((r[x] != 0.0) | (g[x] != 0.0) | (b[x] != 0.0)) as u32;
+                    out[x + 1] = run;
+                }
             }
-        }
+        });
+        const BLOCK: usize = 256;
+        let p = SyncPtr::new(&mut s);
+        par_for(
+            w1.div_ceil(BLOCK),
+            workers,
+            || (),
+            |_, item| {
+                let x = item * BLOCK;
+                let n = BLOCK.min(w1 - x);
+                for y in 1..=h {
+                    // SAFETY: these columns belong to this item only.
+                    let (above, row) =
+                        unsafe { (p.slice((y - 1) * w1 + x, n), p.slice(y * w1 + x, n)) };
+                    row.iter_mut().zip(above).for_each(|(v, a)| *v += *a);
+                }
+            },
+        );
         Self { w1, s }
     }
 
@@ -553,26 +573,21 @@ mod x86 {
         channels: &[usize],
         out: &mut [__m256; 4],
     ) {
-        assert!(irx as usize <= f.mx && iry as usize <= f.my && irx <= EXACT_REACH);
+        assert!(irx as usize <= f.mx && iry as usize <= f.my);
         let (zero, one) = (_mm256_setzero_ps(), set(1.0));
         let aa_scale = _mm256_min_ps(rx, ry);
-        let mut nx2 = [zero; 2 * EXACT_REACH as usize + 1];
-        for dx in -irx..=irx {
-            let nx = _mm256_div_ps(set(dx as f32), rx);
-            nx2[(dx + irx) as usize] = _mm256_mul_ps(nx, nx);
-        }
-        let mut acc = [zero; 4];
-        let mut wsum = zero;
-        let mut planes = [std::ptr::null(); 4];
-        for &c in channels {
-            planes[c] = f.planes[c].as_ptr();
-        }
-        for dy in -iry..=iry {
+        // The weights of a quadrant, and which lanes have one; the taps of a
+        // row reach as far as any lane has a weight.
+        let side = irx as usize + 1;
+        assert!((2 * irx + 1) * (2 * iry + 1) <= EXACT_AREA);
+        let mut weights = [[zero; 2]; 64];
+        let mut ends = [-1i32; EXACT_REACH as usize + 1];
+        for dy in 0..=iry as usize {
             let ny = _mm256_div_ps(set(dy as f32), ry);
             let ny2 = _mm256_mul_ps(ny, ny);
-            let row = (y as i32 + dy + f.my as i32) as usize * f.stride + f.mx + x;
-            for dx in -irx..=irx {
-                let rn2 = _mm256_add_ps(nx2[(dx + irx) as usize], ny2);
+            for dx in 0..=irx as usize {
+                let nx = _mm256_div_ps(set(dx as f32), rx);
+                let rn2 = _mm256_add_ps(_mm256_mul_ps(nx, nx), ny2);
                 let inside = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(rn2, one), lanes);
                 if _mm256_testz_ps(inside, inside) != 0 {
                     continue;
@@ -582,14 +597,35 @@ mod x86 {
                 let aa = _mm256_min_ps(_mm256_max_ps(aa, zero), one);
                 let wgt = _mm256_mul_ps(edge_weight8(edge, rn, rn2), aa);
                 let counts = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_GT_OQ>(wgt, zero));
-                // Adding +0 changes nothing: the sums start at +0.
-                wsum = _mm256_add_ps(wsum, _mm256_and_ps(wgt, counts));
-                let at = (row as isize + dx as isize) as usize;
-                for &c in channels {
-                    let v = _mm256_mul_ps(_mm256_loadu_ps(planes[c].add(at)), wgt);
-                    acc[c] = _mm256_add_ps(acc[c], _mm256_and_ps(v, counts));
+                if _mm256_testz_ps(counts, counts) == 0 {
+                    ends[dy] = dx as i32;
+                    weights[dy * side + dx] = [_mm256_and_ps(wgt, counts), counts];
                 }
             }
+        }
+        // Adding +0 for a tap that does not count changes nothing: the sums
+        // start at +0.
+        let mut wsum = zero;
+        for dy in -iry..=iry {
+            let dy = dy.unsigned_abs() as usize;
+            for dx in -ends[dy]..=ends[dy] {
+                wsum = _mm256_add_ps(wsum, weights[dy * side + dx.unsigned_abs() as usize][0]);
+            }
+        }
+        let mut acc = [zero; 4];
+        for &c in channels {
+            let plane = f.planes[c].as_ptr();
+            let mut sum = zero;
+            for dy in -iry..=iry {
+                let row = (y as i32 + dy + f.my as i32) as usize * f.stride + f.mx + x;
+                let dy = dy.unsigned_abs() as usize;
+                for dx in -ends[dy]..=ends[dy] {
+                    let [wgt, counts] = weights[dy * side + dx.unsigned_abs() as usize];
+                    let v = _mm256_loadu_ps(plane.offset(row as isize + dx as isize));
+                    sum = _mm256_add_ps(sum, _mm256_and_ps(_mm256_mul_ps(v, wgt), counts));
+                }
+            }
+            acc[c] = sum;
         }
         for &c in channels {
             out[c] = normalised(acc[c], wsum, out[c]);
