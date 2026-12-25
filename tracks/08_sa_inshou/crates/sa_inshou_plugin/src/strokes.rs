@@ -48,6 +48,8 @@ pub struct Maker<'a> {
     p: &'a Plan,
     layer: usize,
     near: [i32; 4],
+    /// Cells are smaller than pixels.
+    dense: bool,
     noises: Noises,
     tensors: Memo<[f64; 4]>,
     colours: Memo<Rgba>,
@@ -55,6 +57,8 @@ pub struct Maker<'a> {
     /// Half-sizes of the windows of the tensor and the colour.
     tensor: (i64, i64),
     colour: (i64, i64),
+    /// Those of the attention: centre, two surrounds, two for the detail.
+    eye: [(i64, i64); 5],
     four: Four,
 }
 
@@ -76,18 +80,35 @@ impl<'a> Maker<'a> {
         let g = p.cell(layer);
         let dense = g * p.sx < 1.5 && g * p.sy < 1.5;
         let half = |r: f64| (window(r, p.sx), window(r, p.sy));
+        let size = |r: f64, s: f64| (r * s).round().max(1.0) as i64;
+        let [s0, s1] = ATTN_SURROUND;
+        let [d0, d1] = ATTN_DETAIL;
         Self {
             c,
             p,
             layer,
             near,
+            dense,
             noises: Noises::new(p),
             tensors: Memo::new(dense),
             colours: Memo::new(dense),
             attention: Memo::new(dense),
             tensor: half(p.tensor_radius(layer)),
             colour: half(p.color_radius(layer)),
+            eye: [ATTN_CENTRE, s0, s1, d0, d1].map(|r| (size(r, p.sx), size(r, p.sy))),
             four: Four::default(),
+        }
+    }
+
+    /// Asks for the corners of the windows around a pixel ahead of their use:
+    /// they are far apart in a table larger than the caches.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fetch(&self, x: f64, y: f64) {
+        let (px, py) = pixel_of(self.p, x, y);
+        for half in self.eye {
+            let (xs, ys) = around(self.c, half, (px, py));
+            self.c.sums.fetch(xs, ys);
         }
     }
 
@@ -101,6 +122,9 @@ impl<'a> Maker<'a> {
         let drift_amp = DRIFT * (p.jitter / to_radians(DEFAULT_JITTER as f64)).min(1.0);
         let plain = p.split == 0.0 && p.lightness == 0.0;
         for i in i0..i1 {
+            if !(plain || self.dense) {
+                self.fetch((i as f64 + 4.5) * g, (j as f64 + 0.5) * g);
+            }
             let h = cell_hash(p.seed, layer, i, j);
             let keep = unit(h, 0);
             if !(keep < p.density) {
@@ -164,7 +188,7 @@ impl<'a> Maker<'a> {
                 0.0
             } else {
                 let at = pixel_of(p, centre.0, centre.1);
-                let seen = self.attention.get(at, || attention(c, p, at));
+                let seen = self.attention.get(at, || attention(c, p, &self.eye, at));
                 split_amount(p, &mut self.noises.patch, centre, energy, seen)
             };
             for (k, &(cx, cy, half, radius, area)) in geo.iter().enumerate() {
@@ -368,18 +392,28 @@ fn columns(v: &[__m256d; 4]) -> [__m256d; 3] {
     ]
 }
 
+/// The columns and rows of a window around a rendered layer pixel.
+#[inline(always)]
+fn around(
+    c: &Canvas,
+    (rx, ry): (i64, i64),
+    (px, py): (i64, i64),
+) -> ((usize, usize), (usize, usize)) {
+    (cut(px, c.ox, (rx, rx), c.w), cut(py, c.oy, (ry, ry), c.h))
+}
+
+#[inline(always)]
+fn area_of(xs: (usize, usize), ys: (usize, usize)) -> f64 {
+    ((xs.1 - xs.0) * (ys.1 - ys.0)) as f64
+}
+
 /// `attention` at a rendered layer pixel.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn attention(c: &Canvas, p: &Plan, (px, py): (i64, i64)) -> f64 {
-    let around = |r: f64| {
-        let rx = (r * p.sx).round().max(1.0) as i64;
-        let ry = (r * p.sy).round().max(1.0) as i64;
-        let (xs, ys) = (cut(px, c.ox, (rx, rx), c.w), cut(py, c.oy, (ry, ry), c.h));
-        (xs, ys, ((xs.1 - xs.0) * (ys.1 - ys.0)) as f64)
-    };
-    let colour = |r: f64| {
-        let (xs, ys, n) = around(r);
+fn attention(c: &Canvas, p: &Plan, eye: &[(i64, i64); 5], at: (i64, i64)) -> f64 {
+    let colour = |half| {
+        let (xs, ys) = around(c, half, at);
+        let n = area_of(xs, ys);
         if n == 0.0 {
             return _mm256_setzero_pd();
         }
@@ -388,21 +422,19 @@ fn attention(c: &Canvas, p: &Plan, (px, py): (i64, i64)) -> f64 {
         let seen = _mm256_cmp_pd::<_CMP_GT_OQ>(a, _mm256_set1_pd(1e-4));
         _mm256_and_pd(_mm256_div_pd(m, a), seen)
     };
-    let gradient = |r: f64| {
-        let (xs, ys, n) = around(r);
+    let gradient = |half| {
+        let (xs, ys) = around(c, half, at);
+        let n = area_of(xs, ys);
         if n == 0.0 {
             return 0.0;
         }
         c.sums.one::<GRADIENT>(xs, ys) as f64 / (ONE * n)
     };
-    let surround = _mm256_add_pd(colour(ATTN_SURROUND[0]), colour(ATTN_SURROUND[1]));
-    let d = _mm256_sub_pd(
-        colour(ATTN_CENTRE),
-        _mm256_mul_pd(_mm256_set1_pd(0.5), surround),
-    );
+    let surround = _mm256_add_pd(colour(eye[1]), colour(eye[2]));
+    let d = _mm256_sub_pd(colour(eye[0]), _mm256_mul_pd(_mm256_set1_pd(0.5), surround));
     // SAFETY: as large as each other.
     let d: [f64; 4] = unsafe { std::mem::transmute(_mm256_mul_pd(d, d)) };
-    let g = 0.5 * (gradient(ATTN_DETAIL[0]) + gradient(ATTN_DETAIL[1]));
+    let g = 0.5 * (gradient(eye[3]) + gradient(eye[4]));
     draw((d[0] + d[1] + d[2]).sqrt(), g * p.sx.min(p.sy))
 }
 

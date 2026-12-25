@@ -349,6 +349,18 @@ pub mod avx2 {
     }
 
     impl Sums {
+        /// Asks for the corners of a window.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub fn fetch(&self, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
+            for y in [y0, y1] {
+                for x in [x0, x1] {
+                    let at = self.table.as_ptr().wrapping_add(y * self.stride + x);
+                    _mm_prefetch::<_MM_HINT_T0>(at.cast());
+                }
+            }
+        }
+
         /// Four channels of [`Sums::rect`], from `FIRST` on.
         #[inline]
         #[target_feature(enable = "avx2")]
