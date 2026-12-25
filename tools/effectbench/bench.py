@@ -3,11 +3,15 @@
 
     bench.py --old DIR [--blood DIR] [--new DIR] [--only 86,40] [--rounds N] [--json FILE]
     bench.py --old DIR --new DIR --verify
+    bench.py --old DIR --new DIR --fuzz 500 [--seed N]
 
 Calls every `onmk_<effect>_process` in process, like the YMM4 plug-ins do
 (BGRA8 premultiplied, all CPU threads), on docs/images/original.jpg at
 1920x1080. Old and new run alternately. `--verify` instead compares the
 output bytes of both builds on several images, sizes and both pixel formats.
+`--fuzz` does so on random small pictures (alpha, signed zeros, inf, NaN),
+row paddings and mixtures of the patterns. NaNs count as equal whatever
+their payload.
 Linux only (`cargo build --release` there gives .so files).
 """
 import argparse
@@ -42,14 +46,15 @@ class Lib:
             self.single = getattr(lib, f"onmk_{effect}_process")
             self.single.restype = ctypes.c_int32
 
-    def run(self, frames, out, params, fmt=0, case=""):
+    def run(self, frames, out, params, fmt=0, case="", w=None):
         """`case` is the pattern's name. Of the effect with a window, "In place"
         calls the single-frame entry with one buffer for input and output (the
         host's way without a cached base frame), "Missing past" leaves out every
         second past frame."""
         img = frames[0]
-        h, w = img.shape[:2]
-        stride = w * img.shape[2] * img.itemsize
+        h, across = img.shape[:2]
+        stride = across * img.shape[2] * img.itemsize
+        w = w or across
         p = (ctypes.c_double * len(params))(*params)
         size = ctypes.c_size_t(len(params))
         ptr = lambda a: a.ctypes.data_as(ctypes.c_void_p)
@@ -149,6 +154,73 @@ def verify(args):
     return 1 if bad else 0
 
 
+def fuzz_picture(rng, w, h, fmt):
+    kind = rng.integers(5)
+    a = rng.random((h, w, 1)) if kind != 1 else np.ones((h, w, 1))
+    if kind == 2:
+        a = np.round(a)
+    if kind == 3:
+        a = np.repeat(np.repeat(a[::8, ::8], 8, 0), 8, 1)[:h, :w]
+    blocks = np.repeat(np.repeat(rng.random((h // 6 + 1, w // 6 + 1, 3)), 6, 0), 6, 1)[:h, :w]
+    rgb = np.where(rng.random((h, w, 1)) < rng.random(), blocks, rng.random((h, w, 3)))
+    if fmt == 0:
+        img = np.concatenate([rgb * a, a], 2) * 255
+        img = np.round(img).astype(np.uint8)
+        # Colours above alpha are not premultiplied, but hosts can send them.
+        return rng.integers(0, 256, img.shape, np.uint8) if kind == 4 else img
+    img = np.concatenate([(rgb * 1.6 - 0.2) * a, a], 2).astype(np.float32)
+    if rng.random() < 0.6:
+        odd = np.array([0.0, -0.0, 1.0, -1.0, 1e-7, 1e-40, 3e4, 1e20, np.inf, -np.inf, np.nan], np.float32)
+        odd = odd[: rng.choice([2, 7, 11])]
+        where = rng.random(img.shape) < rng.choice([0.002, 0.05, 0.5])
+        img[where] = rng.choice(odd, int(where.sum()))
+    return img
+
+
+def fuzz(args):
+    bad = total = 0
+    for track, effect, _ in pick(args):
+        old, new = Lib(args.old, effect), Lib(args.new, effect)
+        rng = np.random.default_rng([args.seed, int(track[:2])])
+        patterns = [(n, p) for n, p in cases.cases(track)]
+        base = patterns[0][1]
+        found = []
+        for i in range(args.fuzz):
+            w, h = (int(x) for x in rng.integers(1, rng.choice([4, 20, 90]), 2))
+            fmt, pad = int(rng.integers(2)), int(rng.integers(3))
+            img = fuzz_picture(rng, w + pad, h, fmt)
+            params = list(base)
+            for k in rng.integers(len(patterns), size=rng.integers(4)):
+                params = [q if q != d else p for p, q, d in zip(params, patterns[k][1], base)]
+            params = center_params(track, params, w, h)
+            frames = frames_of(np.ascontiguousarray(img))
+            a = np.full_like(img, 7)
+            b = a.copy()
+            codes = []
+            for lib, out in ((old, a), (new, b)):
+                try:
+                    lib.run(frames, out, params, fmt, w=w)
+                    codes.append("")
+                except RuntimeError as e:
+                    codes.append(str(e))
+            total += 1
+            if codes[0] != codes[1]:
+                found.append(f"  #{i} {w}x{h}+{pad} fmt {fmt} {params}: old {codes[0] or 'ok'}, new {codes[1] or 'ok'}")
+                continue
+            if a.tobytes() != b.tobytes():
+                differs = a.view(np.uint8) != b.view(np.uint8)
+                if fmt:
+                    differs = (a.view(np.uint32) != b.view(np.uint32)) & ~(np.isnan(a) & np.isnan(b))
+                if differs.any():
+                    finite = bool(np.isfinite(img).all())
+                    found.append(f"  #{i} {w}x{h}+{pad} fmt {fmt} finite {finite} {params}: {int(differs.sum())} values")
+        bad += len(found)
+        print(f"{track}: {'identical' if not found else f'DIFFERENT in {len(found)}'}", flush=True)
+        print("\n".join(found[:8]), end="\n" if found else "", flush=True)
+    print(f"{total} random comparisons, {bad} different")
+    return 1 if bad else 0
+
+
 def timed(libs, args, run):
     """Runs the builds in turn; run(lib) gives the ms of one call."""
     times = {k: [] for k in libs}
@@ -222,5 +294,7 @@ if __name__ == "__main__":
     ap.add_argument("--json")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--small", action="store_true", help="verify on the small images only")
+    ap.add_argument("--fuzz", type=int, help="compare on this many random pictures per effect")
+    ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
-    sys.exit(verify(a) if a.verify else bench(a))
+    sys.exit(verify(a) if a.verify else fuzz(a) if a.fuzz else bench(a))
