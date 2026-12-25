@@ -147,39 +147,58 @@ impl Sums {
 
     /// Sum over the pixels `[x0, x1) x [y0, y1)`.
     #[inline(always)]
-    pub fn rect(&self, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) -> Sum {
-        let (top, low) = (y0 * self.stride, y1 * self.stride);
-        let mut s = corners(
-            &self.table[low + x1],
-            &self.table[low + x0],
-            &self.table[top + x1],
-            &self.table[top + x0],
-        );
+    pub fn rect(&self, xs: (usize, usize), ys: (usize, usize)) -> Sum {
+        self.corners(xs, ys, |a, b, c, d| {
+            std::array::from_fn(|k| corner(a[k], b[k], c[k], d[k]))
+        })
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| std::array::from_fn(|k| a[k].wrapping_add(b[k])))
+        .unwrap_or([0; CHANNELS])
+    }
+
+    /// One channel of [`Self::rect`].
+    #[inline(always)]
+    pub fn one<const K: usize>(&self, xs: (usize, usize), ys: (usize, usize)) -> i64 {
+        let [s, carry] = self.corners(xs, ys, |a, b, c, d| corner(a[K], b[K], c[K], d[K]));
+        s.unwrap_or(0).wrapping_add(carry.unwrap_or(0))
+    }
+
+    /// `f` of the corners of a window: in the table, and in the rows it lacks
+    /// if the window crosses bands.
+    #[inline(always)]
+    fn corners<T>(
+        &self,
+        (x0, x1): (usize, usize),
+        (y0, y1): (usize, usize),
+        f: impl Fn(&Sum, &Sum, &Sum, &Sum) -> T,
+    ) -> [Option<T>; 2] {
+        let at = |t: &[Sum], top: usize, low: usize| {
+            f(&t[low + x1], &t[low + x0], &t[top + x1], &t[top + x0])
+        };
+        [
+            Some(at(&self.table, y0 * self.stride, y1 * self.stride)),
+            self.bands(y0, y1).map(|(b0, b1)| at(&self.carry, b0, b1)),
+        ]
+    }
+
+    /// Where the carries of the table's rows `y0` and `y1` start, unless they
+    /// are the same.
+    #[inline(always)]
+    fn bands(&self, y0: usize, y1: usize) -> Option<(usize, usize)> {
         // Table row y is the last of rows ..y: it belongs to the band of y - 1.
-        let (b0, b1) = (y0.max(1) - 1, y1.max(1) - 1);
-        if b1 >= self.band && b0 / self.band != b1 / self.band {
-            let (b0, b1) = (b0 / self.band * self.stride, b1 / self.band * self.stride);
-            let c = corners(
-                &self.carry[b1 + x1],
-                &self.carry[b1 + x0],
-                &self.carry[b0 + x1],
-                &self.carry[b0 + x0],
-            );
-            for k in 0..CHANNELS {
-                s[k] = s[k].wrapping_add(c[k]);
-            }
+        let (y0, y1) = (y0.max(1) - 1, y1.max(1) - 1);
+        if y1 < self.band {
+            return None;
         }
-        s
+        let (b0, b1) = (y0 / self.band, y1 / self.band);
+        (b0 != b1).then_some((b0 * self.stride, b1 * self.stride))
     }
 }
 
 #[inline(always)]
-fn corners(a: &Sum, b: &Sum, c: &Sum, d: &Sum) -> Sum {
-    std::array::from_fn(|k| {
-        a[k].wrapping_sub(b[k])
-            .wrapping_sub(c[k])
-            .wrapping_add(d[k])
-    })
+fn corner(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    a.wrapping_sub(b).wrapping_sub(c).wrapping_add(d)
 }
 
 /// The rows `y0..` of the picture and of the table, the latter as if nothing
@@ -327,6 +346,30 @@ pub mod avx2 {
             _mm256_set1_ps(limit),
         );
         _mm256_and_ps(c, finite)
+    }
+
+    impl Sums {
+        /// Four channels of [`Sums::rect`], from `FIRST` on.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub fn four<const FIRST: usize>(
+            &self,
+            (x0, x1): (usize, usize),
+            (y0, y1): (usize, usize),
+        ) -> __m256i {
+            const { assert!(FIRST + 4 <= CHANNELS) };
+            // SAFETY: four numbers of a sum.
+            let at = |s: &Sum| unsafe { _mm256_loadu_si256(s.as_ptr().add(FIRST).cast()) };
+            let corners = |t: &[Sum], top: usize, low: usize| {
+                let across = |row: usize| _mm256_sub_epi64(at(&t[row + x1]), at(&t[row + x0]));
+                _mm256_sub_epi64(across(low), across(top))
+            };
+            let mut s = corners(&self.table, y0 * self.stride, y1 * self.stride);
+            if let Some((b0, b1)) = self.bands(y0, y1) {
+                s = _mm256_add_epi64(s, corners(&self.carry, b0, b1));
+            }
+            s
+        }
     }
 
     /// `round` of four values below 2^51.

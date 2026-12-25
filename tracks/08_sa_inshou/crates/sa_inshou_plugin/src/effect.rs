@@ -64,6 +64,9 @@ use ae_plugin_kit::pixels::Rgba;
 use std::cell::RefCell;
 
 // This file is also compiled by path into the preview and the FFI.
+#[cfg(target_arch = "x86_64")]
+#[path = "strokes.rs"]
+mod strokes;
 #[path = "sums.rs"]
 mod sums;
 #[path = "tiles.rs"]
@@ -342,6 +345,8 @@ pub struct Stroke {
     /// Premultiplied colour sampled for the stroke (before the split): where
     /// the picture under the stroke is far from it, the stroke stops.
     pub sampled: Rgba,
+    /// Strength of the texture.
+    pub texture: f64,
     /// Texture seed (bristle streaks and edge wobble).
     pub grain: u64,
 }
@@ -807,6 +812,12 @@ fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
     // smaller by the scale.
     let g = 0.5 * (mean(ATTN_DETAIL[0]).1 + mean(ATTN_DETAIL[1]).1);
     let de = g * p.sx.min(p.sy);
+    draw(dc, de)
+}
+
+/// What a colour contrast and a mean gradient add up to, in [0, 1].
+#[inline(always)]
+fn draw(dc: f64, de: f64) -> f64 {
     let a = dc / ATTN_COLOUR + de / ATTN_EDGES;
     if !a.is_finite() {
         return 0.0;
@@ -817,23 +828,24 @@ fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
     a2 / (1.0 + a2)
 }
 
-/// Multiplier of the split for a pair at (x, y) (layer coordinates) whose
-/// strokes see the mean squared gradient `energy`: from `ATTN_MIN` where
+/// Multiplier of the split for a pair at (x, y) (layer coordinates) that draws
+/// the eye by `attention`, and whose strokes see the mean squared gradient
+/// `energy`: from `ATTN_MIN` where
 /// nothing draws the eye up to `ATTN_MAX`, varied a little by patches of
 /// noise, and less on the lines themselves.
 #[inline(always)]
 fn split_amount(
-    c: &Canvas,
     p: &Plan,
     noise: &mut [ValueNoise; 2],
     (x, y): (f64, f64),
     energy: f64,
+    attention: f64,
 ) -> f64 {
     let size = p.width(0) * PATCH_SCALE;
     let n =
         0.65 * noise[0].at(x / size, y / size) + 0.35 * noise[1].at(x / size * 2.7, y / size * 2.7);
     let patch = 0.75 + 0.5 * n;
-    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * attention(c, p, x, y);
+    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * attention;
     let r = energy.max(0.0) / (EDGE_ENERGY * EDGE_ENERGY);
     let edge = EDGE_FLOOR + (1.0 - EDGE_FLOOR) / (1.0 + r);
     (base * patch * edge).clamp(0.0, 2.0)
@@ -914,7 +926,8 @@ fn cell_strokes(
         // split across the picture, and less along lines and fine structure.
         let energy =
             tensors.iter().map(|t| (t.0 + t.2).max(0.0)).sum::<f64>() / STROKES_PER_CELL as f64;
-        let amount = split_amount(c, p, &mut noises.patch, centre, energy);
+        let seen = attention(c, p, centre.0, centre.1);
+        let amount = split_amount(p, &mut noises.patch, centre, energy, seen);
         for (k, &(cx, cy, half, radius, area)) in geo.iter().enumerate() {
             if !touches(area) {
                 continue;
@@ -924,6 +937,7 @@ fn cell_strokes(
             let jitter = p.jitter * (2.0 * unit(h, base + 3) - 1.0) + drift;
             let sign = if k == 0 { first } else { -first };
             let sampled = sample_color(c, p, layer, cx, cy);
+            let paint = paint(p, sampled, sign, turn, light * amount, amount);
             out.push(Stroke {
                 layer: layer as u8,
                 order: (mix64(h ^ (base + 4)) >> 32) as u32,
@@ -935,8 +949,9 @@ fn cell_strokes(
                 dir: direction(p, tensors[k], jitter),
                 half,
                 radius,
-                paint: paint(p, sampled, sign, turn, light * amount, amount),
+                paint,
                 sampled,
+                texture: texture(p, &paint),
                 grain: mix64(h ^ (base + 5)),
             });
         }
@@ -1175,32 +1190,6 @@ impl Job<'_> {
 
     /// The strokes of a layer that touch the tile at the layer pixel `at`.
     fn strokes(&self, layer: usize, at: (i64, i64), size: (usize, usize), out: &mut Vec<Stroke>) {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            #[target_feature(enable = "avx2")]
-            unsafe fn avx2(
-                job: &Job,
-                layer: usize,
-                at: (i64, i64),
-                size: (usize, usize),
-                out: &mut Vec<Stroke>,
-            ) {
-                job.strokes_body(layer, at, size, out)
-            }
-            // SAFETY: AVX2 is present.
-            return unsafe { avx2(self, layer, at, size, out) };
-        }
-        self.strokes_body(layer, at, size, out)
-    }
-
-    #[inline(always)]
-    fn strokes_body(
-        &self,
-        layer: usize,
-        at: (i64, i64),
-        size: (usize, usize),
-        out: &mut Vec<Stroke>,
-    ) {
         let p = self.p;
         let end = (at.0 + size.0 as i64, at.1 + size.1 as i64);
         let near = [at.0, at.1, end.0 - 1, end.1 - 1].map(|v| v as i32);
@@ -1209,10 +1198,36 @@ impl Job<'_> {
         let [xs, ys] = self.cells[layer];
         let xs = cut(cells(p, layer, at.0 as f64 / p.sx, end.0 as f64 / p.sx), xs);
         let ys = cut(cells(p, layer, at.1 as f64 / p.sy, end.1 as f64 / p.sy), ys);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let mut maker = strokes::Maker::new(self.canvas, p, layer, near);
+            // SAFETY: AVX2 is present.
+            unsafe {
+                for j in ys.0..ys.1 {
+                    maker.row(xs, j, out);
+                }
+                maker.end(out);
+            }
+            return;
+        }
         let mut noises = Noises::new(p);
         for j in ys.0..ys.1 {
             cell_strokes(self.canvas, p, &mut noises, layer, (xs, j), near, out);
         }
+    }
+}
+
+/// Strength of the texture on a stroke. Bristle shading only darkens or
+/// lightens the paint by a factor, which on white reads as grey scratches: it
+/// fades out in the highlights like the colour split.
+#[inline]
+fn texture(p: &Plan, paint: &Rgba) -> f64 {
+    let pa = paint[3];
+    if pa > TRANSPARENT_EPSILON {
+        let y = (0.2126 * paint[0] + 0.7152 * paint[1] + 0.0722 * paint[2]) / pa;
+        p.texture * highlight_fade(y as f64)
+    } else {
+        p.texture
     }
 }
 
