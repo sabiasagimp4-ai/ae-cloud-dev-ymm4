@@ -247,6 +247,14 @@ unsafe fn process_inner(
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     let settings = settings_from(params, params_len);
+    let apart = in_ptr as usize + in_len <= out_ptr as usize
+        || out_ptr as usize + out_len <= in_ptr as usize;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
+        // SAFETY: the caller guarantees the buffer, which is not `input`.
+        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        effect::render_bgra8(settings, (input, in_stride), (output, out_stride), w);
+        return ONMK_OK;
+    }
     let decoded = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {

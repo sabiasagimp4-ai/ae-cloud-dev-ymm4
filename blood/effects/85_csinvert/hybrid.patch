@@ -1,0 +1,96 @@
+diff --git a/tracks/85_csinvert/crates/csinvert_ffi/src/lib.rs b/tracks/85_csinvert/crates/csinvert_ffi/src/lib.rs
+index 0735113..a8c32c4 100644
+--- a/tracks/85_csinvert/crates/csinvert_ffi/src/lib.rs
++++ b/tracks/85_csinvert/crates/csinvert_ffi/src/lib.rs
+@@ -247,6 +247,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: the caller guarantees the buffer; it does not overlap the input.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/85_csinvert/crates/csinvert_plugin/src/effect.rs b/tracks/85_csinvert/crates/csinvert_plugin/src/effect.rs
+index a52e4cd..0e4a0f6 100644
+--- a/tracks/85_csinvert/crates/csinvert_plugin/src/effect.rs
++++ b/tracks/85_csinvert/crates/csinvert_plugin/src/effect.rs
+@@ -1615,6 +1615,72 @@ fn render_rows_mixed<const SPACE: u8>(
+     });
+ }
+ 
++#[link(name = "blood_csinvert")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_csinvert_row(
++        space: u32,
++        job: *const f32,
++        job_len: usize,
++        lin: *const f32,
++        lin_len: usize,
++        srgb: *const f32,
++        srgb_len: usize,
++        src: *const u8,
++        src_len: usize,
++        dst: *mut u8,
++        dst_len: usize,
++    ) -> i32;
++    fn fx_csinvert_same(src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize) -> i32;
++}
++
++/// A whole premultiplied BGRA8 frame, row by row in Blood.
++pub fn render_bgra8(
++    settings: Settings,
++    input: &[u8],
++    in_stride: usize,
++    out: &mut [u8],
++    out_stride: usize,
++    w: usize,
++    h: usize,
++) {
++    let s = settings.sanitized();
++    let same = s.is_identity();
++    let tables = gamma_tables();
++    let flat = |l: &GammaLut| -> Vec<f32> { l.lo.iter().chain(&l.hi).copied().collect() };
++    let (lin, srgb) = (flat(&tables.to_linear), flat(&tables.to_srgb));
++    let on = |k: usize| f32::from(u8::from(s.invert[k]));
++    let a = s.amount;
++    let job = [on(0), on(1), on(2), a[0], a[1], a[2], s.mix];
++    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    ae_plugin_kit::parallel::par_rows(out, out_stride, 16, workers, |y0, rows| {
++        for (r, row) in rows.chunks_mut(out_stride).enumerate() {
++            let src = &input[(y0 + r) * in_stride..][..w * 4];
++            let dst = &mut row[..w * 4];
++            // SAFETY: slices of the lengths given.
++            unsafe {
++                if same {
++                    fx_csinvert_same(src.as_ptr(), src.len(), dst.as_mut_ptr(), dst.len());
++                    continue;
++                }
++                fx_csinvert_row(
++                    s.space as u32,
++                    job.as_ptr(),
++                    job.len(),
++                    lin.as_ptr(),
++                    lin.len(),
++                    srgb.as_ptr(),
++                    srgb.len(),
++                    src.as_ptr(),
++                    src.len(),
++                    dst.as_mut_ptr(),
++                    dst.len(),
++                )
++            };
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
