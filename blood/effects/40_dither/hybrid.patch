@@ -1,0 +1,74 @@
+diff --git a/tracks/40_dither/crates/dither_ffi/src/lib.rs b/tracks/40_dither/crates/dither_ffi/src/lib.rs
+index 3a45e68..4914fd7 100644
+--- a/tracks/40_dither/crates/dither_ffi/src/lib.rs
++++ b/tracks/40_dither/crates/dither_ffi/src/lib.rs
+@@ -241,6 +241,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: as for the input; the two do not overlap.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        blood_rows(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+@@ -266,6 +274,54 @@ unsafe fn process_inner(
+     ONMK_OK
+ }
+ 
++// blood/effects/40_dither/dither.blood
++#[link(name = "blood_dither")]
++extern "C" {
++    fn fx_dither_row(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        t: *const f32, t_len: usize, levels: i32, luma: bool, amount: f32,
++    ) -> i32;
++    fn fx_dither_row_opaque(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        t: *const f32, t_len: usize, ti: *const i16, ti_len: usize,
++        out: *const u8, out_len: usize, levels: i32,
++    ) -> i32;
++}
++
++fn blood_rows(s: Settings, src: &[u8], src_stride: usize, dst: &mut [u8], stride: usize, w: usize, h: usize) {
++    let s = s.sanitized();
++    let order = s.matrix.order();
++    let luma = s.mode == Mode::Luminance;
++    let steps = (s.levels - 1) as f32;
++    let whole = !luma && s.amount == 1.0 && s.levels != 11 && s.levels != 35;
++    let mut out = [0u8; 64];
++    for (k, o) in out.iter_mut().enumerate().take(s.levels as usize) {
++        *o = (k as f32 / steps * 255.0 + 0.5) as u8;
++    }
++    let workers = (w * h / 65_536).clamp(1, std::thread::available_parallelism().map_or(1, usize::from));
++    ae_plugin_kit::parallel::par_rows(dst, stride, 32, workers, |y0, rows| {
++        for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
++            let t: [f32; 24] = std::array::from_fn(|x| effect::bayer_threshold(x as i32, y as i32, order));
++            let (src, row) = (&src[y * src_stride..][..w * 4], &mut row[..w * 4]);
++            // SAFETY: lengths as passed.
++            unsafe {
++                if whole {
++                    let ti: [i16; 64] = std::array::from_fn(|i| (t[i / 4] * 255.0) as i16);
++                    fx_dither_row_opaque(
++                        src.as_ptr(), src.len(), row.as_mut_ptr(), row.len(), t.as_ptr(), 24,
++                        ti.as_ptr(), 64, out.as_ptr(), 64, s.levels,
++                    );
++                } else {
++                    fx_dither_row(
++                        src.as_ptr(), src.len(), row.as_mut_ptr(), row.len(), t.as_ptr(), 24,
++                        s.levels, luma, s.amount,
++                    );
++                }
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
