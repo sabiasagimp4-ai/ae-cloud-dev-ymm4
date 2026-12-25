@@ -445,6 +445,16 @@ pub fn render_bgra8(
     par_rows(dst, dst_stride, 16, workers, |y0, rows| {
         for (y, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
             let row = &mut row[..w * 4];
+            if plan.amount == 0.0 {
+                // The blend is the original, which survives the round trip; a
+                // transparent pixel has no colour.
+                let own = src[y * src_stride..][..w * 4].chunks_exact(4);
+                for (d, p) in row.chunks_exact_mut(4).zip(own) {
+                    let p: [u8; 4] = p.try_into().expect("four bytes");
+                    d.copy_from_slice(&if p[3] == 0 { [0; 4] } else { p });
+                }
+                continue;
+            }
             #[cfg(target_arch = "x86_64")]
             if fast {
                 // SAFETY: AVX2 is present, the frame holds the plan's source.
@@ -483,12 +493,17 @@ fn has_avx2() -> bool {
     false
 }
 
+/// `c / 255 == c * UNIT[0] + c * UNIT[1]` in f32 for every byte `c`: the first
+/// product is exact, so there is one rounding, as in the division.
+#[cfg(any(test, target_arch = "x86_64"))]
+const UNIT: [f32; 2] = [0.003_921_509, 5.983839e-8];
+
 /// [`Plan::pixel`] over BGRA8 rows, designed in
 /// `blood/effects/44_weave/weave.blood`: a row is a list of runs in which one
 /// direction is on top, and a run is four pixels per step.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Plan, Taps};
+    use super::{Plan, Taps, UNIT};
     use std::arch::x86_64::*;
 
     /// Two pixels (eight bytes) as premultiplied f64, channels in memory order.
@@ -496,7 +511,10 @@ mod avx2 {
     #[inline(always)]
     unsafe fn two<const OPAQUE: bool>(bytes: __m128i) -> [__m256d; 2] {
         let c = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
-        let c = _mm256_div_ps(c, _mm256_set1_ps(255.0));
+        let c = _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(UNIT[0])),
+            _mm256_mul_ps(c, _mm256_set1_ps(UNIT[1])),
+        );
         if OPAQUE {
             return halves(c);
         }
@@ -521,7 +539,11 @@ mod avx2 {
 
     #[inline(always)]
     unsafe fn four<const OPAQUE: bool>(at: *const u8) -> [__m256d; 4] {
-        let v = _mm_loadu_si128(at.cast());
+        split::<OPAQUE>(_mm_loadu_si128(at.cast()))
+    }
+
+    #[inline(always)]
+    unsafe fn split<const OPAQUE: bool>(v: __m128i) -> [__m256d; 4] {
         let ([a, b], [c, d]) = (two::<OPAQUE>(v), two::<OPAQUE>(_mm_unpackhi_epi64(v, v)));
         [a, b, c, d]
     }
@@ -615,8 +637,45 @@ mod avx2 {
         let j = plan.y.odd[y];
         let amount = _mm256_set1_pd(plan.amount);
         let across = rgb(plan.y.shade[y]);
+        let sides = [&plan.y.taps[0], &plan.y.taps[1]].map(|t| {
+            let rows = [line(t.lo[y] as usize), line(t.hi[y] as usize)];
+            (rows, t.t[y])
+        });
+        // Four pixels whatever is on top of each.
+        let mixed = |x: usize| {
+            let (mut lo, mut hi) = ([0i32; 4], [0i32; 4]);
+            let (mut t, mut shade) = ([0.0; 4], [0.0; 4]);
+            for k in 0..4 {
+                let x = x + k;
+                let i = plan.x.odd[x];
+                let (p, q);
+                if i == j {
+                    let taps = &plan.x.taps[j as usize];
+                    p = own.add(taps.lo[x] as usize * 4);
+                    q = own.add(taps.hi[x] as usize * 4);
+                    (t[k], shade[k]) = (taps.t[x], plan.y.shade[y]);
+                } else {
+                    let (rows, weight) = &sides[i as usize];
+                    (p, q) = (rows[0].add(x * 4), rows[1].add(x * 4));
+                    (t[k], shade[k]) = (*weight, plan.x.shade[x]);
+                }
+                lo[k] = p.cast::<i32>().read_unaligned();
+                hi[k] = q.cast::<i32>().read_unaligned();
+            }
+            let mut p = split::<OPAQUE>(_mm_loadu_si128(lo.as_ptr().cast()));
+            let q = split::<OPAQUE>(_mm_loadu_si128(hi.as_ptr().cast()));
+            for k in 0..4 {
+                p[k] = mix(p[k], q[k], _mm256_set1_pd(t[k]));
+                p[k] = _mm256_mul_pd(p[k], rgb(shade[k]));
+            }
+            finish::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+        };
+        let mut x = 0;
         for run in plan.runs.windows(2) {
-            let (mut x, end) = (run[0], run[1]);
+            let end = run[1];
+            if x >= end {
+                continue;
+            }
             let i = plan.x.odd[x];
             if i == j {
                 let taps = &plan.x.taps[j as usize];
@@ -638,6 +697,9 @@ mod avx2 {
                         }
                         finish::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
                         x += 4;
+                    } else if x + 4 <= w {
+                        mixed(x);
+                        x += 4;
                     } else {
                         let (p, q) = (
                             one::<OPAQUE>(own.add(lo * 4)),
@@ -651,7 +713,7 @@ mod avx2 {
                 }
             } else {
                 let taps = &plan.y.taps[i as usize];
-                let (r0, r1) = (line(taps.lo[y] as usize), line(taps.hi[y] as usize));
+                let ([r0, r1], _) = sides[i as usize];
                 let still = taps.t[y] == 0.0;
                 let t = _mm256_set1_pd(taps.t[y]);
                 let shade = &plan.x.shade[..w];
@@ -667,6 +729,10 @@ mod avx2 {
                         p[k] = _mm256_mul_pd(p[k], rgb(shade[x + k]));
                     }
                     finish::<OPAQUE, PARTLY>(p, own.add(x * 4), amount, to.add(x * 4));
+                    x += 4;
+                }
+                if x < end && x + 4 <= w {
+                    mixed(x);
                     x += 4;
                 }
                 while x < end {
@@ -820,6 +886,14 @@ mod tests {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn unit_is_the_division_for_every_byte() {
+        for c in 0..=255u8 {
+            let c = c as f32;
+            assert_eq!(c * UNIT[0] + c * UNIT[1], c / 255.0);
+        }
     }
 
     /// The 8-bit path writes what decoding, rendering and encoding write, for
