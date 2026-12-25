@@ -594,6 +594,7 @@ pub unsafe fn blurred<const C: usize, T: Copy + Send>(
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
+    use super::super::frame::avx2::apart;
     use super::{with_scratch, Plan, Shape, ROW, SIDE};
     use std::arch::x86_64::*;
 
@@ -764,27 +765,6 @@ mod avx2 {
         let mut out = [0.0f32; 4];
         _mm_storeu_ps(out.as_mut_ptr(), acc);
         [out[0], out[1], out[2]]
-    }
-
-    /// Eight (r g b) apart.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    pub fn apart([a, b, c]: [__m256; 3]) -> [__m256; 3] {
-        let pick = |v, i| _mm256_permutevar8x32_ps(v, i);
-        [
-            pick(
-                _mm256_blend_ps::<0b0010_0100>(_mm256_blend_ps::<0b1001_0010>(a, b), c),
-                _mm256_setr_epi32(0, 3, 6, 1, 4, 7, 2, 5),
-            ),
-            pick(
-                _mm256_blend_ps::<0b0100_1001>(_mm256_blend_ps::<0b0010_0100>(a, b), c),
-                _mm256_setr_epi32(1, 4, 7, 2, 5, 0, 3, 6),
-            ),
-            pick(
-                _mm256_blend_ps::<0b1001_0010>(_mm256_blend_ps::<0b0100_1001>(a, b), c),
-                _mm256_setr_epi32(2, 5, 0, 3, 6, 1, 4, 7),
-            ),
-        ]
     }
 
     /// The kernel over the rows from `at[i]` numbers after `src` on.

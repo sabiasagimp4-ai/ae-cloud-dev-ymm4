@@ -42,9 +42,7 @@ static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use ae_plugin_kit::host_pixels::{
-    decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f, from_bgra8, write_bgra8,
-};
+use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
 use effect::{Mode, Settings};
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
@@ -269,15 +267,12 @@ unsafe fn process_inner(
     let settings = settings_from(params, params_len);
     if format == ONMK_FORMAT_BGRA8_PREMULT {
         // Straight from and to the 8-bit frames, without float images.
-        let get = |i: usize| {
-            let p = i / w * in_stride + i % w * 4;
-            from_bgra8([input[p], input[p + 1], input[p + 2], input[p + 3]])
-        };
-        let painting = effect::Painting::new(settings, w, h, effect::workers(w * h), get);
+        let workers = effect::workers(w * h);
+        let painting = effect::Painting::of_bgra8(settings, w, h, workers, input, in_stride);
         // SAFETY: same guarantee as the input buffer, which is no longer
         // used (the two may be the same).
         let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
-        write_bgra8(output, out_stride, w, h, |i| painting.pixel(i));
+        painting.write_bgra8(output, out_stride, workers);
         return ONMK_OK;
     }
     let decoded = match format {

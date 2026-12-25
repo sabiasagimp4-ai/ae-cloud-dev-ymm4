@@ -95,6 +95,7 @@
 //! per-pixel independent, hence worker-count invariant.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::is_opaque;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
@@ -107,6 +108,8 @@ use std::sync::{Arc, Mutex};
 // This file is also compiled by path into the preview and the FFI.
 #[path = "blur.rs"]
 mod blur;
+#[path = "frame.rs"]
+mod frame;
 #[path = "raster.rs"]
 mod raster;
 #[path = "segment.rs"]
@@ -2027,7 +2030,9 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
 
 /// A finished painting next to its (premultiplied) source.
 pub struct Painting {
+    w: usize,
     src: Vec<Rgb>,
+    /// Empty if it is 1 everywhere.
     alpha: Vec<f32>,
     painted: Painted,
     mix: f32,
@@ -2049,7 +2054,6 @@ impl Painting {
         workers: usize,
         get: impl Fn(usize) -> [f32; 4] + Sync,
     ) -> Self {
-        let s = settings.sanitized();
         // Clean and premultiply.
         let alpha = per_pixel(w * h, w, workers, |i| sanitize(get(i)[3], 0.0, 1.0, 0.0));
         let src: Vec<Rgb> = per_pixel(w * h, w, workers, |i| {
@@ -2060,6 +2064,51 @@ impl Painting {
                 finite_or_zero(p[2]) * a,
             ]
         });
+        Self::of(settings, w, h, workers, src, alpha)
+    }
+
+    /// Paints a premultiplied BGRA8 frame.
+    pub fn of_bgra8(
+        settings: Settings,
+        w: usize,
+        h: usize,
+        workers: usize,
+        data: &[u8],
+        stride: usize,
+    ) -> Self {
+        let mut alpha: Vec<f32> = Vec::new();
+        let opaque = is_opaque(data, stride, w, h);
+        if !opaque {
+            alpha.reserve_exact(w * h);
+        }
+        let a = blur::Shared(alpha.as_mut_ptr());
+        // SAFETY: every number is written, and so is every row of `alpha`,
+        // each by one thread.
+        let src = unsafe {
+            new_rows(w * h, w, 16, workers, |y0, rows: &mut [Rgb]| {
+                for (k, row) in rows.chunks_exact_mut(w).enumerate() {
+                    let y = y0 + k;
+                    let alpha = (!opaque).then(|| a.part(y * w, w));
+                    frame::row_in(&data[y * stride..][..4 * w], row, alpha);
+                }
+            })
+        };
+        if !opaque {
+            // SAFETY: written above.
+            unsafe { alpha.set_len(w * h) };
+        }
+        Self::of(settings, w, h, workers, src, alpha)
+    }
+
+    fn of(
+        settings: Settings,
+        w: usize,
+        h: usize,
+        workers: usize,
+        src: Vec<Rgb>,
+        alpha: Vec<f32>,
+    ) -> Self {
+        let s = settings.sanitized();
         let painted = match s.mode {
             // Nothing of the painting is seen.
             _ if w == 0 || h == 0 || s.mix == 0.0 => Painted::Flat(vec![0; w * h]),
@@ -2073,6 +2122,7 @@ impl Painting {
             Mode::Composition => Painted::Flat(composition(&src, w, h, &s, workers)),
         };
         Self {
+            w,
             src,
             alpha,
             painted,
@@ -2082,17 +2132,37 @@ impl Painting {
 
     /// One straight pixel: the mix blends in premultiplied space.
     pub fn pixel(&self, i: usize) -> [f32; 4] {
-        let src = self.src[i];
         let painted = match &self.painted {
             Painted::Flat(px) => unpack(px[i]),
             Painted::Shaded(px) => px[i],
         };
-        let mut p = [0.0f32; 4];
-        for c in 0..3 {
-            p[c] = src[c] + (painted[c] - src[c]) * self.mix;
+        let alpha = self.alpha.get(i).copied().unwrap_or(1.0);
+        frame::blend(self.src[i], painted, self.mix, alpha)
+    }
+
+    /// The painting of a BGRA8 frame as one.
+    pub fn write_bgra8(&self, out: &mut [u8], stride: usize, workers: usize) {
+        let w = self.w;
+        if w == 0 {
+            return;
         }
-        p[3] = self.alpha[i];
-        unpremul(p)
+        let opaque = self.alpha.is_empty();
+        par_rows(out, stride, 32, workers, |y0, rows| {
+            for (k, out) in rows.chunks_mut(stride).enumerate() {
+                let row = (y0 + k) * w..(y0 + k + 1) * w;
+                let out = &mut out[..4 * w];
+                let paint = match &self.painted {
+                    Painted::Flat(px) if opaque && self.mix == 1.0 => {
+                        with_avx2(|| frame::row_plain(&px[row.clone()], out));
+                        continue;
+                    }
+                    Painted::Flat(px) => frame::Paint::Flat(&px[row.clone()]),
+                    Painted::Shaded(px) => frame::Paint::Shaded(&px[row.clone()]),
+                };
+                let alpha = (!opaque).then(|| &self.alpha[row.clone()]);
+                frame::row_out(&self.src[row], paint, self.mix, alpha, out);
+            }
+        });
     }
 }
 
