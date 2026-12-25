@@ -1,0 +1,292 @@
+diff --git a/tracks/34_displaceedge/crates/displaceedge_plugin/src/effect.rs b/tracks/34_displaceedge/crates/displaceedge_plugin/src/effect.rs
+index dae33de..5b83081 100644
+--- a/tracks/34_displaceedge/crates/displaceedge_plugin/src/effect.rs
++++ b/tracks/34_displaceedge/crates/displaceedge_plugin/src/effect.rs
+@@ -1049,6 +1049,196 @@ fn flow_at(
+     (normal, flow, curl)
+ }
+ 
++#[link(name = "blood_displaceedge")]
++extern "C" {
++    fn fx_source_row(src: *const f32, src_len: usize, x0: *const u64, x0_len: usize, x1: *const u64, x1_len: usize, fx: *const f32, fx_len: usize, out: *mut f32, out_len: usize) -> i32;
++    fn fx_luma_row(top: *const f32, top_len: usize, bottom: *const f32, bottom_len: usize, fy: f32, out: *mut f32, out_len: usize) -> i32;
++    fn fx_field_row(l: *const f32, l_len: usize, at: *const u64, at_len: usize, out: *mut f32, out_len: usize) -> i32;
++    fn fx_box_v(p: *mut f32, p_len: usize, stride: u64, n: u64, h: u64, r: u64, ring: *mut f32, ring_len: usize) -> i32;
++    fn fx_box_h(p: *mut f32, p_len: usize, w: u64, stride: u64, r: u64, sums: *mut f32, sums_len: usize) -> i32;
++    fn fx_row(
++        px: *const f32, px_len: usize, field: *const f32, field_len: usize, out: *mut f32, out_len: usize,
++        p: *const f32, p_len: usize, taps: *const f32, taps_len: usize, octaves: *const f32, octaves_len: usize,
++        grid: *const f32, grid_len: usize, cells: *const f32, cells_len: usize,
++        w: u64, h: u64, y: u64, curl: u64,
++    ) -> i32;
++}
++
++/// The blurred field of an opaque frame from the Blood kernels, three lines
++/// per row; `None` for tap distances that are no multiple of 1/2.
++fn blood_field(clean: &Image, s: &Settings, workers: usize) -> Option<Vec<f32>> {
++    let (w, h) = (clean.width, clean.height);
++    let k2 = 2.0 * s.detection_scale;
++    if k2.fract() != 0.0 {
++        return None;
++    }
++    let k = k2 as usize;
++    let margin = k + 8;
++    let n = (w + 1).next_multiple_of(8);
++    let long = n + 2 * margin + 8;
++    // Positions: whole, and halves from -1/2 on.
++    let columns = |shift: f32| {
++        let (mut x0, mut x1, mut fx) = (vec![], vec![], vec![]);
++        for i in 0..n {
++            let x = (i as f32 - shift).clamp(0.0, (w - 1) as f32);
++            x0.push(4 * x.floor() as u64);
++            x1.push(4 * (x.floor() as u64 + 1).min(w as u64 - 1));
++            fx.push(x - x.floor());
++        }
++        (x0, x1, fx)
++    };
++    let sets = [columns(0.0), columns(0.5)];
++    // Planes of lumas: (columns, shift of the rows, rows).
++    let odd = k % 2 == 1;
++    let planes: &[(usize, f32, usize)] = if odd { &[(1, 0.5, h + 1), (0, 0.5, h + 1), (1, 0.0, h)] } else { &[(0, 0.0, h)] };
++    let rows: Vec<(usize, f32)> = planes
++        .iter()
++        .flat_map(|&(c, shift, n)| (0..n).map(move |y| (c, y as f32 - shift)))
++        .collect();
++    let mut lumas = vec![0.0f32; rows.len() * long];
++    par_rows(&mut lumas, long, 32, workers, |i0, out| {
++        let mut kept = [vec![0.0f32; 3 * n], vec![0.0f32; 3 * n]];
++        let mut tags = [(9, 0); 2];
++        for (i, out) in out.chunks_exact_mut(long).enumerate() {
++            let (c, y) = rows[i0 + i];
++            let y = y.clamp(0.0, (h - 1) as f32);
++            let y0 = y.floor() as usize;
++            let (x0, x1, fx) = &sets[c];
++            for y in [y0, (y0 + 1).min(h - 1)] {
++                if tags[y % 2] != (c, y) {
++                    tags[y % 2] = (c, y);
++                    let src = clean.pixels[y * w..][..w].as_flattened();
++                    let to = &mut kept[y % 2];
++                    // SAFETY: slices as the kernel expects them.
++                    unsafe { fx_source_row(src.as_ptr(), src.len(), x0.as_ptr(), n, x1.as_ptr(), n, fx.as_ptr(), n, to.as_mut_ptr(), 3 * n) };
++                }
++            }
++            let (a, b) = (&kept[y0 % 2], &kept[(y0 + 1).min(h - 1) % 2]);
++            // SAFETY: as above.
++            unsafe { fx_luma_row(a.as_ptr(), 3 * n, b.as_ptr(), 3 * n, y - y.floor(), out[margin..].as_mut_ptr(), n) };
++            let (first, last) = (out[margin], out[margin + n - 1]);
++            out[..margin].fill(first);
++            out[margin + n..].fill(last);
++        }
++    });
++    let stride = w.next_multiple_of(8);
++    let row_len = 3 * stride;
++    let mut field = vec![0.0f32; row_len * h];
++    par_rows(&mut field, row_len, 16, workers, |y0, out| {
++        for (dy, out) in out.chunks_exact_mut(row_len).enumerate() {
++            let y = (y0 + dy) as isize;
++            let mut at = [0u64; 8];
++            let mut t = 0;
++            for j in [-1isize, 0, 1] {
++                for i in [-1isize, 0, 1] {
++                    if i == 0 && j == 0 {
++                        continue;
++                    }
++                    let k = k as isize;
++                    // The plane's first row and rows, then half steps.
++                    let (first, n, dy, dx) = if odd {
++                        let dy = if j == 0 { 0 } else { (j * k + 1) / 2 };
++                        let dx = if i == 0 { 0 } else { (i * k + 1) / 2 };
++                        match (i, j) {
++                            (0, _) => (h + 1, h + 1, dy, dx),
++                            (_, 0) => (2 * h + 2, h, dy, dx),
++                            _ => (0, h + 1, dy, dx),
++                        }
++                    } else {
++                        (0, h, j * k / 2, i * k / 2)
++                    };
++                    let row = first + (y + dy).clamp(0, n as isize - 1) as usize;
++                    at[t] = ((row * long + margin) as isize + dx) as u64;
++                    t += 1;
++                }
++            }
++            // SAFETY: as above.
++            unsafe { fx_field_row(lumas.as_ptr(), lumas.len(), at.as_ptr(), 8, out.as_mut_ptr(), row_len) };
++        }
++    });
++    let r = (s.radius.max(0.0) as f64 / 3.0f64.sqrt()).round() as usize;
++    if r == 0 {
++        return Some(field);
++    }
++    #[derive(Clone, Copy)]
++    struct Shared(*mut f32);
++    unsafe impl Send for Shared {}
++    unsafe impl Sync for Shared {}
++    impl Shared {
++        fn at(&self, i: usize) -> *mut f32 {
++            unsafe { self.0.add(i) }
++        }
++    }
++    for _ in 0..3 {
++        let len = field.len();
++        let shared = Shared(field.as_mut_ptr());
++        ae_plugin_kit::parallel::par_map(row_len.div_ceil(256), workers, |band| {
++            let x = band * 256;
++            let n = 256.min(row_len - x);
++            let mut ring = vec![0.0f32; (2 * r + 2) * n];
++            // SAFETY: the bands are disjoint columns.
++            unsafe { fx_box_v(shared.at(x), len - x, row_len as u64, n as u64, h as u64, r as u64, ring.as_mut_ptr(), ring.len()) };
++        });
++        par_rows(&mut field, row_len, 8, workers, |_, rows| {
++            let mut sums = vec![0.0f32; 8 * (stride + 2 * r + 1)];
++            let mut pass = |p: &mut [f32]| unsafe {
++                fx_box_h(p.as_mut_ptr(), p.len(), w as u64, stride as u64, r as u64, sums.as_mut_ptr(), sums.len())
++            };
++            if rows.len() == 8 * row_len {
++                pass(rows);
++            } else {
++                let mut eight = vec![0.0f32; 8 * row_len];
++                eight[..rows.len()].copy_from_slice(rows);
++                pass(&mut eight);
++                rows.copy_from_slice(&eight[..rows.len()]);
++            }
++        });
++    }
++    Some(field)
++}
++
++/// Octaves, their grids and the hashes at the corners of the cells, as
++/// `fx_row` wants them; `None` if there are too many cells.
++fn blood_noise(s: &Settings, w: usize, h: usize, workers: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<[f32; 4]>)> {
++    let scale = s.noise_scale.max(1.0) as f64;
++    let seed = s.seed as f64 * 17.0;
++    let (x0, y0) = (seed + s.anim_time() as f64 * 0.015, seed);
++    let (x1, y1) = (x0 + (w - 1) as f64 / scale, y0 + (h - 1) as f64 / scale);
++    let mut corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]];
++    let (mut ax, mut ay) = ([1.0f32, 0.0], [0.0f32, 1.0]);
++    let (mut amp, mut freq) = (0.5f32, 1.0f32);
++    let (mut octaves, mut grid, mut cells) = (vec![], vec![], vec![]);
++    for _ in 0..s.turbulence_detail.clamp(1, 8) {
++        let all = |i: usize| corners.map(|c| c[i] * freq as f64);
++        let lo = [0, 1].map(|i| all(i).into_iter().fold(f64::MAX, f64::min));
++        let hi = [0, 1].map(|i| all(i).into_iter().fold(f64::MIN, f64::max));
++        let far = lo.iter().chain(&hi).fold(0.0f64, |m, v| m.max(v.abs()));
++        let slack = 2.0 + far * 4e-6;
++        let first = lo.map(|v| (v - slack).floor());
++        let n = [0, 1].map(|i| ((hi[i] + slack).floor() - first[i]) as usize + 1);
++        if far > 2.0e6 || n[0] * n[1] > (w * h).max(256) || cells.len() > 1 << 23 {
++            return None;
++        }
++        octaves.extend([freq, amp, ax[0], ax[1], ay[0], ay[1]]);
++        grid.extend([first[0] as f32, first[1] as f32, n[0] as f32, n[1] as f32, cells.len() as f32]);
++        let mut new = vec![[0.0f32; 4]; n[0] * n[1]];
++        par_rows(&mut new, n[0], 8, workers, |j0, chunk| {
++            for (i, cell) in chunk.iter_mut().enumerate() {
++                let x = first[0] as f32 + (i % n[0]) as f32;
++                let y = first[1] as f32 + (j0 + i / n[0]) as f32;
++                *cell = [hash2(x, y), hash2(x + 1.0, y), hash2(x, y + 1.0), hash2(x + 1.0, y + 1.0)];
++            }
++        });
++        cells.extend(new);
++        corners = corners.map(|[x, y]| [0.8 * x + 0.6 * y, -0.6 * x + 0.8 * y]);
++        let turn = |[x, y]: [f32; 2]| [0.8 * x + 0.6 * y, -0.6 * x + 0.8 * y];
++        (ax, ay) = (turn(ax), turn(ay));
++        freq *= 2.03;
++        amp *= 0.5;
++    }
++    Some((octaves, grid, cells))
++}
++
+ /// Render the whole layer with an explicit worker budget
+ /// (tests use this to prove the output does not depend on it).
+ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
+@@ -1064,8 +1254,23 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+ 
+     // Edge field, blurred; recover the average gradient and
+     // magnitude by dividing out the blurred alpha weight.
+-    let mut field = edge_field(&clean, s.detection_scale, workers);
+-    blur_field(&mut field, w, h, s.radius, workers);
++    let simple = clean.pixels.iter().all(|p| p[3] == 1.0 && p[..3].iter().all(|v| (0.0..=1.0).contains(v)));
++    let lines = if simple { blood_field(&clean, &s, workers) } else { None };
++    let stride = w.next_multiple_of(8);
++    let field = match &lines {
++        Some(_) if s.output_mode == OutputMode::Composite => vec![[0.0, 0.0, 0.0, 1.0]; w * h],
++        Some(l) => (0..w * h)
++            .map(|i| {
++                let at = i / w * 3 * stride + i % w;
++                [l[at], l[at + stride], l[at + 2 * stride], 1.0]
++            })
++            .collect(),
++        None => {
++            let mut field = edge_field(&clean, s.detection_scale, workers);
++            blur_field(&mut field, w, h, s.radius, workers);
++            field
++        }
++    };
+     let n = w * h;
+     // Per pixel: (grad.x, grad.y, mag, mask).
+     let cutoff = s.threshold / 255.0 * 0.12;
+@@ -1095,14 +1300,62 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     let sweep = s.dispersion > EFFECT_EPSILON && s.strength > 0.0;
+     let px = &clean.pixels;
+ 
++    let curl = s.turbulence > EFFECT_EPSILON || s.iridescence > EFFECT_EPSILON;
++    let composite = s.output_mode == OutputMode::Composite;
++    let noise = match &lines {
++        Some(_) if composite && curl => blood_noise(&s, w, h, workers),
++        Some(_) if composite => Some((vec![], vec![], vec![])),
++        _ => None,
++    };
++    if let (Some(l), None, true) = (&lines, &noise, composite) {
++        for (i, o) in gm.iter_mut().enumerate() {
++            let at = i / w * 3 * stride + i % w;
++            let mag = l[at + 2 * stride];
++            let m = ((mag - cutoff) / 0.05).clamp(0.0, 1.0);
++            *o = [l[at], l[at + stride], mag, ae_detmath::pow(m as f64, inv_contrast as f64) as f32];
++        }
++    }
++    let p = [
++        cutoff, inv_contrast, s.turbulence, s.strength, s.iridescence, s.noise_scale.max(1.0),
++        s.seed as f32 * 17.0, anim_time * 0.015, warp_cos, warp_sin, light[0], light[1], anim_time * 0.05,
++    ];
++    let taps: Vec<f32> = table
++        .iter()
++        .filter(|_| sweep)
++        .flat_map(|tap| {
++            let t = (0.5 + 0.5 * tap[3]).clamp(0.0, 1.0);
++            let signed_warp = (1.0 - t) * (-s.warp_blue) + t * s.warp_red;
++            [tap[0], tap[1], tap[2], dispersion * signed_warp]
++        })
++        .collect();
++
+     let mut out = vec![[0.0f32; 4]; n];
+     par_rows(&mut out, w, 4, workers, |y0, chunk| {
+         for (dy, row) in chunk.chunks_mut(w).enumerate() {
+             let y = y0 + dy;
+-            for (x, cell) in row.iter_mut().enumerate() {
++            if let (Some(l), Some((octaves, grid, cells))) = (&lines, &noise) {
++                let l = &l[y * 3 * stride..][..3 * stride];
++                let px = px.as_flattened();
++                let call = |px: &[f32], out: &mut [f32], l: &[f32]| unsafe {
++                    fx_row(
++                        px.as_ptr(), px.len(), l.as_ptr(), l.len(), out.as_mut_ptr(), out.len(), p.as_ptr(), p.len(),
++                        taps.as_ptr(), taps.len(), octaves.as_ptr(), octaves.len(), grid.as_ptr(), grid.len(),
++                        cells.as_ptr().cast(), 4 * cells.len(), w as u64, h as u64, y as u64, curl as u64,
++                    )
++                };
++                call(px, row.as_flattened_mut(), l);
++            }
++            let vector = if noise.is_some() { w / 8 * 8 } else { 0 };
++            for (x, cell) in row.iter_mut().enumerate().skip(vector) {
+                 let i = y * w + x;
+                 let centre = px[i];
+-                let [gx, gy, mag_i, m] = gm[i];
++                let [mut gx, mut gy, mut mag_i, mut m] = gm[i];
++                if let (Some(l), Some(_)) = (&lines, &noise) {
++                    let at = y * 3 * stride + x;
++                    (gx, gy, mag_i) = (l[at], l[at + stride], l[at + 2 * stride]);
++                    m = ((mag_i - cutoff) / 0.05).clamp(0.0, 1.0);
++                    m = ae_detmath::pow(m as f64, inv_contrast as f64) as f32;
++                }
+                 *cell = match s.output_mode {
+                     OutputMode::Mask => [m, m, m, 1.0],
+                     OutputMode::Flow => {
