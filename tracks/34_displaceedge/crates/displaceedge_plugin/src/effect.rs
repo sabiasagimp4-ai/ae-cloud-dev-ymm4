@@ -1632,7 +1632,7 @@ mod avx2 {
         }
     }
 
-    /// [`box_pass_h`] of up to eight rows `from`, `count` lines of `stride`
+    /// [`box_pass_h`] of up to eight rows `from`, `lines` lines of `stride`
     /// values each, to `to`.
     ///
     /// # Safety
@@ -1693,8 +1693,8 @@ mod avx2 {
         }
     }
 
-    /// The field, `f` of its rows being computed when they are needed: the
-    /// last horizontal pass is left to the caller.
+    /// [`blur_field`] without its last horizontal pass, which `frame` does
+    /// where it needs the rows.
     fn blur(field: &mut [f32], w: usize, h: usize, lines: usize, r: usize, workers: usize) {
         #[derive(Clone, Copy)]
         struct Shared(*mut f32);
