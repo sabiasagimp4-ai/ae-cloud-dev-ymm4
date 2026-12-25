@@ -501,13 +501,13 @@ fn power(v: &mut [f64], y: f64, workers: usize) {
     par_rows(v, 1, block, workers, |_, v| ae_detmath::x4::pow_slice(v, y));
 }
 
-/// Sobel magnitude of the buffer luminance, normalized to a maximum
-/// of 1 and raised to [`EDGE_EXPONENT`] (the prototype's edge field
-/// for sampling). `None` for an all-flat luminance: a maximum at the
+/// Sobel magnitude of the buffer luminance and its maximum. Normalized and
+/// raised to [`EDGE_EXPONENT`] it is the prototype's edge field for
+/// sampling. `None` for an all-flat luminance: a maximum at the
 /// resampling's numerical-noise level (relative to the luminance scale)
 /// counts as flat, so normalization never amplifies rounding noise into
 /// fake edges.
-fn edge_field(lum: &[f64], iw: usize, workers: usize) -> Option<Vec<f64>> {
+fn edge_field(lum: &[f64], iw: usize, workers: usize) -> Option<(Vec<f64>, f64)> {
     let ih = lum.len() / iw;
     let mut mag = vec![0.0f64; iw * ih];
     let block = ih.div_ceil(workers).max(16);
@@ -524,16 +524,77 @@ fn edge_field(lum: &[f64], iw: usize, workers: usize) -> Option<Vec<f64>> {
             kernels::sobel(&lines, row);
         }
     });
-    let max = mag.iter().fold(0.0f64, |a, &b| if b > a { b } else { a });
-    let lum_scale = lum.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
-    if max > 1e-9 * (1.0 + lum_scale) {
-        for v in &mut mag {
-            *v = (*v / max).clamp(0.0, 1.0);
+    let max = kernels::largest(&mag);
+    (max > 1e-9 * (1.0 + kernels::largest(lum))).then_some((mag, max))
+}
+
+/// Steps of a [`Field`]'s table.
+const STEPS: usize = 4096;
+
+/// The probability of accepting a sample at each pixel:
+/// `(base + span * v^exponent) / max`, `v` being `values / scale` clipped to
+/// 0..1. Few samples need the power itself: a table tells between which
+/// limits it is.
+struct Field<'a> {
+    values: &'a [f64],
+    scale: f64,
+    exponent: f64,
+    base: f64,
+    span: f64,
+    max: f64,
+    /// Limits of the probability for `v * STEPS` of `i..i + 1`.
+    limits: Vec<[f64; 2]>,
+}
+
+impl<'a> Field<'a> {
+    /// The field with a probability of 1 where the value is the largest one,
+    /// `top`, if `base` is not 0. With `scale == top` it is so anyway.
+    fn new(values: &'a [f64], [scale, top]: [f64; 2], exponent: f64, base: f64) -> Self {
+        let mut field = Self {
+            values,
+            scale,
+            exponent,
+            base,
+            span: 1.0 - base,
+            max: 1.0,
+            limits: Vec::new(),
+        };
+        if base > 0.0 {
+            // The power's rounding may favour a value just below the largest.
+            let mut last = f64::NAN;
+            let mut max = 0.0f64;
+            for &v in values.iter().filter(|&&v| v >= top * (1.0 - 1e-12)) {
+                if v != last {
+                    last = v;
+                    max = max.max(field.at(v));
+                }
+            }
+            field.max = max;
         }
-        power(&mut mag, EDGE_EXPONENT, workers);
-        Some(mag)
-    } else {
-        None
+        let mut steps: Vec<f64> = (0..=STEPS).map(|i| i as f64 / STEPS as f64).collect();
+        ae_detmath::x4::pow_slice(&mut steps, exponent);
+        let limit = |i: usize| (base + field.span * steps[i.min(STEPS)]) / field.max;
+        // The slack covers all rounding.
+        field.limits = (0..=STEPS)
+            .map(|i| [limit(i) * (1.0 - 1e-12), limit(i + 1) * (1.0 + 1e-12)])
+            .collect();
+        field
+    }
+
+    /// The probability for one of the values.
+    fn at(&self, value: f64) -> f64 {
+        let v = (value / self.scale).clamp(0.0, 1.0);
+        (self.base + self.span * ae_detmath::pow(v, self.exponent)) / self.max
+    }
+
+    /// About the mean probability.
+    fn mean(&self) -> f64 {
+        let some = self.values.iter().step_by(61);
+        let count = some.len() as f64;
+        let sum: f64 = some
+            .map(|v| self.limits[((v / self.scale).clamp(0.0, 1.0) * STEPS as f64) as usize][1])
+            .sum();
+        sum / count
     }
 }
 
@@ -563,20 +624,19 @@ const CANDIDATES: usize = 1 << 14;
 
 /// Rejection-sample `n` points (buffer "cover" coordinates: pixel
 /// `(x, y)` covers `[x, x+1) x [y, y+1)`) with acceptance
-/// probability `field` at the candidate's pixel. `field` must be in
-/// 0..1 with a maximum of 1 for the sampling to terminate quickly;
-/// after an unreachable-in-practice candidate cap the remaining
+/// probability `field` at the candidate's pixel. `field` must have a
+/// maximum of 1 for the sampling to terminate quickly; after an unreachable-in-practice candidate cap the remaining
 /// points fall back to plain uniform samples, so the count is
 /// always honoured. Every candidate takes three numbers of the stream, so
 /// they can be tested in any order.
 fn rejection_sample(
     rng: &mut Stream,
     n: usize,
-    field: &[f64],
+    field: &Field,
     iw: usize,
     workers: usize,
 ) -> Vec<[f64; 2]> {
-    let ih = field.len() / iw;
+    let ih = field.values.len() / iw;
     let cap = n.saturating_mul(4096).saturating_add(1024);
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(n);
     let mut drawn = 0usize;
@@ -584,7 +644,7 @@ fn rejection_sample(
         // As many candidates as it probably takes.
         let missing = (n - pts.len()) as f64;
         let rate = if pts.is_empty() {
-            field.iter().sum::<f64>() / field.len() as f64
+            field.mean()
         } else {
             pts.len() as f64 / drawn as f64
         };
@@ -758,6 +818,7 @@ fn lloyd_relax(
     let reach: Vec<[AtomicU32; 2]> = (0..ih.div_ceil(BLOCK))
         .map(|_| Default::default())
         .collect();
+    let at = columns(iw);
     for round in 0..iterations {
         if round > 0 {
             for (i, &(p, id, b)) in moved.iter().enumerate() {
@@ -798,7 +859,7 @@ fn lloyd_relax(
             for b in blocks {
                 for y in b * BLOCK..((b + 1) * BLOCK).min(ih) {
                     let owner = &owner[y * stride..][..iw];
-                    kernels::moments(owner, &weights[y * iw..][..iw], y, first, sums);
+                    kernels::moments(owner, &weights[y * iw..][..iw], &at, y, first, sums);
                 }
             }
             for (i, to) in moved.iter_mut().enumerate() {
@@ -816,6 +877,11 @@ fn lloyd_relax(
         });
     }
     moved.into_iter().map(|m| m.0).collect()
+}
+
+/// 1 and the x of every column's pixel centres, for [`kernels::moments`].
+fn columns(iw: usize) -> Vec<[f64; 4]> {
+    (0..iw).map(|x| [1.0, x as f64 + 0.5, 0.0, 0.0]).collect()
 }
 
 /// Memory of a thread's kernels, kept between their calls.
@@ -842,20 +908,10 @@ fn stipple_points(
     let mut rng = Stream { state: FIXED_SEED };
     let mut main = Vec::new();
     if s.points > 0 {
-        // Sampling density, normalized by its maximum (the prototype's
-        // `dens /= dens.max()`).
-        let mut dens: Vec<f64> = dark.iter().map(|&d| d.clamp(0.0, 1.0)).collect();
-        power(&mut dens, DENSITY_EXPONENT, workers);
-        for v in &mut dens {
-            *v = DENSITY_FLOOR + (1.0 - DENSITY_FLOOR) * *v;
-        }
-        let dmax = dens.iter().fold(0.0f64, |a, &b| if b > a { b } else { a });
-        if dmax > 0.0 {
-            for v in &mut dens {
-                *v /= dmax;
-            }
-        }
-        let dots = rejection_sample(&mut rng, s.points as usize, &dens, iw, workers);
+        // Normalized by its maximum (the prototype's `dens /= dens.max()`).
+        let top = kernels::largest(dark);
+        let density = Field::new(dark, [1.0, top], DENSITY_EXPONENT, DENSITY_FLOOR);
+        let dots = rejection_sample(&mut rng, s.points as usize, &density, iw, workers);
         let weights: Vec<f64> = dark.iter().map(|&d| d + LLOYD_WEIGHT_FLOOR).collect();
         main = lloyd_relax(dots, &weights, iw, LLOYD_ITERATIONS, workers);
     }
@@ -863,7 +919,8 @@ fn stipple_points(
     // flat image has no edges and gets none.
     let mut edge = Vec::new();
     if s.edge_points > 0 {
-        if let Some(field) = edge_field(lum, iw, workers) {
+        if let Some((edges, max)) = edge_field(lum, iw, workers) {
+            let field = Field::new(&edges, [max, max], EDGE_EXPONENT, 0.0);
             edge = rejection_sample(&mut rng, s.edge_points as usize, &field, iw, workers);
         }
     }
@@ -878,6 +935,17 @@ struct Disc {
     r: f64,
 }
 
+impl Disc {
+    /// The first and the last row of a frame `h` high that it can cover.
+    #[inline(always)]
+    fn rows(&self, h: usize) -> (i64, i64) {
+        (
+            ((self.y - self.r - 0.5).ceil() as i64).max(0),
+            ((self.y + self.r - 0.5).floor() as i64).min(h as i64 - 1),
+        )
+    }
+}
+
 /// Rows of the frame that are drawn as one work item.
 const BAND: usize = 32;
 
@@ -885,16 +953,9 @@ const BAND: usize = 32;
 /// result. All discs have the same ink, so their order does not matter.
 fn draw_discs(discs: &[Disc], w: usize, h: usize, workers: usize) -> Vec<u8> {
     let mut ink = vec![0u8; w * h];
-    // The first and the last row of every disc, and the discs of each band.
-    let rows = |d: &Disc| {
-        (
-            ((d.y - d.r - 0.5).ceil() as i64).max(0),
-            ((d.y + d.r - 0.5).floor() as i64).min(h as i64 - 1),
-        )
-    };
     let mut bands: Vec<Vec<Disc>> = vec![Vec::new(); h.div_ceil(BAND)];
     for d in discs {
-        let (y0, y1) = rows(d);
+        let (y0, y1) = d.rows(h);
         if d.r > 0.0 && y0 <= y1 {
             for band in &mut bands[y0 as usize / BAND..=y1 as usize / BAND] {
                 band.push(*d);
@@ -902,45 +963,7 @@ fn draw_discs(discs: &[Disc], w: usize, h: usize, workers: usize) -> Vec<u8> {
         }
     }
     par_rows(&mut ink, w, BAND, workers, |first, ink| {
-        for d in &bands[first / BAND] {
-            let (y0, y1) = rows(d);
-            let x0 = ((d.x - d.r - 0.5).ceil() as i64).max(0);
-            let x1 = ((d.x + d.r - 0.5).floor() as i64).min(w as i64 - 1);
-            if x0 > x1 {
-                continue;
-            }
-            let r2 = d.r * d.r;
-            let end = (first + ink.len() / w) as i64;
-            for y in y0.max(first as i64)..=y1.min(end - 1) {
-                let dy = y as f64 + 0.5 - d.y;
-                let dy2 = dy * dy;
-                let inside = |x: i64| {
-                    let dx = x as f64 + 0.5 - d.x;
-                    dx * dx + dy2 <= r2
-                };
-                // The test holds for one run of pixels; its ends are next to
-                // where the circle's equation has them.
-                let half = (r2 - dy2).max(0.0).sqrt();
-                let mut a = ((d.x - half - 0.5).ceil() as i64).clamp(x0, x1 + 1);
-                let mut b = ((d.x + half - 0.5).floor() as i64).clamp(x0 - 1, x1);
-                while a > x0 && inside(a - 1) {
-                    a -= 1;
-                }
-                while a <= x1 && a <= b + 1 && !inside(a) {
-                    a += 1;
-                }
-                while b < x1 && inside(b + 1) {
-                    b += 1;
-                }
-                while b >= a && !inside(b) {
-                    b -= 1;
-                }
-                if a <= b {
-                    let row = &mut ink[(y as usize - first) * w..][..w];
-                    fill_ones(&mut row[a as usize..=b as usize]);
-                }
-            }
-        }
+        kernels::draw_discs(&bands[first / BAND], first, w, h, ink);
     });
     ink
 }
@@ -1164,17 +1187,24 @@ mod kernels {
         plain::sobel(lines, row)
     }
 
+    /// The largest magnitude, at least 0.
+    pub fn largest(v: &[f64]) -> f64 {
+        on_avx2!(avx2::largest(v));
+        plain::largest(v)
+    }
+
     /// Tests `count` candidates of a rejection sampling, adds the number and
     /// the position of the accepted ones to `found`.
     pub fn accept(
         stream: Stream,
         count: usize,
-        field: &[f64],
+        field: &Field,
         iw: usize,
         ih: usize,
         found: &mut Vec<(u32, [f64; 2])>,
     ) {
-        assert!(iw > 0 && ih > 0 && field.len() == iw * ih);
+        assert!(iw > 0 && ih > 0 && field.values.len() == iw * ih);
+        assert_eq!(field.limits.len(), STEPS + 1);
         on_avx2!(avx2::accept(stream, count, field, iw, ih, found));
         plain::accept(stream, 0..count, field, iw, ih, found)
     }
@@ -1196,11 +1226,26 @@ mod kernels {
     }
 
     /// Adds the pixels of row `y` to the sums `[weight, weight * x,
-    /// weight * y, 0]` of their owners, whose ranks start at `first`.
-    pub fn moments(owner: &[u32], weights: &[f64], y: usize, first: usize, sums: &mut [[f64; 4]]) {
+    /// weight * y, 0]` of their owners, whose ranks start at `first`. `at` is
+    /// [`columns`].
+    pub fn moments(
+        owner: &[u32],
+        weights: &[f64],
+        at: &[[f64; 4]],
+        y: usize,
+        first: usize,
+        sums: &mut [[f64; 4]],
+    ) {
         assert_eq!(owner.len(), weights.len());
-        on_avx2!(avx2::moments(owner, weights, y, first, sums));
-        plain::moments(owner, weights, y, first, sums)
+        on_avx2!(avx2::moments(owner, weights, at, y, first, sums));
+        plain::moments(owner, weights, at, y, first, sums)
+    }
+
+    /// Sets the pixels of `ink`, rows of the `w` x `h` frame from `first` on,
+    /// whose centres are in one of the discs.
+    pub fn draw_discs(discs: &[Disc], first: usize, w: usize, h: usize, ink: &mut [u8]) {
+        on_avx2!(avx2::draw_discs(discs, first, w, h, ink));
+        plain::draw_discs(discs, first, w, h, ink)
     }
 
     /// [`Drawing::paint_row_bgra8`], `ink` being empty if there is none.
@@ -1257,10 +1302,24 @@ mod kernels {
             }
         }
 
+        #[inline(always)]
+        pub fn largest(v: &[f64]) -> f64 {
+            let greater = |a: f64, b: f64| if b > a { b } else { a };
+            let mut most = [0.0f64; 8];
+            let mut parts = v.chunks_exact(8);
+            for part in &mut parts {
+                for (m, v) in most.iter_mut().zip(part) {
+                    *m = greater(*m, v.abs());
+                }
+            }
+            let rest = parts.remainder().iter().map(|v| v.abs());
+            most.into_iter().chain(rest).fold(0.0, greater)
+        }
+
         pub fn accept(
             stream: Stream,
             range: Range<usize>,
-            field: &[f64],
+            field: &Field,
             iw: usize,
             ih: usize,
             found: &mut Vec<(u32, [f64; 2])>,
@@ -1272,7 +1331,7 @@ mod kernels {
                 let a = rng.next_f64();
                 let px = (x as usize).min(iw - 1);
                 let py = (y as usize).min(ih - 1);
-                if a < field[py * iw + px] {
+                if a < field.at(field.values[py * iw + px]) {
                     found.push((i as u32, [x, y]));
                 }
             }
@@ -1338,17 +1397,61 @@ mod kernels {
             best.2
         }
 
+        #[inline(always)]
+        pub fn draw_discs(discs: &[Disc], first: usize, w: usize, h: usize, ink: &mut [u8]) {
+            for d in discs {
+                let (y0, y1) = d.rows(h);
+                let x0 = ((d.x - d.r - 0.5).ceil() as i64).max(0);
+                let x1 = ((d.x + d.r - 0.5).floor() as i64).min(w as i64 - 1);
+                if x0 > x1 {
+                    continue;
+                }
+                let r2 = d.r * d.r;
+                let end = (first + ink.len() / w) as i64;
+                for y in y0.max(first as i64)..=y1.min(end - 1) {
+                    let dy = y as f64 + 0.5 - d.y;
+                    let dy2 = dy * dy;
+                    let inside = |x: i64| {
+                        let dx = x as f64 + 0.5 - d.x;
+                        dx * dx + dy2 <= r2
+                    };
+                    // The test holds for one run of pixels; its ends are next to
+                    // where the circle's equation has them.
+                    let half = (r2 - dy2).max(0.0).sqrt();
+                    let mut a = ((d.x - half - 0.5).ceil() as i64).clamp(x0, x1 + 1);
+                    let mut b = ((d.x + half - 0.5).floor() as i64).clamp(x0 - 1, x1);
+                    while a > x0 && inside(a - 1) {
+                        a -= 1;
+                    }
+                    while a <= x1 && a <= b + 1 && !inside(a) {
+                        a += 1;
+                    }
+                    while b < x1 && inside(b + 1) {
+                        b += 1;
+                    }
+                    while b >= a && !inside(b) {
+                        b -= 1;
+                    }
+                    if a <= b {
+                        let row = &mut ink[(y as usize - first) * w..][..w];
+                        fill_ones(&mut row[a as usize..=b as usize]);
+                    }
+                }
+            }
+        }
+
         pub fn moments(
             owner: &[u32],
             weights: &[f64],
+            at: &[[f64; 4]],
             y: usize,
             first: usize,
             sums: &mut [[f64; 4]],
         ) {
-            for (x, (&rank, &w)) in owner.iter().zip(weights).enumerate() {
+            for ((&rank, &w), at) in owner.iter().zip(weights).zip(at) {
                 let to = &mut sums[rank as usize - first];
                 to[0] += w;
-                to[1] += w * (x as f64 + 0.5);
+                to[1] += w * at[1];
                 to[2] += w * (y as f64 + 0.5);
             }
         }
@@ -1452,6 +1555,11 @@ mod kernels {
             plain::sobel(lines, row)
         }
 
+        #[target_feature(enable = "avx2")]
+        pub fn largest(v: &[f64]) -> f64 {
+            plain::largest(v)
+        }
+
         /// The low halves of the products with `c`.
         #[inline]
         #[target_feature(enable = "avx2")]
@@ -1489,7 +1597,7 @@ mod kernels {
         pub fn accept(
             stream: Stream,
             count: usize,
-            field: &[f64],
+            field: &Field,
             iw: usize,
             ih: usize,
             found: &mut Vec<(u32, [f64; 2])>,
@@ -1501,6 +1609,7 @@ mod kernels {
             let next = _mm256_set1_epi64x(GOLDEN.wrapping_mul(12) as i64);
             let (w, h) = (_mm256_set1_pd(iw as f64), _mm256_set1_pd(ih as f64));
             let last = |n: usize| _mm_set1_epi32(n as i32 - 1);
+            let (zero, steps) = (_mm256_setzero_pd(), _mm256_set1_pd(STEPS as f64));
             for i in (0..count / 4 * 4).step_by(4) {
                 let x = _mm256_mul_pd(uniform(z[0]), w);
                 let y = _mm256_mul_pd(uniform(z[1]), h);
@@ -1508,9 +1617,39 @@ mod kernels {
                 let px = _mm_min_epi32(_mm256_cvttpd_epi32(x), last(iw));
                 let py = _mm_min_epi32(_mm256_cvttpd_epi32(y), last(ih));
                 let at = _mm_add_epi32(_mm_mullo_epi32(py, _mm_set1_epi32(iw as i32)), px);
-                // SAFETY: `at` is a pixel of the field.
-                let limit = unsafe { _mm256_i32gather_pd::<8>(field.as_ptr(), at) };
-                let mut bits = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(a, limit)) as u32;
+                // SAFETY: `at` is a pixel of the field, and `step` is one of
+                // the table's `STEPS + 1` pairs.
+                let (value, low, high) = unsafe {
+                    let value = _mm256_i32gather_pd::<8>(field.values.as_ptr(), at);
+                    let v = _mm256_div_pd(value, _mm256_set1_pd(field.scale));
+                    let v = _mm256_min_pd(_mm256_max_pd(v, zero), _mm256_set1_pd(1.0));
+                    let step = _mm256_cvttpd_epi32(_mm256_mul_pd(v, steps));
+                    let step = _mm_slli_epi32::<1>(step);
+                    let table = field.limits.as_ptr().cast::<f64>();
+                    (
+                        value,
+                        _mm256_i32gather_pd::<8>(table, step),
+                        _mm256_i32gather_pd::<8>(table.add(1), step),
+                    )
+                };
+                let below = |v| _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(a, v)) as u32;
+                let mut bits = below(high);
+                let mut unsure = bits & !below(low);
+                if unsure != 0 {
+                    let mut lanes = [[0.0f64; 4]; 2];
+                    // SAFETY: four values each.
+                    unsafe {
+                        _mm256_storeu_pd(lanes[0].as_mut_ptr(), a);
+                        _mm256_storeu_pd(lanes[1].as_mut_ptr(), value);
+                    }
+                    while unsure != 0 {
+                        let k = unsure.trailing_zeros() as usize;
+                        unsure &= unsure - 1;
+                        if lanes[0][k] >= field.at(lanes[1][k]) {
+                            bits &= !(1 << k);
+                        }
+                    }
+                }
                 if bits != 0 {
                     let mut at = [[0.0f64; 4]; 2];
                     // SAFETY: four values each.
@@ -1697,7 +1836,7 @@ mod kernels {
             let Buckets { cell, bw, bh } = dots.grid;
             assert!(fx.len() == n + PADDING && fy.len() == n + PADDING);
             assert_eq!(dots.start.len(), bw * bh + 1);
-            let room = n + 16;
+            let room = n + 24;
             if near.len() < 8 * room {
                 near.resize(8 * room, 0.0);
             }
@@ -1876,21 +2015,27 @@ mod kernels {
         pub fn moments(
             owner: &[u32],
             weights: &[f64],
+            at: &[[f64; 4]],
             y: usize,
             first: usize,
             sums: &mut [[f64; 4]],
         ) {
-            let mut at = _mm256_setr_pd(1.0, 0.5, y as f64 + 0.5, 0.0);
-            let step = _mm256_setr_pd(0.0, 1.0, 0.0, 0.0);
-            for (&rank, w) in owner.iter().zip(weights) {
+            assert_eq!(owner.len(), at.len());
+            let below = _mm256_set1_pd(y as f64 + 0.5);
+            for ((&rank, w), at) in owner.iter().zip(weights).zip(at) {
                 let to = sums[rank as usize - first].as_mut_ptr();
                 // SAFETY: four values.
                 unsafe {
+                    let at = _mm256_blend_pd::<4>(_mm256_loadu_pd(at.as_ptr()), below);
                     let v = _mm256_mul_pd(_mm256_broadcast_sd(w), at);
                     _mm256_storeu_pd(to, _mm256_add_pd(_mm256_loadu_pd(to), v));
                 }
-                at = _mm256_add_pd(at, step);
             }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn draw_discs(discs: &[Disc], first: usize, w: usize, h: usize, ink: &mut [u8]) {
+            plain::draw_discs(discs, first, w, h, ink)
         }
 
         #[target_feature(enable = "avx2")]
@@ -2202,6 +2347,7 @@ mod tests {
 
         let (iw, ih) = (30, 20);
         let field: Vec<f64> = (0..iw * ih).map(|_| rng.next_f64().powi(4)).collect();
+        let field = Field::new(&field, [0.8, 1.0], 1.15, 0.02);
         let stream = Stream { state: 77 };
         for count in [0, 3, 4, 1001] {
             let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -2212,9 +2358,10 @@ mod tests {
 
         let owner: Vec<u32> = (0..iw).map(|_| 5 + rng.next_u64() as u32 % 4).collect();
         let (mut a, mut b) = (vec![[0.0; 4]; 4], vec![[0.0; 4]; 4]);
+        let at = columns(iw);
         for y in 0..3 {
-            kernels::moments(&owner, &field[..iw], y, 5, &mut a);
-            kernels::plain::moments(&owner, &field[..iw], y, 5, &mut b);
+            kernels::moments(&owner, &field.values[..iw], &at, y, 5, &mut a);
+            kernels::plain::moments(&owner, &field.values[..iw], &at, y, 5, &mut b);
         }
         assert_eq!(bits(a.as_flattened()), bits(b.as_flattened()));
     }
@@ -2225,6 +2372,7 @@ mod tests {
         let mut numbers = SplitMix64::new(11);
         let mut field: Vec<f64> = (0..iw * ih).map(|_| numbers.next_f64() * 0.01).collect();
         field[77] = 1.0;
+        let field = Field::new(&field, [1.0, 1.0], 1.0, 0.0);
         for n in [0, 1, 500] {
             let mut stream = Stream { state: 5 };
             let got = rejection_sample(&mut stream, n, &field, iw, 3);
@@ -2233,7 +2381,7 @@ mod tests {
             while want.len() < n {
                 let x = rng.next_f64() * iw as f64;
                 let y = rng.next_f64() * ih as f64;
-                if rng.next_f64() < field[y as usize * iw + x as usize] {
+                if rng.next_f64() < field.values[y as usize * iw + x as usize] {
                     want.push([x, y]);
                 }
             }
