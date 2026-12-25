@@ -169,12 +169,12 @@ impl<'a> Ring<'a> {
     }
 }
 
-/// Bands kept of: tone, tone filtered along x, blurred tone, gradient length
+/// Bands kept of: tone, tone filtered along x, blurred tone, squared gradient
 /// and the three tensor parts filtered along x.
 const TONE: usize = 8;
 const TONE_X: usize = 5;
 const BLURRED: usize = 3;
-const GRAD: usize = 5;
+const STEEP: usize = 5;
 const TENSOR: usize = 9;
 
 thread_local! {
@@ -205,16 +205,31 @@ fn filter_y(ring: &Ring, band: usize, h: usize, kernel: &[f32], out: &mut [f32])
     kernels::blur_v4(ring.data, at, kernel, out, ring.stride);
 }
 
-/// Per pixel: tone, the direction of the lines (x, y) and the length of the
-/// blurred tone's gradient, side by side because they are sampled together.
-/// `tone_row(y, row)` gives the tone. The filters run as a stream of rows
-/// through small rings, so that nothing but the result goes to memory.
+/// From this scale on the lines are so far apart that they touch only a few
+/// pixels, whose directions are cheaper to compute when they are needed.
+const SPARSE_SCALE: f32 = 1.5;
+
+/// What the lines follow, side by side because it is sampled together.
+struct Field {
+    w: usize,
+    h: usize,
+    /// Tone, direction of the lines (x, y) and squared length of the blurred
+    /// tone's gradient. If not `turned`, instead of the direction what it is
+    /// computed from: the difference and twice the product of the tensor.
+    pixels: Vec<[f32; 4]>,
+    turned: bool,
+}
+
+/// The field of the image whose tones `tone_row(y, row)` gives. The filters
+/// run as a stream of rows through small rings, so that nothing but the
+/// result goes to memory.
 fn tangent_field(
     w: usize,
     h: usize,
+    turned: bool,
     workers: usize,
     tone_row: impl Fn(usize, &mut [f32]) + Sync,
-) -> Vec<[f32; 4]> {
+) -> Field {
     let fine = gaussian_kernel_ruled(TANGENT_SIGMA as f64, KernelRadius::Sigma4Rounded);
     let wide = gaussian_kernel_ruled(TENSOR_SIGMA as f64, KernelRadius::Sigma4Rounded);
     // The rings' sizes belong to these radii.
@@ -224,7 +239,7 @@ fn tangent_field(
     let block = bands.div_ceil(workers).max(16) * BAND;
     let run = |y0: usize, out: &mut [[f32; 4]]| {
         let mut scratch = SCRATCH.take();
-        let need = stride * BAND * (TONE + TONE_X + BLURRED + GRAD + 3 * TENSOR + 3)
+        let need = stride * BAND * (TONE + TONE_X + BLURRED + STEEP + 3 * TENSOR + 3)
             + 6 * (stride + 2 * PAD);
         if scratch.len() < need {
             scratch.resize(need, 0.0);
@@ -233,7 +248,7 @@ fn tangent_field(
         let mut tone = Ring::take(&mut rest, stride, TONE);
         let mut tone_x = Ring::take(&mut rest, stride, TONE_X);
         let mut blurred = Ring::take(&mut rest, stride, BLURRED);
-        let mut grad = Ring::take(&mut rest, stride, GRAD);
+        let mut steep = Ring::take(&mut rest, stride, STEEP);
         let mut tensor: [Ring; 3] = std::array::from_fn(|_| Ring::take(&mut rest, stride, TENSOR));
         let (smooth, rest) = rest.split_at_mut(3 * BAND * stride);
         let (line, rest) = rest.split_at_mut(stride + 2 * PAD);
@@ -266,7 +281,7 @@ fn tangent_field(
                     let (xx, other) = products.split_at_mut(stride);
                     let (xy, yy) = other.split_at_mut(stride);
                     let mid = blurred.row(y);
-                    kernels::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad.row_mut(y));
+                    kernels::gradient_products(up, mid, down, dy, w, xx, xy, yy, steep.row_mut(y));
                     for (part, ring) in [xx, xy, yy].into_iter().zip(&mut tensor) {
                         filter_x(part, w, &wide, line, ring.row_mut(y));
                     }
@@ -280,12 +295,11 @@ fn tangent_field(
             let (xy, yy) = other.split_at(BAND * stride);
             for y in band * BAND..((band + 1) * BAND).min(h) {
                 let at = (y - band * BAND) * stride..(y - band * BAND + 1) * stride;
-                kernels::turn(
-                    &xx[at.clone()],
-                    &xy[at.clone()],
-                    &yy[at],
+                kernels::finish(
+                    turned,
+                    [&xx[at.clone()], &xy[at.clone()], &yy[at]],
                     tone.row(y),
-                    grad.row(y),
+                    steep.row(y),
                     &mut out[(y - y0) * w..][..w],
                 );
             }
@@ -293,7 +307,13 @@ fn tangent_field(
         SCRATCH.set(scratch);
     };
     // SAFETY: every pixel of every row is written.
-    unsafe { new_rows(w * h, w, block, workers, run) }
+    let pixels = unsafe { new_rows(w * h, w, block, workers, run) };
+    Field {
+        w,
+        h,
+        pixels,
+        turned,
+    }
 }
 
 /// What a line of a tone level depends on besides the field.
@@ -392,22 +412,14 @@ const ROWS_PER_JOB: usize = 48;
 
 /// Draws all levels of one plate into `paper`. Every line is a function of
 /// its own seed and only sets bits, so the order of the lines does not matter.
-fn trace_plate(
-    field: &[[f32; 4]],
-    w: usize,
-    h: usize,
-    levels: &[Level],
-    rng: u64,
-    paper: Paper,
-    workers: usize,
-) {
-    par_map(h.div_ceil(ROWS_PER_JOB), workers, |job| {
+fn trace_plate(field: &Field, levels: &[Level], rng: u64, paper: Paper, workers: usize) {
+    par_map(field.h.div_ceil(ROWS_PER_JOB), workers, |job| {
         let rows = (job * ROWS_PER_JOB) as f32..((job + 1) * ROWS_PER_JOB) as f32;
         for level in levels {
             let from = level.ys.partition_point(|&y| y < rows.start) * level.columns;
             let to = level.ys.partition_point(|&y| y < rows.end) * level.columns;
             let seeds = level.seeds(rng, from, to);
-            kernels::trace(field, w, h, &seeds, &level.values, paper);
+            kernels::trace(field, &seeds, &level.values, paper);
         }
     });
 }
@@ -542,9 +554,10 @@ pub fn draw(
             (Plane::Channel(2), shift),
         ],
     };
+    let turn = params.scale < SPARSE_SCALE;
     let mut next = 0;
     for (i, &(plane, shift)) in plates.iter().enumerate() {
-        let field = tangent_field(w, h, workers, |y, tone| read(y, plane, tone));
+        let field = tangent_field(w, h, turn, workers, |y, tone| read(y, plane, tone));
         let paper = Paper {
             mask: &drawing.mask,
             w,
@@ -553,7 +566,7 @@ pub fn draw(
             bit: 1 << i,
         };
         let levels = levels(w, h, params.scale, &mut next);
-        trace_plate(&field, w, h, &levels, rng, paper, workers);
+        trace_plate(&field, &levels, rng, paper, workers);
     }
     for (bits, color) in drawing.colors.iter_mut().enumerate() {
         for (c, v) in color.iter_mut().enumerate() {
@@ -635,7 +648,7 @@ mod kernels {
     }
 
     /// Central differences of the row `mid`, one-sided at the border, their
-    /// products and the length of the gradient. `dy` is the factor of the
+    /// products and the gradient's squared length. `dy` is the factor of the
     /// vertical difference.
     #[allow(clippy::too_many_arguments)]
     pub fn gradient_products(
@@ -647,45 +660,37 @@ mod kernels {
         xx: &mut [f32],
         xy: &mut [f32],
         yy: &mut [f32],
-        grad: &mut [f32],
+        steep: &mut [f32],
     ) {
         on_avx2!(avx2::gradient_products(
-            up, mid, down, dy, w, xx, xy, yy, grad
+            up, mid, down, dy, w, xx, xy, yy, steep
         ));
-        plain::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad)
+        plain::gradient_products(1, up, mid, down, dy, w, xx, xy, yy, steep)
     }
 
-    /// The field's pixels from the blurred tensor of a row.
-    pub fn turn(
-        xx: &[f32],
-        xy: &[f32],
-        yy: &[f32],
+    /// The field's pixels from the blurred tensor of a row, see [`Field`].
+    pub fn finish(
+        turn: bool,
+        [xx, xy, yy]: [&[f32]; 3],
         tone: &[f32],
-        grad: &[f32],
+        steep: &[f32],
         out: &mut [[f32; 4]],
     ) {
-        assert!([xx, xy, yy, tone, grad]
+        assert!([xx, xy, yy, tone, steep]
             .iter()
             .all(|v| v.len() >= out.len()));
-        on_avx2!(avx2::turn(xx, xy, yy, tone, grad, out));
-        plain::turn(0, xx, xy, yy, tone, grad, out)
+        on_avx2!(avx2::finish(turn, xx, xy, yy, tone, steep, out));
+        plain::finish(0, turn, xx, xy, yy, tone, steep, out)
     }
 
     /// Traces the line of every seed that is dark enough, both ways, and
     /// draws it. Points of a line are at least a fifth of a pixel apart (the
     /// step is 0.4 or more, the direction at least 1/2 long), so none of its
     /// segments is empty.
-    pub fn trace(
-        field: &[[f32; 4]],
-        w: usize,
-        h: usize,
-        seeds: &[[f32; 2]],
-        level: &Values,
-        paper: Paper,
-    ) {
-        assert!(w > 0 && h > 0 && field.len() == w * h);
-        on_avx2!(avx2::trace(field, w, h, seeds, level, paper));
-        plain::trace(field, w, h, seeds, level, paper)
+    pub fn trace(field: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+        assert!(field.w > 0 && field.h > 0 && field.pixels.len() == field.w * field.h);
+        on_avx2!(avx2::trace(field, seeds, level, paper));
+        plain::trace(field, seeds, level, paper)
     }
 
     /// Returns how many pixels are done.
@@ -724,8 +729,8 @@ mod kernels {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[inline(always)]
         pub fn gradient_products(
+            from: usize,
             up: &[f32],
             mid: &[f32],
             down: &[f32],
@@ -734,55 +739,69 @@ mod kernels {
             xx: &mut [f32],
             xy: &mut [f32],
             yy: &mut [f32],
-            grad: &mut [f32],
+            steep: &mut [f32],
         ) {
             let (up, mid, down) = (&up[..w], &mid[..w], &down[..w]);
-            let (xx, xy, yy, grad) = (&mut xx[..w], &mut xy[..w], &mut yy[..w], &mut grad[..w]);
+            let (xx, xy, yy, steep) = (&mut xx[..w], &mut xy[..w], &mut yy[..w], &mut steep[..w]);
             let mut put = |x: usize, gx: f32| {
                 let gy = (down[x] - up[x]) * dy;
                 xx[x] = gx * gx;
                 xy[x] = gx * gy;
                 yy[x] = gy * gy;
-                grad[x] = (gx * gx + gy * gy).sqrt();
+                steep[x] = gx * gx + gy * gy;
             };
             if w <= 1 {
                 put(0, 0.0);
                 return;
             }
             put(0, mid[1] - mid[0]);
-            for x in 1..w - 1 {
+            for x in from..w - 1 {
                 put(x, (mid[x + 1] - mid[x - 1]) * 0.5);
             }
             put(w - 1, mid[w - 1] - mid[w - 2]);
         }
 
-        pub fn turn(
+        /// Direction of the lines across the gradients whose blurred tensor
+        /// has this difference and twice this product of its parts.
+        pub fn turned(x2: f32, y2: f32) -> [f32; 2] {
+            let theta = (0.5f64 * ae_detmath::atan2(y2 as f64, x2 as f64)) as f32;
+            let (s, c) = ae_detmath::sin_cos(theta as f64 + core::f64::consts::FRAC_PI_2);
+            [c as f32, s as f32]
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn finish(
             from: usize,
+            turn: bool,
             xx: &[f32],
             xy: &[f32],
             yy: &[f32],
             tone: &[f32],
-            grad: &[f32],
+            steep: &[f32],
             out: &mut [[f32; 4]],
         ) {
             for (x, o) in out.iter_mut().enumerate().skip(from) {
-                let (y2, x2) = ((2.0 * xy[x]) as f64, (xx[x] - yy[x]) as f64);
-                let theta = (0.5f64 * ae_detmath::atan2(y2, x2)) as f32;
-                let (s, c) = ae_detmath::sin_cos(theta as f64 + core::f64::consts::FRAC_PI_2);
-                *o = [tone[x], c as f32, s as f32, grad[x]];
+                let (x2, y2) = (xx[x] - yy[x], 2.0 * xy[x]);
+                let [a, b] = if turn { turned(x2, y2) } else { [x2, y2] };
+                *o = [tone[x], a, b, steep[x]];
             }
         }
 
-        /// Bilinear sample of all four fields, clamped to the image.
+        /// Bilinear sample of the tone, the lines' direction and the length
+        /// of the gradient, clamped to the image.
         #[inline(always)]
-        fn sample(field: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+        fn sample(field: &Field, x: f32, y: f32) -> [f32; 4] {
+            let (w, h) = (field.w, field.h);
             let x = x.clamp(0.0, (w - 1) as f32);
             let y = y.clamp(0.0, (h - 1) as f32);
             let (x0, y0) = (x as usize, y as usize);
             let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
             let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-            let [a, b, c, d] =
-                [(y0, x0), (y0, x1), (y1, x0), (y1, x1)].map(|(y, x)| field[y * w + x]);
+            let [a, b, c, d] = [(y0, x0), (y0, x1), (y1, x0), (y1, x1)].map(|(y, x)| {
+                let [tone, x, y, steep] = field.pixels[y * w + x];
+                let [x, y] = if field.turned { [x, y] } else { turned(x, y) };
+                [tone, x, y, steep.sqrt()]
+            });
             std::array::from_fn(|i| {
                 let top = a[i] * (1.0 - fx) + b[i] * fx;
                 let bottom = c[i] * (1.0 - fx) + d[i] * fx;
@@ -790,21 +809,15 @@ mod kernels {
             })
         }
 
-        pub fn trace(
-            field: &[[f32; 4]],
-            w: usize,
-            h: usize,
-            seeds: &[[f32; 2]],
-            level: &Values,
-            paper: Paper,
-        ) {
+        pub fn trace(field: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+            let (w, h) = (field.w, field.h);
             let turn = |x: f32, y: f32| match level.angle {
                 Some((co, si)) => (x * co - y * si, x * si + y * co),
                 None => (x, y),
             };
             let pixel = |[x, y]: [f32; 2]| (x as i32, y as i32);
             for &seed in seeds {
-                let [tone, tx, ty, grad] = sample(field, w, h, seed[0], seed[1]);
+                let [tone, tx, ty, grad] = sample(field, seed[0], seed[1]);
                 if tone >= level.threshold || (level.gated && grad <= LIGHT_GRAD_MIN) {
                     continue;
                 }
@@ -815,7 +828,7 @@ mod kernels {
                     let mut v = [dx / norm * direction, dy / norm * direction];
                     for _ in 0..MAX_STEPS {
                         let to = [at[0] + level.step * v[0], at[1] + level.step * v[1]];
-                        let [tone, tx, ty, _] = sample(field, w, h, to[0], to[1]);
+                        let [tone, tx, ty, _] = sample(field, to[0], to[1]);
                         let (mut ax, mut ay) = turn(tx, ty);
                         // Preserve the prototype's raw tangent dot products here.
                         if ax * v[0] + ay * v[1] < 0.0 {
@@ -945,9 +958,28 @@ mod kernels {
             xx: &mut [f32],
             xy: &mut [f32],
             yy: &mut [f32],
-            grad: &mut [f32],
+            steep: &mut [f32],
         ) {
-            plain::gradient_products(up, mid, down, dy, w, xx, xy, yy, grad)
+            let mut x = 1;
+            let set = |v: f32| _mm256_set1_ps(v);
+            // The rows hold `w` values.
+            assert!([&*up, mid, down].iter().all(|r| r.len() >= w));
+            assert!([&*xx, xy, yy, steep].iter().all(|r| r.len() >= w));
+            while x + 8 < w {
+                // SAFETY: x - 1 .. x + 9 is inside the rows.
+                unsafe {
+                    let at = |r: &[f32], x: usize| _mm256_loadu_ps(r.as_ptr().add(x));
+                    let gx = _mm256_mul_ps(_mm256_sub_ps(at(mid, x + 1), at(mid, x - 1)), set(0.5));
+                    let gy = _mm256_mul_ps(_mm256_sub_ps(at(down, x), at(up, x)), set(dy));
+                    let (a, b) = (_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy));
+                    _mm256_storeu_ps(xx.as_mut_ptr().add(x), a);
+                    _mm256_storeu_ps(xy.as_mut_ptr().add(x), _mm256_mul_ps(gx, gy));
+                    _mm256_storeu_ps(yy.as_mut_ptr().add(x), b);
+                    _mm256_storeu_ps(steep.as_mut_ptr().add(x), _mm256_add_ps(a, b));
+                }
+                x += 8;
+            }
+            plain::gradient_products(x, up, mid, down, dy, w, xx, xy, yy, steep)
         }
 
         #[inline]
@@ -1056,13 +1088,65 @@ mod kernels {
             (_mm256_cvtpd_ps(cos), _mm256_cvtpd_ps(sin))
         }
 
+        /// Directions of the lines, see [`plain::turned`].
+        #[inline]
         #[target_feature(enable = "avx2")]
-        pub fn turn(
+        fn turned(x2: __m256, y2: __m256) -> (__m256, __m256) {
+            let half = |v: __m256| {
+                [
+                    _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+                    _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+                ]
+            };
+            let ([x0, x1], [y0, y1]) = (half(x2), half(y2));
+            let ((a, near0), (b, near1)) = (half_angle(y0, x0), half_angle(y1, x1));
+            let near = _mm256_castpd_ps(_mm256_or_pd(near0, near1));
+            let unsure = _mm256_or_ps(near, _mm256_cmp_ps::<_CMP_UNORD_Q>(y2, x2));
+            if _mm256_movemask_ps(unsure) != 0 {
+                return one_by_one(x2, y2);
+            }
+            let ((ca, sa), (cb, sb)) = (quarter_turned(a), quarter_turned(b));
+            (_mm256_set_m128(cb, ca), _mm256_set_m128(sb, sa))
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        fn one_by_one(x2: __m256, y2: __m256) -> (__m256, __m256) {
+            let (mut a, mut b) = ([0.0f32; 8], [0.0f32; 8]);
+            // SAFETY: arrays of eight.
+            unsafe {
+                _mm256_storeu_ps(a.as_mut_ptr(), x2);
+                _mm256_storeu_ps(b.as_mut_ptr(), y2);
+                for (a, b) in a.iter_mut().zip(&mut b) {
+                    [*a, *b] = plain::turned(*a, *b);
+                }
+                (_mm256_loadu_ps(a.as_ptr()), _mm256_loadu_ps(b.as_ptr()))
+            }
+        }
+
+        /// Columns to rows of four, in each half.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn transpose([a, b, c, d]: [__m256; 4]) -> [__m256; 4] {
+            let (ab0, ab1) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+            let (cd0, cd1) = (_mm256_unpacklo_ps(c, d), _mm256_unpackhi_ps(c, d));
+            [
+                _mm256_shuffle_ps::<0x44>(ab0, cd0),
+                _mm256_shuffle_ps::<0xee>(ab0, cd0),
+                _mm256_shuffle_ps::<0x44>(ab1, cd1),
+                _mm256_shuffle_ps::<0xee>(ab1, cd1),
+            ]
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn finish(
+            turn: bool,
             xx: &[f32],
             xy: &[f32],
             yy: &[f32],
             tone: &[f32],
-            grad: &[f32],
+            steep: &[f32],
             out: &mut [[f32; 4]],
         ) {
             let n = out.len() / 8 * 8;
@@ -1073,31 +1157,8 @@ mod kernels {
                     let load = |v: &[f32]| _mm256_loadu_ps(v.as_ptr().add(x));
                     let y2 = _mm256_mul_ps(_mm256_set1_ps(2.0), load(xy));
                     let x2 = _mm256_sub_ps(load(xx), load(yy));
-                    let half = |v: __m256| {
-                        [
-                            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
-                            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
-                        ]
-                    };
-                    let ([y0, y1], [x0, x1]) = (half(y2), half(x2));
-                    let ((a, near0), (b, near1)) = (half_angle(y0, x0), half_angle(y1, x1));
-                    let near = _mm256_castpd_ps(_mm256_or_pd(near0, near1));
-                    let unsure = _mm256_or_ps(near, _mm256_cmp_ps::<_CMP_UNORD_Q>(y2, x2));
-                    if _mm256_movemask_ps(unsure) != 0 {
-                        plain::turn(x, xx, xy, yy, tone, grad, &mut out[..x + 8]);
-                        continue;
-                    }
-                    let (ca, sa) = quarter_turned(a);
-                    let (cb, sb) = quarter_turned(b);
-                    let c = _mm256_set_m128(cb, ca);
-                    let s = _mm256_set_m128(sb, sa);
-                    let (t, g) = (load(tone), load(grad));
-                    let (t0, t1) = (_mm256_unpacklo_ps(t, c), _mm256_unpackhi_ps(t, c));
-                    let (s0, s1) = (_mm256_unpacklo_ps(s, g), _mm256_unpackhi_ps(s, g));
-                    let p04 = _mm256_shuffle_ps::<0x44>(t0, s0);
-                    let p15 = _mm256_shuffle_ps::<0xee>(t0, s0);
-                    let p26 = _mm256_shuffle_ps::<0x44>(t1, s1);
-                    let p37 = _mm256_shuffle_ps::<0xee>(t1, s1);
+                    let (a, b) = if turn { turned(x2, y2) } else { (x2, y2) };
+                    let [p04, p15, p26, p37] = transpose([load(tone), a, b, load(steep)]);
                     let to = out.as_mut_ptr().add(x).cast::<f32>();
                     _mm256_storeu_ps(to, _mm256_permute2f128_ps::<0x20>(p04, p15));
                     _mm256_storeu_ps(to.add(8), _mm256_permute2f128_ps::<0x20>(p26, p37));
@@ -1105,27 +1166,25 @@ mod kernels {
                     _mm256_storeu_ps(to.add(24), _mm256_permute2f128_ps::<0x31>(p26, p37));
                 }
             }
-            plain::turn(n, xx, xy, yy, tone, grad, out);
+            plain::finish(n, turn, xx, xy, yy, tone, steep, out);
         }
 
-        /// The field and the border values of [`sample`].
-        struct Field<'a> {
-            pixels: &'a [[f32; 4]],
-            w: usize,
-            h: usize,
-            right: __m256,
-            below: __m256,
-        }
+        /// What [`sample`] makes of the pixels.
+        const AS_THEY_ARE: u8 = 0;
+        /// The length of the gradient from its square.
+        const ROOT: u8 = 1;
+        /// The directions from the tensor.
+        const TURN: u8 = 2;
 
-        /// The four fields at eight points. A pixel's fields lie side by
-        /// side, so a point needs four loads whatever their number.
+        /// The field at eight points. A pixel's values lie side by side, so
+        /// a point needs four loads whatever their number.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn sample(f: &Field, px: __m256, py: __m256) -> [__m256; 4] {
+        fn sample<const HOW: u8>(f: &Field, px: __m256, py: __m256) -> [__m256; 4] {
             let zero = _mm256_setzero_ps();
             // `max` gives its second operand for NaN.
-            let x = _mm256_min_ps(_mm256_max_ps(px, zero), f.right);
-            let y = _mm256_min_ps(_mm256_max_ps(py, zero), f.below);
+            let x = _mm256_min_ps(_mm256_max_ps(px, zero), _mm256_set1_ps((f.w - 1) as f32));
+            let y = _mm256_min_ps(_mm256_max_ps(py, zero), _mm256_set1_ps((f.h - 1) as f32));
             let (x0, y0) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
             let fx = _mm256_sub_ps(x, _mm256_cvtepi32_ps(x0));
             let fy = _mm256_sub_ps(y, _mm256_cvtepi32_ps(y0));
@@ -1133,77 +1192,71 @@ mod kernels {
             let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
             let (w, h) = (f.w as i32, f.h as i32);
             let at = _mm256_add_epi32(_mm256_mullo_epi32(y0, _mm256_set1_epi32(w)), x0);
-            // How far the neighbours are, 0 at the border.
+            // The neighbours, at the border the pixels themselves.
             let dx = _mm256_srli_epi32::<31>(_mm256_cmpgt_epi32(_mm256_set1_epi32(w - 1), x0));
             let dy = _mm256_and_si256(
                 _mm256_cmpgt_epi32(_mm256_set1_epi32(h - 1), y0),
                 _mm256_set1_epi32(w),
             );
-            let mut index = [[0i32; 8]; 3];
-            let row;
-            // SAFETY: the pixels `(x0 or x0 + 1, y0 or y0 + 1)` are inside the
-            // image after the clamping above.
-            unsafe {
-                _mm256_storeu_si256(index[0].as_mut_ptr().cast(), at);
-                _mm256_storeu_si256(index[1].as_mut_ptr().cast(), dx);
-                _mm256_storeu_si256(index[2].as_mut_ptr().cast(), dy);
-                let [at, dx, dy] = index;
-                let corner = |i: usize, below: bool, right: bool| {
-                    let mut p = f.pixels.as_ptr().offset(at[i] as isize);
-                    if below {
-                        p = p.offset(dy[i] as isize);
-                    }
-                    if right {
-                        p = p.offset(dx[i] as isize);
-                    }
-                    p.cast::<f32>()
+            let below = _mm256_add_epi32(at, dy);
+            // The four pixels (fields side by side) of points i and i + 4.
+            let corner = |at: __m256i| -> [__m256; 4] {
+                let mut i = [0i32; 8];
+                // SAFETY: the clamping above keeps the pixels
+                // `(x0 or x0 + 1, y0 or y0 + 1)` inside the image.
+                let p = unsafe {
+                    _mm256_storeu_si256(i.as_mut_ptr().cast(), at);
+                    let pixel = |i: i32| _mm_loadu_ps(f.pixels.as_ptr().add(i as usize).cast());
+                    [
+                        _mm256_set_m128(pixel(i[4]), pixel(i[0])),
+                        _mm256_set_m128(pixel(i[5]), pixel(i[1])),
+                        _mm256_set_m128(pixel(i[6]), pixel(i[2])),
+                        _mm256_set_m128(pixel(i[7]), pixel(i[3])),
+                    ]
                 };
-                // The weights of points i and i + 4, spread over their fields.
-                macro_rules! lerp {
-                    ($i:literal) => {{
-                        let pair = |below: bool, right: bool| {
-                            _mm256_insertf128_ps::<1>(
-                                _mm256_castps128_ps256(_mm_loadu_ps(corner($i, below, right))),
-                                _mm_loadu_ps(corner($i + 4, below, right)),
-                            )
-                        };
-                        const LANES: i32 = $i * 0x55;
-                        let (fx, gx) = (
-                            _mm256_permute_ps::<LANES>(fx),
-                            _mm256_permute_ps::<LANES>(gx),
-                        );
-                        let (fy, gy) = (
-                            _mm256_permute_ps::<LANES>(fy),
-                            _mm256_permute_ps::<LANES>(gy),
-                        );
-                        let line = |below: bool| {
-                            _mm256_add_ps(
-                                _mm256_mul_ps(pair(below, false), gx),
-                                _mm256_mul_ps(pair(below, true), fx),
-                            )
-                        };
-                        _mm256_add_ps(
-                            _mm256_mul_ps(line(false), gy),
-                            _mm256_mul_ps(line(true), fy),
-                        )
-                    }};
+                if HOW == ROOT {
+                    return p.map(|p| _mm256_blend_ps::<0x88>(p, _mm256_sqrt_ps(p)));
                 }
-                row = [lerp!(0), lerp!(1), lerp!(2), lerp!(3)];
+                p
+            };
+            let corners = [
+                corner(at),
+                corner(_mm256_add_epi32(at, dx)),
+                corner(below),
+                corner(_mm256_add_epi32(below, dx)),
+            ];
+            let mix = |[a, b, c, d]: [__m256; 4], fx, gx, fy, gy| {
+                let top = _mm256_add_ps(_mm256_mul_ps(a, gx), _mm256_mul_ps(b, fx));
+                let bottom = _mm256_add_ps(_mm256_mul_ps(c, gx), _mm256_mul_ps(d, fx));
+                _mm256_add_ps(_mm256_mul_ps(top, gy), _mm256_mul_ps(bottom, fy))
+            };
+            if HOW == TURN {
+                let c = corners.map(|p| {
+                    let [tone, x2, y2, steep] = transpose(p);
+                    let (x, y) = turned(x2, y2);
+                    [tone, x, y, steep]
+                });
+                return [0, 1, 2, 3].map(|i| mix(c.map(|c| c[i]), fx, gx, fy, gy));
             }
-            let (a, b) = (
-                _mm256_unpacklo_ps(row[0], row[1]),
-                _mm256_unpackhi_ps(row[0], row[1]),
-            );
-            let (c, d) = (
-                _mm256_unpacklo_ps(row[2], row[3]),
-                _mm256_unpackhi_ps(row[2], row[3]),
-            );
-            [
-                _mm256_shuffle_ps::<0x44>(a, c),
-                _mm256_shuffle_ps::<0xee>(a, c),
-                _mm256_shuffle_ps::<0x44>(b, d),
-                _mm256_shuffle_ps::<0xee>(b, d),
-            ]
+            // The weights of points i and i + 4, spread over their fields.
+            macro_rules! mix_points {
+                ($i:literal) => {{
+                    let each = |v: __m256| _mm256_permute_ps::<{ $i * 0x55 }>(v);
+                    mix(
+                        corners.map(|c| c[$i]),
+                        each(fx),
+                        each(gx),
+                        each(fy),
+                        each(gy),
+                    )
+                }};
+            }
+            transpose([
+                mix_points!(0),
+                mix_points!(1),
+                mix_points!(2),
+                mix_points!(3),
+            ])
         }
 
         /// Rotates `(x, y)` by the level's angle.
@@ -1231,7 +1284,13 @@ mod kernels {
         /// are drawn towards the seed. Walks that end stay where they are.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn walk(f: &Field, level: &Values, paper: Paper, start: &[[f32; 8]; 4], count: u32) {
+        fn walk<const HOW: u8>(
+            f: &Field,
+            level: &Values,
+            paper: Paper,
+            start: &[[f32; 8]; 4],
+            count: u32,
+        ) {
             // SAFETY: arrays of eight.
             let [mut x, mut y, mut u, mut v] =
                 unsafe { [0, 1, 2, 3].map(|i| _mm256_loadu_ps(start[i].as_ptr())) };
@@ -1240,6 +1299,7 @@ mod kernels {
             let sign = set(-0.0);
             let step = set(level.step);
             let limit = set(level.threshold + 0.08);
+            let (right, below) = (set((f.w - 1) as f32), set((f.h - 1) as f32));
             let mut alive = _mm256_castsi256_ps(_mm256_cmpgt_epi32(
                 _mm256_set1_epi32(count as i32),
                 _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3),
@@ -1249,7 +1309,7 @@ mod kernels {
             for n in 0..MAX_STEPS {
                 let nx = _mm256_add_ps(x, _mm256_mul_ps(step, u));
                 let ny = _mm256_add_ps(y, _mm256_mul_ps(step, v));
-                let [tone, tx, ty, _] = sample(f, nx, ny);
+                let [tone, tx, ty, _] = sample::<HOW>(f, nx, ny);
                 let (ax, ay) = rotate(level, tx, ty);
                 let back = _mm256_cmp_ps::<_CMP_LT_OQ>(dot(ax, ay, u, v), zero);
                 let flip = _mm256_and_ps(back, sign);
@@ -1258,9 +1318,9 @@ mod kernels {
                     _mm256_cmp_ps::<_CMP_LT_OQ>(tone, limit),
                     _mm256_cmp_ps::<_CMP_GT_OQ>(dot(ax, ay, u, v), set(0.5)),
                     _mm256_cmp_ps::<_CMP_GT_OQ>(nx, zero),
-                    _mm256_cmp_ps::<_CMP_LT_OQ>(nx, f.right),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(nx, right),
                     _mm256_cmp_ps::<_CMP_GT_OQ>(ny, zero),
-                    _mm256_cmp_ps::<_CMP_LT_OQ>(ny, f.below),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(ny, below),
                 ];
                 alive = ok.into_iter().fold(alive, |a, b| _mm256_and_ps(a, b));
                 let bits = _mm256_movemask_ps(alive) as u32;
@@ -1362,22 +1422,17 @@ mod kernels {
         }
 
         #[target_feature(enable = "avx2")]
-        pub fn trace(
-            field: &[[f32; 4]],
-            w: usize,
-            h: usize,
-            seeds: &[[f32; 2]],
-            level: &Values,
-            paper: Paper,
-        ) {
-            assert!(paper.w == w && paper.h == h && paper.mask.len() == w * h);
-            let f = Field {
-                pixels: field,
-                w,
-                h,
-                right: _mm256_set1_ps((w - 1) as f32),
-                below: _mm256_set1_ps((h - 1) as f32),
-            };
+        pub fn trace(f: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+            if f.turned {
+                trace_in::<AS_THEY_ARE>(f, seeds, level, paper)
+            } else {
+                trace_in::<TURN>(f, seeds, level, paper)
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        fn trace_in<const HOW: u8>(f: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+            assert!(paper.w == f.w && paper.h == f.h && paper.mask.len() == f.w * f.h);
             let set = |v: f32| _mm256_set1_ps(v);
             // Walks waiting for their group: x, y and direction.
             let mut start = [[0.0f32; 8]; 4];
@@ -1394,7 +1449,11 @@ mod kernels {
                         _mm256_loadu_ps(at[1].as_ptr()),
                     )
                 };
-                let [tone, tx, ty, grad] = sample(&f, x, y);
+                let [tone, mut tx, mut ty, grad] = if level.gated {
+                    sample::<ROOT>(f, x, y)
+                } else {
+                    sample::<AS_THEY_ARE>(f, x, y)
+                };
                 let mut out = _mm256_cmp_ps::<_CMP_GE_OQ>(tone, set(level.threshold));
                 if level.gated {
                     let flat = _mm256_cmp_ps::<_CMP_LE_OQ>(grad, set(LIGHT_GRAD_MIN));
@@ -1403,6 +1462,9 @@ mod kernels {
                 let mut left = !_mm256_movemask_ps(out) as u32 & ((1u32 << group.len()) - 1);
                 if left == 0 {
                     continue;
+                }
+                if HOW == TURN {
+                    [_, tx, ty, _] = sample::<TURN>(f, x, y);
                 }
                 let (dx, dy) = rotate(level, tx, ty);
                 let norm = _mm256_sqrt_ps(dot(dx, dy, dx, dy));
@@ -1423,13 +1485,13 @@ mod kernels {
                     }
                     waiting += 1;
                     if waiting == 4 {
-                        walk(&f, level, paper, &start, 4);
+                        walk::<HOW>(f, level, paper, &start, 4);
                         waiting = 0;
                     }
                 }
             }
             if waiting > 0 {
-                walk(&f, level, paper, &start, waiting as u32);
+                walk::<HOW>(f, level, paper, &start, waiting as u32);
             }
         }
 
@@ -1537,7 +1599,12 @@ mod tests {
         let out = render(Params::default(), &gray);
         assert!(out.pixels.iter().any(|p| p[0] < 1.0));
         // The lightest level needs an edge, whatever the tone.
-        let flat = vec![[0.55, 1.0, 0.0, 0.0]; 80 * 80];
+        let flat = Field {
+            w: 80,
+            h: 80,
+            pixels: vec![[0.55, 1.0, 0.0, 0.0]; 80 * 80],
+            turned: true,
+        };
         let level = &levels(80, 80, 1.0, &mut 0)[0];
         let mask: Vec<AtomicU8> = (0..80 * 80).map(|_| AtomicU8::new(0)).collect();
         let paper = Paper {
@@ -1548,7 +1615,7 @@ mod tests {
             bit: 1,
         };
         let seeds = level.seeds(9, 0, level.count);
-        kernels::trace(&flat, 80, 80, &seeds, &level.values, paper);
+        kernels::trace(&flat, &seeds, &level.values, paper);
         assert!(mask.iter().all(|m| m.load(Ordering::Relaxed) == 0));
         let bright_small = image(8, 8, |_, _| [0.9, 0.9, 0.9, 1.0]);
         assert!(render(Params::default(), &bright_small)
@@ -1724,8 +1791,9 @@ mod tests {
             tones(Plane::Channel(2));
             let tone = tones(Plane::Luminance);
             let read = |y: usize, row: &mut [f32]| row.copy_from_slice(&tone[y * w..(y + 1) * w]);
-            let field = tangent_field(w, h, 1, read);
-            assert_eq!(field, tangent_field(w, h, 3, read));
+            let field = tangent_field(w, h, true, 1, read);
+            assert_eq!(field.pixels, tangent_field(w, h, true, 3, read).pixels);
+            let raw = tangent_field(w, h, false, 2, read);
             let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
 
             let kernel = gaussian_kernel_ruled(4.0, KernelRadius::Sigma4Rounded);
@@ -1752,15 +1820,15 @@ mod tests {
                 (&huge[..], &huge[..], &huge[..]),
             ] {
                 let (mut a, mut b) = ([[0.0; 4]; 35], [[0.0; 4]; 35]);
-                kernels::turn(xx, xy, yy, &src, &src, &mut a);
-                kernels::plain::turn(0, xx, xy, yy, &src, &src, &mut b);
+                kernels::finish(true, [xx, xy, yy], &src, &src, &mut a);
+                kernels::plain::finish(0, true, xx, xy, yy, &src, &src, &mut b);
                 assert_eq!(bits(a.as_flattened()), bits(b.as_flattened()));
             }
 
             for (scale, shift) in [(0.25, 0), (1.0, -3), (1.25, 5), (4.0, 2)] {
                 for level in levels(w, h, scale, &mut 0) {
                     let seeds = level.seeds(9, 0, level.count);
-                    let draw = |plain: bool| -> Vec<u8> {
+                    let draw = |plain: bool, field: &Field| -> Vec<u8> {
                         let mask: Vec<AtomicU8> = (0..w * h).map(|_| AtomicU8::new(2)).collect();
                         let paper = Paper {
                             mask: &mask,
@@ -1770,13 +1838,16 @@ mod tests {
                             bit: 1,
                         };
                         if plain {
-                            kernels::plain::trace(&field, w, h, &seeds, &level.values, paper);
+                            kernels::plain::trace(field, &seeds, &level.values, paper);
                         } else {
-                            kernels::trace(&field, w, h, &seeds, &level.values, paper);
+                            kernels::trace(field, &seeds, &level.values, paper);
                         }
                         mask.into_iter().map(AtomicU8::into_inner).collect()
                     };
-                    assert_eq!(draw(true), draw(false), "{w}x{h}, scale {scale}");
+                    let expected = draw(true, &field);
+                    for (plain, field) in [(false, &field), (true, &raw), (false, &raw)] {
+                        assert_eq!(expected, draw(plain, field), "{w}x{h}, scale {scale}");
+                    }
                 }
             }
         }
@@ -1801,8 +1872,8 @@ mod tests {
             let [xx, xy, yy]: [[f32; 8]; 3] =
                 std::array::from_fn(|_| std::array::from_fn(|_| number()));
             let (mut a, mut b) = ([[0.0; 4]; 8], [[0.0; 4]; 8]);
-            kernels::turn(&xx, &xy, &yy, &tone, &tone, &mut a);
-            kernels::plain::turn(0, &xx, &xy, &yy, &tone, &tone, &mut b);
+            kernels::finish(true, [&xx, &xy, &yy], &tone, &tone, &mut a);
+            kernels::plain::finish(0, true, &xx, &xy, &yy, &tone, &tone, &mut b);
             let bits = |v: &[[f32; 4]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
             assert_eq!(bits(&a), bits(&b), "{xx:?} {xy:?} {yy:?}");
         }
