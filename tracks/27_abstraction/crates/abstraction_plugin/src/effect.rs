@@ -53,10 +53,9 @@
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::imaging::{blur_plane, gaussian_kernel};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
-};
+use ae_plugin_kit::imaging::gaussian_kernel;
+use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
+use ae_plugin_kit::simd::with_avx2;
 
 /// Largest Smooth (bilateral passes).
 pub const MAX_SMOOTH: u32 = 10;
@@ -185,6 +184,50 @@ fn soft_quantize(x: f32, steps: f32) -> f32 {
     (fl + 0.5 + 0.5 * t) / steps
 }
 
+/// [`soft_quantize`] of every value.
+fn soft_quantize_row(row: &[f32], steps: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present.
+        unsafe { soft_quantize_avx2(row, steps, out) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (o, &v) in out.iter_mut().zip(row).skip(done) {
+        *o = soft_quantize(v, steps);
+    }
+}
+
+/// Returns the number of values done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn soft_quantize_avx2(row: &[f32], steps: f32, out: &mut [f32]) -> usize {
+    use ae_plugin_kit::imaging::avx2::in_f64;
+    use std::arch::x86_64::*;
+    let steps = _mm256_set1_ps(steps);
+    let half = _mm256_set1_ps(0.5);
+    for (o, v) in out.chunks_exact_mut(8).zip(row.chunks_exact(8)) {
+        // SAFETY: eight values each.
+        unsafe {
+            let scaled = _mm256_mul_ps(_mm256_loadu_ps(v.as_ptr()), steps);
+            let fl = _mm256_floor_ps(scaled);
+            let t = in_f64(_mm256_sub_ps(scaled, fl), |frac| {
+                let x = _mm256_sub_pd(frac, _mm256_set1_pd(0.5));
+                let x = _mm256_mul_pd(x, _mm256_set1_pd(QUANTIZE_PHI));
+                // tanh_det
+                let e = ae_detmath::x4::avx2::exp(_mm256_mul_pd(_mm256_set1_pd(2.0), x));
+                let one = _mm256_set1_pd(1.0);
+                _mm256_div_pd(_mm256_sub_pd(e, one), _mm256_add_pd(e, one))
+            });
+            let v = _mm256_add_ps(_mm256_add_ps(fl, half), _mm256_mul_ps(half, t));
+            _mm256_storeu_ps(o.as_mut_ptr(), _mm256_div_ps(v, steps));
+        }
+    }
+    row.len().min(out.len()) / 8 * 8
+}
+
 // ---------------------------------------------------------------------------
 // Bilateral flattening (the prototype's shift-based joint bilateral,
 // self-guided: guide == the channel being filtered)
@@ -227,146 +270,425 @@ const RANGE_LUT_STEPS: usize = 1024;
 /// exp(-16) ~= 1.1e-7; larger t clamps to the last entry.
 const RANGE_LUT_T_MAX: f32 = 16.0;
 
-/// The range-weight table for one bilateral pass, built from
-/// `ae_detmath::exp` (1025 evaluations per pass, against ~168M taps
-/// at 1080p: the build cost is noise). Entry i is exp(-i * h) with
-/// h = RANGE_LUT_T_MAX / RANGE_LUT_STEPS, as f32.
-fn range_weight_lut() -> [f32; RANGE_LUT_STEPS + 1] {
-    let h = RANGE_LUT_T_MAX as f64 / RANGE_LUT_STEPS as f64;
-    let mut lut = [0.0f32; RANGE_LUT_STEPS + 1];
-    for (i, e) in lut.iter_mut().enumerate() {
-        *e = ae_detmath::exp(-(i as f64 * h)) as f32;
-    }
-    lut
+/// What every bilateral pass reads: the range-weight table and the
+/// spatial weights.
+struct Weights {
+    /// Entry i is exp(-i * h) with h = RANGE_LUT_T_MAX / RANGE_LUT_STEPS,
+    /// from `ae_detmath::exp`, and the step to entry i + 1.
+    range: [[f32; 2]; RANGE_LUT_STEPS],
+    /// By window row, then column.
+    spatial: [f32; TAPS],
 }
+
+impl Weights {
+    fn new() -> Self {
+        let h = RANGE_LUT_T_MAX as f64 / RANGE_LUT_STEPS as f64;
+        let entry = |i: usize| ae_detmath::exp(-(i as f64 * h)) as f32;
+        let r = BILATERAL_RADIUS;
+        Self {
+            range: std::array::from_fn(|i| [entry(i), entry(i + 1) - entry(i)]),
+            spatial: std::array::from_fn(|i| {
+                let (dy, dx) = (i as i32 / (2 * r + 1) - r, i as i32 % (2 * r + 1) - r);
+                let d2 = (dx * dx + dy * dy) as f64;
+                ae_detmath::exp(-d2 / (2.0 * BILATERAL_SIGMA_S * BILATERAL_SIGMA_S)) as f32
+            }),
+        }
+    }
+}
+
+/// The table coordinate per squared distance: the two constant factors
+/// of t = d^2 * range_scale and its table step in one multiplication.
+const RANGE_X: f32 = (1.0 / (2.0 * BILATERAL_SIGMA_R * BILATERAL_SIGMA_R)) as f32
+    * (RANGE_LUT_STEPS as f32 / RANGE_LUT_T_MAX);
 
 /// The bilateral range weight exp(-d^2 * range_scale) for a sample
 /// `d` away from the centre, from the LUT with linear interpolation.
 /// At d == 0 the interpolation lands exactly on entry 0, so a flat
 /// neighbourhood still gets weight exactly 1.
 #[inline(always)]
-fn range_weight(lut: &[f32; RANGE_LUT_STEPS + 1], d: f32) -> f32 {
-    // The table coordinate of t = d^2 * range_scale, with the two
-    // constant factors folded into one (both are compile-time
-    // constants, so this is a single multiply per tap).
-    let xscale = (1.0 / (2.0 * BILATERAL_SIGMA_R * BILATERAL_SIGMA_R)) as f32
-        * (RANGE_LUT_STEPS as f32 / RANGE_LUT_T_MAX);
-    let x = (d * d * xscale).min(RANGE_LUT_STEPS as f32);
+fn range_weight(lut: &[[f32; 2]; RANGE_LUT_STEPS], d: f32) -> f32 {
+    let x = (d * d * RANGE_X).min(RANGE_LUT_STEPS as f32);
     let i = (x as usize).min(RANGE_LUT_STEPS - 1);
     let f = x - i as f32;
-    lut[i] + (lut[i + 1] - lut[i]) * f
+    lut[i][0] + lut[i][1] * f
 }
 
-/// The per-pixel tap loop of [`bilateral_into`], in the original
-/// accumulation order (window rows top to bottom, left to right
-/// within a row). The two arms differ only in how a tap reads its
-/// sample: `clamp` resolves the edge clamp per tap, `direct` reads
-/// an interior window whose indices are known to be in bounds. The
-/// range weight comes from the LUT (see the approximation note
-/// above), so a tap's weight differs from the direct
-/// `ae_detmath::exp` evaluation by the LUT's interpolation error
-/// (~3e-5 relative at most).
-macro_rules! bilateral_pixel {
-    ($rows:expr, $ws:expr, $lut:expr, $center:expr, $x:expr, clamp) => {{
-        let mut acc = 0.0f32;
-        let mut wsum = 0.0f32;
-        for oy in 0..9usize {
-            let srow = $rows[oy];
-            let wsrow = &$ws[oy * 9..oy * 9 + 9];
-            for ox in 0..9usize {
-                let sx = ($x as i32 + ox as i32 - BILATERAL_RADIUS).clamp(0, srow.len() as i32 - 1)
-                    as usize;
-                let v = srow[sx];
-                let weight = wsrow[ox] * range_weight($lut, v - $center);
-                acc += weight * v;
-                wsum += weight;
-            }
-        }
-        acc / wsum.max(1e-9)
-    }};
-    ($rows:expr, $ws:expr, $lut:expr, $center:expr, $x:expr, direct) => {{
-        let mut acc = 0.0f32;
-        let mut wsum = 0.0f32;
-        for oy in 0..9usize {
-            let srow = $rows[oy];
-            let wsrow = &$ws[oy * 9..oy * 9 + 9];
-            for ox in 0..9usize {
-                let v = srow[$x + ox - BILATERAL_RADIUS as usize];
-                let weight = wsrow[ox] * range_weight($lut, v - $center);
-                acc += weight * v;
-                wsum += weight;
-            }
-        }
-        acc / wsum.max(1e-9)
-    }};
+// The pass, designed in blood/effects/27_abstraction/bilateral.blood.
+//
+// The weight of a pair of pixels is the same seen from both ends (the
+// range weight depends on the squared difference), so only the 40
+// offsets after the centre are weighed, eight pixels at a time, and the
+// weights are kept for as many rows as the window reaches back. The sums
+// run for 32 pixels at once, each in its window's order. The image is
+// worked on in strips so that all of this stays in the second-level cache.
+
+const R: usize = BILATERAL_RADIUS as usize;
+/// Width of the window.
+const D: usize = 2 * R + 1;
+/// Samples in the window.
+const TAPS: usize = D * D;
+/// Columns per strip.
+const STRIP: usize = 128;
+/// Columns on both sides of a strip's rows that windows may reach.
+const PAD: usize = 16;
+const STRIDE: usize = STRIP + 2 * PAD;
+/// Pixels summed at once.
+const LANES: usize = 32;
+/// Rows of kept weights: a row of ones for the centre, and for every
+/// offset that reaches `dy` rows down `dy + 1` rows.
+const KEPT: usize = 1 + R + D * (R * (R + 3) / 2);
+
+/// The row of kept weights for the offset (`dx`, `dy`) (`dy` > 0, or 0
+/// and `dx` > 0) of the pixels in row `y`.
+fn kept_row(dx: isize, dy: usize, y: usize) -> usize {
+    if dy == 0 {
+        dx as usize
+    } else {
+        let across = (dx + R as isize) as usize;
+        1 + R + D * (dy * (dy + 1) / 2 - 1) + across * (dy + 1) + y % (dy + 1)
+    }
 }
 
-/// One bilateral pass over a single channel plane, written into
-/// `out` (ping-ponged with the source by the caller). The window is
-/// clamped to the edge (the prototype's `np.pad(..., mode='edge')`).
-fn bilateral_into(src: &[f32], out: &mut [f32], w: usize, h: usize, workers: usize) {
-    let r = BILATERAL_RADIUS;
-    // Spatial weights, fixed for the whole pass.
-    let mut ws = [0.0f32; ((2 * BILATERAL_RADIUS + 1) * (2 * BILATERAL_RADIUS + 1)) as usize];
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let d2 = (dx * dx + dy * dy) as f64;
-            ws[((dy + r) * (2 * r + 1) + (dx + r)) as usize] =
-                ae_detmath::exp(-d2 / (2.0 * BILATERAL_SIGMA_S * BILATERAL_SIGMA_S)) as f32;
+/// One pass over all channels of `src`: `rows` (from row `y0`, laid out as in
+/// [`Planes`]) of the result. `weigh(a, b, out, s)` stores `s * range_weight(b - a)` in blocks
+/// of eight; `sum(ring, kept, at)` is the weighted mean of 32 pixels whose
+/// samples and weights start at `at`.
+#[inline(always)]
+fn bilateral_rows(
+    src: &Planes,
+    y0: usize,
+    rows: &mut [f32],
+    spatial: &[f32; TAPS],
+    weigh: impl Fn(&[f32], &[f32], &mut [f32], f32),
+    sum: impl Fn(&[f32], &[f32], &[(usize, usize); TAPS]) -> [f32; LANES],
+) {
+    // The strip's rows inside the window.
+    let mut ring = vec![0.0f32; D * STRIDE];
+    let mut kept = vec![1.0f32; KEPT * STRIDE];
+    let (w, h) = (src.w, src.h);
+    let height = rows.len() / (3 * w);
+    let r = R as isize;
+    for (c, x0) in (0..3).flat_map(|c| (0..w).step_by(STRIP).map(move |x0| (c, x0))) {
+        let cols = STRIP.min(w - x0);
+        let mut filled = 0;
+        // Strip row t is image row y0 + t - R, clamped to the image.
+        for t in 0..height + R {
+            while filled <= t + R {
+                let sy = (y0 + filled).saturating_sub(R).min(h - 1);
+                let line = src.row(c, sy);
+                let to = &mut ring[filled % D * STRIDE..][..STRIDE];
+                if x0 >= PAD && x0 + STRIP + PAD <= w {
+                    to.copy_from_slice(&line[x0 - PAD..][..STRIDE]);
+                } else {
+                    for (x, v) in to.iter_mut().enumerate() {
+                        *v = line[(x0 + x).saturating_sub(PAD).min(w - 1)];
+                    }
+                }
+                filled += 1;
+            }
+            // The rows above the first one only matter to windows below.
+            for dy in R.saturating_sub(t)..=R {
+                for dx in if dy == 0 { 1 } else { -r }..=r {
+                    // The pixels whose window, or whose partner's window,
+                    // is in the strip.
+                    let a = PAD - dx.max(0) as usize;
+                    let n = (cols + dx.unsigned_abs()).next_multiple_of(8);
+                    let tap = (dy + R) * D + (dx + r) as usize;
+                    weigh(
+                        &ring[t % D * STRIDE + a..][..n],
+                        &ring[((t + dy) % D * STRIDE + a).wrapping_add_signed(dx)..][..n],
+                        &mut kept[kept_row(dx, dy, t) * STRIDE + a..][..n],
+                        spatial[tap],
+                    );
+                }
+            }
+            if t < R {
+                continue;
+            }
+            // Where each tap's samples and weights start.
+            let taps: [(usize, usize); TAPS] = std::array::from_fn(|i| {
+                let (dy, dx) = (i as isize / D as isize - r, i as isize % D as isize - r);
+                let row = t.wrapping_add_signed(dy);
+                let v = (row % D * STRIDE + PAD).wrapping_add_signed(dx);
+                let k = if (dy, dx) == (0, 0) {
+                    PAD
+                } else if (dy, dx) > (0, 0) {
+                    kept_row(dx, dy as usize, t) * STRIDE + PAD
+                } else {
+                    // The pair as its upper (left) pixel sees it.
+                    (kept_row(-dx, -dy as usize, row) * STRIDE + PAD).wrapping_add_signed(dx)
+                };
+                (v, k)
+            });
+            let out = &mut rows[((t - R) * 3 + c) * w + x0..][..cols];
+            for (g, out) in out.chunks_mut(LANES).enumerate() {
+                let mean = sum(&ring[g * LANES..], &kept[g * LANES..], &taps);
+                out.copy_from_slice(&mean[..out.len()]);
+            }
         }
     }
-    let lut = range_weight_lut();
-    for_each_row_chunk(out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            // The nine (edge-clamped) source rows of this output row.
-            let mut rows = [&[][..]; 9];
-            for oy in -r..=r {
-                let sy = (y as i32 + oy).clamp(0, h as i32 - 1) as usize;
-                rows[(oy + r) as usize] = &src[sy * w..sy * w + w];
-            }
-            let interior_y = y as i32 >= r && y as i32 + r < h as i32;
-            if interior_y && w > (2 * r) as usize {
-                let ru = r as usize;
-                for x in 0..ru {
-                    let center = rows[ru][x];
-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
-                }
-                for x in ru..w - ru {
-                    let center = rows[ru][x];
-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, direct);
-                }
-                for x in w - ru..w {
-                    let center = rows[ru][x];
-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
-                }
-            } else {
-                for x in 0..w {
-                    let center = rows[r as usize][x];
-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
-                }
-            }
-        }
-    });
 }
 
-/// One bilateral pass over a single channel plane. The window is
+fn bilateral_rows_scalar(src: &Planes, y0: usize, rows: &mut [f32], weights: &Weights) {
+    bilateral_rows(
+        src,
+        y0,
+        rows,
+        &weights.spatial,
+        |a, b, to, s| {
+            for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
+                *to = s * range_weight(&weights.range, b - a);
+            }
+        },
+        |ring, kept, taps| {
+            let (mut acc, mut total) = ([0.0f32; LANES], [0.0f32; LANES]);
+            for &(v, k) in taps {
+                let (v, k) = (&ring[v..][..LANES], &kept[k..][..LANES]);
+                for i in 0..LANES {
+                    acc[i] += k[i] * v[i];
+                    total[i] += k[i];
+                }
+            }
+            // The total is at least the centre's own weight, 1.
+            std::array::from_fn(|i| acc[i] / total[i])
+        },
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn bilateral_rows_avx2(src: &Planes, y0: usize, rows: &mut [f32], weights: &Weights) {
+    use std::arch::x86_64::*;
+    let lut = &weights.range;
+    // Entries 0..8 in registers: most neighbours are within a few 8-bit
+    // steps, and the others need eight separate loads.
+    let near = |c: usize| {
+        let v: [f32; 8] = std::array::from_fn(|i| lut[i][c]);
+        // SAFETY: eight values.
+        unsafe { _mm256_loadu_ps(v.as_ptr()) }
+    };
+    let (near_value, near_step) = (near(0), near(1));
+    bilateral_rows(
+        src,
+        y0,
+        rows,
+        &weights.spatial,
+        |a, b, to, s| {
+            let entry = lut.as_ptr() as *const f64;
+            for ((to, a), b) in to
+                .chunks_exact_mut(8)
+                .zip(a.chunks_exact(8))
+                .zip(b.chunks_exact(8))
+            {
+                // SAFETY: eight values each; table indexes are clamped.
+                unsafe {
+                    let d = _mm256_sub_ps(_mm256_loadu_ps(b.as_ptr()), _mm256_loadu_ps(a.as_ptr()));
+                    let x = _mm256_mul_ps(_mm256_mul_ps(d, d), _mm256_set1_ps(RANGE_X));
+                    // `min` gives its second operand for NaN, like `f32::min`.
+                    let x = _mm256_min_ps(x, _mm256_set1_ps(RANGE_LUT_STEPS as f32));
+                    let last = _mm256_set1_epi32(RANGE_LUT_STEPS as i32 - 1);
+                    let i = _mm256_min_epi32(_mm256_cvttps_epi32(x), last);
+                    let f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
+                    let (value, step) = if _mm256_testz_si256(i, _mm256_set1_epi32(!7)) == 1 {
+                        (
+                            _mm256_permutevar8x32_ps(near_value, i),
+                            _mm256_permutevar8x32_ps(near_step, i),
+                        )
+                    } else {
+                        // Entries as 64-bit pairs; gathers are slow on many CPUs.
+                        let (lo, hi) =
+                            (_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
+                        let four = |lo: i64, hi: i64| {
+                            let two = |ij: u64| {
+                                let first = _mm_load_sd(entry.add(ij as u32 as usize));
+                                _mm_loadh_pd(first, entry.add((ij >> 32) as usize))
+                            };
+                            _mm256_castpd_ps(_mm256_set_m128d(two(hi as u64), two(lo as u64)))
+                        };
+                        let p = four(_mm_cvtsi128_si64(lo), _mm_cvtsi128_si64(hi));
+                        let q = four(_mm_extract_epi64::<1>(lo), _mm_extract_epi64::<1>(hi));
+                        (
+                            _mm256_shuffle_ps::<0x88>(p, q),
+                            _mm256_shuffle_ps::<0xdd>(p, q),
+                        )
+                    };
+                    let v = _mm256_add_ps(value, _mm256_mul_ps(step, f));
+                    _mm256_storeu_ps(to.as_mut_ptr(), _mm256_mul_ps(_mm256_set1_ps(s), v));
+                }
+            }
+        },
+        |ring, kept, taps| {
+            let mut acc = [_mm256_setzero_ps(); LANES / 8];
+            let mut total = acc;
+            for &(v, k) in taps {
+                let (v, k) = (&ring[v..][..LANES], &kept[k..][..LANES]);
+                for j in 0..LANES / 8 {
+                    // SAFETY: inside the 32 values.
+                    unsafe {
+                        let weight = _mm256_loadu_ps(k.as_ptr().add(j * 8));
+                        let v = _mm256_loadu_ps(v.as_ptr().add(j * 8));
+                        acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, v));
+                        total[j] = _mm256_add_ps(total[j], weight);
+                    }
+                }
+            }
+            let mut out = [0.0f32; LANES];
+            for j in 0..LANES / 8 {
+                // SAFETY: inside the 32 values.
+                unsafe {
+                    let mean = _mm256_div_ps(acc[j], total[j]);
+                    _mm256_storeu_ps(out.as_mut_ptr().add(j * 8), mean);
+                }
+            }
+            out
+        },
+    )
+}
+
+/// Rows of colour planes, or rows of tones for the edge lines: every image
+/// row is stored as `per_row` rows of `w` values, one per channel.
+struct Planes {
+    data: Vec<f32>,
+    per_row: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Planes {
+    fn row(&self, c: usize, y: usize) -> &[f32] {
+        &self.data[(y * self.per_row + c) * self.w..][..self.w]
+    }
+}
+
+/// One bilateral pass over the first three channels. The window is
 /// clamped to the edge (the prototype's `np.pad(..., mode='edge')`).
-/// Allocating convenience wrapper around [`bilateral_into`], kept
-/// for the unit tests.
-#[cfg(test)]
-fn bilateral_plane(src: &[f32], w: usize, h: usize, workers: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; w * h];
-    bilateral_into(src, &mut out, w, h, workers);
-    out
+fn bilateral(src: &Planes, weights: &Weights, workers: usize) -> Planes {
+    let (w, h) = (src.w, src.h);
+    // Four rows above every block are weighed once more.
+    let block = 64;
+    // SAFETY: every row is written.
+    let data = unsafe {
+        new_rows(3 * w * h, 3 * w, block, workers, |y0, rows| {
+            #[cfg(target_arch = "x86_64")]
+            if ae_detmath::x4::available() {
+                // AVX2 is present.
+                return bilateral_rows_avx2(src, y0, rows, weights);
+            }
+            bilateral_rows_scalar(src, y0, rows, weights)
+        })
+    };
+    Planes {
+        data,
+        per_row: 3,
+        w,
+        h,
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Gaussian blur (the repository's kernel convention, as in track 15)
+// Difference of Gaussians
 
-/// Separable Gaussian blur of a single channel plane.
-fn gaussian_blur(f: &[f32], w: usize, h: usize, sigma: f64, workers: usize) -> Vec<f32> {
-    blur_plane(f, w, h, &gaussian_kernel(sigma), workers)
+/// `out[x]` = the sum of `lines[k][x] * kernel[k]` over `k`, in kernel
+/// order from 0: one pass of a convolution, along either axis.
+fn weighted_sum(lines: &[&[f32]], kernel: &[f32], out: &mut [f32]) {
+    assert!(lines.len() == kernel.len() && lines.iter().all(|l| l.len() >= out.len()));
+    #[cfg(target_arch = "x86_64")]
+    let done = if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present, and every line is long enough.
+        unsafe { weighted_sum_avx2(lines, kernel, out) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    let rest = &mut out[done..];
+    rest.fill(0.0);
+    for (line, &k) in lines.iter().zip(kernel) {
+        for (acc, &v) in rest.iter_mut().zip(&line[done..]) {
+            *acc += k * v;
+        }
+    }
+}
+
+/// Returns the number of values done.
+///
+/// # Safety
+/// No line may be shorter than `out`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weighted_sum_avx2(lines: &[&[f32]], kernel: &[f32], out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    unsafe fn block<const N: usize>(lines: &[&[f32]], kernel: &[f32], out: *mut f32, x: usize) {
+        let mut acc = [_mm256_setzero_ps(); N];
+        for (line, k) in lines.iter().zip(kernel) {
+            let k = _mm256_broadcast_ss(k);
+            for (j, acc) in acc.iter_mut().enumerate() {
+                let v = _mm256_loadu_ps(line.as_ptr().add(x + j * 8));
+                *acc = _mm256_add_ps(*acc, _mm256_mul_ps(k, v));
+            }
+        }
+        for (j, acc) in acc.iter().enumerate() {
+            _mm256_storeu_ps(out.add(x + j * 8), *acc);
+        }
+    }
+    let (n, out) = (out.len(), out.as_mut_ptr());
+    let mut x = 0;
+    while x + 64 <= n {
+        block::<8>(lines, kernel, out, x);
+        x += 64;
+    }
+    while x + 8 <= n {
+        block::<1>(lines, kernel, out, x);
+        x += 8;
+    }
+    x
+}
+
+/// Blurred rows of the tones (channel 3 of `src`), clamped to the edge and
+/// asked for from top to bottom.
+struct Blur<'a> {
+    src: &'a Planes,
+    kernel: Vec<f32>,
+    /// The last rows convolved along x: row y is at y modulo the kernel's
+    /// length.
+    ring: Vec<f32>,
+    filled: usize,
+    padded: Vec<f32>,
+}
+
+impl<'a> Blur<'a> {
+    fn new(src: &'a Planes, sigma: f64) -> Self {
+        let kernel = gaussian_kernel(sigma);
+        let w = src.w;
+        Self {
+            src,
+            ring: vec![0.0; kernel.len() * w],
+            filled: 0,
+            padded: vec![0.0; w + kernel.len() - 1],
+            kernel,
+        }
+    }
+
+    fn row(&mut self, y: usize, out: &mut [f32]) {
+        let (w, h, n) = (self.src.w, self.src.h, self.kernel.len());
+        let r = n / 2;
+        self.filled = self.filled.max(y.saturating_sub(r));
+        while self.filled < (y + r + 1).min(h) {
+            let line = self.src.row(3, self.filled);
+            self.padded[..r].fill(line[0]);
+            self.padded[r..r + w].copy_from_slice(line);
+            self.padded[r + w..].fill(line[w - 1]);
+            let shifted: Vec<&[f32]> = (0..n).map(|k| &self.padded[k..]).collect();
+            let to = &mut self.ring[self.filled % n * w..][..w];
+            weighted_sum(&shifted, &self.kernel, to);
+            self.filled += 1;
+        }
+        let rows: Vec<&[f32]> = (0..n)
+            .map(|k| &self.ring[(y + k).saturating_sub(r).min(h - 1) % n * w..][..w])
+            .collect();
+        weighted_sum(&rows, &self.kernel, out);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -394,116 +716,191 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
 }
 
 pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
-    let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
     if w == 0 || h == 0 {
         return input.clone();
     }
-    // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
-    // Every stage from here on is elementwise or row-partitioned, so
-    // the row-chunk parallelism cannot change any pixel's value.
-    let mut clean_pixels = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut clean_pixels, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src_row = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (dst, p) in row.iter_mut().zip(src_row.iter()) {
-                *dst = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-            }
-        }
+    let source = |y: usize| &input.pixels[y * w..][..w];
+    let frame = Frame::new(settings, w, h, workers, |y, row| {
+        row.copy_from_slice(source(y))
     });
-    let clean = Image::new(w, h, clean_pixels);
-    // Mix at zero is the identity, exactly.
-    if s.mix == 0.0 {
-        return clean;
-    }
-    // Split into channel planes and flatten each with `smooth`
-    // self-guided bilateral passes (all three channels read the same
-    // previous state, as in the prototype's np.stack).
-    let mut planes: [Vec<f32>; 3] = [vec![0.0; w * h], vec![0.0; w * h], vec![0.0; w * h]];
-    for (c, plane) in planes.iter_mut().enumerate() {
-        for_each_row_chunk(plane, w, workers, |y0, chunk| {
+    // SAFETY: every row is written before it is read.
+    let pixels = unsafe {
+        new_rows(w * h, w, frame.block(workers), workers, |y0, chunk| {
+            let mut renderer = frame.renderer();
             for (dy, row) in chunk.chunks_mut(w).enumerate() {
-                let src_row = &clean.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-                for (dst, p) in row.iter_mut().zip(src_row.iter()) {
-                    *dst = p[c];
-                }
+                row.copy_from_slice(source(y0 + dy));
+                renderer.row(y0 + dy, row);
             }
-        });
-    }
-    // Ping-pong with a scratch plane instead of allocating a fresh
-    // output plane per pass.
-    let mut scratch = vec![0.0f32; w * h];
-    for _ in 0..s.smooth {
-        for plane in planes.iter_mut() {
-            bilateral_into(plane, &mut scratch, w, h, workers);
-            std::mem::swap(plane, &mut scratch);
-        }
-    }
-    // Soft quantization, per channel (the 8 / 6 / 4 misalignment is
-    // the point of the effect).
-    for (c, plane) in planes.iter_mut().enumerate() {
-        let steps = QUANTIZE_STEPS[c] * s.quantize;
-        for_each_row_chunk(plane, w, workers, |_, chunk| {
-            for v in chunk.iter_mut() {
-                *v = soft_quantize(*v, steps);
-            }
-        });
-    }
-    // DoG edge lines from the *input* luminance (the prototype reads
-    // the original image, not the flattened one). Skipped entirely
-    // when Edge is 0: the multiplier would be 1 everywhere.
-    let edge_map: Vec<f32> = if s.edge > 0.0 {
-        let mut gray = vec![0.0f32; w * h];
-        for_each_row_chunk(&mut gray, w, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(w).enumerate() {
-                let src_row = &clean.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-                for (dst, p) in row.iter_mut().zip(src_row.iter()) {
-                    *dst = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-                }
-            }
-        });
-        let narrow = gaussian_blur(&gray, w, h, DOG_SIGMA_NARROW, workers);
-        let wide = gaussian_blur(&gray, w, h, DOG_SIGMA_WIDE, workers);
-        let mut edge_map = vec![0.0f32; w * h];
-        for_each_row_chunk(&mut edge_map, w, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(w).enumerate() {
-                let i0 = (y0 + dy) * w;
-                for (j, dst) in row.iter_mut().enumerate() {
-                    let i = i0 + j;
-                    *dst = (-(narrow[i] - wide[i]) * DOG_GAIN).clamp(0.0, 1.0);
-                }
-            }
-        });
-        edge_map
-    } else {
-        vec![0.0; w * h]
+        })
     };
-    // Composite: lines multiply the quantized colour, then Mix
-    // blends the result with the (sanitized) input.
-    let m = s.mix;
-    let mut pixels = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut pixels, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let i0 = (y0 + dy) * w;
-            for (j, dst) in row.iter_mut().enumerate() {
-                let i = i0 + j;
-                let line = 1.0 - s.edge * edge_map[i];
-                let src = clean.pixels[i];
-                *dst = [
-                    src[0] * (1.0 - m) + planes[0][i] * line * m,
-                    src[1] * (1.0 - m) + planes[1][i] * line * m,
-                    src[2] * (1.0 - m) + planes[2][i] * line * m,
-                    src[3],
-                ];
+    Image::new(w, h, pixels)
+}
+
+/// A frame after the passes that need whole planes. The rest is done row by
+/// row by [`Frame::renderer`]s, straight from the input's row to the output's.
+pub struct Frame {
+    settings: Settings,
+    /// The input's colours, and its tones as channel 3.
+    input: Planes,
+    /// The flattened colours, if there was a pass.
+    flat: Option<Planes>,
+}
+
+impl Frame {
+    /// `read(y, row)` copies row `y` of the straight `w` x `h` input
+    /// (neither is 0) to `row`.
+    pub fn new(
+        settings: Settings,
+        w: usize,
+        h: usize,
+        workers: usize,
+        read: impl Fn(usize, &mut [[f32; 4]]) + Sync,
+    ) -> Self {
+        let s = settings.sanitized();
+        let mut frame = Self {
+            settings: s,
+            input: Planes {
+                data: Vec::new(),
+                per_row: 4,
+                w,
+                h,
+            },
+            flat: None,
+        };
+        // Mix at zero is the identity, exactly.
+        if s.mix == 0.0 {
+            return frame;
+        }
+        // SAFETY: every row is written.
+        frame.input.data = unsafe {
+            new_rows(4 * w * h, 4 * w, 16, workers, |y0, rows| {
+                let mut pixels = vec![[0.0f32; 4]; w];
+                for (dy, planes) in rows.chunks_exact_mut(4 * w).enumerate() {
+                    read(y0 + dy, &mut pixels);
+                    with_avx2(
+                        #[inline(always)]
+                        || split(&pixels, planes),
+                    );
+                }
+            })
+        };
+        let weights = Weights::new();
+        for _ in 0..s.smooth {
+            let next = bilateral(
+                frame.flat.as_ref().unwrap_or(&frame.input),
+                &weights,
+                workers,
+            );
+            frame.flat = Some(next);
+        }
+        frame
+    }
+
+    /// Rows per piece of work: a renderer starts with some rows of the
+    /// blurs that the one above has computed, too.
+    pub fn block(&self, workers: usize) -> usize {
+        self.input.h.div_ceil(workers.max(1) * 3).max(16)
+    }
+
+    /// For rows asked for from top to bottom, by one thread.
+    pub fn renderer(&self) -> Renderer<'_> {
+        let edge = self.settings.edge > 0.0 && self.settings.mix != 0.0;
+        let w = self.input.w;
+        Renderer {
+            frame: self,
+            // DoG edge lines from the *input* luminance (the prototype
+            // reads the original image, not the flattened one). Skipped
+            // entirely when Edge is 0: the multiplier is 1 everywhere.
+            blurs: edge
+                .then(|| [DOG_SIGMA_NARROW, DOG_SIGMA_WIDE].map(|s| Blur::new(&self.input, s))),
+            tones: [vec![0.0; w], vec![0.0; w]],
+            colors: std::array::from_fn(|_| vec![0.0; w]),
+            lines: vec![1.0; w],
+        }
+    }
+}
+
+/// The colours (made finite) and the luminance of a row of pixels, as four
+/// rows of values.
+#[inline(always)]
+fn split(pixels: &[[f32; 4]], planes: &mut [f32]) {
+    let (r, rest) = planes.split_at_mut(pixels.len());
+    let (g, rest) = rest.split_at_mut(pixels.len());
+    let (b, gray) = rest.split_at_mut(pixels.len());
+    let color = r.iter_mut().zip(g).zip(b);
+    for ((p, ((r, g), b)), gray) in pixels.iter().zip(color).zip(gray) {
+        *r = finite_or_zero(p[0]);
+        *g = finite_or_zero(p[1]);
+        *b = finite_or_zero(p[2]);
+        *gray = 0.2126 * *r + 0.7152 * *g + 0.0722 * *b;
+    }
+}
+
+pub struct Renderer<'a> {
+    frame: &'a Frame,
+    blurs: Option<[Blur<'a>; 2]>,
+    tones: [Vec<f32>; 2],
+    colors: [Vec<f32>; 3],
+    lines: Vec<f32>,
+}
+
+impl Renderer<'_> {
+    /// Turns row `y` of the input into row `y` of the result.
+    pub fn row(&mut self, y: usize, row: &mut [[f32; 4]]) {
+        let s = self.frame.settings;
+        // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
+        with_avx2(
+            #[inline(always)]
+            || {
+                for p in row.iter_mut() {
+                    *p = [
+                        finite_or_zero(p[0]),
+                        finite_or_zero(p[1]),
+                        finite_or_zero(p[2]),
+                        sanitize(p[3], 0.0, 1.0, 0.0),
+                    ];
+                }
+            },
+        );
+        if s.mix == 0.0 {
+            return;
+        }
+        // Soft quantization, per channel (the 8 / 6 / 4 misalignment is
+        // the point of the effect).
+        let flat = self.frame.flat.as_ref().unwrap_or(&self.frame.input);
+        for (c, out) in self.colors.iter_mut().enumerate() {
+            soft_quantize_row(flat.row(c, y), QUANTIZE_STEPS[c] * s.quantize, out);
+        }
+        if let Some(blurs) = &mut self.blurs {
+            for (blur, out) in blurs.iter_mut().zip(&mut self.tones) {
+                blur.row(y, out);
             }
         }
-    });
-    Image::new(w, h, pixels)
+        let [narrow, wide] = &self.tones;
+        let [r, g, b] = &self.colors;
+        let lines = &mut self.lines;
+        let edge = self.blurs.is_some();
+        with_avx2(
+            #[inline(always)]
+            || {
+                if edge {
+                    for ((line, n), w) in lines.iter_mut().zip(narrow).zip(wide) {
+                        *line = 1.0 - s.edge * (-(n - w) * DOG_GAIN).clamp(0.0, 1.0);
+                    }
+                }
+                // Lines multiply the quantized colour, then Mix blends the
+                // result with the (sanitized) input.
+                let m = s.mix;
+                let color = r.iter().zip(g).zip(b);
+                for ((p, line), ((r, g), b)) in row.iter_mut().zip(lines.iter()).zip(color) {
+                    p[0] = p[0] * (1.0 - m) + r * line * m;
+                    p[1] = p[1] * (1.0 - m) + g * line * m;
+                    p[2] = p[2] * (1.0 - m) + b * line * m;
+                }
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +1027,55 @@ mod tests {
         };
         assert!(err(16.0) < err(8.0));
         assert!(err(8.0) < err(2.0));
+    }
+
+    fn bilateral_plane(src: &[f32], w: usize, h: usize, workers: usize) -> Vec<f32> {
+        // The same plane as every channel.
+        let data = (0..h).flat_map(|y| [&src[y * w..][..w]; 3].concat());
+        let planes = Planes {
+            data: data.collect(),
+            per_row: 3,
+            w,
+            h,
+        };
+        let out = bilateral(&planes, &Weights::new(), workers);
+        (0..h).flat_map(|y| out.row(1, y).to_vec()).collect()
+    }
+
+    /// The AVX2 path gives the bits of the plain one.
+    #[test]
+    fn bilateral_paths_agree() {
+        for (w, h) in [(1usize, 1usize), (7, 5), (131, 21), (300, 70)] {
+            let mut state = 1u32;
+            let data: Vec<f32> = (0..3 * w * h)
+                .map(|i| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    match state >> 29 {
+                        0 => (state >> 8 & 255) as f32 / 255.0,
+                        1 => f32::from_bits(state.rotate_left(9)),
+                        _ => (i % 97) as f32 * 0.004,
+                    }
+                })
+                .collect();
+            let src = Planes {
+                data,
+                per_row: 3,
+                w,
+                h,
+            };
+            let weights = Weights::new();
+            let mut plain = vec![0.0f32; 3 * w * h];
+            bilateral_rows_scalar(&src, 0, &mut plain, &weights);
+            let bits = |v: &[f32]| -> Vec<u32> {
+                let one_nan = |v: &f32| if v.is_nan() { u32::MAX } else { v.to_bits() };
+                v.iter().map(one_nan).collect()
+            };
+            assert_eq!(
+                bits(&bilateral(&src, &weights, 3).data),
+                bits(&plain),
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]

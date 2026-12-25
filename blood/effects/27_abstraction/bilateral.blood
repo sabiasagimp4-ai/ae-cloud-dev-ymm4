@@ -1,0 +1,173 @@
+namespace abstraction
+
+// One bilateral pass (9x9 window) over a strip of columns.
+//
+// The weight of a pair of pixels is the same seen from both ends: the range
+// weight depends on the squared difference, the spatial one on the squared
+// distance. So only the 40 offsets after the centre are weighed, 8 pixels at
+// a time, and kept for as many rows as the window reaches back. The sums run
+// for 32 pixels at once, every one in its window's order.
+
+/// Columns per strip: the weights in flight then fit the L2 cache.
+const STRIP: u64 = 128
+/// Padding on both sides of the strip's rows.
+const PAD: u64 = 16
+const STRIDE: u64 = STRIP + 2 * PAD
+/// Numbers of the source rows in the window, and of the weights: offsets that
+/// reach `k` rows down are needed for `k + 1` rows.
+const RING: u64 = 9 * STRIDE
+const KEPT: u64 = (4 + 9 * (2 + 3 + 4 + 5)) * STRIDE
+
+/// 1 / (2 sigma^2) of the range weight.
+const RANGE_SCALE: f64 = 1.0 / (2.0 * 0.15 * 0.15)
+
+/// `ws * lut(d^2)` for `n` pixels: `a` is the pixel, `b` its neighbour.
+@inline(always) fn weigh(a: [f32], b: [f32], mut to: [f32], n: u64, ws: f32, lut: [f32]) {
+    let scale = std.simd.f32x8.splat(RANGE_SCALE.to_f32() * 64.0)
+    let top = std.simd.f32x8.splat(1024.0)
+    let last = std.simd.f32x8.splat(1023.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let magic = std.simd.f32x8.splat(8388608.0)
+    let w = std.simd.f32x8.splat(ws)
+    let values = lut[0..1024]
+    let steps = lut[1024..2048]
+    let i: u64 = 0
+    while i < n {
+        let d = std.simd.f32x8.load_slice(b, i) - std.simd.f32x8.load_slice(a, i)
+        let t = d * d * scale
+        // NaN fails the comparison and becomes 1024, as in `f32::min`.
+        let x = std.simd.f32x8.select(t < top, t, top)
+        // The integer part by rounding beside 2^23 and correcting it.
+        let r = (x + magic) - magic
+        let down = std.simd.f32x8.select(r > x, r - one, r)
+        let k = std.simd.f32x8.select(down < last, down, last)
+        let at = (k + magic).to_array()
+        let i0 = (at[0].to_bits() & 1023).to_u64()
+        let i1 = (at[1].to_bits() & 1023).to_u64()
+        let i2 = (at[2].to_bits() & 1023).to_u64()
+        let i3 = (at[3].to_bits() & 1023).to_u64()
+        let i4 = (at[4].to_bits() & 1023).to_u64()
+        let i5 = (at[5].to_bits() & 1023).to_u64()
+        let i6 = (at[6].to_bits() & 1023).to_u64()
+        let i7 = (at[7].to_bits() & 1023).to_u64()
+        let v = std.simd.f32x8.from_array([
+            values[i0], values[i1], values[i2], values[i3], values[i4], values[i5], values[i6], values[i7]])
+        let s = std.simd.f32x8.from_array([
+            steps[i0], steps[i1], steps[i2], steps[i3], steps[i4], steps[i5], steps[i6], steps[i7]])
+        (w * (v + s * (x - k))).store_slice(mut to, i)
+        i += 8
+    }
+}
+
+/// Row (in the kept weights) of the offset `dy` rows down and `dx + 4` across
+/// (`dx - 1` in the pixel's own row) for the pixels of row `y`.
+@inline(always) @overflow(wrap) fn kept_row(dy: u64, across: u64, y: u64) -> u64 {
+    if dy == 0 { across } else { 4 + 9 * ((dy * (dy + 1)) / 2 - 1) + across * (dy + 1) + y % (dy + 1) }
+}
+
+@inline(always) fn clamped(i: u64, back: u64, n: u64) -> u64 {
+    std.num.min(if i > back { i - back } else { 0 }, n - 1)
+}
+
+/// Rows `y0..` (`out.len() / w` of them), columns `x0..x0 + cols` of one pass
+/// over the `w x h` plane `src`. `lut`: 1024 values, then the 1024 steps to the
+/// next one. `ws`: the 81 spatial weights. `scratch`: 22 240 numbers.
+@export("fx_bilateral") @overflow(wrap) pub fn bilateral(
+    src: [f32], mut out: [f32], w: u64, h: u64, y0: u64, x0: u64, cols: u64,
+    ws: [f32], lut: [f32], mut ring: [f32], mut kept: [f32],
+) -> i32 {
+    let rows = out.len() / w
+    let spatial = ws[0..81]
+    let vals: [f32; 32] = [0.0; 32]
+    let fill = 0u64
+    // Row t of the strip is source row y0 + t - 4 (clamped).
+    for t in 0..rows + 4 {
+        while fill < t + 5 {
+            let sy = clamped(y0 + fill, 4, h)
+            let line = src[sy * w..sy * w + w]
+            let at = (fill % 9) * STRIDE
+            for x in 0..STRIDE {
+                ring[at + x] = line[clamped(x0 + x, PAD, w)]
+            }
+            fill += 1
+        }
+        let here = ring[(t % 9) * STRIDE..(t % 9 + 1) * STRIDE]
+        // The rows before the first one only serve the windows below them.
+        let from: u64 = if t < 4 { 4 - t } else { 0 }
+        for dy in from..5 {
+            let there = ring[((t + dy) % 9) * STRIDE..((t + dy) % 9 + 1) * STRIDE]
+            let first: u64 = if dy == 0 { 5 } else { 0 }
+            for c in first..9 {
+                // Column of the neighbour is c - 4 further.
+                let across = if dy == 0 { c - 5 } else { c }
+                let right: u64 = if c > 4 { c - 4 } else { 0 }
+                let left: u64 = if c < 4 { 4 - c } else { 0 }
+                let a = PAD - right
+                let at = kept_row(dy, across, t) * STRIDE + a
+                let n = cols + right + left
+                weigh(here[a..], there[a + c - 4..], mut kept[at..at + (n + 7) / 8 * 8], n, spatial[(dy + 4) * 9 + c], lut)
+            }
+        }
+        if t < 4 { continue }
+        let g = 0u64
+        while g < cols {
+            let acc0 = std.simd.f32x8.splat(0.0)
+            let acc1 = acc0
+            let acc2 = acc0
+            let acc3 = acc0
+            let sum0 = acc0
+            let sum1 = acc0
+            let sum2 = acc0
+            let sum3 = acc0
+            let x = PAD + g
+            for r in 0..9 {
+                let line = ring[((t + r - 4) % 9) * STRIDE..((t + r - 4) % 9 + 1) * STRIDE]
+                for c in 0..9 {
+                    let v = line[x + c - 4..x + c + 28]
+                    if r == 4 && c == 4 {
+                        // The pixel itself has weight 1.
+                        let one = std.simd.f32x8.splat(1.0)
+                        acc0 = acc0 + std.simd.f32x8.load_slice(v, 0)
+                        acc1 = acc1 + std.simd.f32x8.load_slice(v, 8)
+                        acc2 = acc2 + std.simd.f32x8.load_slice(v, 16)
+                        acc3 = acc3 + std.simd.f32x8.load_slice(v, 24)
+                        sum0 = sum0 + one
+                        sum1 = sum1 + one
+                        sum2 = sum2 + one
+                        sum3 = sum3 + one
+                        continue
+                    }
+                    let at = if r > 4 || (r == 4 && c > 4) {
+                        kept_row(r - 4, if r == 4 { c - 5 } else { c }, t) * STRIDE + x
+                    } else {
+                        // The pair seen from its upper (left) pixel.
+                        kept_row(4 - r, if r == 4 { 3 - c } else { 8 - c }, t + r - 4) * STRIDE + x + c - 4
+                    }
+                    let k = kept[at..at + 32]
+                    let w0 = std.simd.f32x8.load_slice(k, 0)
+                    let w1 = std.simd.f32x8.load_slice(k, 8)
+                    let w2 = std.simd.f32x8.load_slice(k, 16)
+                    let w3 = std.simd.f32x8.load_slice(k, 24)
+                    acc0 = acc0 + w0 * std.simd.f32x8.load_slice(v, 0)
+                    acc1 = acc1 + w1 * std.simd.f32x8.load_slice(v, 8)
+                    acc2 = acc2 + w2 * std.simd.f32x8.load_slice(v, 16)
+                    acc3 = acc3 + w3 * std.simd.f32x8.load_slice(v, 24)
+                    sum0 = sum0 + w0
+                    sum1 = sum1 + w1
+                    sum2 = sum2 + w2
+                    sum3 = sum3 + w3
+                }
+            }
+            // The sum of the weights is at least the pixel's own 1.
+            (acc0 / sum0).store_slice(mut vals, 0)
+            (acc1 / sum1).store_slice(mut vals, 8)
+            (acc2 / sum2).store_slice(mut vals, 16)
+            (acc3 / sum3).store_slice(mut vals, 24)
+            let n = std.num.min(cols - g, 32)
+            let to = (t - 4) * w + x0 + g
+            for i in 0..n { out[to + i] = vals[i] }
+            g += 32
+        }
+    }
+    0
+}

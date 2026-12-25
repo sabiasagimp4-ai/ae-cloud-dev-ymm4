@@ -1,0 +1,97 @@
+diff --git a/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs b/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
+index 2673823..575d575 100644
+--- a/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
++++ b/tracks/27_abstraction/crates/abstraction_plugin/src/effect.rs
+@@ -316,40 +316,64 @@ fn bilateral_into(src: &[f32], out: &mut [f32], w: usize, h: usize, workers: usi
+         }
+     }
+     let lut = range_weight_lut();
++    let mut table = [0.0f32; 2048];
++    for i in 0..1024 {
++        table[i] = lut[i];
++        table[1024 + i] = lut[i + 1] - lut[i];
++    }
+     for_each_row_chunk(out, w, workers, |y0, chunk| {
+-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
+-            let y = y0 + dy;
+-            // The nine (edge-clamped) source rows of this output row.
+-            let mut rows = [&[][..]; 9];
+-            for oy in -r..=r {
+-                let sy = (y as i32 + oy).clamp(0, h as i32 - 1) as usize;
+-                rows[(oy + r) as usize] = &src[sy * w..sy * w + w];
+-            }
+-            let interior_y = y as i32 >= r && y as i32 + r < h as i32;
+-            if interior_y && w > (2 * r) as usize {
+-                let ru = r as usize;
+-                for x in 0..ru {
+-                    let center = rows[ru][x];
+-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
+-                }
+-                for x in ru..w - ru {
+-                    let center = rows[ru][x];
+-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, direct);
+-                }
+-                for x in w - ru..w {
+-                    let center = rows[ru][x];
+-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
+-                }
+-            } else {
+-                for x in 0..w {
+-                    let center = rows[r as usize][x];
+-                    row[x] = bilateral_pixel!(rows, ws, &lut, center, x, clamp);
+-                }
++        let (mut ring, mut kept) = (vec![0.0f32; 9 * 160], vec![0.0f32; 130 * 160]);
++        for x0 in (0..w).step_by(128) {
++            // SAFETY: pointers and lengths of live slices, disjoint.
++            unsafe {
++                fx_bilateral(
++                    src.as_ptr(),
++                    src.len(),
++                    chunk.as_mut_ptr(),
++                    chunk.len(),
++                    w as u64,
++                    h as u64,
++                    y0 as u64,
++                    x0 as u64,
++                    (w - x0).min(128) as u64,
++                    ws.as_ptr(),
++                    ws.len(),
++                    table.as_ptr(),
++                    table.len(),
++                    ring.as_mut_ptr(),
++                    ring.len(),
++                    kept.as_mut_ptr(),
++                    kept.len(),
++                );
+             }
+         }
+     });
+ }
+ 
++#[link(name = "blood_abstraction")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_bilateral(
++        src: *const f32,
++        src_len: usize,
++        out: *mut f32,
++        out_len: usize,
++        w: u64,
++        h: u64,
++        y0: u64,
++        x0: u64,
++        cols: u64,
++        ws: *const f32,
++        ws_len: usize,
++        lut: *const f32,
++        lut_len: usize,
++        ring: *mut f32,
++        ring_len: usize,
++        kept: *mut f32,
++        kept_len: usize,
++    ) -> i32;
++}
++
+ /// One bilateral pass over a single channel plane. The window is
+ /// clamped to the edge (the prototype's `np.pad(..., mode='edge')`).
+ /// Allocating convenience wrapper around [`bilateral_into`], kept
