@@ -1,0 +1,414 @@
+namespace sa_inshou
+
+// Paints a tile's brush strokes, eight pixels at a time.
+//
+// Strokes pile up some twenty deep and nearly all of that is hidden. The
+// blend is `o += k (v - o)`: with k = 1 and `v / 2 <= o <= 2 v` the
+// subtraction is exact, so the result is v whatever o was. A first pass from
+// the top finds for every pixel the last stroke for which that holds (`top`),
+// the second paints from there on.
+
+// (f64) stroke: cx cy dirx diry half radius bx0 by0 bx1 by1 tex -
+const ST: u64 = 12
+// (f32) colours: paint[4] sampled[4]
+const CO: u64 = 8
+// (f32) block of 8 x 8 pixels: picture min[4] max[4], canvas min[4] max[4]
+const BL: u64 = 16
+/// Lattice points of a noise kept in a table, as (value, next - value).
+const LAT: u64 = 64
+
+const WOBBLE: f64 = 0.15
+const BOUND_LO: f64 = 0.06
+const BOUND_HI: f64 = 0.14
+// `d2 < LO2` and `d2 >= HI2` in f32 say the same as the f64 comparisons
+// `d2 < 0.0035` and `d2 > 0.0197` of the reference.
+const LO2: f32 = 0.0035
+const HI2: f32 = 0.0197
+/// No channel is further than this from a colour that is not beyond `HI2`.
+const FAR: f32 = 0.1405
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline @overflow(wrap) fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@inline @overflow(wrap) fn unit(h: u64, n: i64) -> f64 {
+    (mix64(h ^ (n.to_u64() * 0xd1b54a32d192ed03)) >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// A noise along one axis: `[0, LAT)` of the points from `k0` on.
+struct Lattice { h: u64, k0: i64, n: u64, v: [f64; 128] }
+
+@inline @overflow(wrap) fn lattice(seed: u64, channel: u64, lo: f64, hi: f64) -> Lattice {
+    let h = seed ^ (channel * 0x9e3779b97f4a7c15)
+    // One point more on each side: rounding may step over the range's ends.
+    let k0 = lo.floor().to_i64() - 1
+    let n = std.num.min((hi.floor().to_i64() + 3 - k0).to_u64(), LAT)
+    let l = Lattice { h: h, k0: k0, n: n, v: [0.0; 128] }
+    let a = unit(h, k0)
+    for i in 0..n {
+        let b = unit(h, k0 + i.to_i64() + 1)
+        l.v[2 * i] = a
+        l.v[2 * i + 1] = b - a
+        a = b
+    }
+    l
+}
+
+@inline(always) @overflow(wrap) fn Lattice.at(l: Lattice, x: simd<f64, 4>) -> simd<f64, 4> {
+    let m = d4(6755399441055744.0)
+    let r = (x + m) - m
+    let i = std.simd.f64x4.select(r > x, r - d4(1.0), r)
+    let f = x - i
+    let at = i.to_array()
+    let a: [f64; 4] = [0.0; 4]
+    let d: [f64; 4] = [0.0; 4]
+    for k in 0..4 {
+        let j = (at[k].to_i64() - l.k0).to_u64()
+        if j < l.n {
+            a[k] = l.v[2 * j]
+            d[k] = l.v[2 * j + 1]
+        } else {
+            let i = at[k].to_i64()
+            a[k] = unit(l.h, i)
+            d[k] = unit(l.h, i + 1) - a[k]
+        }
+    }
+    let s = f * f * (d4(3.0) - d4(2.0) * f)
+    std.simd.f64x4.from_array(a) + s * std.simd.f64x4.from_array(d)
+}
+
+@inline(always) fn narrow(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+/// 1 - smoothstep of the distance whose square is `d2`: how much of the
+/// stroke is left there.
+@inline(always) fn bound(d2: simd<f32, 8>) -> simd<f32, 8> {
+    let d = d2.sqrt().to_array()
+    let lo = std.simd.f64x4.from_array([d[0].to_f64(), d[1].to_f64(), d[2].to_f64(), d[3].to_f64()])
+    let hi = std.simd.f64x4.from_array([d[4].to_f64(), d[5].to_f64(), d[6].to_f64(), d[7].to_f64()])
+    let s = f8(1.0) - narrow(smooth(lo), smooth(hi))
+    std.simd.f32x8.select(d2 < f8(LO2), f8(1.0), s)
+}
+
+@inline(always) fn smooth(v: simd<f64, 4>) -> simd<f64, 4> {
+    let q = (v - d4(BOUND_LO)) / d4(BOUND_HI - BOUND_LO)
+    // NaN fails both comparisons of the first select: 0, as the reference says.
+    let p = std.simd.f64x4.select(q > d4(0.0), q, d4(0.0))
+    let t = std.simd.f64x4.select(p < d4(1.0), p, d4(1.0))
+    t * t * (d4(3.0) - d4(2.0) * t)
+}
+
+/// The rows and columns `lo..=hi` (tile pixels) that `[a, b]` can reach,
+/// a pixel wider, cut to `0..=last`; empty if `lo > hi`.
+@inline(always) fn cut(a: f64, b: f64, last: i64) -> (i64, i64) {
+    // Not finite: everything (saturating, NaN is 0).
+    let lo = if a > 0.0 { a.to_i64() - 1 } else { 0 }
+    let hi = if b < last.to_f64() { b.floor().to_i64() + 1 } else { last }
+    (std.num.max(lo, 0), std.num.min(hi, last))
+}
+
+/// Where a row can lie within `|across| <= rr` and `|along| <= ll`.
+@inline(always) fn row_cut(fy: f64, d0: f64, d1: f64, i0: f64, i1: f64, rr: f64, ll: f64) -> (f64, f64) {
+    let lo: f64 = -1.0e30
+    let hi: f64 = 1.0e30
+    // A slope beside zero limits nothing (then the box does).
+    if i1.abs() < 1.0e6 {
+        let m = fy * d0 * i1
+        let e = rr * i1.abs()
+        lo = m - e
+        hi = m + e
+    }
+    if i0.abs() < 1.0e6 {
+        let m = -(fy * d1 * i0)
+        let e = ll * i0.abs()
+        lo = std.num.max(lo, m - e)
+        hi = std.num.min(hi, m + e)
+    }
+    (lo, hi)
+}
+
+@inline(always) fn dist2(q: [f32], at: u64, n: u64, s: [simd<f32, 8>; 4]) -> simd<f32, 8> {
+    let a = std.simd.f32x8.load_slice(q, at) - s[0]
+    let b = std.simd.f32x8.load_slice(q, at + n) - s[1]
+    let c = std.simd.f32x8.load_slice(q, at + 2 * n) - s[2]
+    let d = std.simd.f32x8.load_slice(q, at + 3 * n) - s[3]
+    a * a + b * b + c * c + d * d
+}
+
+/// `strokes`, `colours`, `grains`: all strokes; `ids`: this tile's, in
+/// stacking order. `q` (the picture) and `o` (the canvas) are four planes of
+/// `stride x rows` with the tile at their top left. `geom`: layer position of
+/// the tile, its width and height, stride, full-resolution pixels per pixel
+/// (x, y), anti-aliasing width. `top`, `blocks`: scratch.
+@export("fx_paint_tile") pub fn paint_tile(
+    strokes: [f64], colours: [f32], grains: [u64], ids: [u32], q: [f32], geom: [f64],
+    mut o: [f32], mut top: [u32], mut blocks: [f32]
+) -> i32 {
+    let (ox, oy) = (geom[0], geom[1])
+    let (wt, ht) = (geom[2].to_i64(), geom[3].to_i64())
+    let stride = geom[4].to_u64()
+    let (inv_x, inv_y, aa) = (geom[5], geom[6], geom[7])
+    let (sx, sy) = (1.0 / inv_x, 1.0 / inv_y)
+    let aa_px = 1.0 / aa
+    let bw = stride / 8
+    let bh = (ht.to_u64() + 7) / 8
+    let n = stride * ht.to_u64()
+    let step8 = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let half4 = d4(0.5)
+
+    // What the canvas starts from.
+    for by in 0..bh {
+        for bx in 0..bw {
+            for c in 0..4 {
+                let lo = f8(3.0e38)
+                let hi = f8(-3.0e38)
+                for y in (8 * by)..std.num.min(8 * by + 8, ht.to_u64()) {
+                    let v = std.simd.f32x8.load_slice(q, c * n + y * stride + 8 * bx)
+                    lo = std.simd.f32x8.min(v, lo)
+                    hi = std.simd.f32x8.max(v, hi)
+                }
+                let at = BL * (by * bw + bx) + c
+                blocks[at] = lo.reduce_min()
+                blocks[at + 4] = hi.reduce_max()
+                blocks[at + 8] = blocks[at]
+                blocks[at + 12] = blocks[at + 4]
+            }
+        }
+    }
+    for i in 0..n { top[i] = 0 }
+
+    // Between which values every block's canvas can ever be.
+    let far = std.simd.f32x4.splat(FAR)
+    for id in ids {
+        let i = id.to_u64()
+        let s = strokes[(ST * i)..(ST * i + ST)]
+        let (vlo, vhi) = paint_range(colours[(CO * i)..(CO * i + 4)], s[10])
+        let sampled = std.simd.f32x4.load_slice(colours, CO * i + 4)
+        let (bx0, bx1) = (std.num.max(s[6] - ox, 0.0).to_u64() / 8, std.num.min(s[8] - ox, (wt - 1).to_f64()).to_u64() / 8)
+        let (by0, by1) = (std.num.max(s[7] - oy, 0.0).to_u64() / 8, std.num.min(s[9] - oy, (ht - 1).to_f64()).to_u64() / 8)
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                let at = BL * (by * bw + bx)
+                let qlo = std.simd.f32x4.load_slice(blocks, at)
+                let qhi = std.simd.f32x4.load_slice(blocks, at + 4)
+                // The stroke stops where the picture is far from its colour.
+                if ((sampled - qhi) > far).any() || ((qlo - sampled) > far).any() { continue }
+                std.simd.f32x4.min(vlo, std.simd.f32x4.load_slice(blocks, at + 8)).store_slice(mut blocks, at + 8)
+                std.simd.f32x4.max(vhi, std.simd.f32x4.load_slice(blocks, at + 12)).store_slice(mut blocks, at + 12)
+            }
+        }
+    }
+
+    // From the top: which strokes hide all that is below them.
+    let open: [bool; 64] = [false; 64]
+    let k = ids.len()
+    while k > 0 {
+        let rank = k.to_u32()
+        k -= 1
+        let i = ids[k].to_u64()
+        let s = strokes[(ST * i)..(ST * i + ST)]
+        let tex = s[10]
+        let (half, radius) = (s[4], s[5])
+        // Within `inner` of the axis k is 1 whatever the texture does; the
+        // rest covers the single precision of this pass.
+        let inner = radius * (1.0 - tex * 0.25) * (1.0 - tex * WOBBLE) - 0.5 * aa - 1.0e-3 - 1.0e-5 * (half + radius)
+        if !(inner > 0.0) { continue }
+        let (cx, cy, d0, d1) = (s[0], s[1], s[2], s[3])
+        let (i0, i1) = (1.0 / d0, 1.0 / d1)
+        let ex = half * d0.abs() + inner
+        let ey = half * d1.abs() + inner
+        let (y0, y1) = cut((cy - ey) * sy - 0.5 - oy, (cy + ey) * sy - 0.5 - oy, ht - 1)
+        let (vlo, vhi) = paint_range(colours[(CO * i)..(CO * i + 4)], tex)
+        let sm = std.simd.f32x4.load_slice(colours, CO * i + 4).to_array()
+        let sampled = [f8(sm[0]), f8(sm[1]), f8(sm[2]), f8(sm[3])]
+        let reach2 = f8((inner * inner).to_f32())
+        let (dx8, dy8) = (f8(d0.to_f32()), f8(d1.to_f32()))
+        let half8 = f8(half.to_f32())
+        let step = step8 * f8(inv_x.to_f32())
+        let last_by: i64 = -1
+        let any = false
+        for y in y0..=y1 {
+            if y / 8 != last_by {
+                last_by = y / 8
+                any = false
+                let (a, b) = cut((cx - ex) * sx - 0.5 - ox, (cx + ex) * sx - 0.5 - ox, wt - 1)
+                for bx in a / 8..=b / 8 {
+                    let at = BL * (last_by.to_u64() * bw + bx.to_u64())
+                    open[bx.to_u64()] = exact(vlo, vhi, std.simd.f32x4.load_slice(blocks, at + 8), std.simd.f32x4.load_slice(blocks, at + 12))
+                    any = any || open[bx.to_u64()]
+                }
+            }
+            if !any { continue }
+            let fy = (y.to_f64() + oy + 0.5) * inv_y - cy
+            let (l, r) = row_cut(fy, d0, d1, i0, i1, inner, half + inner)
+            let (a, b) = cut((std.num.max(l, -ex) + cx) * sx - 0.5 - ox, (std.num.min(r, ex) + cx) * sx - 0.5 - ox, wt - 1)
+            if a > b { continue }
+            let along0 = f8((fy * d1).to_f32())
+            let across0 = f8((fy * d0).to_f32())
+            for g in (a / 8).to_u64()..=(b / 8).to_u64() {
+                if !open[g] { continue }
+                let at = y.to_u64() * stride + 8 * g
+                let t = std.simd.u32x8.load_slice(top, at)
+                let bare = t == std.simd.u32x8.splat(0)
+                if !bare.any() { continue }
+                let fx = f8((((8 * g).to_f64() + ox + 0.5) * inv_x - cx).to_f32()) + step
+                let along = fx * dx8 + along0
+                let across = across0 - fx * dy8
+                let da = std.simd.f32x8.max(along.abs() - half8, f8(0.0))
+                let hides = bare & (da * da + across * across < reach2) & (dist2(q, at, n, sampled) < f8(LO2))
+                std.simd.u32x8.select(hides, std.simd.u32x8.splat(rank), t).store_slice(mut top, at)
+            }
+        }
+    }
+
+    // The lowest stroke still wanted, per block (in its first number).
+    for by in 0..bh {
+        for bx in 0..bw {
+            let low = std.simd.u32x8.splat(0xffffffff)
+            for y in (8 * by)..std.num.min(8 * by + 8, ht.to_u64()) {
+                low = std.simd.u32x8.min(low, std.simd.u32x8.load_slice(top, y * stride + 8 * bx))
+            }
+            blocks[BL * (by * bw + bx)] = low.reduce_min().to_f32()
+        }
+    }
+
+    let seen: [bool; 64] = [false; 64]
+    for k in 0..ids.len() {
+        let rank = (k + 1).to_u32()
+        let i = ids[k].to_u64()
+        let s = strokes[(ST * i)..(ST * i + ST)]
+        let (x0, x1) = (std.num.max(s[6] - ox, 0.0).to_i64(), std.num.min(s[8] - ox, (wt - 1).to_f64()).to_i64())
+        let (y0, y1) = (std.num.max(s[7] - oy, 0.0).to_i64(), std.num.min(s[9] - oy, (ht - 1).to_f64()).to_i64())
+        let (bx0, bx1) = (x0.to_u64() / 8, x1.to_u64() / 8)
+        // f32 holds the ranks up to 2^24; beyond, one less is still safe.
+        let level = rank.to_f32() * 1.000001
+        let any = false
+        for by in (y0.to_u64() / 8)..=(y1.to_u64() / 8) {
+            for bx in bx0..=bx1 { any = any || blocks[BL * (by * bw + bx)] <= level }
+        }
+        if !any { continue }
+        let (cx, cy, d0, d1) = (s[0], s[1], s[2], s[3])
+        let (half, radius, tex) = (s[4], s[5], s[10])
+        let (i0, i1) = (1.0 / d0, 1.0 / d1)
+        // The widest the edge can get: the taper is largest at the smallest
+        // `u` the box reaches. Further out k is 0.
+        let len = half + radius
+        let e = half + radius * (1.0 + WOBBLE) + aa
+        let u_min = -1.5 * (e + aa) / len
+        let taper_max = 1.0 + tex * 0.125 * std.num.max(-u_min - 1.0, 0.0)
+        let wob_max = 1.0 + tex * WOBBLE
+        let rr = radius * taper_max * wob_max + aa
+        let ll = half + rr
+        let inner = radius * (1.0 - tex * 0.25) * (1.0 - tex * WOBBLE) - 0.5 * aa - 1.0e-6 * (radius + aa)
+        let textured = tex > 0.0
+        let edge = lattice(grains[i], 0, if textured { -ll / len * 3.0 } else { 0.0 }, if textured { ll / len * 3.0 } else { 0.0 })
+        let bristle = lattice(grains[i], 1, if textured { -rr / radius * 3.5 + 4.0 } else { 0.0 }, if textured { rr / radius * 3.5 + 4.0 } else { 0.0 })
+        let co = colours[(CO * i)..(CO * i + CO)]
+        let paint = [f8(co[0]), f8(co[1]), f8(co[2]), f8(co[3])]
+        let sampled = [f8(co[4]), f8(co[5]), f8(co[6]), f8(co[7])]
+        let rank8 = std.simd.u32x8.splat(rank)
+        for y in y0..=y1 {
+            if (y == y0) || (y % 8 == 0) {
+                for bx in bx0..=bx1 { seen[bx] = blocks[BL * (y.to_u64() / 8 * bw + bx)] <= level }
+            }
+            let fy = (y.to_f64() + oy + 0.5) * inv_y - cy
+            let (l, r) = row_cut(fy, d0, d1, i0, i1, rr, ll)
+            let (a, b) = cut((l + cx) * sx - 0.5 - ox, (r + cx) * sx - 0.5 - ox, wt - 1)
+            a = std.num.max(a, x0)
+            b = std.num.min(b, x1)
+            if a > b { continue }
+            let y_along = d4(fy * d1)
+            let y_across = d4(fy * d0)
+            for g in (a / 8).to_u64()..=(b / 8).to_u64() {
+                if !seen[g] { continue }
+                let at = y.to_u64() * stride + 8 * g
+                let want = std.simd.u32x8.load_slice(top, at) <= rank8
+                if !want.any() { continue }
+                let d2 = dist2(q, at, n, sampled)
+                let live = want & !(d2 >= f8(HI2))
+                if !live.any() { continue }
+                let ks: [simd<f64, 4>; 2] = [d4(0.0), d4(0.0)]
+                let shades: [simd<f64, 4>; 2] = [d4(1.0), d4(1.0)]
+                let lanes = std.simd.f32x8.select(live, f8(1.0), f8(0.0)).to_array()
+                for part in 0..2 {
+                    let p = 4 * part
+                    if lanes[p] + lanes[p + 1] + lanes[p + 2] + lanes[p + 3] == 0.0 { continue }
+                    let lx = d4((8 * g + p).to_f64() + ox) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+                    let fx = (lx + half4) * d4(inv_x) - d4(cx)
+                    let along = fx * d4(d0) + y_along
+                    let across = y_across - fx * d4(d1)
+                    let t = std.simd.f64x4.max(std.simd.f64x4.min(along, d4(half)), d4(-half))
+                    let da = along - t
+                    let dist = (da * da + across * across).sqrt()
+                    let is_live = std.simd.f64x4.from_array([lanes[p].to_f64(), lanes[p + 1].to_f64(), lanes[p + 2].to_f64(), lanes[p + 3].to_f64()]) > half4
+                    if (is_live & !(dist <= d4(inner))).any() {
+                        let u = along / d4(len)
+                        let taper = if textured { d4(1.0) - d4(tex * 0.25) * (u + d4(1.0)) * half4 } else { d4(1.0) }
+                        let near = is_live & (dist <= d4(radius) * std.simd.f64x4.max(taper, d4(0.0)) * d4(wob_max) + d4(aa))
+                        if !near.any() { continue }
+                        let r = d4(radius)
+                        if textured {
+                            let wobble = d4(1.0) + d4(tex * 2.0 * WOBBLE) * (edge.at(u * d4(3.0)) - half4)
+                            r = r * taper * wobble
+                        }
+                        let raw = (r - dist) * d4(aa_px) + half4
+                        let pos = std.simd.f64x4.max(raw, d4(0.0))
+                        ks[part] = std.simd.f64x4.select(near, std.simd.f64x4.min(pos, d4(1.0)), d4(0.0))
+                    } else {
+                        ks[part] = std.simd.f64x4.select(is_live, d4(1.0), d4(0.0))
+                    }
+                    if textured {
+                        let streak = bristle.at(across / d4(radius) * d4(3.5) + d4(4.0))
+                        shades[part] = d4(1.0) + d4(tex * 0.35) * (streak - half4)
+                    }
+                }
+                let kk = narrow(ks[0], ks[1])
+                if !(d2 < f8(LO2)).all() { kk = kk * bound(d2) }
+                let on = live & (kk > f8(0.0))
+                if !on.any() { continue }
+                let sh = narrow(shades[0], shades[1])
+                for c in 0..4 {
+                    let was = std.simd.f32x8.load_slice(o, c * n + at)
+                    let v = if c < 3 { paint[c] * sh } else { paint[c] }
+                    std.simd.f32x8.select(on, was + kk * (v - was), was).store_slice(mut o, c * n + at)
+                }
+            }
+        }
+    }
+    0
+}
+
+/// What a stroke can leave on the canvas (its paint under any bristle
+/// shade), in rounded numbers.
+@inline(always) fn paint_range(paint: [f32], tex: f64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let p = std.simd.f32x4.load_slice(paint, 0)
+    let e = (tex * 0.175 + 1.0e-6).to_f32()
+    let dark = p * std.simd.f32x4.from_array([1.0 - e, 1.0 - e, 1.0 - e, 1.0])
+    let light = p * std.simd.f32x4.from_array([1.0 + e, 1.0 + e, 1.0 + e, 1.0])
+    // Anything not finite must not count as a known value.
+    let ok = p.abs() < std.simd.f32x4.splat(1.0e30)
+    (std.simd.f32x4.select(ok, std.simd.f32x4.min(dark, light), std.simd.f32x4.splat(-3.0e38)),
+     std.simd.f32x4.select(ok, std.simd.f32x4.max(dark, light), std.simd.f32x4.splat(3.0e38)))
+}
+
+/// Whether painting any value of `[vlo, vhi]` with k = 1 over any value of
+/// `[lo, hi]` gives exactly the paint: `v / 2 <= o <= 2 v` makes `v - o`
+/// exact (Sterbenz), and v = 0 always is.
+@inline(always) fn exact(vlo: simd<f32, 4>, vhi: simd<f32, 4>, lo: simd<f32, 4>, hi: simd<f32, 4>) -> bool {
+    let zero = std.simd.f32x4.splat(0.0)
+    let slack = hi * std.simd.f32x4.splat(1.0e-5)
+    let close = (vlo > (hi + slack) * std.simd.f32x4.splat(0.5)) & (vhi < (lo - slack) * std.simd.f32x4.splat(2.0)) & (lo > slack)
+    let none = (vlo == zero) & (vhi == zero) & (hi < std.simd.f32x4.splat(1.0e30)) & (lo > std.simd.f32x4.splat(-1.0e30))
+    (close | none).all()
+}

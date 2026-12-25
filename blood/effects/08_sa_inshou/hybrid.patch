@@ -1,0 +1,140 @@
+diff --git a/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs b/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
+index bf66c79..295416b 100644
+--- a/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
++++ b/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
+@@ -1298,6 +1298,31 @@ fn row_span(p: &Plan, s: &Stroke, fy: f64, rr: f64, ll: f64, (bx0, bx1): (i64, i
+     (a, b)
+ }
+ 
++#[link(name = "blood_sa_inshou")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_paint_tile(
++        strokes: *const f64,
++        strokes_n: usize,
++        colours: *const f32,
++        colours_n: usize,
++        grains: *const u64,
++        grains_n: usize,
++        ids: *const u32,
++        ids_n: usize,
++        q: *const f32,
++        q_n: usize,
++        geom: *const f64,
++        geom_n: usize,
++        o: *mut f32,
++        o_n: usize,
++        top: *mut u32,
++        top_n: usize,
++        blocks: *mut f32,
++        blocks_n: usize,
++    ) -> i32;
++}
++
+ /// Paints the sorted strokes into `out` (the region, premultiplied), whose
+ /// top-left pixel is the layer pixel `origin` (rendered pixels). The region
+ /// is split into tiles painted in parallel; every pixel applies its strokes
+@@ -1342,33 +1367,85 @@ fn paint_strokes(
+             }
+         }
+     }
++    // What the Blood kernel reads: numbers side by side.
++    let mut flat = Vec::with_capacity(strokes.len() * 12);
++    let mut colours = Vec::with_capacity(strokes.len() * 8);
++    for (s, b) in strokes.iter().zip(&boxes) {
++        let pa = s.paint[3];
++        let tex = if pa > TRANSPARENT_EPSILON {
++            let y = (0.2126 * s.paint[0] + 0.7152 * s.paint[1] + 0.0722 * s.paint[2]) / pa;
++            p.texture * highlight_fade(y as f64)
++        } else {
++            p.texture
++        };
++        let (x0, y0, x1, y1) = (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64);
++        flat.extend([
++            s.cx, s.cy, s.dir.0, s.dir.1, s.half, s.radius, x0, y0, x1, y1, tex, 0.0,
++        ]);
++        colours.extend(s.paint);
++        colours.extend(s.sampled);
++    }
++    let grains: Vec<u64> = strokes.iter().map(|s| s.grain).collect();
+     let src: &[Rgba] = out;
+     let tiles = par_map(tw * th, workers, |ti| {
+         let (tx, ty) = (ti % tw, ti / tw);
+         let (x0, y0) = (tx * TILE, ty * TILE);
+         let (wt, ht) = (TILE.min(r.width - x0), TILE.min(r.height - y0));
+-        let mut buf = Vec::with_capacity(wt * ht);
++        let stride = wt.next_multiple_of(8);
++        let n = stride * ht;
++        let mut q = vec![0.0f32; 4 * n];
+         for y in 0..ht {
+-            let row = (y0 + y) * r.width + x0;
+-            buf.extend_from_slice(&src[row..row + wt]);
++            let row = &src[(y0 + y) * r.width + x0..][..wt];
++            for (x, v) in row.iter().enumerate() {
++                for c in 0..4 {
++                    q[c * n + y * stride + x] = v[c];
++                }
++            }
+         }
+-        let rect = (
+-            origin.0 + x0 as i64,
+-            origin.1 + y0 as i64,
+-            origin.0 + (x0 + wt) as i64 - 1,
+-            origin.1 + (y0 + ht) as i64 - 1,
+-        );
+-        for &i in &bins[ti] {
+-            paint_one(
+-                p,
+-                canvas,
+-                &strokes[i as usize],
+-                boxes[i as usize],
+-                &mut buf,
+-                wt,
+-                rect,
++        let mut o = q.clone();
++        let mut top = vec![0u32; n];
++        let mut blocks = vec![0.0f32; 16 * stride / 8 * ht.div_ceil(8)];
++        let geom = [
++            (origin.0 + x0 as i64) as f64,
++            (origin.1 + y0 as i64) as f64,
++            wt as f64,
++            ht as f64,
++            stride as f64,
++            1.0 / p.sx,
++            1.0 / p.sy,
++            p.aa,
++        ];
++        let ids = &bins[ti];
++        // SAFETY: pointers and lengths of live slices; the mutable ones are
++        // this tile's own.
++        unsafe {
++            fx_paint_tile(
++                flat.as_ptr(),
++                flat.len(),
++                colours.as_ptr(),
++                colours.len(),
++                grains.as_ptr(),
++                grains.len(),
++                ids.as_ptr(),
++                ids.len(),
++                q.as_ptr(),
++                q.len(),
++                geom.as_ptr(),
++                geom.len(),
++                o.as_mut_ptr(),
++                o.len(),
++                top.as_mut_ptr(),
++                top.len(),
++                blocks.as_mut_ptr(),
++                blocks.len(),
+             );
+         }
++        let mut buf = Vec::with_capacity(wt * ht);
++        for y in 0..ht {
++            for x in 0..wt {
++                buf.push(std::array::from_fn(|c| o[c * n + y * stride + x]));
++            }
++        }
+         buf
+     });
+     for (ti, buf) in tiles.into_iter().enumerate() {
