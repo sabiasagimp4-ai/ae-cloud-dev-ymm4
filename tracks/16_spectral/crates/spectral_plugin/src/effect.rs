@@ -10,6 +10,7 @@
 //! consistency.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::is_opaque;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::light::{copy_bgra8, Frame, Rows};
@@ -127,6 +128,8 @@ pub(crate) fn band_scale(s: &Settings, k: usize) -> f64 {
 struct Light {
     values: Vec<f32>,
     w: usize,
+    /// Channels of a row in `values`: 3 if alpha is known to be 1.
+    channels: usize,
     /// Whether every alpha is 1.
     opaque: bool,
 }
@@ -134,11 +137,15 @@ struct Light {
 impl Light {
     fn new(frame: Frame, w: usize, h: usize, workers: usize) -> Self {
         let opaque = AtomicBool::new(true);
+        let channels = match frame {
+            Frame::Bgra8 { data, stride } if is_opaque(data, stride, w, h) => 3,
+            _ => 4,
+        };
         // SAFETY: floats; every value of a row is written.
         let values = unsafe {
-            new_rows(w * h * 4, w * 4, ROWS, workers, |y0, rows| {
+            new_rows(w * h * channels, w * channels, ROWS, workers, |y0, rows| {
                 let mut row = vec![[0.0f32; 4]; w];
-                for (y, out) in (y0..).zip(rows.chunks_exact_mut(w * 4)) {
+                for (y, out) in (y0..).zip(rows.chunks_exact_mut(w * channels)) {
                     frame.linear_row(y, &mut row);
                     if !split_channels(&row, out) {
                         opaque.store(false, Ordering::Relaxed);
@@ -149,29 +156,49 @@ impl Light {
         Light {
             values,
             w,
+            channels,
             opaque: opaque.into_inner(),
         }
     }
 
-    /// Red, green, blue and alpha of row `y`.
-    fn row(&self, y: usize) -> [&[f32]; 4] {
-        let row = &self.values[y * self.w * 4..][..self.w * 4];
-        std::array::from_fn(|c| &row[c * self.w..][..self.w])
+    /// Red, green and blue of row `y`, and alpha if it is there.
+    fn row(&self, y: usize) -> ([&[f32]; 3], &[f32]) {
+        let len = self.w * self.channels;
+        let row = &self.values[y * len..][..len];
+        let (rgb, a) = row.split_at(self.w * 3);
+        (std::array::from_fn(|c| &rgb[c * self.w..][..self.w]), a)
     }
 }
 
-/// Writes the channels one after the other; whether every alpha is 1.
+/// Writes the channels one after the other, alpha only if there is room;
+/// whether every alpha is 1.
 fn split_channels(row: &[[f32; 4]], out: &mut [f32]) -> bool {
-    let (r, out) = out.split_at_mut(row.len());
-    let (g, out) = out.split_at_mut(row.len());
-    let (b, a) = out.split_at_mut(row.len());
-    let limit = |v: f32| v.clamp(-MAX_LINEAR, MAX_LINEAR);
-    let mut opaque = true;
-    for (p, (((r, g), b), a)) in row.iter().zip(r.iter_mut().zip(g).zip(b).zip(a)) {
-        (*r, *g, *b, *a) = (limit(p[0]), limit(p[1]), limit(p[2]), p[3]);
-        opaque &= p[3] == 1.0;
+    #[inline(always)]
+    fn body(row: &[[f32; 4]], out: &mut [f32]) -> bool {
+        let limit = |v: f32| v.clamp(-MAX_LINEAR, MAX_LINEAR);
+        let (r, out) = out.split_at_mut(row.len());
+        let (g, out) = out.split_at_mut(row.len());
+        let (b, a) = out.split_at_mut(row.len());
+        for (((p, r), g), b) in row.iter().zip(r).zip(g).zip(b) {
+            (*r, *g, *b) = (limit(p[0]), limit(p[1]), limit(p[2]));
+        }
+        let mut opaque = true;
+        for (p, a) in row.iter().zip(a) {
+            *a = p[3];
+            opaque &= p[3] == 1.0;
+        }
+        opaque
     }
-    opaque
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn wide(row: &[[f32; 4]], out: &mut [f32]) -> bool {
+            body(row, out)
+        }
+        // SAFETY: AVX2 is present.
+        return unsafe { wide(row, out) };
+    }
+    body(row, out)
 }
 
 /// The bilinear samples of one axis: the sample before each position (the
@@ -231,18 +258,18 @@ impl Resampled {
 
     /// `line` is a buffer of one value more than a source row has.
     fn fill(&mut self, light: &Light, y: usize, band: &Band, line: &mut [f64]) {
-        let [r, g, b, a] = light.row(y);
+        let (rgb, a) = light.row(y);
         self.y = y;
         let w = light.w;
         if light.opaque {
-            project_row([r, g, b], band.response, &mut line[..w]);
+            project_row(rgb, band.response, &mut line[..w]);
         } else {
             for (v, &a) in line.iter_mut().zip(a) {
                 *v = a as f64;
             }
             line[w] = line[w - 1];
             resample_row(line, &band.x, &mut self.alpha);
-            project_row([r, g, b], band.response, &mut line[..w]);
+            project_row(rgb, band.response, &mut line[..w]);
             for (v, &a) in line.iter_mut().zip(a) {
                 *v *= a as f64;
             }
@@ -558,7 +585,7 @@ fn render_rows<T: Send>(
     let workers = workers(region.width * region.height);
     par_rows(rows.out, row_len, ROWS, workers, |first, rows| {
         let mut line = vec![0.0f64; w + 1];
-        let mut out = vec![[0.0f32; 4]; region.width];
+        let mut out = vec![[1.0f32; 4]; region.width];
         // The two source rows each band needed last.
         let mut kept: [[Resampled; 2]; BAND_COUNT] =
             std::array::from_fn(|_| std::array::from_fn(|_| Resampled::new(region.width)));
@@ -582,12 +609,12 @@ fn render_rows<T: Send>(
                 response: bands[k].response,
             });
             let y = region.y + dy;
-            let here = (!light.opaque).then(|| {
-                let [r, g, b, _] = light.row(y);
-                [r, g, b].map(|c| &c[region.x..][..region.width])
-            });
-            for (x, p) in out.iter_mut().enumerate() {
-                p[3] = alpha(region.x + x, y);
+            let here =
+                (!light.opaque).then(|| light.row(y).0.map(|c| &c[region.x..][..region.width]));
+            if light.channels == 4 {
+                for (x, p) in out.iter_mut().enumerate() {
+                    p[3] = alpha(region.x + x, y);
+                }
             }
             reconstruct_row(&lines, &inv, here, &mut out);
             put(&out, &mut row[..region.width * per]);
