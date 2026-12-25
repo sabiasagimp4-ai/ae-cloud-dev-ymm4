@@ -55,7 +55,7 @@ mod layer_fft;
 mod pointwise;
 use gather::{gather_row, Field, Shape, TapCache, ZeroSat};
 use layer_fft::{par_for, Buffer, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, ROWS};
-use pointwise::{Decoder, Encoder, Tap};
+use pointwise::{Decoder, Encoder, SharpTable, Tap};
 
 use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::image::{finite_or_zero, sanitize, Image};
@@ -176,6 +176,9 @@ fn for_rows(h: usize, workers: usize, f: impl Fn(usize) + Sync) {
 
 /// Rows per parallel item of the per-pixel passes.
 const ROWS_PER_ITEM: usize = 8;
+
+/// Pixels of a row that are looked up in the [`SharpTable`] together.
+const PIECE: usize = 64;
 
 // ---------------------------------------------------------------------
 // Parameters
@@ -791,6 +794,10 @@ fn gather_blur(
         patterns,
         samples,
     };
+    // An opaque picture stays opaque: every disc sums its weights once more,
+    // and divides by that sum.
+    let opaque = want_alpha && core.edge_repeat && src[3].iter().all(|&a| a == 1.0);
+    let want_alpha = want_alpha && !opaque;
     // Without dispersion the three taps are one.
     let groups: &[&[usize]] = if core.dispersion == 0.0 {
         &[&[1, 0, 2]]
@@ -834,7 +841,7 @@ fn gather_blur(
         }
         with_avx2(|| {
             for (c, out) in out.into_iter().enumerate() {
-                out.fill(0.0);
+                out.fill(if c == 3 && opaque { 1.0 } else { 0.0 });
                 for k in (0..3).filter(|&k| feeds(k, c)) {
                     let g = &s.gathered[if groups.len() == 1 { 0 } else { k }][c];
                     if c == 3 {
@@ -1264,6 +1271,12 @@ fn fft_layered_impl<T: Sample>(
         },
     );
     let mut stores = [const { Buffer::<T>::EMPTY }; 4];
+    if let Some(fft) = &fft {
+        // For the largest layer; memory that is not used costs nothing.
+        for c in (0..4).filter(|&c| transformed[c]) {
+            stores[c].room(fft.columns_len(h));
+        }
+    }
     for k in 1..kb {
         let need: Vec<usize> = (0..4)
             .filter(|&c| chan_needs(c, k) && !(c == 3 && flat_alpha.is_some()))
@@ -1512,7 +1525,14 @@ pub fn render_with_workers(
         s.focus_center.0 - origin.0 as f32,
         s.focus_center.1 - origin.1 as f32,
     );
-    let (amount, top) = build_focus_map(s, &resolved, w, h, center, depth_luma.as_deref(), workers);
+    let core = Core::from_settings(s, &resolved);
+    // No disc covers more than its own pixel: as good as in focus everywhere.
+    let idle = effective_radius(&core) < 8.0 && core.max_radius < 0.5;
+    let (amount, top) = if idle && !s.show_map {
+        (vec![0.0; w * h], 0.0)
+    } else {
+        build_focus_map(s, &resolved, w, h, center, depth_luma.as_deref(), workers)
+    };
 
     if s.show_map {
         // SAFETY: every pixel is written.
@@ -1529,10 +1549,58 @@ pub fn render_with_workers(
         return Image::new(w, h, pixels);
     }
 
-    let core = Core::from_settings(s, &resolved);
+    let sharp = sharp_table(s, &core);
+    if top == 0.0 {
+        if let Some(image) = sharp_image(input, &sharp, workers) {
+            return image;
+        }
+    }
+    blur(s, &core, input, &amount, top, Some(&sharp), workers)
+}
+
+/// What an opaque 8-bit pixel becomes where the blur amount is 0: such a
+/// pixel depends on nothing but itself.
+fn sharp_table(s: &Settings, core: &Core) -> SharpTable {
+    let grey = |k: usize| {
+        let v = k as f32 / 255.0;
+        [v, v, v, 1.0]
+    };
+    let greys = Image::new(256, 1, (0..256).map(grey).collect());
+    let done = blur(s, core, &greys, &[0.0; 256], 0.0, None, 1);
+    SharpTable::new(&done.pixels)
+}
+
+/// The render without any blur; `None` if a pixel is not in the table.
+fn sharp_image(input: &Image, sharp: &SharpTable, workers: usize) -> Option<Image> {
+    let (w, h) = (input.width, input.height);
+    let known = std::sync::atomic::AtomicBool::new(true);
+    // SAFETY: every pixel is written, or none is used.
+    let pixels = unsafe {
+        new_rows(w * h, w, ROWS_PER_ITEM, workers, |first, out| {
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            let src = &input.pixels[first * w..][..out.len()];
+            if known.load(relaxed) && !sharp.row(src, out) {
+                known.store(false, relaxed);
+            }
+        })
+    };
+    known.into_inner().then(|| Image::new(w, h, pixels))
+}
+
+/// The render for given blur amounts, of which `top` is the largest.
+fn blur(
+    s: &Settings,
+    core: &Core,
+    input: &Image,
+    amount: &[f32],
+    top: f32,
+    sharp: Option<&SharpTable>,
+    workers: usize,
+) -> Image {
+    let (w, h) = (input.width, input.height);
     let strength = clampf(s.bokeh_emphasis, 0.0, 2.0);
     let emphasis_on = strength > 0.0 && s.max_radius >= 0.5;
-    let by_fft = effective_radius(&core) >= 8.0;
+    let by_fft = effective_radius(core) >= 8.0;
     // Where nothing is out of focus there is nothing to gather.
     let by_gather = !by_fft && core.max_radius >= 0.5 && top > 0.0;
     let light_on = emphasis_on && top > 0.0;
@@ -1597,7 +1665,7 @@ pub fn render_with_workers(
         let zeros = ZeroSat::new([&r, &g, &b], w, h, workers);
         gather_blur(
             [&r, &g, &b, &[]],
-            &amount,
+            amount,
             (w, h),
             &core.highlight(),
             &patterns,
@@ -1612,9 +1680,9 @@ pub fn render_with_workers(
     let gathered = by_gather.then(|| {
         gather_blur(
             [r, g, b, &alpha],
-            &amount,
+            amount,
             (w, h),
-            &core,
+            core,
             &patterns,
             None,
             true,
@@ -1626,7 +1694,7 @@ pub fn render_with_workers(
     let mut planes = [r, g, b, alpha];
     if by_fft {
         let facts = facts.into_inner().unwrap_or_else(|e| e.into_inner());
-        fft_layered_blur(&mut planes, facts, &amount, (w, h), &core, workers);
+        fft_layered_blur(&mut planes, facts, amount, (w, h), core, workers);
     }
 
     // 5. Undo the boost, screen the highlights over the straight colours
@@ -1639,8 +1707,8 @@ pub fn render_with_workers(
         fused: (s.linear_light && left.is_some() && !emphasis_on)
             .then(|| FusedEncode::new(core.gamma, core.pivot)),
     };
-    let finish = |y: usize, tmp: &mut [Vec<f32>; 7], out: &mut [[f32; 4]]| {
-        let row = y * w..(y + 1) * w;
+    let finish = |row: std::ops::Range<usize>, tmp: &mut [Vec<f32>; 7], out: &mut [[f32; 4]]| {
+        let mut tmp = tmp.each_mut().map(|t| &mut t[..row.len()]);
         if gathered.is_none() && light.is_none() && encoder.boost.is_some() == left.is_some() {
             let [r, g, b, a] = planes.each_ref().map(|p| &p[row.clone()]);
             encoder.row([r, g, b], a, out);
@@ -1649,16 +1717,16 @@ pub fn render_with_workers(
         let amount = &amount[row.clone()];
         let (rgb, rest) = tmp.split_at_mut(3);
         let (alpha, other) = rest.split_at_mut(1);
-        let alpha = &mut alpha[0];
+        let alpha = &mut *alpha[0];
         for c in 0..3 {
             rgb[c].copy_from_slice(&planes[c][row.clone()]);
             if let Some(b) = left {
-                pointwise::unboost(&mut rgb[c], b);
+                pointwise::unboost(rgb[c], b);
             }
         }
         alpha.copy_from_slice(&planes[3][row.clone()]);
         // A blurred row without the boost.
-        let load = |src: &[Vec<f32>; 4], c: usize, to: &mut Vec<f32>| {
+        let load = |src: &[Vec<f32>; 4], c: usize, to: &mut [f32]| {
             to.copy_from_slice(&src[c][row.clone()]);
             if let (Some(b), true) = (core.boost(), c < 3) {
                 pointwise::unboost(to, b);
@@ -1666,28 +1734,47 @@ pub fn render_with_workers(
         };
         if amount.iter().any(|&a| a > 0.0) {
             if let Some(blur) = &gathered {
-                for (c, to) in rgb.iter_mut().chain([&mut *alpha]).enumerate() {
-                    load(blur, c, &mut other[0]);
-                    pointwise::replace_blurred(to, &other[0], amount);
+                let all = rgb.iter_mut().map(|v| &mut **v).chain([&mut *alpha]);
+                for (c, to) in all.enumerate() {
+                    load(blur, c, other[0]);
+                    pointwise::replace_blurred(to, other[0], amount);
                 }
             }
             if let Some(light) = &light {
                 for (c, to) in other.iter_mut().enumerate() {
                     load(light, c, to);
                 }
-                let light = [&other[0][..], &other[1][..], &other[2][..]];
+                let light = [&*other[0], &*other[1], &*other[2]];
                 let [r, g, b] = rgb else { unreachable!() };
                 pointwise::screen([r, g, b], alpha, light, amount, strength);
             }
         }
-        encoder.row([&rgb[0], &rgb[1], &rgb[2]], alpha, out);
+        encoder.row([&*rgb[0], &*rgb[1], &*rgb[2]], alpha, out);
     };
     // SAFETY: every row is written.
     let pixels = unsafe {
         new_rows(w * h, w, ROWS_PER_ITEM, workers, |first, out| {
             let mut tmp: [Vec<f32>; 7] = std::array::from_fn(|_| vec![0.0; w]);
             for (i, out) in out.chunks_exact_mut(w).enumerate() {
-                finish(first + i, &mut tmp, out);
+                let at = (first + i) * w;
+                // The pieces without a table entry, joined.
+                let mut from = 0;
+                for x in (0..w).step_by(PIECE) {
+                    let end = (x + PIECE).min(w);
+                    let piece = at + x..at + end;
+                    if sharp.is_some_and(|t| {
+                        amount[piece.clone()].iter().all(|&a| a == 0.0)
+                            && t.row(&input.pixels[piece], &mut out[x..end])
+                    }) {
+                        if from < x {
+                            finish(at + from..at + x, &mut tmp, &mut out[from..x]);
+                        }
+                        from = end;
+                    }
+                }
+                if from < w {
+                    finish(at + from..at + w, &mut tmp, &mut out[from..]);
+                }
             }
         })
     };

@@ -12,6 +12,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{clampf, clampi, edge_weight, par_for, par_rows, Patterns, SyncPtr, WeightedSample};
 
 /// Tap boxes up to this many pixels are summed exactly.
@@ -44,6 +46,13 @@ fn ceil_i32(x: f32) -> i32 {
     }
 }
 
+fn all_finite(row: &[f32]) -> bool {
+    ae_plugin_kit::simd::with_avx2(|| {
+        row.iter()
+            .fold(true, |all, v| all & (v.abs() < f32::INFINITY))
+    })
+}
+
 /// The picture to gather from.
 pub struct Field {
     w: usize,
@@ -56,6 +65,8 @@ pub struct Field {
     stride: usize,
     mx: usize,
     my: usize,
+    /// No infinity and no NaN.
+    finite: bool,
 }
 
 impl Field {
@@ -72,6 +83,7 @@ impl Field {
         let (mx, my) = (margin(reach.0), margin(reach.1));
         let stride = w + 2 * mx + TAIL;
         let rows = h + 2 * my;
+        let finite = AtomicBool::new(true);
         // SAFETY (both): every element is written and none is read.
         let planes = src.map(|s| unsafe {
             let rows = if s.is_empty() { 0 } else { rows };
@@ -86,6 +98,9 @@ impl Field {
                     let y = y.clamp(0, h as isize - 1) as usize;
                     let row = &s[y * w..(y + 1) * w];
                     let edge = |v: f32| if repeat { v } else { 0.0 };
+                    if !all_finite(row) {
+                        finite.store(false, Ordering::Relaxed);
+                    }
                     out[..mx].fill(edge(row[0]));
                     out[mx..mx + w].copy_from_slice(row);
                     out[mx + w..].fill(edge(row[w - 1]));
@@ -120,6 +135,7 @@ impl Field {
             stride,
             mx,
             my,
+            finite: finite.into_inner(),
         }
     }
 
@@ -416,7 +432,17 @@ mod x86 {
                 return;
             }
         }
-        for x in (0..w).step_by(8) {
+        let mut next = 0;
+        while next < w {
+            let x = next;
+            next += 8;
+            if zeros.is_none()
+                && x + 16 <= w
+                && exact_sixteen(f, x, y, radius, shape, channels, out)
+            {
+                next += 8;
+                continue;
+            }
             // Lanes past the end: no disc.
             let mut r = [-1.0f32; 8];
             let n = (w - x).min(8);
@@ -432,6 +458,56 @@ mod x86 {
                 out[c][x..x + n].copy_from_slice(&v[..n]);
             }
         }
+    }
+
+    /// Sixteen pixels if they all take the exact path; else `false`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn exact_sixteen(
+        f: &Field,
+        x: usize,
+        y: usize,
+        radius: &[f32],
+        shape: &Shape,
+        channels: &[usize],
+        out: &mut [Vec<f32>; 4],
+    ) -> bool {
+        let r = &radius[x..x + 16];
+        let hi = r.iter().fold(r[0], |m, &r| if r > m { r } else { m });
+        let (rx, ry) = axes(hi, shape.srt);
+        let (irx, iry) = (ceil_i32(rx), ceil_i32(ry));
+        let r = [0, 8].map(|i| _mm256_loadu_ps(r.as_ptr().add(i)));
+        let discs = r.map(|r| _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(r, set(0.5))));
+        if discs != [0xff; 2] || (2 * irx + 1) * (2 * iry + 1) > EXACT_AREA {
+            return false;
+        }
+        let half = set(0.5);
+        let rx = r.map(|r| _mm256_max_ps(_mm256_div_ps(r, set(shape.srt)), half));
+        let ry = r.map(|r| _mm256_max_ps(_mm256_mul_ps(r, set(shape.srt)), half));
+        let mut v = [[_mm256_setzero_ps(); 4]; 2];
+        for &c in channels {
+            let at = f.planes[c].as_ptr().add((y + f.my) * f.stride + f.mx + x);
+            (v[0][c], v[1][c]) = (_mm256_loadu_ps(at), _mm256_loadu_ps(at.add(8)));
+        }
+        let all = [_mm256_castsi256_ps(_mm256_set1_epi32(-1)); 2];
+        exact_taps::<2>(
+            f,
+            x,
+            y,
+            rx,
+            ry,
+            (irx, iry),
+            all,
+            shape.edge,
+            channels,
+            &mut v,
+        );
+        for &c in channels {
+            let to = out[c][x..x + 16].as_mut_ptr();
+            _mm256_storeu_ps(to, v[0][c]);
+            _mm256_storeu_ps(to.add(8), v[1][c]);
+        }
+        true
     }
 
     /// The exact path of a row with one radius.
@@ -517,17 +593,18 @@ mod x86 {
         if any_exact {
             let m = _mm256_loadu_ps(exact.as_ptr().cast());
             let mut v = own;
-            exact_eight(
+            let v1 = std::slice::from_mut(&mut v).try_into().expect("one");
+            exact_taps::<1>(
                 f,
                 x,
                 y,
-                vrx,
-                vry,
+                [vrx],
+                [vry],
                 (irx, iry),
-                m,
+                [m],
                 shape.edge,
                 channels,
-                &mut v,
+                v1,
             );
             for &c in channels {
                 out[c] = _mm256_blendv_ps(out[c], v[c], m);
@@ -557,78 +634,146 @@ mod x86 {
         }
     }
 
-    /// The exact path for eight radii. The box of the largest serves all: the
-    /// taps outside a disc are masked anyway.
+    /// The exact path for `G` times eight radii. The box of the largest serves
+    /// all: the taps outside a disc are masked anyway. `out` holds the pixels
+    /// themselves before.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn exact_eight(
+    unsafe fn exact_taps<const G: usize>(
         f: &Field,
         x: usize,
         y: usize,
-        rx: __m256,
-        ry: __m256,
+        rx: [__m256; G],
+        ry: [__m256; G],
         (irx, iry): (i32, i32),
-        lanes: __m256,
+        lanes: [__m256; G],
         edge: f32,
         channels: &[usize],
-        out: &mut [__m256; 4],
+        out: &mut [[__m256; 4]; G],
     ) {
         assert!(irx as usize <= f.mx && iry as usize <= f.my);
+        assert!((2 * irx + 1) * (2 * iry + 1) <= EXACT_AREA);
         let (zero, one) = (_mm256_setzero_ps(), set(1.0));
-        let aa_scale = _mm256_min_ps(rx, ry);
         // The weights of a quadrant, and which lanes have one; the taps of a
         // row reach as far as any lane has a weight.
         let side = irx as usize + 1;
-        assert!((2 * irx + 1) * (2 * iry + 1) <= EXACT_AREA);
-        let mut weights = [[zero; 2]; 64];
-        let mut ends = [-1i32; EXACT_REACH as usize + 1];
-        for dy in 0..=iry as usize {
-            let ny = _mm256_div_ps(set(dy as f32), ry);
-            let ny2 = _mm256_mul_ps(ny, ny);
-            for dx in 0..=irx as usize {
-                let nx = _mm256_div_ps(set(dx as f32), rx);
-                let rn2 = _mm256_add_ps(_mm256_mul_ps(nx, nx), ny2);
-                let inside = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(rn2, one), lanes);
-                if _mm256_testz_ps(inside, inside) != 0 {
-                    continue;
-                }
-                let rn = _mm256_sqrt_ps(rn2);
-                let aa = _mm256_mul_ps(_mm256_sub_ps(one, rn), aa_scale);
-                let aa = _mm256_min_ps(_mm256_max_ps(aa, zero), one);
-                let wgt = _mm256_mul_ps(edge_weight8(edge, rn, rn2), aa);
-                let counts = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_GT_OQ>(wgt, zero));
-                if _mm256_testz_ps(counts, counts) == 0 {
-                    ends[dy] = dx as i32;
-                    weights[dy * side + dx] = [_mm256_and_ps(wgt, counts), counts];
+        let mut taps = Taps {
+            weights: [[[zero; 2]; G]; 64],
+            side,
+            rows: iry as usize + 1,
+            ends: [-1; EXACT_REACH as usize + 1],
+        };
+        for g in 0..G {
+            let aa_scale = _mm256_min_ps(rx[g], ry[g]);
+            let mut nx2 = [zero; EXACT_REACH as usize + 1];
+            for dx in 0..side {
+                let nx = _mm256_div_ps(set(dx as f32), rx[g]);
+                nx2[dx] = _mm256_mul_ps(nx, nx);
+            }
+            for dy in 0..taps.rows {
+                let ny = _mm256_div_ps(set(dy as f32), ry[g]);
+                let ny2 = _mm256_mul_ps(ny, ny);
+                for dx in 0..side {
+                    let rn2 = _mm256_add_ps(nx2[dx], ny2);
+                    let inside = _mm256_cmp_ps::<_CMP_LE_OQ>(rn2, one);
+                    let inside = _mm256_and_ps(inside, lanes[g]);
+                    if _mm256_testz_ps(inside, inside) != 0 {
+                        // The rest of the row is farther out.
+                        break;
+                    }
+                    let rn = _mm256_sqrt_ps(rn2);
+                    let aa = _mm256_mul_ps(_mm256_sub_ps(one, rn), aa_scale);
+                    let aa = _mm256_min_ps(_mm256_max_ps(aa, zero), one);
+                    let wgt = _mm256_mul_ps(edge_weight8(edge, rn, rn2), aa);
+                    let counts = _mm256_cmp_ps::<_CMP_GT_OQ>(wgt, zero);
+                    let counts = _mm256_and_ps(inside, counts);
+                    if _mm256_testz_ps(counts, counts) == 0 {
+                        taps.ends[dy] = taps.ends[dy].max(dx as isize);
+                        taps.weights[dy * side + dx][g] = [_mm256_and_ps(wgt, counts), counts];
+                    }
                 }
             }
         }
-        // Adding +0 for a tap that does not count changes nothing: the sums
-        // start at +0.
-        let mut wsum = zero;
-        for dy in -iry..=iry {
-            let dy = dy.unsigned_abs() as usize;
-            for dx in -ends[dy]..=ends[dy] {
-                wsum = _mm256_add_ps(wsum, weights[dy * side + dx.unsigned_abs() as usize][0]);
+        let at = |c: usize| f.planes[c].as_ptr().add((y + f.my) * f.stride + f.mx + x);
+        // Two channels at a time.
+        let mut wsum = [zero; G];
+        for pair in channels.chunks(2) {
+            let sums = match *pair {
+                [a, b] => taps.sums::<2, 3>([at(a), at(b)], f),
+                _ => {
+                    let s = taps.sums::<1, 2>([at(pair[0])], f);
+                    s.map(|[w, v]| [w, v, zero])
+                }
+            };
+            for g in 0..G {
+                wsum[g] = sums[g][0];
+                for (i, &c) in pair.iter().enumerate() {
+                    out[g][c] = normalised(sums[g][i + 1], wsum[g], out[g][c]);
+                }
             }
         }
-        let mut acc = [zero; 4];
-        for &c in channels {
-            let plane = f.planes[c].as_ptr();
-            let mut sum = zero;
+    }
+
+    /// The taps of a quadrant of a disc, for `G` times eight radii.
+    struct Taps<const G: usize> {
+        /// Weight and mask by `dy * side + dx`.
+        weights: [[[__m256; 2]; G]; 64],
+        side: usize,
+        rows: usize,
+        /// The last `dx` of each `dy` with a weight in any lane.
+        ends: [isize; EXACT_REACH as usize + 1],
+    }
+
+    impl<const G: usize> Taps<G> {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn sums<const N: usize, const M: usize>(
+            &self,
+            at: [*const f32; N],
+            f: &Field,
+        ) -> [[__m256; M]; G] {
+            // Adding a zero for a tap that does not count changes nothing: the
+            // sums start at +0. Only infinities and NaN need the mask.
+            if f.finite {
+                self.masked::<N, M, false>(at, f.stride)
+            } else {
+                self.masked::<N, M, true>(at, f.stride)
+            }
+        }
+
+        /// The sums, in raster order, of the weights and of the weighted
+        /// pixels around `at` in `N` planes. Several sums at a time, as each
+        /// has to wait for its last addition.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn masked<const N: usize, const M: usize, const MASK: bool>(
+            &self,
+            at: [*const f32; N],
+            stride: usize,
+        ) -> [[__m256; M]; G] {
+            let mut sums = [[_mm256_setzero_ps(); M]; G];
+            let iry = self.rows as isize - 1;
             for dy in -iry..=iry {
-                let row = (y as i32 + dy + f.my as i32) as usize * f.stride + f.mx + x;
-                let dy = dy.unsigned_abs() as usize;
-                for dx in -ends[dy]..=ends[dy] {
-                    let [wgt, counts] = weights[dy * side + dx.unsigned_abs() as usize];
-                    let v = _mm256_loadu_ps(plane.offset(row as isize + dx as isize));
-                    sum = _mm256_add_ps(sum, _mm256_and_ps(_mm256_mul_ps(v, wgt), counts));
+                let row = at.map(|p| p.offset(dy * stride as isize));
+                let dy = dy.unsigned_abs();
+                let (first, end) = (dy * self.side, self.ends[dy]);
+                for dx in -end..=end {
+                    let taps = self.weights.get_unchecked(first + dx.unsigned_abs());
+                    for g in 0..G {
+                        let [wgt, counts] = taps[g];
+                        sums[g][0] = _mm256_add_ps(sums[g][0], wgt);
+                        for i in 0..N {
+                            let v = _mm256_loadu_ps(row[i].offset(dx + 8 * g as isize));
+                            let mut v = _mm256_mul_ps(v, wgt);
+                            if MASK {
+                                v = _mm256_and_ps(v, counts);
+                            }
+                            sums[g][i + 1] = _mm256_add_ps(sums[g][i + 1], v);
+                        }
+                    }
                 }
             }
-            acc[c] = sum;
-        }
-        for &c in channels {
-            out[c] = normalised(acc[c], wsum, out[c]);
+            sums
         }
     }
 
@@ -772,41 +917,48 @@ mod tests {
     fn rows_have_the_bits_of_single_pixels() {
         let mut rng = ae_detmath::SplitMix64::new(3);
         for (w, h) in [(1usize, 1usize), (7, 5), (45, 9)] {
-            let planes: Vec<Vec<f32>> = (0..4)
+            let mut planes: Vec<Vec<f32>> = (0..4)
                 .map(|_| (0..w * h).map(|_| rng.next_f64() as f32).collect())
                 .collect();
-            let src = [0, 1, 2, 3].map(|c| &planes[c][..]);
-            for (edge, srt, repeat) in [(0.0, 1.0, true), (0.7, 1.3, false), (-0.6, 0.8, true)] {
-                let patterns = Patterns::new(edge);
-                for samples in [None, Some(128)] {
-                    let shape = Shape {
-                        srt,
-                        edge,
-                        patterns: &patterns,
-                        samples,
-                    };
-                    let reach = (45.0 / srt, 45.0 * srt);
-                    let f = Field::new(src, (w, h), repeat, reach, 1);
-                    for (lo, span) in [(4.0, 0.0), (0.0, 6.5), (5.0, 40.0)] {
-                        let radius: Vec<f32> =
-                            (0..w).map(|_| lo + span * rng.next_f64() as f32).collect();
-                        let mut out: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; w]);
-                        let mut cache = TapCache::default();
-                        let y = h / 2;
-                        gather_row(
-                            &f,
-                            y,
-                            &radius,
-                            &shape,
-                            &[0, 1, 2, 3],
-                            None,
-                            &mut cache,
-                            &mut out,
-                        );
-                        for x in 0..w {
-                            let v = gather_one(&f, x, y, radius[x], &shape, &mut cache);
-                            for c in 0..4 {
-                                assert_eq!(out[c][x].to_bits(), v[c].to_bits(), "{w}x{h} {x} {c}");
+            for bad in [0.5, f32::NAN, f32::INFINITY] {
+                planes[2][w * h / 2] = bad;
+                let src = [0, 1, 2, 3].map(|c| &planes[c][..]);
+                for (edge, srt, repeat) in [(0.0, 1.0, true), (0.7, 1.3, false), (-0.6, 0.8, true)]
+                {
+                    let patterns = Patterns::new(edge);
+                    for samples in [None, Some(128)] {
+                        let shape = Shape {
+                            srt,
+                            edge,
+                            patterns: &patterns,
+                            samples,
+                        };
+                        let reach = (45.0 / srt, 45.0 * srt);
+                        let f = Field::new(src, (w, h), repeat, reach, 1);
+                        for (lo, span) in [(4.0, 0.0), (0.0, 6.5), (5.0, 40.0)] {
+                            let radius: Vec<f32> =
+                                (0..w).map(|_| lo + span * rng.next_f64() as f32).collect();
+                            let mut out: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; w]);
+                            let mut cache = TapCache::default();
+                            let y = h / 2;
+                            gather_row(
+                                &f,
+                                y,
+                                &radius,
+                                &shape,
+                                &[0, 1, 2, 3],
+                                None,
+                                &mut cache,
+                                &mut out,
+                            );
+                            for x in 0..w {
+                                let v = gather_one(&f, x, y, radius[x], &shape, &mut cache);
+                                for c in 0..4 {
+                                    let same = |a: f32, b: f32| {
+                                        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()
+                                    };
+                                    assert!(same(out[c][x], v[c]), "{w}x{h} {x} {c}");
+                                }
                             }
                         }
                     }

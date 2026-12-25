@@ -370,6 +370,39 @@ impl Encoder {
     }
 }
 
+/// Results for opaque 8-bit pixels, by channel and byte.
+pub struct SharpTable([[f32; 256]; 3]);
+
+impl SharpTable {
+    /// From the results for the 256 opaque greys.
+    pub fn new(greys: &[[f32; 4]]) -> Self {
+        Self(std::array::from_fn(|c| {
+            std::array::from_fn(|k| greys[k][c])
+        }))
+    }
+
+    /// `false`, with anything in `out`, if a pixel is not opaque or not on
+    /// the 8-bit grid.
+    pub fn row(&self, px: &[[f32; 4]], out: &mut [[f32; 4]]) -> bool {
+        assert_eq!(px.len(), out.len());
+        fast!(sharp(self, px, out));
+        self.scalar(px, out)
+    }
+
+    fn scalar(&self, px: &[[f32; 4]], out: &mut [[f32; 4]]) -> bool {
+        px.iter().zip(out).all(|(p, o)| {
+            let k = p.map(|v| (v * 255.0 + 0.5) as usize);
+            let on = (0..4).all(|c| {
+                k[c] < 256 && (k[c] as f32 / 255.0).to_bits() == p[c].to_bits() && k[3] == 255
+            });
+            if on {
+                *o = [self.0[0][k[0]], self.0[1][k[1]], self.0[2][k[2]], 1.0];
+            }
+            on
+        })
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::*;
@@ -570,6 +603,41 @@ mod x86 {
                 }
             }
         }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sharp(t: &SharpTable, px: &[[f32; 4]], out: &mut [[f32; 4]]) -> bool {
+        // Two pixels at a time; the channels' tables follow each other.
+        let table = t.0.as_ptr().cast::<f32>();
+        let first = _mm256_setr_epi32(0, 256, 512, 0, 0, 256, 512, 0);
+        let opaque = _mm256_setr_epi32(0, 0, 0, 255, 0, 0, 0, 255);
+        let whole = px.len() & !7;
+        let one = set(1.0);
+        for x in (0..whole).step_by(8) {
+            let mut off = _mm256_setzero_si256();
+            let mut k = [off; 4];
+            for (i, k) in k.iter_mut().enumerate() {
+                let v = _mm256_loadu_ps(px.as_ptr().add(x + 2 * i).cast());
+                let at = _mm256_add_ps(_mm256_mul_ps(v, set(255.0)), set(0.5));
+                *k = _mm256_cvttps_epi32(at);
+                let back = _mm256_div_ps(_mm256_cvtepi32_ps(*k), set(255.0));
+                // All bits as they should be, at most 255, and alpha 255.
+                let differs = _mm256_xor_si256(_mm256_castps_si256(back), _mm256_castps_si256(v));
+                let alpha = _mm256_blend_epi32::<0x88>(_mm256_setzero_si256(), *k);
+                off = _mm256_or_si256(off, differs);
+                off = _mm256_or_si256(off, _mm256_srli_epi32::<8>(*k));
+                off = _mm256_or_si256(off, _mm256_xor_si256(alpha, opaque));
+            }
+            if _mm256_testz_si256(off, off) == 0 {
+                return false;
+            }
+            for (i, k) in k.into_iter().enumerate() {
+                let v = _mm256_i32gather_ps::<4>(table, _mm256_add_epi32(k, first));
+                let v = _mm256_blend_ps::<0x88>(v, one);
+                _mm256_storeu_ps(out.as_mut_ptr().add(x + 2 * i).cast(), v);
+            }
+        }
+        t.scalar(&px[whole..], &mut out[whole..])
     }
 
     #[inline]
@@ -917,6 +985,38 @@ mod tests {
                         assert_eq!(flat(&p), flat(&q), "encode n {n} linear {linear}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn table_rows_are_checked() {
+        let table = SharpTable(std::array::from_fn(|c| {
+            std::array::from_fn(|k| (k + 1000 * c) as f32)
+        }));
+        let grid = |k: usize| (k * 7 % 256) as f32 / 255.0;
+        for n in [1usize, 8, 21, 64] {
+            let px: Vec<[f32; 4]> = (0..n)
+                .map(|x| [grid(x), grid(x + 3), grid(x + 50), 1.0])
+                .collect();
+            let (mut a, mut b) = (px.clone(), px.clone());
+            assert!(table.row(&px, &mut a) && table.scalar(&px, &mut b));
+            assert_eq!(a, b);
+            assert!((0..n).all(|x| a[x][1] == ((x + 3) * 7 % 256 + 1000) as f32));
+            for (c, v) in [
+                (0, 0.3),
+                (1, -0.0),
+                (2, 2.0),
+                (0, f32::NAN),
+                (3, 0.0),
+                (3, 2.0),
+            ] {
+                let mut px = px.clone();
+                px[n - 1][c] = v;
+                assert!(
+                    !table.row(&px, &mut a) && !table.scalar(&px, &mut b),
+                    "{c} {v}"
+                );
             }
         }
     }
