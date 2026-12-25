@@ -22,6 +22,8 @@ fi
 mkdir -p "$work/lib"
 (cd "$root/blood" && blood build "$effect" --emit cdylib --opt 3 -o "$work/lib/libblood_$effect.so")
 cd "$work/tree"
-RUSTFLAGS="-L $work/lib -l dylib=blood_$effect -C link-arg=-Wl,-rpath,$work/lib" \
-    CARGO_TARGET_DIR="$work/target" cargo build --release --locked -p "${effect}_ffi"
-cp "$work/target/release/lib${effect}_ffi.so" "$work/lib/"
+# Only the final library needs the Blood link flags. Reuse dependency builds.
+target=${BLOOD_TARGET_DIR:-"$work/target"}
+CARGO_TARGET_DIR="$target" cargo rustc --release --locked -p "${effect}_ffi" --lib -- \
+    -L "$work/lib" -l "dylib=blood_$effect" -C "link-arg=-Wl,-rpath,$work/lib"
+cp "$target/release/lib${effect}_ffi.so" "$work/lib/"
