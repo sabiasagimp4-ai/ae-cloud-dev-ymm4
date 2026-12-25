@@ -1,0 +1,59 @@
+diff --git a/tracks/86_fastsharp/crates/fastsharp_ffi/src/rows.rs b/tracks/86_fastsharp/crates/fastsharp_ffi/src/rows.rs
+index 0bb5f5b..6c47908 100644
+--- a/tracks/86_fastsharp/crates/fastsharp_ffi/src/rows.rs
++++ b/tracks/86_fastsharp/crates/fastsharp_ffi/src/rows.rs
+@@ -70,51 +70,10 @@ impl Frame<'_> {
+ }
+
+ fn horizontal(src: &[f32], dst: &mut [f32], r: usize, inv: f32) {
+-    assert_eq!(src.len(), dst.len());
+-    let w = src.len() / 3;
+-    let (red, gb) = src.split_at(w);
+-    let (green, blue) = gb.split_at(w);
+-    let (dr, gb) = dst.split_at_mut(w);
+-    let (dg, db) = gb.split_at_mut(w);
+-    for first in (0..w).step_by(RESTART_H) {
+-        let mut sum = [0.; 3];
+-        for k in 0..=2 * r {
+-            let i = (first + k).saturating_sub(r).min(w - 1);
+-            sum[0] += red[i];
+-            sum[1] += green[i];
+-            sum[2] += blue[i];
+-        }
+-        dr[first] = sum[0] * inv;
+-        dg[first] = sum[1] * inv;
+-        db[first] = sum[2] * inv;
+-        let end = (first + RESTART_H).min(w);
+-        let lo = (first + 1).max(r + 1).min(end);
+-        let hi = w.saturating_sub(r).min(end).max(lo);
+-
+-        macro_rules! slide {
+-            ($x:expr,$a:expr,$b:expr) => {{
+-                let (a, b) = ($a, $b);
+-                // All planes have width w. The interior excludes both clamped edges.
+-                unsafe {
+-                    sum[0] += *red.get_unchecked(a) - *red.get_unchecked(b);
+-                    sum[1] += *green.get_unchecked(a) - *green.get_unchecked(b);
+-                    sum[2] += *blue.get_unchecked(a) - *blue.get_unchecked(b);
+-                    *dr.get_unchecked_mut($x) = sum[0] * inv;
+-                    *dg.get_unchecked_mut($x) = sum[1] * inv;
+-                    *db.get_unchecked_mut($x) = sum[2] * inv;
+-                }
+-            }};
+-        }
+-        for x in first + 1..lo {
+-            slide!(x, (x + r).min(w - 1), 0);
+-        }
+-        for x in lo..hi {
+-            slide!(x, x + r, x - r - 1);
+-        }
+-        for x in hi..end {
+-            slide!(x, w - 1, x - r - 1);
+-        }
++    extern "C" {
++        fn fx_planar(src: *const f32, n: usize, dst: *mut f32, m: usize, r: u64, inv: f32) -> i32;
+     }
++    unsafe { assert_eq!(fx_planar(src.as_ptr(), src.len(), dst.as_mut_ptr(), dst.len(), r as u64, inv), 0) }
+ }
+
+ struct Stage {

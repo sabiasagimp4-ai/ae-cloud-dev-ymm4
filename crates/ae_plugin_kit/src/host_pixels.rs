@@ -340,3 +340,6 @@ mod tests {
         assert_eq!(src, out);
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+pub mod lanes;

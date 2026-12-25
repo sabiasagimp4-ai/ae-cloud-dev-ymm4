@@ -449,6 +449,51 @@ fn oklab_from_rgb(rgb: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn lab4(samples: [[f64; 4]; 4]) -> [[f64; 4]; 3] {
+    use std::arch::x86_64::*;
+    let f = _mm256_set1_pd;
+    let add = _mm256_add_pd;
+    let sub = _mm256_sub_pd;
+    let mul = _mm256_mul_pd;
+    let load =
+        |i: usize| _mm256_setr_pd(samples[0][i], samples[1][i], samples[2][i], samples[3][i]);
+    let (r, g, b) = (load(0), load(1), load(2));
+    let root = |x: __m256d| {
+        // Mirror ae_color::cbrt's seed and all six Newton steps.
+        let bits: [u64; 4] = unsafe { std::mem::transmute(x) };
+        let mut y: __m256d =
+            unsafe { std::mem::transmute(bits.map(|v| v / 3 + 0x2A9F_7893_782D_A1CE)) };
+        for _ in 0..6 {
+            y = sub(
+                y,
+                _mm256_div_pd(sub(mul(mul(y, y), y), x), mul(mul(f(3.), y), y)),
+            );
+        }
+        _mm256_and_pd(y, _mm256_cmp_pd::<_CMP_GT_OQ>(x, f(0.)))
+    };
+    let mix = |a, c, d| root(add(add(mul(f(a), r), mul(f(c), g)), mul(f(d), b)));
+    let l = mix(0.4122214708, 0.5363325363, 0.0514459929);
+    let m = mix(0.2119034982, 0.6806995451, 0.1073969566);
+    let s = mix(0.0883024619, 0.2817188376, 0.6299787005);
+    let v = [
+        sub(
+            add(mul(f(0.2104542553), l), mul(f(0.7936177850), m)),
+            mul(f(0.0040720468), s),
+        ),
+        add(
+            sub(mul(f(1.9779984951), l), mul(f(2.4285922050), m)),
+            mul(f(0.4505937099), s),
+        ),
+        sub(
+            add(mul(f(0.0259040371), l), mul(f(0.7827717662), m)),
+            mul(f(0.8086757660), s),
+        ),
+    ];
+    unsafe { std::mem::transmute(v) }
+}
+
 fn rgb_from_oklab(lab: [f64; 3]) -> [f64; 3] {
     let l_ = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
     let m_ = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
@@ -1011,6 +1056,48 @@ struct Edge {
     v: i32,
 }
 
+// Keep vertex coordinates contiguous for independent determinant tests.
+struct Circles([Vec<f64>; 6]);
+impl Circles {
+    fn set(&mut self, i: usize, a: Pt, b: Pt, c: Pt) {
+        for (col, v) in self.0.iter_mut().zip([a.x, a.y, b.x, b.y, c.x, c.y]) {
+            col[i] = v;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn hits(&self, n: usize, d: Pt, ids: &mut Vec<usize>) -> usize {
+        use std::arch::x86_64::*;
+        let end = n / 4 * 4;
+        let dx = _mm256_set1_pd(d.x);
+        let dy = _mm256_set1_pd(d.y);
+        let mul = _mm256_mul_pd;
+        let add = _mm256_add_pd;
+        let sub = _mm256_sub_pd;
+        for i in (0..end).step_by(4) {
+            let get = |c: usize| unsafe { _mm256_loadu_pd(self.0[c][i..][..4].as_ptr()) };
+            let (ax, ay) = (sub(get(0), dx), sub(get(1), dy));
+            let (bx, by) = (sub(get(2), dx), sub(get(3), dy));
+            let (cx, cy) = (sub(get(4), dx), sub(get(5), dy));
+            let norm = |x, y| add(mul(x, x), mul(y, y));
+            let det = add(
+                sub(
+                    mul(norm(ax, ay), sub(mul(bx, cy), mul(by, cx))),
+                    mul(norm(bx, by), sub(mul(ax, cy), mul(ay, cx))),
+                ),
+                mul(norm(cx, cy), sub(mul(ax, by), mul(ay, bx))),
+            );
+            let mut bits =
+                _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(det, _mm256_setzero_pd()));
+            while bits != 0 {
+                ids.push(i + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        end
+    }
+}
+
 /// Triangulate `pts` into at most `max_tris`
 /// triangles, returning them.
 ///
@@ -1118,47 +1205,79 @@ pub fn delaunay(pts: &[Pt], max_tris: i32) -> Vec<Tri> {
         c: n + 2,
     };
     nt += 1;
-
+    #[cfg(target_arch = "x86_64")]
+    let simd = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
+    let mut circles = Circles(std::array::from_fn(|_| {
+        vec![0.; if simd { cap as usize } else { 0 }]
+    }));
+    if simd {
+        circles.set(0, sup[0], sup[1], sup[2]);
+    }
+    let mut hits = Vec::new();
     for i in 0..n {
         let p = pts[i as usize];
 
         /* Collect the cavity: every triangle whose
         circumcircle contains p. */
         let mut ne = 0usize;
-        let mut w = 0usize;
-        for t in 0..nt {
+        hits.clear();
+        #[cfg(target_arch = "x86_64")]
+        let start = if simd {
+            unsafe { circles.hits(nt, p, &mut hits) }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let start = 0;
+        for t in start..nt {
             let tri = work[t];
             if in_circle(pt_at(tri.a), pt_at(tri.b), pt_at(tri.c), p) {
-                /* Its three edges go on the list. An
-                edge shared by two cavity triangles is
-                interior and must not become a wall, so
-                it is cancelled against the copy already
-                there rather than added twice — that
-                cancellation IS the boundary
-                extraction. */
-                let e = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)];
-                for (eu, ev) in e {
-                    let mut found: Option<usize> = None;
-                    for (j, edge) in edges.iter().enumerate().take(ne) {
-                        if (edge.u == eu && edge.v == ev) || (edge.u == ev && edge.v == eu) {
-                            found = Some(j);
-                            break;
-                        }
-                    }
-                    if let Some(j) = found {
-                        ne -= 1;
-                        edges[j] = edges[ne];
-                    } else {
-                        edges[ne] = Edge { u: eu, v: ev };
-                        ne += 1;
-                    }
-                }
-            } else {
-                work[w] = work[t]; /* survives, compacted in place */
-                w += 1;
+                hits.push(t);
             }
         }
-        nt = w;
+        for &t in &hits {
+            let tri = work[t];
+            /* Its three edges go on the list. An
+            edge shared by two cavity triangles is
+            interior and must not become a wall, so
+            it is cancelled against the copy already
+            there rather than added twice — that
+            cancellation IS the boundary
+            extraction. */
+            let e = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)];
+            for (eu, ev) in e {
+                let mut found: Option<usize> = None;
+                for (j, edge) in edges.iter().enumerate().take(ne) {
+                    if (edge.u == eu && edge.v == ev) || (edge.u == ev && edge.v == eu) {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                if let Some(j) = found {
+                    ne -= 1;
+                    edges[j] = edges[ne];
+                } else {
+                    edges[ne] = Edge { u: eu, v: ev };
+                    ne += 1;
+                }
+            }
+        }
+        // Stable compaction preserves the cavity and shared-edge ordering.
+        let mut first = 0;
+        for (removed, t) in hits.iter().copied().chain(std::iter::once(nt)).enumerate() {
+            if removed > 0 && first < t {
+                work.copy_within(first..t, first - removed);
+                if simd {
+                    for col in &mut circles.0 {
+                        col.copy_within(first..t, first - removed);
+                    }
+                }
+            }
+            first = t + 1;
+        }
+        nt -= hits.len();
 
         for edge in edges.iter().take(ne) {
             if nt as i32 >= cap {
@@ -1172,6 +1291,9 @@ pub fn delaunay(pts: &[Pt], max_tris: i32) -> Vec<Tri> {
                 std::mem::swap(&mut a, &mut b);
             }
             work[nt] = Tri { a, b, c: i };
+            if simd {
+                circles.set(nt, pt_at(a), pt_at(b), p);
+            }
             nt += 1;
         }
     }
@@ -1236,6 +1358,23 @@ pub fn rasterize_rows(
     y_base: i32,
     rows: i32,
 ) {
+    spans(pts, tris, rx, ry, rw, y_base, rows, |y, l, h, t| {
+        let start = y * rw as usize;
+        chunk[start + l..start + h].fill(t as i32);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spans(
+    pts: &[Pt],
+    tris: &[Tri],
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    y_base: i32,
+    rows: i32,
+    mut paint: impl FnMut(usize, usize, usize, usize),
+) {
     if rows < 1 || rw < 1 {
         return;
     }
@@ -1268,18 +1407,41 @@ pub fn rasterize_rows(
             continue;
         }
 
+        let mut cuts = [x0; 3];
         for y in y0..=y1 {
-            let row = &mut chunk
-                [(y - y_base) as usize * rw as usize..(y - y_base + 1) as usize * rw as usize];
             let qy = (y + ry) as f64 + 0.5;
-            for x in x0..=x1 {
-                let q = Pt {
-                    x: (x + rx) as f64 + 0.5,
-                    y: qy,
+            // Each signed edge test is monotone along this scanline.
+            let (mut lo, mut hi) = (x0, x1 + 1);
+            for ((u, v), cut) in [(a, b), (b, c), (c, a)].into_iter().zip(&mut cuts) {
+                let prefix = v.y > u.y;
+                let before = |x: i32| {
+                    (cross(
+                        u,
+                        v,
+                        Pt {
+                            x: (x + rx) as f64 + 0.5,
+                            y: qy,
+                        },
+                    ) >= 0.)
+                        == prefix
                 };
-                if cross(a, b, q) >= 0.0 && cross(b, c, q) >= 0.0 && cross(c, a, q) >= 0.0 {
-                    row[x as usize] = t as i32;
+                // Adjacent rows usually cross the edge near the same column.
+                let mut l = (*cut).clamp(lo, hi);
+                while l < hi && before(l) {
+                    l += 1;
                 }
+                while l > lo && !before(l - 1) {
+                    l -= 1;
+                }
+                *cut = l;
+                if prefix {
+                    hi = l;
+                } else {
+                    lo = l;
+                }
+            }
+            if lo < hi {
+                paint((y - y_base) as usize, lo as usize, hi as usize, t);
             }
         }
     }
@@ -1500,6 +1662,43 @@ fn render_rect_inner(
         return Image::new(out_w, out_h, vec![[0.0; 4]; out_w * out_h]);
     }
 
+    let mut out = vec![[0.; 4]; out_w * out_h];
+    render_into(
+        s,
+        sw,
+        sh,
+        input_origin,
+        output_origin,
+        out_w,
+        out_h,
+        workers,
+        |x, y| decode_premul(input.pixels[y as usize * sw as usize + x as usize]),
+        &mut out,
+        out_w,
+        |p| p,
+        |row, x, p| row[x] = p,
+        |_, _| false,
+    );
+    Image::new(out_w, out_h, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_into<T: Send, P: Copy + Sync>(
+    s: Settings,
+    sw: i32,
+    sh: i32,
+    input_origin: (i32, i32),
+    output_origin: (i32, i32),
+    out_w: usize,
+    out_h: usize,
+    workers: usize,
+    read: impl Fn(i32, i32) -> [f64; 4] + Sync,
+    out: &mut [T],
+    pitch: usize,
+    pack: impl Fn([f32; 4]) -> P + Sync,
+    write: impl Fn(&mut [T], usize, P) + Sync,
+    init: impl Fn(usize, &mut [T]) -> bool + Sync,
+) {
     /* The analysis scale: from PreRender's layer size
     when the plug-in supplies it, else from the input
     itself (the preview's input IS the layer at the
@@ -1511,11 +1710,6 @@ fn render_rect_inner(
     };
     let lw = (sw + scale - 1) / scale;
     let lh = (sh + scale - 1) / scale;
-
-    /* Decode the whole checkout once, premultiplied;
-    stage 1 reduces it and stage 7 reads the originals
-    from it. */
-    let src_premul: Vec<[f64; 4]> = input.pixels.iter().map(|p| decode_premul(*p)).collect();
 
     /* ---- stage 1: decode into the working space, reduced ---- */
     let mut plane = vec![[0.0f64; 4]; lw as usize * lh as usize];
@@ -1539,9 +1733,43 @@ fn render_rect_inner(
                     one give the same triangle colour. */
                     let mut acc = [0.0f64; 4];
                     let mut ns = 0i32;
+                    #[cfg(target_arch = "x86_64")]
+                    if s.space == Space::Oklab
+                        && sx1 - sx0 == 4
+                        && std::is_x86_feature_detected!("avx2")
+                    {
+                        for sy in sy0..sy1 {
+                            let samples = std::array::from_fn(|i| read(sx0 + i as i32, sy));
+                            if samples
+                                .iter()
+                                .all(|q| q[3] == 1. && q[..3].iter().all(|&v| v >= 0.))
+                            {
+                                let channels = unsafe { lab4(samples) };
+                                for i in 0..4 {
+                                    for c in 0..3 {
+                                        acc[c] += channels[c][i];
+                                    }
+                                    acc[3] += 1.;
+                                }
+                            } else {
+                                for mut q in samples {
+                                    unpremul(&mut q);
+                                    let v = oklab_from_rgb([q[0], q[1], q[2]]);
+                                    for c in 0..3 {
+                                        acc[c] += v[c];
+                                    }
+                                    acc[3] += q[3];
+                                }
+                            }
+                            ns += 4;
+                        }
+                        let k = 1. / ns as f64;
+                        *cell = acc.map(|v| v * k);
+                        continue;
+                    }
                     for sy in sy0..sy1 {
                         for sx in sx0..sx1 {
-                            let q = src_premul[sy as usize * sw as usize + sx as usize];
+                            let q = read(sx, sy);
                             /* Straight colour, not
                             premultiplied. The mesh is an
                             approximation of what the
@@ -1629,19 +1857,8 @@ fn render_rect_inner(
     let bx0 = output_origin.0 - input_origin.0;
     let by0 = output_origin.1 - input_origin.1;
     let rx = (bx0 - 1).max(0);
-    let ry = (by0 - 1).max(0);
     let rx1 = (bx0 + out_w as i32 + 1).min(sw);
-    let ry1 = (by0 + out_h as i32 + 1).min(sh);
     let rw = (rx1 - rx).max(0);
-    let rh = (ry1 - ry).max(0);
-    let mut id_hi = vec![-1i32; rw as usize * rh as usize];
-    if rw > 0 && rh > 0 {
-        for_each_row_chunk(&mut id_hi, rw as usize, workers, |y0, chunk| {
-            let rows = (chunk.len() / rw as usize) as i32;
-            rasterize_rows(&pts_hi, &tris, chunk, rx, ry, rw, y0 as i32, rows);
-        });
-    }
-
     /* ---- stage 7: shade ---- */
     let draw_fill = s.output != Output::Wireframe;
     let draw_wire = s.output != Output::Flat;
@@ -1649,22 +1866,133 @@ fn render_rect_inner(
     let wire = s.wire_color;
     let space = s.space;
 
-    let mut out = vec![[0.0f32; 4]; out_w * out_h];
-    for_each_row_chunk(&mut out, out_w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(out_w).enumerate() {
+    let palette: Vec<_> = avg
+        .iter()
+        .map(|q| {
+            let [r, g, b] = from_space([q[0], q[1], q[2]], space);
+            [r, g, b, q[3]]
+        })
+        .collect();
+    let flat: Vec<_> = if draw_fill && amount >= 1. {
+        palette
+            .iter()
+            .map(|&q| {
+                let mut v = q;
+                premul(&mut v);
+                pack(encode(v))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let wires: Vec<_> = if draw_wire && amount >= 1. {
+        avg.iter()
+            .map(|q| {
+                let mut v = [wire[0], wire[1], wire[2], q[3]];
+                premul(&mut v);
+                pack(encode(v))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let empty = pack([0.; 4]);
+    ae_plugin_kit::parallel::par_rows(out, pitch, 64, workers, |y0, chunk| {
+        // A full-strength flat fill can overwrite the original in triangle order.
+        if !draw_wire
+            && amount >= 1.
+            && bx0 == 0
+            && by0 == 0
+            && out_w == sw as usize
+            && out_h == sh as usize
+            && init(y0, chunk)
+        {
+            spans(
+                &pts_hi,
+                &tris,
+                0,
+                0,
+                sw,
+                y0 as i32,
+                chunk.len().div_ceil(pitch) as i32,
+                |y, l, h, t| {
+                    let row = &mut chunk[y * pitch..];
+                    let color = flat[t];
+                    for x in l..h {
+                        write(row, x, color);
+                    }
+                },
+            );
+            return;
+        }
+        let top = by0 + y0 as i32;
+        let ry = (top - 1).max(0);
+        let rh = ((top + chunk.len().div_ceil(pitch) as i32 + 1).min(sh) - ry).max(0);
+        let mut id_hi = vec![-1; rw as usize * rh as usize];
+        rasterize_rows(&pts_hi, &tris, &mut id_hi, rx, ry, rw, 0, rh);
+        for (dy, row) in chunk.chunks_mut(pitch).enumerate() {
             let y = y0 + dy;
             let sy = by0 + y as i32;
             let by = sy - ry;
-            for (x, cell_out) in row.iter_mut().enumerate() {
+            if bx0 == rx && rw as usize == out_w && by >= 0 && by < rh {
+                let ids = &id_hi[by as usize * out_w..][..out_w];
+                if amount >= 1. && draw_wire && ids.iter().all(|&t| t >= 0) {
+                    let above = &id_hi[by.saturating_sub(1).max(0) as usize * out_w..][..out_w];
+                    let below = &id_hi[(by + 1).min(rh - 1) as usize * out_w..][..out_w];
+                    for (x, &t) in ids.iter().enumerate() {
+                        let edge = above[x] != t
+                            || below[x] != t
+                            || ids[x.saturating_sub(1)] != t
+                            || ids[(x + 1).min(out_w - 1)] != t;
+                        let color = if edge {
+                            wires[t as usize]
+                        } else if draw_fill {
+                            flat[t as usize]
+                        } else {
+                            empty
+                        };
+                        write(row, x, color);
+                    }
+                    continue;
+                }
+                if !draw_wire {
+                    for (x, &t) in ids.iter().enumerate() {
+                        if t >= 0 && amount >= 1. {
+                            write(row, x, flat[t as usize]);
+                            continue;
+                        }
+                        let o = read(bx0 + x as i32, sy);
+                        let mut color = o;
+                        if t >= 0 {
+                            color = palette[t as usize];
+                            if o[3] == 1. && color[3] == 1. {
+                                let channel = |k: usize| lerp(o[k], color[k], amount) as f32;
+                                write(row, x, pack([channel(0), channel(1), channel(2), 1.]));
+                                continue;
+                            }
+                            premul(&mut color);
+                            for k in 0..4 {
+                                color[k] = lerp(o[k], color[k], amount);
+                            }
+                        }
+                        write(row, x, pack(encode(color)));
+                    }
+                    continue;
+                }
+            }
+            for x in 0..out_w {
                 let sx = bx0 + x as i32;
                 let bx = sx - rx;
 
                 /* The original, premultiplied; empty
                 outside the checked-out input. */
-                let o = if sx >= 0 && sy >= 0 && sx < sw && sy < sh {
-                    src_premul[sy as usize * sw as usize + sx as usize]
-                } else {
-                    [0.0; 4]
+                let o = || {
+                    if sx >= 0 && sy >= 0 && sx < sw && sy < sh {
+                        read(sx, sy)
+                    } else {
+                        [0.0; 4]
+                    }
                 };
 
                 let t = if rw > 0 && bx >= 0 && by >= 0 && bx < rw && by < rh {
@@ -1673,6 +2001,17 @@ fn render_rect_inner(
                     -1
                 };
 
+                if amount >= 1. && t >= 0 && t < ntris {
+                    let color = if draw_wire && is_wire(&id_hi, rw, rh, bx, by) {
+                        wires[t as usize]
+                    } else if draw_fill {
+                        flat[t as usize]
+                    } else {
+                        empty
+                    };
+                    write(row, x, color);
+                    continue;
+                }
                 let mut p4: [f64; 4];
                 /* No `cnt[t] > 0` here: average gives
                 every triangle a colour, falling back
@@ -1680,11 +2019,7 @@ fn render_rect_inner(
                 sample. The only way to have no colour
                 is to have no triangle. */
                 if draw_fill && t >= 0 && t < ntris {
-                    let rgb = from_space(
-                        [avg[t as usize][0], avg[t as usize][1], avg[t as usize][2]],
-                        space,
-                    );
-                    p4 = [rgb[0], rgb[1], rgb[2], avg[t as usize][3]];
+                    p4 = palette[t as usize];
                 } else if draw_fill {
                     /* No triangle owns this pixel.
                     Should not happen — the border ring
@@ -1694,7 +2029,7 @@ fn render_rect_inner(
                     instead of punching a hole. The
                     original stores the source verbatim
                     here, bypassing the Amount blend. */
-                    *cell_out = encode(o);
+                    write(row, x, pack(encode(o())));
                     continue;
                 } else {
                     /* Wireframe only: everything that is
@@ -1722,7 +2057,7 @@ fn render_rect_inner(
                     if t >= 0 && t < ntris {
                         p4[3] = avg[t as usize][3];
                     } else if !draw_fill {
-                        p4[3] = o[3];
+                        p4[3] = o()[3];
                     }
                 }
 
@@ -1731,16 +2066,16 @@ fn render_rect_inner(
                 premultiplied. */
                 premul(&mut p4);
                 if amount < 1.0 {
+                    let o = o();
                     for k in 0..4 {
                         p4[k] = lerp(o[k], p4[k], amount);
                     }
                 }
 
-                *cell_out = encode(p4);
+                write(row, x, pack(encode(p4)));
             }
         }
     });
-    Image::new(out_w, out_h, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2732,6 +3067,61 @@ mod tests {
             let t = std::time::Instant::now();
             let _ = render(s, &img);
             eprintln!("BENCH {name}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn shared_edges_match_individual_cross_tests() {
+        let pts = [
+            Pt { x: 0.5, y: 0.5 },
+            Pt { x: 128.5, y: 0.5 },
+            Pt { x: 128.5, y: 128.5 },
+            Pt { x: 0.5, y: 128.5 },
+        ];
+        let tris = [Tri { a: 0, b: 1, c: 2 }, Tri { a: 0, b: 2, c: 3 }];
+        let mut ids = vec![-1; 130 * 130];
+        rasterize(&pts, &tris, &mut ids, 130, 130);
+        for (i, &id) in ids.iter().enumerate() {
+            let p = Pt {
+                x: (i % 130) as f64 + 0.5,
+                y: (i / 130) as f64 + 0.5,
+            };
+            let mut expected = -1;
+            for (t, tri) in tris.iter().enumerate() {
+                let [a, b, c] = [tri.a, tri.b, tri.c].map(|v| pts[v as usize]);
+                if cross(a, b, p) >= 0. && cross(b, c, p) >= 0. && cross(c, a, p) >= 0. {
+                    expected = t as i32;
+                }
+            }
+            assert_eq!(id, expected);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lab_vectors_match_scalar_bits() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 0..256 {
+            let x = (n as f32 / 255.) as f64;
+            let samples = [
+                [0., 0., 0., 1.],
+                [x, 0., 1., 1.],
+                [1., x, x, 1.],
+                [x, x, x, 1.],
+            ];
+            let channels = unsafe { lab4(samples) };
+            for (i, &[r, g, b, _]) in samples.iter().enumerate() {
+                for (c, v) in oklab_from_rgb([r, g, b]).into_iter().enumerate() {
+                    assert_eq!(v.to_bits(), channels[c][i].to_bits());
+                }
+            }
         }
     }
 }

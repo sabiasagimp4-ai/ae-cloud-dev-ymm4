@@ -1,0 +1,82 @@
+namespace xdog
+
+// Independent columns share the same tap order.
+@export("fx_convolve") pub fn convolve(src: [f32], weights: [f32], mut dst: [f32]) -> i32 {
+    let x: u64 = 0
+    while x + 8 <= dst.len() {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..weights.len() {
+            sum += std.simd.f32x8.splat(weights[i]) * std.simd.f32x8.load_slice(src, x+i)
+        }
+        sum.store_slice(mut dst, x)
+        x += 8
+    }
+    while x < dst.len() {
+        let v: f32 = 0.0
+        for i in 0..weights.len() { v += weights[i] * src[x+i] }
+        dst[x] = v
+        x += 1
+    }
+    0
+}
+
+@export("fx_wide") pub fn wide(src: [f32], weights: [f32], mut dst: [f32]) -> i32 {
+    let x: u64 = 0
+    while x + 96 <= dst.len() {
+        let s0 = std.simd.f32x8.splat(0.0)
+        let s1 = std.simd.f32x8.splat(0.0)
+        let s2 = std.simd.f32x8.splat(0.0)
+        let s3 = std.simd.f32x8.splat(0.0)
+        let s4 = std.simd.f32x8.splat(0.0)
+        let s5 = std.simd.f32x8.splat(0.0)
+        let s6 = std.simd.f32x8.splat(0.0)
+        let s7 = std.simd.f32x8.splat(0.0)
+        let s8 = std.simd.f32x8.splat(0.0)
+        let s9 = std.simd.f32x8.splat(0.0)
+        let s10 = std.simd.f32x8.splat(0.0)
+        let s11 = std.simd.f32x8.splat(0.0)
+        for i in 0..weights.len() {
+            let k = std.simd.f32x8.splat(weights[i])
+            s0 += k * std.simd.f32x8.load_slice(src, x+i+0)
+            s1 += k * std.simd.f32x8.load_slice(src, x+i+8)
+            s2 += k * std.simd.f32x8.load_slice(src, x+i+16)
+            s3 += k * std.simd.f32x8.load_slice(src, x+i+24)
+            s4 += k * std.simd.f32x8.load_slice(src, x+i+32)
+            s5 += k * std.simd.f32x8.load_slice(src, x+i+40)
+            s6 += k * std.simd.f32x8.load_slice(src, x+i+48)
+            s7 += k * std.simd.f32x8.load_slice(src, x+i+56)
+            s8 += k * std.simd.f32x8.load_slice(src, x+i+64)
+            s9 += k * std.simd.f32x8.load_slice(src, x+i+72)
+            s10 += k * std.simd.f32x8.load_slice(src, x+i+80)
+            s11 += k * std.simd.f32x8.load_slice(src, x+i+88)
+        }
+        s0.store_slice(mut dst, x+0)
+        s1.store_slice(mut dst, x+8)
+        s2.store_slice(mut dst, x+16)
+        s3.store_slice(mut dst, x+24)
+        s4.store_slice(mut dst, x+32)
+        s5.store_slice(mut dst, x+40)
+        s6.store_slice(mut dst, x+48)
+        s7.store_slice(mut dst, x+56)
+        s8.store_slice(mut dst, x+64)
+        s9.store_slice(mut dst, x+72)
+        s10.store_slice(mut dst, x+80)
+        s11.store_slice(mut dst, x+88)
+        x += 96
+    }
+    while x + 8 <= dst.len() {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..weights.len() {
+            sum += std.simd.f32x8.splat(weights[i]) * std.simd.f32x8.load_slice(src, x+i)
+        }
+        sum.store_slice(mut dst, x)
+        x += 8
+    }
+    while x < dst.len() {
+        let v: f32 = 0.0
+        for i in 0..weights.len() { v += weights[i] * src[x+i] }
+        dst[x] = v
+        x += 1
+    }
+    0
+}

@@ -1,0 +1,20 @@
+namespace stippling
+
+@export("fx_filter") pub fn filter(src: [f64], weights: [f64], mut dst: [f64]) -> i32 {
+    let x: u64 = 0
+    while x + 4 <= dst.len() {
+        let sum = std.simd.f64x4.splat(0.0)
+        for i in 0..weights.len() {
+            sum += std.simd.f64x4.splat(weights[i]) * std.simd.f64x4.load_slice(src, x+i)
+        }
+        sum.store_slice(mut dst, x)
+        x += 4
+    }
+    while x < dst.len() {
+        let v: f64 = 0.0
+        for i in 0..weights.len() { v += weights[i] * src[x+i] }
+        dst[x] = v
+        x += 1
+    }
+    0
+}

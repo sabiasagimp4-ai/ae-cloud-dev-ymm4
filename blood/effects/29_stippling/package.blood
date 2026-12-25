@@ -1,0 +1,4 @@
+Package {
+    name: "stippling"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

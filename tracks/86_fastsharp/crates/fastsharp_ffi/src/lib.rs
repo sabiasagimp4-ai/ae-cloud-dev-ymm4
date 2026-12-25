@@ -21,6 +21,7 @@
 #[allow(dead_code)]
 #[path = "../../fastsharp_plugin/src/effect.rs"]
 mod effect;
+mod rows;
 
 /// Frame buffers are kept from one frame to the next.
 #[global_allocator]
@@ -30,7 +31,7 @@ static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
+use ae_plugin_kit::host_pixels::{decode_rgba32f, encode_rgba32f};
 use effect::Settings;
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
@@ -237,28 +238,20 @@ unsafe fn process_inner(
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     let settings = settings_from(params, params_len);
-    let decoded = match format {
-        ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
-        _ => {
-            // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
-            // the float format (Direct2D map pitch is 4-byte aligned, and
-            // hosts must not pass unaligned buffers); length in f32 units
-            // is in_len / 4, exact because strides are multiples of 4.
-            let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
-            decode_rgba32f(floats, in_stride / 4, w, h)
-        }
-    };
-    let rendered = effect::render(settings, &decoded);
-    // SAFETY: same guarantee as the input buffer.
-    let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
-    match format {
-        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
-        _ => {
-            // SAFETY: same alignment contract as the input side.
-            let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-            encode_rgba32f(&rendered, floats, out_stride / 4);
-        }
+    if format == ONMK_FORMAT_BGRA8_PREMULT {
+        let (from, to) = (in_ptr as usize, out_ptr as usize);
+        let copy = (from < to + out_len && to < from + in_len).then(|| input.to_vec());
+        let src = copy.as_deref().unwrap_or(input);
+        // Overlapping input has been copied before the first write.
+        let dst = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        rows::render(settings, src, in_stride, dst, out_stride, w, h);
+        return ONMK_OK;
     }
+    // Float buffers are aligned by the host contract.
+    let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
+    let rendered = effect::render(settings, &decode_rgba32f(floats, in_stride / 4, w, h));
+    let output = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
+    encode_rgba32f(&rendered, output, out_stride / 4);
     ONMK_OK
 }
 

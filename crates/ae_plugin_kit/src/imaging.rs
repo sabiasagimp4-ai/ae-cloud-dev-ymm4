@@ -840,3 +840,43 @@ mod tests {
         assert_eq!(out[1], [4.0]);
     }
 }
+
+/// Reflect the halo once per row, keeping each output's taps in source order.
+pub fn blur_reflected_f64(src: &[f64], w: usize, h: usize, kernel: &[f64]) -> Vec<f64> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let r = kernel.len() / 2;
+    let mut tmp = vec![0.; w * h];
+    let mut padded = vec![0.; w + 2 * r];
+    let halo: Vec<_> = (0..r)
+        .map(|x| {
+            (
+                reflect_index(x as isize - r as isize, w),
+                reflect_index((w + x) as isize, w),
+            )
+        })
+        .collect();
+    for (input, row) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+        padded[r..r + w].copy_from_slice(input);
+        for (x, &(left, right)) in halo.iter().enumerate() {
+            padded[x] = input[left];
+            padded[r + w + x] = input[right];
+        }
+        for (tap, &weight) in kernel.iter().enumerate() {
+            for (sum, &v) in row.iter_mut().zip(&padded[tap..tap + w]) {
+                *sum += weight * v;
+            }
+        }
+    }
+    let mut out = vec![0.; w * h];
+    for (y, row) in out.chunks_exact_mut(w).enumerate() {
+        for (tap, &weight) in kernel.iter().enumerate() {
+            let sy = reflect_index((y + tap) as isize - r as isize, h);
+            for (sum, &v) in row.iter_mut().zip(&tmp[sy * w..][..w]) {
+                *sum += weight * v;
+            }
+        }
+    }
+    out
+}

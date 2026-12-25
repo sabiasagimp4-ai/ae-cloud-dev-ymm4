@@ -1,0 +1,54 @@
+diff --git a/tracks/86_fastsharp/crates/fastsharp_plugin/src/effect.rs b/tracks/86_fastsharp/crates/fastsharp_plugin/src/effect.rs
+index 6f048eb..74793ab 100644
+--- a/tracks/86_fastsharp/crates/fastsharp_plugin/src/effect.rs
++++ b/tracks/86_fastsharp/crates/fastsharp_plugin/src/effect.rs
+@@ -256,33 +256,22 @@ fn extract_rgb(input: &Image) -> Vec<[f32; 3]> {
+ /// anchored at column 0, so the arithmetic is the same no
+ /// matter who computes the row.
+ fn box_row(src: &[[f32; 3]], dst: &mut [[f32; 3]], r: usize, inv: f32) {
+-    let w = src.len();
+-    let box_w = 2 * r + 1;
+-    // Direct window sum at column x, offsets ascending.
+-    let direct = |x: usize, sum: &mut [f32; 3]| {
+-        *sum = [0.0; 3];
+-        for k in 0..box_w {
+-            let xi = (x + k).saturating_sub(r).min(w - 1);
+-            sum[0] += src[xi][0];
+-            sum[1] += src[xi][1];
+-            sum[2] += src[xi][2];
+-        }
+-    };
+-    let mut sum = [0.0f32; 3];
+-    direct(0, &mut sum);
+-    for x in 0..w {
+-        if x > 0 {
+-            if x % RESTART_H == 0 {
+-                direct(x, &mut sum);
+-            } else {
+-                let add = src[(x + r).min(w - 1)];
+-                let sub = src[(x - 1).saturating_sub(r)];
+-                sum[0] += add[0] - sub[0];
+-                sum[1] += add[1] - sub[1];
+-                sum[2] += add[2] - sub[2];
+-            }
+-        }
+-        dst[x] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
++    extern "C" {
++        fn fx_box_row(src: *const f32, n: usize, dst: *mut f32, m: usize, r: u64, inv: f32) -> i32;
++    }
++    assert_eq!(src.len(), dst.len());
++    unsafe {
++        assert_eq!(
++            fx_box_row(
++                src.as_ptr().cast(),
++                src.len() * 3,
++                dst.as_mut_ptr().cast(),
++                dst.len() * 3,
++                r as u64,
++                inv
++            ),
++            0
++        );
+     }
+ }
+ 

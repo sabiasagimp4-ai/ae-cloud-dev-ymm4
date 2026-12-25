@@ -1,0 +1,4 @@
+Package {
+    name: "trimesh"
+    ffi: Ffi { symbols: ["fx_*"] }
+}
