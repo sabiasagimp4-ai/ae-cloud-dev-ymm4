@@ -57,6 +57,7 @@ use ae_plugin_kit::imaging::gaussian_kernel;
 use ae_plugin_kit::imaging::weigh::{weigh_along, weigh_lines};
 use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
 use ae_plugin_kit::simd::with_avx2;
+use std::ops::Range;
 
 /// Largest Smooth (bilateral passes).
 pub const MAX_SMOOTH: u32 = 10;
@@ -318,10 +319,13 @@ fn range_weight(lut: &[[f32; 2]; RANGE_LUT_STEPS], d: f32) -> f32 {
 //
 // The weight of a pair of pixels is the same seen from both ends (the
 // range weight depends on the squared difference), so only the 40
-// offsets after the centre are weighed, eight pixels at a time, and the
-// weights are kept for as many rows as the window reaches back. The sums
-// run for 32 pixels at once, each in its window's order. The image is
-// worked on in strips so that all of this stays in the second-level cache.
+// offsets after the centre are weighed, eight pixels at a time, with less
+// work where the values in reach are close together. Going
+// down the rows, the nine offsets that lead `dy` rows down are taps of
+// the row itself and, turned around, of the row below: both add them
+// right away. Every row still gets its window's taps from top to bottom
+// and from left to right, and all working rows stay in the first-level
+// cache, because the image is worked on in strips.
 
 const R: usize = BILATERAL_RADIUS as usize;
 /// Width of the window.
@@ -335,56 +339,183 @@ const PAD: usize = 16;
 const STRIDE: usize = STRIP + 2 * PAD;
 /// Pixels summed at once.
 const LANES: usize = 32;
-/// Rows of kept weights: a row of ones for the centre, and for every
-/// offset that reaches `dy` rows down `dy + 1` rows.
-const KEPT: usize = 1 + R + D * (R * (R + 3) / 2);
+/// Rows of a strip that are kept: the pairs reach `R` rows down, and the
+/// windows of the pixels there `R` more.
+const KEPT: usize = 3 * R + 1;
 
-/// The row of kept weights for the offset (`dx`, `dy`) (`dy` > 0, or 0
-/// and `dx` > 0) of the pixels in row `y`.
-fn kept_row(dx: isize, dy: usize, y: usize) -> usize {
-    if dy == 0 {
-        dx as usize
-    } else {
-        let across = (dx + R as isize) as usize;
-        1 + R + D * (dy * (dy + 1) / 2 - 1) + across * (dy + 1) + y % (dy + 1)
+/// Row `y` of the ring.
+fn ring_at(y: usize) -> usize {
+    y % KEPT * STRIDE
+}
+
+/// The lowest and the highest value within `R` columns of eight.
+type Spread = (f32, f32);
+/// The first eight columns with a [`Spread`], and their number.
+const FIRST: usize = PAD - 8;
+const CELLS: usize = STRIP / 8 + 2;
+/// Pixels weighed with the same code.
+const BLOCK: usize = 16;
+
+/// The spreads of a row of a strip, joined for every block and for every
+/// group of [`LANES`] pixels. Unlimited if a value is not finite.
+#[derive(Clone, Copy)]
+struct Spreads {
+    groups: [Spread; STRIP / LANES],
+    blocks: [Spread; CELLS / (BLOCK / 8)],
+}
+
+impl Spreads {
+    const NONE: Self = Self {
+        groups: [(0.0, 0.0); STRIP / LANES],
+        blocks: [(0.0, 0.0); CELLS / (BLOCK / 8)],
+    };
+
+    #[inline(always)]
+    fn of(row: &[f32; STRIDE]) -> Self {
+        let mut finite = true;
+        for v in row {
+            finite &= v.is_finite();
+        }
+        let mut cells = [(0.0, 0.0); CELLS];
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let v = &row[FIRST + i * 8 - R..][..8 + 2 * R];
+            // Halved until one is left.
+            let (mut lo, mut hi) = ([0.0f32; 8], [0.0f32; 8]);
+            for i in 0..8 {
+                lo[i] = min(v[i], v[i + 8]);
+                hi[i] = max(v[i], v[i + 8]);
+            }
+            for n in [4, 2, 1] {
+                for i in 0..n {
+                    lo[i] = min(lo[i], lo[i + n]);
+                    hi[i] = max(hi[i], hi[i + n]);
+                }
+            }
+            *cell = (lo[0], hi[0]);
+            if !finite {
+                *cell = (f32::NEG_INFINITY, f32::INFINITY);
+            }
+        }
+        let mut s = Self::NONE;
+        for (block, cells) in s.blocks.iter_mut().zip(cells.chunks_exact(BLOCK / 8)) {
+            *block = join(cells[0], cells[1]);
+        }
+        for (group, c) in s.groups.iter_mut().zip(cells[1..].chunks_exact(LANES / 8)) {
+            *group = join(join(c[0], c[1]), join(c[2], c[3]));
+        }
+        s
     }
 }
 
-/// One pass over all channels of `src`: `rows` (from row `y0`, laid out as in
-/// [`Planes`]) of the result. `weigh(a, b, out, s)` stores `s * range_weight(b - a)` in blocks
-/// of eight; `sum(ring, kept, at)` is the weighted mean of 32 pixels whose
-/// samples and weights start at `at`.
+// Without the NaN handling of `f32::min` and `f32::max`.
+#[inline(always)]
+fn min(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+fn max(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+fn join(a: Spread, b: Spread) -> Spread {
+    (min(a.0, b.0), max(a.1, b.1))
+}
+
+/// How far up the range-weight table the pairs of a block reach.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// All in the first segment.
+    First,
+    /// All in the first eight.
+    Near,
+    Far,
+}
+
+impl Reach {
+    #[inline(always)]
+    fn of((lo, hi): Spread) -> Self {
+        // Not below any `d * d * RANGE_X` of the block: every operation
+        // rounds monotonically.
+        let d = hi - lo;
+        match d * d * RANGE_X {
+            x if x < 1.0 => Self::First,
+            x if x < 8.0 => Self::Near,
+            _ => Self::Far,
+        }
+    }
+}
+
+/// Where the pixels, their partners `dx` columns to the right and the
+/// weights of a block are.
+struct Pairs {
+    /// `dx + R` for the offsets.
+    offsets: Range<usize>,
+    upper: usize,
+    /// For `dx` 0.
+    lower: usize,
+    x: usize,
+}
+
+/// Weighted sums and sums of the weights, for a row of a strip.
+#[derive(Clone, Copy)]
+struct Sums {
+    acc: [f32; STRIP],
+    total: [f32; STRIP],
+}
+
+/// Where the samples and the weights of nine taps start.
+type Taps = [(usize, usize); D];
+
+/// One pass over all channels of `src`: `rows` (from row `y0`, laid out
+/// as in [`Planes`]) of the result. `weigh(samples, weights, pairs, reach,
+/// spatial)` weighs the pairs of a block, with the nine spatial weights for
+/// `dx` from `-R`; `add(samples, weights, taps, sums, groups)` adds nine
+/// taps for those groups of 32 pixels.
 #[inline(always)]
 fn bilateral_rows(
     src: &Planes,
     y0: usize,
     rows: &mut [f32],
     spatial: &[f32; TAPS],
-    weigh: impl Fn(&[f32], &[f32], &mut [f32], f32),
-    sum: impl Fn(&[f32], &[f32], &[(usize, usize); TAPS]) -> [f32; LANES],
+    weigh: impl Fn(&[f32], &mut [f32], Pairs, Reach, &[f32]),
+    add: impl Fn(&[f32], &[f32], &Taps, &mut Sums, Range<usize>),
 ) {
-    // The strip's rows inside the window.
-    let mut ring = vec![0.0f32; D * STRIDE];
-    let mut kept = vec![1.0f32; KEPT * STRIDE];
+    let mut ring = vec![0.0f32; KEPT * STRIDE];
+    // The weights of nine offsets, and ones for the centre.
+    let mut weights = [1.0f32; (D + 1) * STRIDE];
+    let mut sums = [Sums {
+        acc: [0.0; STRIP],
+        total: [0.0; STRIP],
+    }; R + 1];
     let (w, h) = (src.w, src.h);
     let height = rows.len() / (3 * w);
-    let r = R as isize;
-    // Flat areas (backgrounds, transparent frames) skip most of the work:
-    // for every row in the ring and every 32 pixels, the bits of the one
-    // finite value that they and the `R` columns around them have, or this.
-    const MIXED: u32 = u32::MAX;
-    let mut flat = [[MIXED; STRIP / LANES]; D];
-    // The last flat window's value and mean.
-    let mut last = (MIXED, 0.0f32);
+    let mut spread = [Spreads::NONE; KEPT];
+    // Flat areas (backgrounds, transparent frames) skip the work. The last
+    // flat window's value and mean:
+    let mut last = (f32::NAN, 0.0f32);
     for (c, x0) in (0..3).flat_map(|c| (0..w).step_by(STRIP).map(move |x0| (c, x0))) {
         let cols = STRIP.min(w - x0);
+        let groups = cols.div_ceil(LANES);
         let mut filled = 0;
+        // The groups of a row that need sums, for the rows in `sums`: from
+        // the first to the last one whose window is not flat.
+        let mut busy: [Range<usize>; R + 1] = std::array::from_fn(|_| 0..0);
         // Strip row t is image row y0 + t - R, clamped to the image.
         for t in 0..height + R {
-            while filled <= t + R {
+            while filled <= t + 2 * R {
                 let sy = (y0 + filled).saturating_sub(R).min(h - 1);
                 let line = src.row(c, sy);
-                let to = &mut ring[filled % D * STRIDE..][..STRIDE];
+                let to = &mut ring[ring_at(filled)..][..STRIDE];
                 if x0 >= PAD && x0 + STRIP + PAD <= w {
                     to.copy_from_slice(&line[x0 - PAD..][..STRIDE]);
                 } else {
@@ -392,80 +523,110 @@ fn bilateral_rows(
                         *v = line[(x0 + x).saturating_sub(PAD).min(w - 1)];
                     }
                 }
-                for (g, flat) in flat[filled % D].iter_mut().enumerate() {
-                    let around = &to[PAD + g * LANES - R..][..LANES + 2 * R];
-                    let first = around[0].to_bits();
-                    let differ = around.iter().fold(0, |d, v| d | (v.to_bits() ^ first));
-                    *flat = if differ == 0 && around[0].is_finite() {
-                        first
-                    } else {
-                        MIXED
-                    };
+                if let Some(row) = to.first_chunk() {
+                    spread[filled % KEPT] = Spreads::of(row);
                 }
                 filled += 1;
+                // The row whose window is complete now.
+                if let Some(y) = (filled - 1).checked_sub(R).filter(|&y| y >= R) {
+                    let (mut first, mut end) = (groups, groups);
+                    for g in 0..groups {
+                        let mut window = spread[y % KEPT].groups[g];
+                        for y in y - R..=y + R {
+                            window = join(window, spread[y % KEPT].groups[g]);
+                        }
+                        if window.0 != window.1 {
+                            first = first.min(g);
+                            end = g + 1;
+                        }
+                    }
+                    busy[y % (R + 1)] = first..end;
+                }
             }
-            let value = flat[t % D][0];
-            let same = |row: usize| flat[row % D] == [value; STRIP / LANES];
-            let all_flat = value != MIXED && (t..=t + R).all(same);
             // The rows above the first one only matter to windows below.
             for dy in R.saturating_sub(t)..=R {
-                for dx in if dy == 0 { 1 } else { -r }..=r {
-                    // The pixels whose window, or whose partner's window,
-                    // is in the strip.
-                    let a = PAD - dx.max(0) as usize;
-                    let n = (cols + dx.unsigned_abs()).next_multiple_of(8);
-                    let s = spatial[(dy + R) * D + (dx + r) as usize];
-                    let to = &mut kept[kept_row(dx, dy, t) * STRIDE + a..][..n];
-                    if all_flat {
-                        // The range weight of equal values is 1.
-                        to.fill(s);
-                        continue;
-                    }
-                    weigh(
-                        &ring[t % D * STRIDE + a..][..n],
-                        &ring[((t + dy) % D * STRIDE + a).wrapping_add_signed(dx)..][..n],
-                        to,
-                        s,
-                    );
+                let own = if t < R {
+                    0..0
+                } else {
+                    busy[t % (R + 1)].clone()
+                };
+                let below = if dy == 0 {
+                    0..0
+                } else {
+                    busy[(t + dy) % (R + 1)].clone()
+                };
+                if dy == R {
+                    sums[(t + dy) % (R + 1)] = Sums {
+                        acc: [0.0; STRIP],
+                        total: [0.0; STRIP],
+                    };
+                }
+                let both = match (own.is_empty(), below.is_empty()) {
+                    (true, true) => continue,
+                    (true, false) => below.clone(),
+                    (false, true) => own.clone(),
+                    _ => own.start.min(below.start)..own.end.max(below.end),
+                };
+                // Pixels left and right of the busy ones are partners, too.
+                let from = PAD + both.start * LANES - 8;
+                for x in (from..PAD + both.end * LANES + 8).step_by(BLOCK) {
+                    let pairs = Pairs {
+                        offsets: if dy == 0 { R + 1 } else { 0 }..D,
+                        upper: ring_at(t) + x,
+                        lower: ring_at(t + dy) + x,
+                        x,
+                    };
+                    let row = |y: usize| spread[y % KEPT].blocks[(x - FIRST) / BLOCK];
+                    let reach = Reach::of(join(row(t), row(t + dy)));
+                    let spatial = &spatial[(dy + R) * D..][..D];
+                    weigh(&ring, &mut weights, pairs, reach, spatial);
+                }
+                // The weight of a pair is stored at its upper (left) pixel.
+                let upward = |i: usize| {
+                    let v = ring_at(t) + PAD - R + i;
+                    (v, (D - 1 - i) * STRIDE + PAD - R + i)
+                };
+                let downward = |i: usize| {
+                    let v = ring_at(t + dy) + PAD - R + i;
+                    (v, i * STRIDE + PAD)
+                };
+                let own_taps: Taps = std::array::from_fn(|i| match (dy, i) {
+                    (0, i) if i < R => upward(i),
+                    (0, R) => (downward(R).0, D * STRIDE + PAD),
+                    _ => downward(i),
+                });
+                add(&ring, &weights, &own_taps, &mut sums[t % (R + 1)], own);
+                if dy > 0 {
+                    let taps = std::array::from_fn(upward);
+                    add(&ring, &weights, &taps, &mut sums[(t + dy) % (R + 1)], below);
                 }
             }
             if t < R {
                 continue;
             }
-            // Where each tap's samples and weights start.
-            let taps: [(usize, usize); TAPS] = std::array::from_fn(|i| {
-                let (dy, dx) = (i as isize / D as isize - r, i as isize % D as isize - r);
-                let row = t.wrapping_add_signed(dy);
-                let v = (row % D * STRIDE + PAD).wrapping_add_signed(dx);
-                let k = if (dy, dx) == (0, 0) {
-                    PAD
-                } else if (dy, dx) > (0, 0) {
-                    kept_row(dx, dy as usize, t) * STRIDE + PAD
-                } else {
-                    // The pair as its upper (left) pixel sees it.
-                    (kept_row(-dx, -dy as usize, row) * STRIDE + PAD).wrapping_add_signed(dx)
-                };
-                (v, k)
-            });
             let out = &mut rows[((t - R) * 3 + c) * w + x0..][..cols];
-            for (g, out) in out.chunks_mut(LANES).enumerate() {
-                let value = flat[t % D][g];
-                if value != MIXED && flat.iter().all(|row| row[g] == value) {
-                    if last.0 != value {
-                        let v = f32::from_bits(value);
-                        let sums = spatial.iter().fold((0.0f32, 0.0f32), |(acc, total), &s| {
-                            (acc + s * v, total + s)
-                        });
-                        last = (value, sums.0 / sums.1);
+            let sums = &sums[t % (R + 1)];
+            let busy = busy[t % (R + 1)].clone();
+            for ((g, out), (acc, total)) in out
+                .chunks_mut(LANES)
+                .enumerate()
+                .zip(sums.acc.chunks(LANES).zip(sums.total.chunks(LANES)))
+            {
+                if busy.contains(&g) {
+                    // The total is at least the centre's own weight, 1.
+                    for ((out, acc), total) in out.iter_mut().zip(acc).zip(total) {
+                        *out = acc / total;
                     }
-                    out.fill(last.1);
                     continue;
                 }
-                let mean = sum(&ring[g * LANES..], &kept[g * LANES..], &taps);
-                match <&mut [f32; LANES]>::try_from(&mut *out) {
-                    Ok(out) => *out = mean,
-                    Err(_) => out.copy_from_slice(&mean[..out.len()]),
+                let v = spread[t % KEPT].groups[g].0;
+                if last.0 != v {
+                    let (acc, total) = spatial.iter().fold((0.0f32, 0.0f32), |(acc, total), &s| {
+                        (acc + s * v, total + s)
+                    });
+                    last = (v, acc / total);
                 }
+                out.fill(last.1);
             }
         }
     }
@@ -477,22 +638,23 @@ fn bilateral_rows_scalar(src: &Planes, y0: usize, rows: &mut [f32], weights: &We
         y0,
         rows,
         &weights.spatial,
-        |a, b, to, s| {
-            for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
-                *to = s * range_weight(&weights.range, b - a);
-            }
-        },
-        |ring, kept, taps| {
-            let (mut acc, mut total) = ([0.0f32; LANES], [0.0f32; LANES]);
-            for &(v, k) in taps {
-                let (v, k) = (&ring[v..][..LANES], &kept[k..][..LANES]);
-                for i in 0..LANES {
-                    acc[i] += k[i] * v[i];
-                    total[i] += k[i];
+        |samples, to, pairs, _, spatial| {
+            for k in pairs.offsets {
+                let a = &samples[pairs.upper..][..BLOCK];
+                let b = &samples[pairs.lower + k - R..][..BLOCK];
+                let to = &mut to[k * STRIDE + pairs.x..][..BLOCK];
+                for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
+                    *to = spatial[k] * range_weight(&weights.range, b - a);
                 }
             }
-            // The total is at least the centre's own weight, 1.
-            std::array::from_fn(|i| acc[i] / total[i])
+        },
+        |samples, weights, taps, sums, groups| {
+            for x in groups.start * LANES..groups.end * LANES {
+                for &(v, k) in taps {
+                    sums.acc[x] += weights[k + x] * samples[v + x];
+                    sums.total[x] += weights[k + x];
+                }
+            }
         },
     )
 }
@@ -510,79 +672,114 @@ fn bilateral_rows_avx2(src: &Planes, y0: usize, rows: &mut [f32], weights: &Weig
         unsafe { _mm256_loadu_ps(v.as_ptr()) }
     };
     let (near_value, near_step) = (near(0), near(1));
+    // The interpolated entries for table coordinates below 1, ...
+    let first = |x| {
+        let step = _mm256_set1_ps(lut[0][1]);
+        _mm256_add_ps(_mm256_set1_ps(lut[0][0]), _mm256_mul_ps(step, x))
+    };
+    // ... below 8 ...
+    let near = |x| {
+        let i = _mm256_cvttps_epi32(x);
+        let f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
+        let step = _mm256_permutevar8x32_ps(near_step, i);
+        _mm256_add_ps(
+            _mm256_permutevar8x32_ps(near_value, i),
+            _mm256_mul_ps(step, f),
+        )
+    };
+    // ... and any.
+    let far = |x| {
+        let below = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(8.0));
+        if _mm256_movemask_ps(below) == 0xff {
+            return near(x);
+        }
+        // `min` gives its second operand for NaN, like `f32::min`.
+        let x = _mm256_min_ps(x, _mm256_set1_ps(RANGE_LUT_STEPS as f32));
+        let last = _mm256_set1_epi32(RANGE_LUT_STEPS as i32 - 1);
+        let i = _mm256_min_epi32(_mm256_cvttps_epi32(x), last);
+        let f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
+        // Entries as 64-bit pairs; gathers are slow on many CPUs.
+        let lo = _mm256_castsi256_si128(i);
+        let hi = _mm256_extracti128_si256::<1>(i);
+        let four = |lo: i64, hi: i64| {
+            // SAFETY: the indexes are clamped to the table.
+            let two = |ij: u64| unsafe {
+                let entry = lut.as_ptr() as *const f64;
+                let first = _mm_load_sd(entry.add(ij as u32 as usize));
+                _mm_loadh_pd(first, entry.add((ij >> 32) as usize))
+            };
+            _mm256_castpd_ps(_mm256_set_m128d(two(hi as u64), two(lo as u64)))
+        };
+        let p = four(_mm_cvtsi128_si64(lo), _mm_cvtsi128_si64(hi));
+        let q = four(_mm_extract_epi64::<1>(lo), _mm_extract_epi64::<1>(hi));
+        let value = _mm256_shuffle_ps::<0x88>(p, q);
+        let step = _mm256_shuffle_ps::<0xdd>(p, q);
+        _mm256_add_ps(value, _mm256_mul_ps(step, f))
+    };
+
+    /// `spatial[..] * entry(table coordinate)` for the pairs of a block.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn block(
+        samples: &[f32],
+        to: &mut [f32],
+        pairs: Pairs,
+        spatial: &[f32],
+        entry: impl Fn(__m256) -> __m256,
+    ) {
+        const N: usize = BLOCK / 8;
+        assert!(pairs.offsets.end <= D && spatial.len() == D && pairs.lower >= R);
+        assert!(pairs.upper.max(pairs.lower + R) + BLOCK <= samples.len());
+        assert!((D - 1) * STRIDE + pairs.x + BLOCK <= to.len());
+        // SAFETY: everything below is inside the slices, as just checked.
+        unsafe {
+            let load = |at: usize, i: usize| _mm256_loadu_ps(samples.as_ptr().add(at + i * 8));
+            let a: [__m256; N] = std::array::from_fn(|i| load(pairs.upper, i));
+            for k in pairs.offsets {
+                let s = _mm256_set1_ps(*spatial.get_unchecked(k));
+                let to = to.as_mut_ptr().add(k * STRIDE + pairs.x);
+                for (i, &a) in a.iter().enumerate() {
+                    let d = _mm256_sub_ps(load(pairs.lower + k - R, i), a);
+                    let x = _mm256_mul_ps(_mm256_mul_ps(d, d), _mm256_set1_ps(RANGE_X));
+                    _mm256_storeu_ps(to.add(i * 8), _mm256_mul_ps(s, entry(x)));
+                }
+            }
+        }
+    }
     bilateral_rows(
         src,
         y0,
         rows,
         &weights.spatial,
-        |a, b, to, s| {
-            let entry = lut.as_ptr() as *const f64;
-            for ((to, a), b) in to
-                .chunks_exact_mut(8)
-                .zip(a.chunks_exact(8))
-                .zip(b.chunks_exact(8))
-            {
-                // SAFETY: eight values each; table indexes are clamped.
-                unsafe {
-                    let d = _mm256_sub_ps(_mm256_loadu_ps(b.as_ptr()), _mm256_loadu_ps(a.as_ptr()));
-                    let mut x = _mm256_mul_ps(_mm256_mul_ps(d, d), _mm256_set1_ps(RANGE_X));
-                    let near = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(8.0));
-                    let (value, step, f);
-                    if _mm256_movemask_ps(near) == 0xff {
-                        let i = _mm256_cvttps_epi32(x);
-                        f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
-                        value = _mm256_permutevar8x32_ps(near_value, i);
-                        step = _mm256_permutevar8x32_ps(near_step, i);
-                    } else {
-                        // `min` gives its second operand for NaN, like `f32::min`.
-                        x = _mm256_min_ps(x, _mm256_set1_ps(RANGE_LUT_STEPS as f32));
-                        let last = _mm256_set1_epi32(RANGE_LUT_STEPS as i32 - 1);
-                        let i = _mm256_min_epi32(_mm256_cvttps_epi32(x), last);
-                        f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
-                        // Entries as 64-bit pairs; gathers are slow on many CPUs.
-                        let lo = _mm256_castsi256_si128(i);
-                        let hi = _mm256_extracti128_si256::<1>(i);
-                        let four = |lo: i64, hi: i64| {
-                            let two = |ij: u64| {
-                                let first = _mm_load_sd(entry.add(ij as u32 as usize));
-                                _mm_loadh_pd(first, entry.add((ij >> 32) as usize))
-                            };
-                            _mm256_castpd_ps(_mm256_set_m128d(two(hi as u64), two(lo as u64)))
-                        };
-                        let p = four(_mm_cvtsi128_si64(lo), _mm_cvtsi128_si64(hi));
-                        let q = four(_mm_extract_epi64::<1>(lo), _mm_extract_epi64::<1>(hi));
-                        value = _mm256_shuffle_ps::<0x88>(p, q);
-                        step = _mm256_shuffle_ps::<0xdd>(p, q);
-                    }
-                    let v = _mm256_add_ps(value, _mm256_mul_ps(step, f));
-                    _mm256_storeu_ps(to.as_mut_ptr(), _mm256_mul_ps(_mm256_set1_ps(s), v));
-                }
-            }
+        |samples, to, pairs, reach, spatial| match reach {
+            Reach::First => block(samples, to, pairs, spatial, first),
+            Reach::Near => block(samples, to, pairs, spatial, near),
+            Reach::Far => block(samples, to, pairs, spatial, far),
         },
-        |ring, kept, taps| {
-            let mut acc = [_mm256_setzero_ps(); LANES / 8];
-            let mut total = acc;
-            for &(v, k) in taps {
-                let (v, k) = (&ring[v..][..LANES], &kept[k..][..LANES]);
-                for j in 0..LANES / 8 {
-                    // SAFETY: inside the 32 values.
-                    unsafe {
-                        let weight = _mm256_loadu_ps(k.as_ptr().add(j * 8));
-                        let v = _mm256_loadu_ps(v.as_ptr().add(j * 8));
-                        acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, v));
-                        total[j] = _mm256_add_ps(total[j], weight);
+        |samples, weights, taps, sums, groups| {
+            for g in groups {
+                let x = g * LANES;
+                let acc_at = &mut sums.acc[x..][..LANES];
+                let total_at = &mut sums.total[x..][..LANES];
+                // SAFETY: inside the slices of 32 values.
+                unsafe {
+                    let load = |v: &[f32], j: usize| _mm256_loadu_ps(v.as_ptr().add(j * 8));
+                    let mut acc: [_; LANES / 8] = std::array::from_fn(|j| load(acc_at, j));
+                    let mut total: [_; LANES / 8] = std::array::from_fn(|j| load(total_at, j));
+                    for &(v, k) in taps {
+                        let (v, k) = (&samples[v + x..][..LANES], &weights[k + x..][..LANES]);
+                        for j in 0..LANES / 8 {
+                            let weight = load(k, j);
+                            acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(weight, load(v, j)));
+                            total[j] = _mm256_add_ps(total[j], weight);
+                        }
+                    }
+                    for j in 0..LANES / 8 {
+                        _mm256_storeu_ps(acc_at.as_mut_ptr().add(j * 8), acc[j]);
+                        _mm256_storeu_ps(total_at.as_mut_ptr().add(j * 8), total[j]);
                     }
                 }
             }
-            let mut out = [0.0f32; LANES];
-            for j in 0..LANES / 8 {
-                // SAFETY: inside the 32 values.
-                unsafe {
-                    let mean = _mm256_div_ps(acc[j], total[j]);
-                    _mm256_storeu_ps(out.as_mut_ptr().add(j * 8), mean);
-                }
-            }
-            out
         },
     )
 }
