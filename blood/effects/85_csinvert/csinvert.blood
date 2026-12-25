@@ -55,9 +55,25 @@ const TWO23: f32 = 8388608.0
     av + (std.simd.f32x8.from_array(b) - av) * frac
 }
 
+/// The exact curve, for colours above the table (far brighter than alpha).
+@cold fn bright_linear(c: simd<f32, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = c.to_array()
+    let o = v.to_array()
+    for i in 0..8 {
+        if x[i] > 4.0 {
+            let p = shared.pow4(std.simd.f64x4.splat((x[i].to_f64() + 0.055) / 1.055), 2.4).to_array()
+            o[i] = p[0].to_f32()
+        }
+    }
+    std.simd.f32x8.from_array(o)
+}
+
 @inline(always) fn to_linear(lut: [f32], c: simd<f32, 8>) -> simd<f32, 8> {
     let low = c <= s8(0.04045)
-    sel(low, c * s8(1.0 / 12.92), table(lut, sel(low, s8(0.0), c)))
+    let over = c > s8(4.0)
+    let inside = sel(low | over, s8(0.0), c)
+    let v = sel(low, c * s8(1.0 / 12.92), table(lut, inside))
+    if over.any() { bright_linear(c, v) } else { v }
 }
 
 /// The exact curve, for light above the table.
