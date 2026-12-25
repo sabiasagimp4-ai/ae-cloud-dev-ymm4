@@ -1,0 +1,23 @@
+diff --git a/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs b/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
+index 66c3db6..7b37a01 100644
+--- a/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
++++ b/tracks/15_anamorphic/crates/anamorphic_ffi/src/rows.rs
+@@ -84,14 +84,11 @@ impl Blur {
+ }
+
+ fn accum(dst: &mut [f32], src: &[f32], scale: f32) {
+-    #[cfg(target_arch = "x86_64")]
+-    if std::is_x86_feature_detected!("avx2") {
+-        unsafe { add_row(dst, src, scale) };
+-        return;
+-    }
+-    for (d, &v) in dst.iter_mut().zip(src) {
+-        *d += v * scale;
++    extern "C" {
++        fn fx_light(src:*const f32, n:usize, dst:*mut f32, m:usize, scale:f32)->i32;
+     }
++    assert_eq!(src.len(),dst.len());
++    unsafe {assert_eq!(fx_light(src.as_ptr(),src.len(),dst.as_mut_ptr(),dst.len(),scale),0);}
+ }
+
+ #[cfg(target_arch = "x86_64")]

@@ -10,3 +10,18 @@ namespace anamorphic
     }
     0
 }
+
+@export("fx_light") pub fn light(src: [f32], mut dst: [f32], weight: f32) -> i32 {
+    let k = std.simd.f32x8.splat(weight)
+    let i: u64 = 0
+    while i + 8 <= dst.len() {
+        let v = std.simd.f32x8.load_slice(dst, i) + std.simd.f32x8.load_slice(src, i) * k
+        v.store_slice(mut dst, i)
+        i += 8
+    }
+    while i < dst.len() {
+        dst[i] += src[i] * weight
+        i += 1
+    }
+    0
+}

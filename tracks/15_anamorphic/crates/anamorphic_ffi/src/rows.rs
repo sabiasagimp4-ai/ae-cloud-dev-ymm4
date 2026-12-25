@@ -97,8 +97,26 @@ fn accum(dst: &mut [f32], src: &[f32], scale: f32) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn add_row(dst: &mut [f32], src: &[f32], scale: f32) {
-    for (d, &v) in dst.iter_mut().zip(src) {
-        *d += v * scale;
+    use std::arch::x86_64::*;
+    // Long spans benefit from LLVM's wider unrolled loop.
+    if dst.len() >= 128 {
+        for (d, &v) in dst.iter_mut().zip(src) {
+            *d += v * scale;
+        }
+        return;
+    }
+    let k = _mm256_set1_ps(scale);
+    let n = src.len().min(dst.len());
+    let end = n / 8 * 8;
+    for i in (0..end).step_by(8) {
+        unsafe {
+            let d = dst.as_mut_ptr().add(i);
+            let v = _mm256_loadu_ps(src.as_ptr().add(i));
+            _mm256_storeu_ps(d, _mm256_add_ps(_mm256_loadu_ps(d), _mm256_mul_ps(v, k)));
+        }
+    }
+    for i in end..n {
+        dst[i] += src[i] * scale;
     }
 }
 
@@ -284,14 +302,35 @@ pub(super) fn render(
             if lo == hi {
                 continue;
             }
+            // For dense rows keep one destination plane hot across all taps.
+            let dense_glow = glow
+                && ring[y % ring.len()]
+                    .end
+                    .saturating_sub(ring[y % ring.len()].start)
+                    == w;
+            if glow && !dense_glow {
+                for channel in &mut tmp {
+                    channel[lo..hi].fill(0.);
+                }
+                for (i, &k) in ky.iter().enumerate() {
+                    let g = &ring[(y + i).saturating_sub(r).min(h - 1) % ring.len()];
+                    for span in &g.spans {
+                        for (out, input) in tmp.iter_mut().zip(&g.rgb) {
+                            accum(&mut out[span.clone()], &input[span.clone()], k);
+                        }
+                    }
+                }
+            }
             for c in 0..3 {
                 let chan = &mut line.lin[c];
                 if glow {
-                    tmp[c][lo..hi].fill(0.);
-                    for (i, &k) in ky.iter().enumerate() {
-                        let g = &ring[(y + i).saturating_sub(r).min(h - 1) % ring.len()];
-                        for span in g.spans.iter().cloned() {
-                            accum(&mut tmp[c][span.clone()], &g.rgb[c][span], k);
+                    if dense_glow {
+                        tmp[c][lo..hi].fill(0.);
+                        for (i, &k) in ky.iter().enumerate() {
+                            let g = &ring[(y + i).saturating_sub(r).min(h - 1) % ring.len()];
+                            for span in g.spans.iter().cloned() {
+                                accum(&mut tmp[c][span.clone()], &g.rgb[c][span], k);
+                            }
                         }
                     }
                     if line.start >= line.end {
