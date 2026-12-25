@@ -39,6 +39,10 @@
 // `#[path]`, and both must find the same neighbours.
 #[path = "denoise.rs"]
 mod denoise;
+#[path = "kernels.rs"]
+mod kernels;
+#[path = "prepare.rs"]
+mod prepare;
 #[path = "quantize.rs"]
 mod quantize;
 #[path = "raster.rs"]
@@ -358,31 +362,29 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     let px = px_full * size_k;
     let radius = (finite_or(s.denoise, 0.0).clamp(0.0, MAX_DENOISE as f32) * px).round() as usize;
     let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
-    let smoothed = (radius > 0).then(|| denoise::bilateral(input, radius.min(12), workers));
     let colors = s.colors.clamp(1, MAX_COLORS as u32) as usize;
-    // The palette is that of the original picture, so smoothing never changes
-    // a colour; the smoothed picture only decides which colour each pixel gets.
-    let mut q = quantize(input, colors, workers);
-    if let Some(sm) = &smoothed {
-        quantize::assign(&mut q, sm, workers);
-    }
+    let min_width = (finite_or(s.min_width, 0.0).max(0.0) * px).round() as usize;
+    let keep = finite_or(s.keep_lines, 0.0).clamp(0.0, MAX_KEEP_LINES as f32) / 100.0;
+    let with_lines = keep > 0.0 && min_width > 1;
+    let snap = (finite_or(s.edge_snap, 0.0).clamp(0.0, MAX_EDGE_SNAP as f32) * px) as f64;
+    let radius = radius.min(12);
+    let prep = prepare::prepare(input, radius, with_lines, snap > 0.0 && radius > 0, workers);
+    let mut q = quantize(&prep, input, colors, workers);
     if let Some(g) = guide.filter(|g| g.len() == q.labels.len()) {
         split_by_guide(&mut q.labels, g);
     }
     let min_side = finite_or(s.min_region, 0.0).max(0.0);
     let min_area =
         ((min_side * size_k * ds.x as f32) * (min_side * size_k * ds.y as f32)).round() as usize;
-    let min_width = (finite_or(s.min_width, 0.0).max(0.0) * px).round() as usize;
     // Thin dark and bright lines are found on the picture itself (not on the
     // posterized colours, which break them up), drawn as strokes, and taken out
     // of the partition: their pixels take the label of the nearest other pixel.
     // Dark line pixels are all taken out, also of pieces too short to draw;
     // bright ones only where they are drawn, so small highlights stay regions.
-    let keep = finite_or(s.keep_lines, 0.0).clamp(0.0, MAX_KEEP_LINES as f32) / 100.0;
     let smooth = s.path_type == PathType::Smooth;
     let mut lines: Vec<(Vec<Anchor>, [f32; 3], u16)> = Vec::new();
     let mut labels0 = q.labels.clone();
-    if keep > 0.0 && min_width > 1 {
+    if with_lines {
         let mask = strokes::line_mask(input, min_width / 2 + 1, keep, workers);
         let mut m = vec![0u16; w * h];
         for_each_row_chunk(&mut m, w, workers, |first_row, chunk| {
@@ -453,8 +455,8 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     let mut chains = trace(&comps.id, w, h, workers);
     let eps = (finite_or(s.smoothness, 1.5).max(0.0) * px) as f64;
     trace::collapse_clusters(&mut chains, 2.0 * eps, (w, h));
-    let snap = (finite_or(s.edge_snap, 0.0).clamp(0.0, MAX_EDGE_SNAP as f32) * px) as f64;
-    let field = (snap > 0.0).then(|| trace::EdgeField::new(smoothed.as_ref().unwrap_or(input)));
+    let field =
+        (snap > 0.0).then(|| trace::EdgeField::new(prep.smoothed.as_ref().unwrap_or(input)));
     let params = FitParams {
         edges: field.as_ref(),
         snap,

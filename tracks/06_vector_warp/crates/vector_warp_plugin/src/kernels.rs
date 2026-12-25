@@ -1,0 +1,1073 @@
+//! The inner loops over pixels, eight lanes at a time where the CPU has AVX2
+//! (chosen at run time) and one by one elsewhere: the same operations in the
+//! same order for every value, so the results are bit-identical. Designed in
+//! blood/effects/06_vector_warp.
+//!
+//! The smoothing works on rows of four planes (R, G, B, alpha) of `s` values;
+//! pixel `x` is at `x + PAD` of each plane. The pads hold zeros, and the
+//! weights that would reach them are zero too, so every pixel runs the same
+//! taps without a border case.
+
+// Four planes are walked by index side by side.
+#![allow(clippy::too_many_arguments)]
+
+pub const PAD: usize = 16;
+/// Values per plane for a row of `w` pixels. Both pads, and room for the
+/// lanes a last step takes past the row.
+pub fn stride(w: usize) -> usize {
+    w + 3 * PAD
+}
+
+/// A pixel that is not opaque (alpha below one half) is in the row.
+pub const CLEAR: u32 = 1;
+/// A colour value that is not finite is in the row.
+pub const INFINITE: u32 = 2;
+/// An opaque pixel has a colour outside 0..1.
+pub const WIDE: u32 = 4;
+
+/// Runs the AVX2 version where the CPU has it, else the plain one.
+macro_rules! pick {
+    ($name:ident ( $($arg:expr),* )) => {{
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { avx2::$name($($arg),*) };
+        }
+        plain::$name($($arg),*)
+    }};
+}
+
+/// RGBA pixels to planes; returns the flags above.
+pub fn split_row(px: &[[f32; 4]], planes: &mut [f32], s: usize) -> u32 {
+    assert!(s >= stride(px.len()) && planes.len() >= 4 * s);
+    pick!(split_row(px, planes, s))
+}
+
+/// The weight of the pair (pixel `i` of row `a`, pixel `i` of row `b`), 0
+/// where the colours are too far apart. It is the same seen from both pixels,
+/// so each pair is computed once. `at` / `bt`: where the first pixels are in
+/// the red planes.
+pub fn pair_weights(
+    a: &[f32],
+    at: usize,
+    b: &[f32],
+    bt: usize,
+    s: usize,
+    range: &[f32; 512],
+    scale: f32,
+    ks: f32,
+    out: &mut [f32],
+) {
+    let n = out.len();
+    assert!(a.len() >= at + 2 * s + n && b.len() >= bt + 2 * s + n);
+    pick!(pair_weights(a, at, b, bt, s, range, scale, ks, out))
+}
+
+/// One filtered row: the taps in order, tap `j` taking the pixels from
+/// `nat[j]` (in the red plane) of `nb` on with the weights from `wat[j]` of
+/// `wt` on. `general` = false needs opaque pixels with colours in 0..1. The
+/// row's own pixels are at `ct` of `nb`.
+pub fn filter_row(
+    nb: &[f32],
+    nat: &[usize],
+    wt: &[f32],
+    wat: &[usize],
+    ct: usize,
+    s: usize,
+    w: usize,
+    general: bool,
+    out: &mut [f32],
+) {
+    let end = w.next_multiple_of(8);
+    assert!(nat.len() == wat.len() && out.len() >= PAD + 3 * s + end);
+    assert!(ct + 3 * s + end <= nb.len());
+    assert!(nat.iter().all(|&n| n + 3 * s + end <= nb.len()));
+    assert!(wat.iter().all(|&n| n + end <= wt.len()));
+    pick!(filter_row(nb, nat, wt, wat, ct, s, w, general, out))
+}
+
+/// 1 + the 6-bit-per-channel colour bin of every opaque pixel, 0 for the
+/// others.
+pub fn bins_row(p: &[f32], s: usize, out: &mut [u32]) {
+    assert!(p.len() >= PAD + 3 * s + out.len());
+    pick!(bins_row(p, s, out, 0))
+}
+
+/// Brightness of the opaque pixels, NaN for the others.
+pub fn luma_row(p: &[f32], s: usize, out: &mut [f32]) {
+    assert!(p.len() >= PAD + 3 * s + out.len());
+    pick!(luma_row(p, s, out, 0))
+}
+
+/// One row of the thin-line test: two bitmaps, the pixels darker and the
+/// pixels brighter than both sides (`k` pixels away) by `drop` in some
+/// direction. `lum` holds the brightness, `at` the row's first value, `v` how
+/// far the rows `k` above and below are (0: outside, only along the row).
+pub fn line_row(
+    lum: &[f32],
+    at: usize,
+    v: usize,
+    w: usize,
+    k: usize,
+    drop: f32,
+    dark: &mut [u64],
+    bright: &mut [u64],
+) {
+    assert!(at >= v && at + v + w <= lum.len());
+    assert!(dark.len() >= w.div_ceil(64) && bright.len() >= w.div_ceil(64));
+    pick!(line_row(lum, at, v, w, k, drop, dark, bright))
+}
+
+/// Whether every opaque pixel's clamped colour is a whole multiple of
+/// `1 / scale` (a power of two).
+pub fn row_is_multiple(p: &[f32], s: usize, w: usize, scale: f32) -> bool {
+    assert!(p.len() >= PAD + 3 * s + w);
+    pick!(row_is_multiple(p, s, w, scale, 0))
+}
+
+/// Adds every pixel with `bins[i] != 0` to its bin's sums (R, G, B and the
+/// count). `slot[bin]` is 1 + the place of the bin in `sums`; a new bin takes
+/// the next place and goes to `keys`. Returns how many places are taken.
+/// Needs colours in 0..1.
+pub fn tally_row(
+    px: &[[f32; 4]],
+    bins: &[u32],
+    slot: &mut [u32],
+    keys: &mut [u32],
+    sums: &mut [[f64; 4]],
+    n: usize,
+) -> usize {
+    assert!(px.len() == bins.len());
+    assert!(keys.len() >= n + px.len() && sums.len() >= n + px.len());
+    pick!(tally_row(px, bins, slot, keys, sums, n))
+}
+
+/// Bit `x` of `out`: `a[x] == b[x]`. The bits past the end are set.
+pub fn equal_bits(a: &[u16], b: &[u16], out: &mut [u64]) {
+    assert!(a.len() == b.len());
+    pick!(equal_bits(a, b, out, 0))
+}
+
+/// The border pixels (bits of `active`) of one row whose own label has more
+/// than half of all the votes in the window keep it; the others stay in
+/// `active`. `src` is the label image with pads of transparent pixels, `at`
+/// the row's first pixel, `stride` its row length; `weight` holds the window's
+/// whole-number weights, `side` squared of them; `need` the votes that are
+/// surely enough.
+pub fn majority_row(
+    src: &[u16],
+    at: usize,
+    stride: usize,
+    weight: &[u16],
+    side: usize,
+    need: u16,
+    active: &mut [u64],
+) {
+    let r = side / 2;
+    assert!(weight.len() == side * side && at >= r * stride + r);
+    assert!(at + r * stride + r + 64 * active.len() + 16 <= src.len());
+    pick!(majority_row(src, at, stride, weight, side, need, active))
+}
+
+/// Label slots for [`vote`].
+pub const SLOTS: usize = 8;
+
+/// The vote for one pixel over `rows` rows of `n` labels: every slot adds
+/// every tap, the tap's weight where it has the slot's label and +0 elsewhere
+/// (which leaves a sum as it is), so each slot gets exactly the sum of its own
+/// taps in window order. A new label takes the next slot (which has only added
+/// +0 so far). Returns the label with the largest vote, the lowest one on a
+/// tie; `None` if there are more than `SLOTS`.
+pub fn vote(
+    src: &[u16],
+    stride: usize,
+    weight: &[f32],
+    side: usize,
+    (n, rows): (usize, usize),
+    clear: u16,
+) -> Option<u16> {
+    assert!(n > 0 && rows > 0);
+    assert!((rows - 1) * stride + n <= src.len() && (rows - 1) * side + n <= weight.len());
+    pick!(vote(src, stride, weight, side, (n, rows), clear))
+}
+
+/// The boundary edges at one row of pixel corners, from the region ids of the
+/// pixel rows above (`up`) and below (`dn`), both with an extra `NONE` at
+/// either end. Per corner: bit `d`, a boundary edge leaves it in direction `d`
+/// (with the smaller id on its left; 0 = +x, 1 = +y, 2 = -x, 3 = -y); bit 4,
+/// three or more edges meet there.
+pub fn corner_row(up: &[u32], dn: &[u32], out: &mut [u8]) {
+    assert!(up.len() == out.len() + 1 && dn.len() == out.len() + 1);
+    pick!(corner_row(up, dn, out, 0))
+}
+
+/// The nearest of some points in three dimensions, the first one on a tie:
+/// eight are looked at side by side. The lanes left over at the end hold a
+/// point that is too far away to be the nearest.
+macro_rules! nearest_of {
+    ($name:ident, $t:ty, $max:expr, $far_doc:literal, |$d:ident| $dist:expr) => {
+        pub struct $name {
+            at: Vec<[[$t; 8]; 3]>,
+        }
+
+        impl $name {
+            #[doc = $far_doc]
+            pub fn new(points: impl ExactSizeIterator<Item = [$t; 3]>, far: $t) -> Self {
+                let mut at = vec![[[far; 8]; 3]; points.len().div_ceil(8)];
+                for (i, p) in points.enumerate() {
+                    for (c, v) in p.into_iter().enumerate() {
+                        at[i / 8][c][i % 8] = v;
+                    }
+                }
+                Self { at }
+            }
+
+            pub fn nearest(&self, c: [$t; 3]) -> usize {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx2") {
+                    #[target_feature(enable = "avx2")]
+                    unsafe fn wide(s: &$name, c: [$t; 3]) -> usize {
+                        s.body(c)
+                    }
+                    // SAFETY: the CPU has AVX2.
+                    return unsafe { wide(self, c) };
+                }
+                self.body(c)
+            }
+
+            #[inline(always)]
+            fn body(&self, c: [$t; 3]) -> usize {
+                let mut low = [$max; 8];
+                let mut block = [0u32; 8];
+                for (b, p) in self.at.iter().enumerate() {
+                    for i in 0..8 {
+                        let $d = [p[0][i] - c[0], p[1][i] - c[1], p[2][i] - c[2]];
+                        let d = $dist;
+                        let less = d < low[i];
+                        low[i] = if less { d } else { low[i] };
+                        block[i] = if less { b as u32 } else { block[i] };
+                    }
+                }
+                let mut best = ($max, 0usize);
+                for i in 0..8 {
+                    let at = block[i] as usize * 8 + i;
+                    if low[i] < best.0 || (low[i] == best.0 && at < best.1) {
+                        best = (low[i], at);
+                    }
+                }
+                best.1
+            }
+        }
+    };
+}
+
+nearest_of!(
+    Centroids8,
+    i32,
+    i32::MAX,
+    "Fixed-point colours, weighted 2 : 4 : 3.",
+    |d| 2 * d[0] * d[0] + 4 * d[1] * d[1] + 3 * d[2] * d[2]
+);
+nearest_of!(Palette, f32, f32::INFINITY, "Straight colours.", |d| d[0]
+    * d[0]
+    + d[1] * d[1]
+    + d[2] * d[2]);
+
+pub mod plain {
+    use super::*;
+
+    pub fn split_row(px: &[[f32; 4]], planes: &mut [f32], s: usize) -> u32 {
+        split_from(px, planes, s, 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn split_from(px: &[[f32; 4]], planes: &mut [f32], s: usize, first: usize) -> u32 {
+        let mut flags = 0;
+        for (x, p) in px.iter().enumerate().skip(first) {
+            for (c, &v) in p.iter().enumerate() {
+                planes[c * s + PAD + x] = v;
+            }
+            let rgb = [p[0], p[1], p[2]];
+            if p[3] >= 0.5 {
+                if !rgb.iter().all(|&v| (0.0..=1.0).contains(&v)) {
+                    flags |= WIDE;
+                }
+            } else {
+                flags |= CLEAR;
+            }
+            if !rgb.iter().all(|v| v.is_finite()) {
+                flags |= INFINITE;
+            }
+        }
+        flags
+    }
+
+    pub fn pair_weights(
+        a: &[f32],
+        at: usize,
+        b: &[f32],
+        bt: usize,
+        s: usize,
+        range: &[f32; 512],
+        scale: f32,
+        ks: f32,
+        out: &mut [f32],
+    ) {
+        for (i, o) in out.iter_mut().enumerate() {
+            let e = |c: usize| b[bt + c * s + i] - a[at + c * s + i];
+            let (r, g, b) = (e(0), e(1), e(2));
+            let d = (r * r + g * g + b * b) * scale;
+            // NaN counts as "near" (index 0).
+            let near = if d < 512.0 { d } else { 0.0 };
+            *o = if d >= 512.0 {
+                0.0
+            } else {
+                ks * range[near as usize & 511]
+            };
+        }
+    }
+
+    pub fn filter_row(
+        nb: &[f32],
+        nat: &[usize],
+        wt: &[f32],
+        wat: &[usize],
+        ct: usize,
+        s: usize,
+        w: usize,
+        _general: bool,
+        out: &mut [f32],
+    ) {
+        for x in 0..w {
+            let mut sum = [0.0f32; 4];
+            for (&n, &k) in nat.iter().zip(wat) {
+                let mut k = wt[k + x];
+                if nb[n + 3 * s + x] < 0.5 {
+                    k = 0.0;
+                }
+                if k != 0.0 {
+                    for c in 0..3 {
+                        sum[c] += nb[n + c * s + x] * k;
+                    }
+                    sum[3] += k;
+                }
+            }
+            let a = nb[ct + 3 * s + x];
+            // Transparent pixels, and those without a neighbour, stay.
+            let keep = a < 0.5 || sum[3] <= 0.0;
+            for c in 0..3 {
+                out[PAD + c * s + x] = if keep {
+                    nb[ct + c * s + x]
+                } else {
+                    sum[c] / sum[3]
+                };
+            }
+            out[PAD + 3 * s + x] = a;
+        }
+    }
+
+    fn clamp01(v: f32) -> f32 {
+        if v > 0.0 {
+            v.min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn bins_row(p: &[f32], s: usize, out: &mut [u32], first: usize) {
+        let q = |v: f32| ((clamp01(v) * 255.0 + 0.5) as u32) >> 2;
+        for (x, o) in out.iter_mut().enumerate().skip(first) {
+            let at = |c: usize| p[c * s + PAD + x];
+            *o = if at(3) >= 0.5 {
+                (q(at(0)) << 12 | q(at(1)) << 6 | q(at(2))) + 1
+            } else {
+                0
+            };
+        }
+    }
+
+    pub fn luma_row(p: &[f32], s: usize, out: &mut [f32], first: usize) {
+        for (x, o) in out.iter_mut().enumerate().skip(first) {
+            let at = |c: usize| p[c * s + PAD + x];
+            *o = if at(3) >= 0.5 {
+                0.299 * at(0) + 0.587 * at(1) + 0.114 * at(2)
+            } else {
+                f32::NAN
+            };
+        }
+    }
+
+    /// 1 if `c` is below both sides by `drop`, 2 if above; a NaN side is
+    /// skipped.
+    fn side(c: f32, a: f32, b: f32, drop: f32) -> u64 {
+        if a.min(b) - c >= drop {
+            1
+        } else if c - a.max(b) >= drop {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub fn line_row(
+        lum: &[f32],
+        at: usize,
+        v: usize,
+        w: usize,
+        k: usize,
+        drop: f32,
+        dark: &mut [u64],
+        bright: &mut [u64],
+    ) {
+        for (word, x0) in (0..w).step_by(64).enumerate() {
+            let (mut db, mut bb) = (0u64, 0u64);
+            for x in x0..(x0 + 64).min(w) {
+                let code = line_pixel(lum, at + x, v, x >= k && x + k < w, k, drop);
+                db |= (code & 1) << (x - x0);
+                bb |= (code >> 1) << (x - x0);
+            }
+            dark[word] = db;
+            bright[word] = bb & !db;
+        }
+    }
+
+    #[inline]
+    pub(super) fn line_pixel(
+        lum: &[f32],
+        p: usize,
+        v: usize,
+        across: bool,
+        k: usize,
+        drop: f32,
+    ) -> u64 {
+        let c = lum[p];
+        let mut code = 0;
+        if across {
+            code |= side(c, lum[p - k], lum[p + k], drop);
+        }
+        if v > 0 {
+            code |= side(c, lum[p - v], lum[p + v], drop);
+            if across {
+                code |= side(c, lum[p - v - k], lum[p + v + k], drop);
+                code |= side(c, lum[p + v - k], lum[p - v + k], drop);
+            }
+        }
+        code
+    }
+
+    pub fn row_is_multiple(p: &[f32], s: usize, w: usize, scale: f32, first: usize) -> bool {
+        (first..w).all(|x| {
+            let at = |c: usize| p[c * s + PAD + x];
+            !(at(3) >= 0.5)
+                || (0..3).all(|c| {
+                    let v = clamp01(at(c)) * scale;
+                    v == v.trunc()
+                })
+        })
+    }
+
+    pub fn tally_row(
+        px: &[[f32; 4]],
+        bins: &[u32],
+        slot: &mut [u32],
+        keys: &mut [u32],
+        sums: &mut [[f64; 4]],
+        mut n: usize,
+    ) -> usize {
+        for (p, &b) in px.iter().zip(bins) {
+            if b == 0 {
+                continue;
+            }
+            let mut i = slot[b as usize] as usize;
+            if i == 0 {
+                keys[n] = b;
+                sums[n] = [0.0; 4];
+                n += 1;
+                slot[b as usize] = n as u32;
+                i = n;
+            }
+            let s = &mut sums[i - 1];
+            for c in 0..3 {
+                s[c] += p[c] as f64;
+            }
+            s[3] += 1.0;
+        }
+        n
+    }
+
+    pub fn equal_bits(a: &[u16], b: &[u16], out: &mut [u64], first: usize) {
+        for (w, o) in out.iter_mut().enumerate().skip(first) {
+            *o = u64::MAX;
+            for (i, (a, b)) in a.iter().zip(b).skip(64 * w).take(64).enumerate() {
+                *o ^= u64::from(a != b) << i;
+            }
+        }
+    }
+
+    pub fn majority_row(
+        src: &[u16],
+        at: usize,
+        stride: usize,
+        weight: &[u16],
+        side: usize,
+        need: u16,
+        active: &mut [u64],
+    ) {
+        let r = side / 2;
+        for (w, bits) in active.iter_mut().enumerate() {
+            let mut left = *bits;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let c = at + 64 * w + i;
+                let mut sum = 0u16;
+                for (dy, k) in weight.chunks_exact(side).enumerate() {
+                    let row = &src[c + dy * stride - r * stride - r..][..side];
+                    for (&l, &k) in row.iter().zip(k) {
+                        sum += if l == src[c] { k } else { 0 };
+                    }
+                }
+                if sum >= need {
+                    *bits &= !(1 << i);
+                }
+            }
+        }
+    }
+
+    pub fn vote(
+        src: &[u16],
+        stride: usize,
+        weight: &[f32],
+        side: usize,
+        (n, rows): (usize, usize),
+        clear: u16,
+    ) -> Option<u16> {
+        let mut lab = [u32::MAX; SLOTS];
+        let mut sum = [0.0f32; SLOTS];
+        let mut used = 0;
+        for y in 0..rows {
+            let row = &src[y * stride..][..n];
+            for (&l, &k) in row.iter().zip(&weight[y * side..]) {
+                if l == clear {
+                    continue;
+                }
+                let i = match lab[..used].iter().position(|&v| v == l as u32) {
+                    Some(i) => i,
+                    None if used == SLOTS => return None,
+                    None => {
+                        lab[used] = l as u32;
+                        used += 1;
+                        used - 1
+                    }
+                };
+                sum[i] += k;
+            }
+        }
+        Some(most(&lab, &sum, used))
+    }
+
+    /// The largest vote; equal votes go to the lowest label.
+    pub(super) fn most(lab: &[u32; SLOTS], sum: &[f32; SLOTS], used: usize) -> u16 {
+        let mut best = 0;
+        for i in 1..used {
+            if sum[i] > sum[best] || (sum[i] == sum[best] && lab[i] < lab[best]) {
+                best = i;
+            }
+        }
+        lab[best] as u16
+    }
+
+    pub fn corner_row(up: &[u32], dn: &[u32], out: &mut [u8], first: usize) {
+        for (x, o) in out.iter_mut().enumerate().skip(first) {
+            let (tl, tr, bl, br) = (up[x], up[x + 1], dn[x], dn[x + 1]);
+            let deg =
+                u8::from(tr != br) + u8::from(bl != br) + u8::from(tl != bl) + u8::from(tl != tr);
+            *o = u8::from(tr < br)
+                | u8::from(br < bl) << 1
+                | u8::from(tl > bl) << 2
+                | u8::from(tr > tl) << 3
+                | u8::from(deg >= 3) << 4;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    // SAFETY of all loads and stores here: the callers (the functions at the
+    // top) checked that the slices hold what is read and written.
+
+    /// Two pixels per register to four registers of one channel each.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_planes(p: *const f32) -> [__m256; 4] {
+        // Pixels 0 and 4, 1 and 5, 2 and 6, 3 and 7.
+        let q = |i: usize| {
+            _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm_loadu_ps(p.add(4 * i))),
+                _mm_loadu_ps(p.add(4 * i + 16)),
+            )
+        };
+        let (a, b, c, d) = (q(0), q(1), q(2), q(3));
+        let (ab0, ab1) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+        let (cd0, cd1) = (_mm256_unpacklo_ps(c, d), _mm256_unpackhi_ps(c, d));
+        [
+            _mm256_shuffle_ps::<0x44>(ab0, cd0),
+            _mm256_shuffle_ps::<0xee>(ab0, cd0),
+            _mm256_shuffle_ps::<0x44>(ab1, cd1),
+            _mm256_shuffle_ps::<0xee>(ab1, cd1),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn split_row(px: &[[f32; 4]], planes: &mut [f32], s: usize) -> u32 {
+        let w = px.len();
+        let (src, dst) = (px.as_ptr().cast::<f32>(), planes.as_mut_ptr());
+        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let half = _mm256_set1_ps(0.5);
+        let ones = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+        let (mut solid, mut finite, mut unit) = (ones, ones, ones);
+        let mut x = 0;
+        while x + 8 <= w {
+            let v = load_planes(src.add(4 * x));
+            let own = _mm256_cmp_ps::<_CMP_GE_OQ>(v[3], half);
+            solid = _mm256_and_ps(solid, own);
+            let mut inside = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+            for (c, &v) in v.iter().enumerate() {
+                _mm256_storeu_ps(dst.add(c * s + PAD + x), v);
+                if c < 3 {
+                    let d = _mm256_sub_ps(v, v);
+                    finite = _mm256_and_ps(finite, _mm256_cmp_ps::<_CMP_EQ_OQ>(d, zero));
+                    inside = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_GE_OQ>(v, zero));
+                    inside = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LE_OQ>(v, one));
+                }
+            }
+            unit = _mm256_and_ps(unit, _mm256_or_ps(inside, _mm256_andnot_ps(own, ones)));
+            x += 8;
+        }
+        let flag = |m: __m256, f: u32| if _mm256_movemask_ps(m) == 0xff { 0 } else { f };
+        flag(solid, CLEAR)
+            | flag(finite, INFINITE)
+            | flag(unit, WIDE)
+            | plain::split_from(px, planes, s, x)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pair_weights(
+        a: &[f32],
+        at: usize,
+        b: &[f32],
+        bt: usize,
+        s: usize,
+        range: &[f32; 512],
+        scale: f32,
+        ks: f32,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let (pa, pb) = (a.as_ptr().add(at), b.as_ptr().add(bt));
+        let (sc, kv) = (_mm256_set1_ps(scale), _mm256_set1_ps(ks));
+        let far = _mm256_set1_ps(512.0);
+        let mut x = 0;
+        while x + 8 <= n {
+            let e = |c: usize| {
+                let v = _mm256_sub_ps(
+                    _mm256_loadu_ps(pb.add(c * s + x)),
+                    _mm256_loadu_ps(pa.add(c * s + x)),
+                );
+                _mm256_mul_ps(v, v)
+            };
+            let d = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(e(0), e(1)), e(2)), sc);
+            // NaN counts as "near" (index 0).
+            let near = _mm256_and_ps(d, _mm256_cmp_ps::<_CMP_LT_OQ>(d, far));
+            let i = _mm256_and_si256(_mm256_cvttps_epi32(near), _mm256_set1_epi32(511));
+            let k = _mm256_mul_ps(kv, _mm256_i32gather_ps::<4>(range.as_ptr(), i));
+            let k = _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(d, far), k);
+            _mm256_storeu_ps(out.as_mut_ptr().add(x), k);
+            x += 8;
+        }
+        plain::pair_weights(a, at + x, b, bt + x, s, range, scale, ks, &mut out[x..]);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn filter_row(
+        nb: &[f32],
+        nat: &[usize],
+        wt: &[f32],
+        wat: &[usize],
+        ct: usize,
+        s: usize,
+        w: usize,
+        general: bool,
+        out: &mut [f32],
+    ) {
+        if general {
+            sums::<true>(nb, nat, wt, wat, ct, s, w, out);
+        } else {
+            sums::<false>(nb, nat, wt, wat, ct, s, w, out);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sums<const GENERAL: bool>(
+        nb: &[f32],
+        nat: &[usize],
+        wt: &[f32],
+        wat: &[usize],
+        ct: usize,
+        s: usize,
+        w: usize,
+        out: &mut [f32],
+    ) {
+        let (pn, pw, po) = (nb.as_ptr(), wt.as_ptr(), out.as_mut_ptr().add(PAD));
+        let zero = _mm256_setzero_ps();
+        let half = _mm256_set1_ps(0.5);
+        // The last step may run into the pad (its values are never read).
+        for x in (0..w).step_by(8) {
+            let mut sum = [zero; 4];
+            for (&n, &k) in nat.iter().zip(wat) {
+                let q = pn.add(n + x);
+                let mut k = _mm256_loadu_ps(pw.add(k + x));
+                let mut on = zero;
+                if GENERAL {
+                    // Transparent neighbours do not count.
+                    let clear = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_loadu_ps(q.add(3 * s)), half);
+                    k = _mm256_andnot_ps(clear, k);
+                    on = _mm256_cmp_ps::<_CMP_NEQ_UQ>(k, zero);
+                }
+                for (c, sum) in sum.iter_mut().take(3).enumerate() {
+                    let mut t = _mm256_mul_ps(_mm256_loadu_ps(q.add(c * s)), k);
+                    if GENERAL {
+                        // Nothing where the weight is 0, even times infinity.
+                        t = _mm256_and_ps(t, on);
+                    }
+                    *sum = _mm256_add_ps(*sum, t);
+                }
+                sum[3] = _mm256_add_ps(sum[3], k);
+            }
+            let a = _mm256_loadu_ps(pn.add(ct + 3 * s + x));
+            // Transparent pixels, and those without a neighbour, stay.
+            let keep = _mm256_or_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(a, half),
+                _mm256_cmp_ps::<_CMP_NGT_UQ>(sum[3], zero),
+            );
+            for c in 0..3 {
+                let mut v = _mm256_div_ps(sum[c], sum[3]);
+                if GENERAL {
+                    v = _mm256_blendv_ps(v, _mm256_loadu_ps(pn.add(ct + c * s + x)), keep);
+                }
+                _mm256_storeu_ps(po.add(c * s + x), v);
+            }
+            _mm256_storeu_ps(po.add(3 * s + x), a);
+        }
+    }
+
+    /// `clamp01`: NaN and what is not above 0 become 0.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn clamp01(v: __m256) -> __m256 {
+        _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(1.0))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn bins_row(p: &[f32], s: usize, out: &mut [u32], _: usize) {
+        let src = p.as_ptr().add(PAD);
+        let mut x = 0;
+        while x + 8 <= out.len() {
+            let q = |c: usize| {
+                let v = clamp01(_mm256_loadu_ps(src.add(c * s + x)));
+                let v = _mm256_add_ps(_mm256_mul_ps(v, _mm256_set1_ps(255.0)), _mm256_set1_ps(0.5));
+                _mm256_srli_epi32::<2>(_mm256_cvttps_epi32(v))
+            };
+            let rg = _mm256_or_si256(_mm256_slli_epi32::<12>(q(0)), _mm256_slli_epi32::<6>(q(1)));
+            let bin = _mm256_add_epi32(_mm256_or_si256(rg, q(2)), _mm256_set1_epi32(1));
+            let solid = _mm256_cmp_ps::<_CMP_GE_OQ>(
+                _mm256_loadu_ps(src.add(3 * s + x)),
+                _mm256_set1_ps(0.5),
+            );
+            _mm256_storeu_si256(
+                out.as_mut_ptr().add(x).cast(),
+                _mm256_and_si256(bin, _mm256_castps_si256(solid)),
+            );
+            x += 8;
+        }
+        plain::bins_row(p, s, out, x);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn luma_row(p: &[f32], s: usize, out: &mut [f32], _: usize) {
+        let src = p.as_ptr().add(PAD);
+        let mut x = 0;
+        while x + 8 <= out.len() {
+            let v = |c: usize, k: f32| {
+                _mm256_mul_ps(_mm256_set1_ps(k), _mm256_loadu_ps(src.add(c * s + x)))
+            };
+            let y = _mm256_add_ps(_mm256_add_ps(v(0, 0.299), v(1, 0.587)), v(2, 0.114));
+            let solid = _mm256_cmp_ps::<_CMP_GE_OQ>(
+                _mm256_loadu_ps(src.add(3 * s + x)),
+                _mm256_set1_ps(0.5),
+            );
+            let y = _mm256_blendv_ps(_mm256_set1_ps(f32::NAN), y, solid);
+            _mm256_storeu_ps(out.as_mut_ptr().add(x), y);
+            x += 8;
+        }
+        plain::luma_row(p, s, out, x);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn line_row(
+        lum: &[f32],
+        at: usize,
+        v: usize,
+        w: usize,
+        k: usize,
+        drop: f32,
+        dark: &mut [u64],
+        bright: &mut [u64],
+    ) {
+        let src = lum.as_ptr();
+        let dv = _mm256_set1_ps(drop);
+        // `f32::min` / `max`: a NaN side is skipped.
+        let test = |c: __m256, a: __m256, b: __m256| {
+            let nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(b, b);
+            let lo = _mm256_blendv_ps(_mm256_min_ps(a, b), a, nan);
+            let hi = _mm256_blendv_ps(_mm256_max_ps(a, b), a, nan);
+            (
+                _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(lo, c), dv),
+                _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(c, hi), dv),
+            )
+        };
+        for (word, x0) in (0..w).step_by(64).enumerate() {
+            let end = (x0 + 64).min(w);
+            let (mut db, mut bb) = (0u64, 0u64);
+            let mut x = x0;
+            while x < end {
+                if x >= k && x + 8 + k <= w && x + 8 <= end {
+                    let p = src.add(at + x);
+                    let ld = |q: *const f32| _mm256_loadu_ps(q);
+                    let c = ld(p);
+                    let (mut dk, mut br) = test(c, ld(p.sub(k)), ld(p.add(k)));
+                    if v > 0 {
+                        let (u, d) = (p.sub(v), p.add(v));
+                        for (a, b) in [(u, d), (u.sub(k), d.add(k)), (d.sub(k), u.add(k))] {
+                            let (e, f) = test(c, ld(a), ld(b));
+                            dk = _mm256_or_ps(dk, e);
+                            br = _mm256_or_ps(br, f);
+                        }
+                    }
+                    db |= (_mm256_movemask_ps(dk) as u64) << (x - x0);
+                    bb |= (_mm256_movemask_ps(br) as u64) << (x - x0);
+                    x += 8;
+                } else {
+                    let code = plain::line_pixel(lum, at + x, v, x >= k && x + k < w, k, drop);
+                    db |= (code & 1) << (x - x0);
+                    bb |= (code >> 1) << (x - x0);
+                    x += 1;
+                }
+            }
+            dark[word] = db;
+            bright[word] = bb & !db;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn row_is_multiple(p: &[f32], s: usize, w: usize, scale: f32, _: usize) -> bool {
+        let src = p.as_ptr().add(PAD);
+        let sc = _mm256_set1_ps(scale);
+        let mut x = 0;
+        while x + 8 <= w {
+            let whole = |c: usize| {
+                let v = _mm256_mul_ps(clamp01(_mm256_loadu_ps(src.add(c * s + x))), sc);
+                let t = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(v);
+                _mm256_cmp_ps::<_CMP_EQ_OQ>(v, t)
+            };
+            let clear = _mm256_cmp_ps::<_CMP_NGE_UQ>(
+                _mm256_loadu_ps(src.add(3 * s + x)),
+                _mm256_set1_ps(0.5),
+            );
+            let all = _mm256_and_ps(_mm256_and_ps(whole(0), whole(1)), whole(2));
+            if _mm256_movemask_ps(_mm256_or_ps(all, clear)) != 0xff {
+                return false;
+            }
+            x += 8;
+        }
+        plain::row_is_multiple(p, s, w, scale, x)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn tally_row(
+        px: &[[f32; 4]],
+        bins: &[u32],
+        slot: &mut [u32],
+        keys: &mut [u32],
+        sums: &mut [[f64; 4]],
+        mut n: usize,
+    ) -> usize {
+        let one = _mm_set1_ps(1.0);
+        for (p, &b) in px.iter().zip(bins) {
+            if b == 0 {
+                continue;
+            }
+            let mut i = slot[b as usize] as usize;
+            if i == 0 {
+                keys[n] = b;
+                sums[n] = [0.0; 4];
+                n += 1;
+                slot[b as usize] = n as u32;
+                i = n;
+            }
+            let s = sums[i - 1].as_mut_ptr();
+            let v = _mm_blend_ps::<8>(_mm_loadu_ps(p.as_ptr()), one);
+            _mm256_storeu_pd(s, _mm256_add_pd(_mm256_loadu_pd(s), _mm256_cvtps_pd(v)));
+        }
+        n
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn equal_bits(a: &[u16], b: &[u16], out: &mut [u64], _: usize) {
+        let mut w = 0;
+        while w < out.len() && 64 * w + 64 <= a.len() {
+            let same = |i: usize| {
+                let at = 64 * w + 16 * i;
+                _mm256_cmpeq_epi16(
+                    _mm256_loadu_si256(a.as_ptr().add(at).cast()),
+                    _mm256_loadu_si256(b.as_ptr().add(at).cast()),
+                )
+            };
+            let half = |i: usize| {
+                let v = _mm256_packs_epi16(same(i), same(i + 1));
+                _mm256_movemask_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(v)) as u32 as u64
+            };
+            out[w] = half(0) | half(2) << 32;
+            w += 1;
+        }
+        plain::equal_bits(a, b, out, w);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn majority_row(
+        src: &[u16],
+        at: usize,
+        stride: usize,
+        weight: &[u16],
+        side: usize,
+        need: u16,
+        active: &mut [u64],
+    ) {
+        let r = side / 2;
+        let enough = _mm256_set1_epi16(need as i16);
+        let first = src.as_ptr().add(at - r * stride - r);
+        for (w, bits) in active.iter_mut().enumerate() {
+            for q in 0..4 {
+                if *bits >> (16 * q) & 0xffff == 0 {
+                    continue;
+                }
+                let c = 64 * w + 16 * q;
+                let own = _mm256_loadu_si256(src.as_ptr().add(at + c).cast());
+                let mut sum = _mm256_setzero_si256();
+                for (dy, k) in weight.chunks_exact(side).enumerate() {
+                    let row = first.add(c + dy * stride);
+                    for (dx, &k) in k.iter().enumerate() {
+                        let l = _mm256_loadu_si256(row.add(dx).cast());
+                        let hit = _mm256_cmpeq_epi16(l, own);
+                        sum = _mm256_add_epi16(
+                            sum,
+                            _mm256_and_si256(hit, _mm256_set1_epi16(k as i16)),
+                        );
+                    }
+                }
+                let kept = _mm256_cmpeq_epi16(_mm256_max_epu16(sum, enough), sum);
+                let kept = _mm_movemask_epi8(_mm_packs_epi16(
+                    _mm256_castsi256_si128(kept),
+                    _mm256_extracti128_si256::<1>(kept),
+                )) as u32 as u64;
+                *bits &= !(kept << (16 * q));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn vote(
+        src: &[u16],
+        stride: usize,
+        weight: &[f32],
+        side: usize,
+        (n, rows): (usize, usize),
+        clear: u16,
+    ) -> Option<u16> {
+        let mut lab = [u32::MAX; SLOTS];
+        let mut labels = _mm256_set1_epi32(-1);
+        let mut sum = _mm256_setzero_ps();
+        let mut used = 0;
+        for y in 0..rows {
+            let (s, k) = (src.as_ptr().add(y * stride), weight.as_ptr().add(y * side));
+            for x in 0..n {
+                let l = *s.add(x);
+                let v = _mm256_set1_epi32(l as i32);
+                let mut hit = _mm256_cmpeq_epi32(labels, v);
+                if _mm256_testz_si256(hit, hit) != 0 {
+                    if l == clear {
+                        continue;
+                    }
+                    if used == SLOTS {
+                        return None;
+                    }
+                    lab[used] = l as u32;
+                    used += 1;
+                    labels = _mm256_loadu_si256(lab.as_ptr().cast());
+                    hit = _mm256_cmpeq_epi32(labels, v);
+                }
+                let k = _mm256_broadcast_ss(&*k.add(x));
+                sum = _mm256_add_ps(sum, _mm256_and_ps(_mm256_castsi256_ps(hit), k));
+            }
+        }
+        let mut votes = [0.0f32; SLOTS];
+        _mm256_storeu_ps(votes.as_mut_ptr(), sum);
+        Some(plain::most(&lab, &votes, used))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn corner_row(up: &[u32], dn: &[u32], out: &mut [u8], _: usize) {
+        let (pu, pd) = (up.as_ptr(), dn.as_ptr());
+        // Unsigned order through signed comparisons.
+        let flip = _mm256_set1_epi32(i32::MIN);
+        let one = |k: i32| _mm256_set1_epi32(k);
+        let bytes = _mm256_setr_epi8(
+            0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1,
+            -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+        let mut x = 0;
+        while x + 8 <= out.len() {
+            let ld = |p: *const u32| _mm256_xor_si256(_mm256_loadu_si256(p.cast()), flip);
+            let (tl, tr) = (ld(pu.add(x)), ld(pu.add(x + 1)));
+            let (bl, br) = (ld(pd.add(x)), ld(pd.add(x + 1)));
+            let same = |a, b| _mm256_cmpeq_epi32(a, b);
+            // All ones (-1) where there is no edge.
+            let (s0, s1, s2, s3) = (same(tr, br), same(bl, br), same(tl, bl), same(tl, tr));
+            let none = _mm256_and_si256(_mm256_and_si256(s0, s1), _mm256_and_si256(s2, s3));
+            let bits = if _mm256_movemask_epi8(none) == -1 {
+                // Most corners lie inside a region.
+                _mm256_setzero_si256()
+            } else {
+                let out = |a, b, k| _mm256_and_si256(_mm256_cmpgt_epi32(a, b), one(k));
+                let o = _mm256_or_si256(
+                    _mm256_or_si256(out(br, tr, 1), out(bl, br, 2)),
+                    _mm256_or_si256(out(tl, bl, 4), out(tr, tl, 8)),
+                );
+                // Minus the edges missing: three or four edges leave -1 or 0.
+                let missing = _mm256_add_epi32(_mm256_add_epi32(s0, s1), _mm256_add_epi32(s2, s3));
+                let junction = _mm256_cmpgt_epi32(missing, one(-2));
+                _mm256_or_si256(o, _mm256_and_si256(junction, one(16)))
+            };
+            let b = _mm256_shuffle_epi8(bits, bytes);
+            let v = _mm256_cvtsi256_si32(b) as u32 as u64
+                | (_mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(b)) as u32 as u64) << 32;
+            out.as_mut_ptr().add(x).cast::<u64>().write_unaligned(v);
+            x += 8;
+        }
+        plain::corner_row(up, dn, out, x);
+    }
+}
