@@ -944,11 +944,12 @@ fn corner_rows(
         let at = j as usize * w;
         let own = &steps.flags[at..at + w];
         let up = &steps.flags[at - w..at];
-        for i in 1..w - 1 {
-            corners[i] = own[i] & !own[i - 1] & (own[i] ^ up[i]) >> 1 & 1;
+        let beside = own[..w - 2].iter().zip(&own[1..w - 1]);
+        for (c, ((left, own), up)) in corners[1..].iter_mut().zip(beside.zip(&up[1..w - 1])) {
+            *c = own & !left & ((own ^ up) >> 1) & 1;
         }
         for (block, flags) in corners.chunks(16).enumerate() {
-            if flags.iter().all(|&f| f == 0) {
+            if <[u8; 16]>::try_from(flags).is_ok_and(|f| u128::from_ne_bytes(f) == 0) {
                 continue;
             }
             for (k, _) in flags.iter().enumerate().filter(|f| *f.1 != 0) {
