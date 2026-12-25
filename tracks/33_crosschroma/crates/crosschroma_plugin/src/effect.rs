@@ -66,9 +66,7 @@
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
-};
+use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
 
 /// Smallest Intensity in pixels (the AE slider's valid range).
 pub const MIN_INTENSITY: f32 = 0.0;
@@ -1051,7 +1049,25 @@ fn process_channel(
     value
 }
 
-/// One pass over the whole frame.
+/// Finite values (NaN is 0); alpha clipped to 0..1, colour kept (the
+/// algorithm's own per-pass clip handles the range, as in the original).
+fn clean(src: &[[f32; 4]], w: usize, h: usize, workers: usize) -> Vec<[f32; 4]> {
+    // SAFETY: every pixel is written.
+    unsafe {
+        new_rows(w * h, w, 16, workers, |y0, chunk| {
+            for (cell, p) in chunk.iter_mut().zip(&src[y0 * w..]) {
+                *cell = [
+                    finite_or_zero(p[0]),
+                    finite_or_zero(p[1]),
+                    finite_or_zero(p[2]),
+                    sanitize(p[3], 0.0, 1.0, 0.0),
+                ];
+            }
+        })
+    }
+}
+
+/// One pass over the whole frame, whose values are made finite first.
 fn apply_once(
     s: &Settings,
     r: &Resolved,
@@ -1060,46 +1076,758 @@ fn apply_once(
     h: usize,
     workers: usize,
 ) -> Vec<[f32; 4]> {
+    #[cfg(target_arch = "x86_64")]
+    if ae_detmath::x4::available() {
+        if let Some(f) = avx2::Frame::new(src, w, h, workers) {
+            // SAFETY: AVX2 is present, and every pixel is written.
+            return unsafe {
+                new_rows(w * h, w, 4, workers, |y0, rows| {
+                    for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                        if f.opaque {
+                            avx2::row::<true>(&f, s, r, y0 + dy, row);
+                        } else {
+                            avx2::row::<false>(&f, s, r, y0 + dy, row);
+                        }
+                    }
+                })
+            };
+        }
+    }
+    let src = &clean(src, w, h, workers);
     // The original samples a premultiplied image (D2D hands it
     // premultiplied data); the port premultiplies its straight
     // input per pass, as the Python reference does.
-    let mut premul = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut premul, w, workers, |y0, chunk| {
-        for (o, p) in chunk.iter_mut().zip(&src[y0 * w..]) {
-            *o = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
-        }
-    });
-    let mut out = vec![[0.0f32; 4]; w * h];
+    // SAFETY: every pixel is written, here and below.
+    let premul = unsafe {
+        new_rows(w * h, w, 16, workers, |y0, chunk| {
+            for (o, p) in chunk.iter_mut().zip(&src[y0 * w..]) {
+                *o = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
+            }
+        })
+    };
     // Rows claimed dynamically: the walk's cost varies per row
     // and the target CPU mixes fast and slow cores.
-    par_rows(&mut out, w, 4, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (x, cell) in row.iter_mut().enumerate() {
-                let (xf, yf) = (x as f32, y as f32);
-                let center = unpremul(sample_premul(&premul, w, h, xf, yf));
-                let center_signals = signals(center);
-                let (grad_x, grad_y) =
-                    signal_gradient(&premul, w, h, xf, yf, s.edge_radius, center_signals);
-                let mut processed = [0.0f32; 3];
-                for c in 0..3 {
-                    processed[c] =
-                        process_channel(&premul, w, h, xf, yf, center, grad_x, grad_y, s, r, c);
+    unsafe {
+        new_rows(w * h, w, 4, workers, |y0, chunk| {
+            for (i, cell) in chunk.iter_mut().enumerate() {
+                *cell = pixel(&premul, w, h, i % w, y0 + i / w, s, r);
+            }
+        })
+    }
+}
+
+/// One output pixel, the reference for the vector version.
+fn pixel(
+    premul: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    s: &Settings,
+    r: &Resolved,
+) -> [f32; 4] {
+    let (xf, yf) = (x as f32, y as f32);
+    let center = unpremul(sample_premul(premul, w, h, xf, yf));
+    let center_signals = signals(center);
+    let (grad_x, grad_y) = signal_gradient(premul, w, h, xf, yf, s.edge_radius, center_signals);
+    let alpha = center[3];
+    let mut rgb = [0.0f32; 3];
+    for c in 0..3 {
+        let processed = process_channel(premul, w, h, xf, yf, center, grad_x, grad_y, s, r, c);
+        rgb[c] = (center[c] + (processed - center[c]) * s.mix).clamp(0.0, 1.0);
+    }
+    // A fully transparent pixel has no colour.
+    if alpha <= 0.0 {
+        rgb = [0.0, 0.0, 0.0];
+    }
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
+/// Eight pixels at a time: [`pixel`]'s operations in its order, designed in
+/// `blood/effects/33_crosschroma/crosschroma.blood`.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Channel, Resolved, Settings, ALPHA_EPSILON, SOBEL_X, SOBEL_Y};
+    use super::{FAST_GRADIENT_MAX_RADIUS, GRADIENT_EPSILON, LUMA_WEIGHTS};
+    use ae_plugin_kit::parallel::new_rows;
+    use std::arch::x86_64::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Edge pixels repeated around the planes. A sample's 3x3 block that
+    /// would lie further outside is moved to the border, where it reads the
+    /// same values.
+    const PAD: usize = 3;
+    /// To the right a block's rows are read four values wide, and the last
+    /// eight pixels of a row may begin before its end.
+    const PAD_RIGHT: usize = 4 + 8;
+
+    /// The premultiplied frame, a row per component after another.
+    pub struct Frame {
+        data: Vec<f32>,
+        w: usize,
+        h: usize,
+        stride: usize,
+        /// Every alpha is 1. Then so is every bilinear alpha (1 - f + f
+        /// rounds to 1 for all f in 0..1), and the samples need neither
+        /// alpha nor a division.
+        pub opaque: bool,
+    }
+
+    impl Frame {
+        /// `None` if the numbers would not fit: indices into an i32, or
+        /// values so large that a gradient could overflow.
+        pub fn new(src: &[[f32; 4]], w: usize, h: usize, workers: usize) -> Option<Frame> {
+            let stride = PAD + w + PAD_RIGHT;
+            let len = 4 * stride * (h + 2 * PAD);
+            if len > i32::MAX as usize || w.max(h) > 1 << 20 {
+                return None;
+            }
+            let (clear, wild) = (AtomicBool::new(false), AtomicBool::new(false));
+            // SAFETY: AVX2 was checked by the caller; every row is written.
+            let data = unsafe {
+                new_rows(len, 4 * stride, 16, workers, |y0, rows| {
+                    for (dy, rows) in rows.chunks_exact_mut(4 * stride).enumerate() {
+                        let y = (y0 + dy).saturating_sub(PAD).min(h - 1);
+                        let (o, tame) = premultiply(&src[y * w..][..w], rows, stride);
+                        clear.fetch_or(!o, Ordering::Relaxed);
+                        wild.fetch_or(!tame, Ordering::Relaxed);
+                    }
+                })
+            };
+            (!wild.into_inner()).then(|| Frame {
+                data,
+                w,
+                h,
+                stride,
+                opaque: !clear.into_inner(),
+            })
+        }
+    }
+
+    /// Splits a row into the component rows, made finite and premultiplied;
+    /// returns whether it is opaque and whether all values are moderate.
+    #[target_feature(enable = "avx2")]
+    fn premultiply(src: &[[f32; 4]], rows: &mut [f32], stride: usize) -> (bool, bool) {
+        let w = src.len();
+        assert!(rows.len() == 4 * stride && stride == PAD + w + PAD_RIGHT);
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        let finite = |v: __m256| {
+            let ok =
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v, abs), _mm256_set1_ps(f32::INFINITY));
+            _mm256_and_ps(v, ok)
+        };
+        let ones = _mm256_castps_si256(_mm256_set1_ps(1.0));
+        let mut clear = _mm256_setzero_si256();
+        let mut most = _mm256_setzero_ps();
+        let mut last = [[0.0f32; 4]; 8];
+        for x in (0..w).step_by(8) {
+            let eight = if x + 8 <= w {
+                &src[x..x + 8]
+            } else {
+                // Beyond the end the last pixel, as in the padding.
+                last.fill(src[w - 1]);
+                last[..w - x].copy_from_slice(&src[x..]);
+                &last[..]
+            };
+            // SAFETY: eight pixels; the padding takes what is too much.
+            unsafe {
+                let p = eight.as_ptr() as *const __m128;
+                let two = |i: usize| _mm256_loadu2_m128(p.add(i + 4).cast(), p.add(i).cast());
+                let (a, b, c, d) = (two(0), two(1), two(2), two(3));
+                let (l, m) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
+                let (n, o) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
+                let alpha = clamp(finite(_mm256_shuffle_ps::<0xee>(n, o)));
+                let colour = [
+                    _mm256_shuffle_ps::<0x44>(l, m),
+                    _mm256_shuffle_ps::<0xee>(l, m),
+                    _mm256_shuffle_ps::<0x44>(n, o),
+                ];
+                let to = rows.as_mut_ptr().add(PAD + x);
+                for (c, v) in colour.into_iter().enumerate() {
+                    let v = _mm256_mul_ps(finite(v), alpha);
+                    most = _mm256_max_ps(most, _mm256_and_ps(v, abs));
+                    _mm256_storeu_ps(to.add(c * stride), v);
                 }
-                let alpha = center[3];
-                let mut rgb = [0.0f32; 3];
-                for c in 0..3 {
-                    rgb[c] = (center[c] + (processed[c] - center[c]) * s.mix).clamp(0.0, 1.0);
-                }
-                // A fully transparent pixel has no colour.
-                if alpha <= 0.0 {
-                    rgb = [0.0, 0.0, 0.0];
-                }
-                *cell = [rgb[0], rgb[1], rgb[2], alpha];
+                _mm256_storeu_ps(to.add(3 * stride), alpha);
+                clear = _mm256_or_si256(clear, _mm256_xor_si256(_mm256_castps_si256(alpha), ones));
             }
         }
-    });
-    out
+        for row in rows.chunks_exact_mut(stride) {
+            let (first, last) = (row[PAD], row[PAD + w - 1]);
+            row[..PAD].fill(first);
+            row[PAD + w..].fill(last);
+        }
+        let wild = _mm256_cmp_ps::<_CMP_NLE_UQ>(most, _mm256_set1_ps(1e15));
+        (
+            _mm256_testz_si256(clear, clear) == 1,
+            _mm256_movemask_ps(wild) == 0,
+        )
+    }
+
+    /// `a (1 - f) + b f`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix(a: __m256, b: __m256, f: __m256) -> __m256 {
+        let g = _mm256_sub_ps(_mm256_set1_ps(1.0), f);
+        _mm256_add_ps(_mm256_mul_ps(a, g), _mm256_mul_ps(b, f))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp(v: __m256) -> __m256 {
+        _mm256_min_ps(_mm256_set1_ps(1.0), _mm256_max_ps(_mm256_setzero_ps(), v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn times(v: __m256, k: f32) -> __m256 {
+        _mm256_mul_ps(v, _mm256_set1_ps(k))
+    }
+
+    /// Four corners and the weights of a bilinear sample for every lane.
+    struct Spot {
+        at: [i32; 8],
+        fx: __m256,
+        fy: __m256,
+    }
+
+    impl Frame {
+        /// The texel column (row) at the whole number `v`, counted from the
+        /// first repeated one.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn place(v: __m256, n: usize) -> __m256i {
+            let v = _mm256_cvttps_epi32(v);
+            let v = _mm256_max_epi32(v, _mm256_set1_epi32(-(PAD as i32)));
+            let v = _mm256_min_epi32(v, _mm256_set1_epi32(n as i32));
+            _mm256_add_epi32(v, _mm256_set1_epi32(PAD as i32))
+        }
+
+        /// Where the texel row at the whole number `y` begins.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn line(&self, y: __m256) -> __m256i {
+            let line = _mm256_set1_epi32(4 * self.stride as i32);
+            _mm256_mullo_epi32(Self::place(y, self.h), line)
+        }
+
+        /// Indices of the texels (x, y), whole numbers, in the first
+        /// component's rows.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn index(&self, x: __m256, y: __m256) -> [i32; 8] {
+            Self::lanes(_mm256_add_epi32(self.line(y), Self::place(x, self.w)))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn lanes(at: __m256i) -> [i32; 8] {
+            let mut out = [0i32; 8];
+            // SAFETY: eight values.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), at) };
+            out
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn spot(&self, x: __m256, y: __m256) -> Spot {
+            let (x0, y0) = (_mm256_floor_ps(x), _mm256_floor_ps(y));
+            Spot {
+                at: self.index(x0, y0),
+                fx: _mm256_sub_ps(x, x0),
+                fy: _mm256_sub_ps(y, y0),
+            }
+        }
+
+        /// The bilinear sample of component `c`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn bilinear(&self, s: &Spot, c: usize) -> __m256 {
+            // SAFETY: `index` keeps a block of 4 x 3 values inside.
+            let two = |row: usize| unsafe {
+                let p = self.data.as_ptr().add(row * self.stride);
+                let pair = |i: usize, j: usize| {
+                    let a = _mm_load_sd(p.offset(s.at[i] as isize).cast());
+                    _mm_loadh_pd(a, p.offset(s.at[j] as isize).cast())
+                };
+                let a = _mm256_set_m128d(pair(4, 5), pair(0, 1));
+                let b = _mm256_set_m128d(pair(6, 7), pair(2, 3));
+                let (a, b) = (_mm256_castpd_ps(a), _mm256_castpd_ps(b));
+                mix(
+                    _mm256_shuffle_ps::<0x88>(a, b),
+                    _mm256_shuffle_ps::<0xdd>(a, b),
+                    s.fx,
+                )
+            };
+            mix(two(c), two(c + 4), s.fy)
+        }
+
+        /// Columns 0, 1 and 2 of the 3x3 blocks at `at`, in the component
+        /// row `row`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn columns(&self, at: &[i32; 8], row: usize) -> [__m256; 3] {
+            // SAFETY: as above.
+            let two = |i: usize, j: usize| unsafe {
+                let p = self.data.as_ptr().add(row * self.stride);
+                _mm256_loadu2_m128(p.offset(at[j] as isize), p.offset(at[i] as isize))
+            };
+            let (a, b, c, d) = (two(0, 4), two(1, 5), two(2, 6), two(3, 7));
+            let (l, m) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
+            let (n, o) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
+            [
+                _mm256_shuffle_ps::<0x44>(l, m),
+                _mm256_shuffle_ps::<0xee>(l, m),
+                _mm256_shuffle_ps::<0x44>(n, o),
+            ]
+        }
+
+        /// The straight value of a channel from the premultiplied samples
+        /// `get(component)`; transparent samples are `fallback`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn straight<const OPAQUE: bool>(
+            get: impl Fn(usize) -> __m256,
+            channel: Channel,
+            fallback: __m256,
+        ) -> __m256 {
+            let value = |of: &dyn Fn(__m256) -> __m256| match channel {
+                Channel::Luma => luma([of(get(0)), of(get(1)), of(get(2))]),
+                Channel::None => _mm256_set1_ps(1.0),
+                _ => of(get(channel.index())),
+            };
+            if OPAQUE {
+                return value(&|v| v);
+            }
+            let a = get(3);
+            let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_set1_ps(ALPHA_EPSILON));
+            _mm256_blendv_ps(fallback, value(&|v| _mm256_div_ps(v, a)), some)
+        }
+
+        /// A channel's value at a position.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn sample<const OPAQUE: bool>(
+            &self,
+            x: __m256,
+            y: __m256,
+            channel: Channel,
+            fallback: __m256,
+        ) -> __m256 {
+            let s = self.spot(x, y);
+            Self::straight::<OPAQUE>(|c| self.bilinear(&s, c), channel, fallback)
+        }
+
+        /// `tap(i, value)` for the samples of a channel at the eight offsets
+        /// `OFFSETS[i] * radius` around a position, in order.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn around<const OPAQUE: bool>(
+            &self,
+            (x, y): (__m256, __m256),
+            radius: f32,
+            channel: Channel,
+            fallback: __m256,
+            mut tap: impl FnMut(usize, __m256),
+        ) {
+            let axis = |v: __m256| {
+                [-1.0, 0.0, 1.0].map(|o: f32| {
+                    let v = _mm256_add_ps(v, _mm256_set1_ps(o * radius));
+                    let whole = _mm256_floor_ps(v);
+                    (whole, _mm256_sub_ps(v, whole))
+                })
+            };
+            let xs = axis(x).map(|(v, f)| (Self::place(v, self.w), f));
+            let ys = axis(y).map(|(v, f)| (self.line(v), f));
+            for i in 0..9 {
+                if i == 4 {
+                    continue;
+                }
+                let ((col, fx), (line, fy)) = (xs[i % 3], ys[i / 3]);
+                let at = Self::lanes(_mm256_add_epi32(line, col));
+                let s = Spot { at, fx, fy };
+                let v = Self::straight::<OPAQUE>(|c| self.bilinear(&s, c), channel, fallback);
+                tap(i, v);
+            }
+        }
+
+        /// [`super::channel_gradient`].
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn gradient<const OPAQUE: bool>(
+            &self,
+            x: __m256,
+            y: __m256,
+            channel: Channel,
+            fallback: __m256,
+            radius: f32,
+        ) -> (__m256, __m256) {
+            let zero = _mm256_setzero_ps();
+            if radius > FAST_GRADIENT_MAX_RADIUS {
+                let (mut gx, mut gy) = (zero, zero);
+                self.around::<OPAQUE>((x, y), radius, channel, fallback, |i, tap| {
+                    // Adding 0 times a finite tap changes nothing.
+                    if SOBEL_X[i] != 0.0 {
+                        gx = _mm256_add_ps(gx, times(tap, SOBEL_X[i]));
+                    }
+                    if SOBEL_Y[i] != 0.0 {
+                        gy = _mm256_add_ps(gy, times(tap, SOBEL_Y[i]));
+                    }
+                });
+                return (times(gx, 0.25), times(gy, 0.25));
+            }
+            let r = _mm256_set1_ps(0.5 * radius);
+            let (xm, xp) = (_mm256_sub_ps(x, r), _mm256_add_ps(x, r));
+            let (ym, yp) = (_mm256_sub_ps(y, r), _mm256_add_ps(y, r));
+            let (x0, x1) = (_mm256_floor_ps(xm), _mm256_floor_ps(xp));
+            let (y0, y1) = (_mm256_floor_ps(ym), _mm256_floor_ps(yp));
+            // The taps' texels share a 3x3 block, unless rounding spreads
+            // the floors by 2.
+            let one = _mm256_set1_ps(1.0);
+            let (sx, sy) = (_mm256_sub_ps(x1, x0), _mm256_sub_ps(y1, y0));
+            let wide = _mm256_or_ps(
+                _mm256_cmp_ps::<_CMP_GT_OQ>(sx, one),
+                _mm256_cmp_ps::<_CMP_GT_OQ>(sy, one),
+            );
+            let [a, b, c, d] = if _mm256_movemask_ps(wide) != 0 {
+                [(xm, ym), (xp, ym), (xm, yp), (xp, yp)]
+                    .map(|(x, y)| self.sample::<OPAQUE>(x, y, channel, fallback))
+            } else {
+                let at = self.index(x0, y0);
+                let sx = _mm256_cmp_ps::<_CMP_GT_OQ>(sx, zero);
+                let sy = _mm256_cmp_ps::<_CMP_GT_OQ>(sy, zero);
+                let (fxm, fxp) = (_mm256_sub_ps(xm, x0), _mm256_sub_ps(xp, x1));
+                let (fym, fyp) = (_mm256_sub_ps(ym, y0), _mm256_sub_ps(yp, y1));
+                // At radius 1 the floors are one apart nearly always; then
+                // the right and lower taps need no selection.
+                let apart = _mm256_movemask_ps(_mm256_and_ps(sx, sy)) == 0xff;
+                let second = |p: __m256, q: __m256, r: __m256, s: __m256| {
+                    if apart {
+                        (q, r)
+                    } else {
+                        (_mm256_blendv_ps(p, q, s), _mm256_blendv_ps(q, r, s))
+                    }
+                };
+                // A component at the four taps.
+                let taps = |c: usize| {
+                    let rows = [0, 4, 8].map(|l| {
+                        let [p, q, r] = self.columns(&at, c + l);
+                        let (s, t) = second(p, q, r, sx);
+                        (mix(p, q, fxm), mix(s, t, fxp))
+                    });
+                    let down = |p: __m256, q: __m256, r: __m256| {
+                        let (s, t) = second(p, q, r, sy);
+                        (mix(p, q, fym), mix(s, t, fyp))
+                    };
+                    let (a, c) = down(rows[0].0, rows[1].0, rows[2].0);
+                    let (b, d) = down(rows[0].1, rows[1].1, rows[2].1);
+                    [a, b, c, d]
+                };
+                let none = [zero; 4];
+                let mut comps = [none; 4];
+                match channel {
+                    Channel::Luma => (comps[0], comps[1], comps[2]) = (taps(0), taps(1), taps(2)),
+                    Channel::None => {}
+                    c => comps[c.index()] = taps(c.index()),
+                }
+                if !OPAQUE {
+                    comps[3] = taps(3);
+                }
+                [0, 1, 2, 3].map(|t| Self::straight::<OPAQUE>(|c| comps[c][t], channel, fallback))
+            };
+            (
+                _mm256_sub_ps(_mm256_add_ps(b, d), _mm256_add_ps(a, c)),
+                _mm256_sub_ps(_mm256_add_ps(c, d), _mm256_add_ps(a, b)),
+            )
+        }
+
+        /// [`super::channel_walk_position`] of the lanes still going. The
+        /// blocks take each step in turn: one block's step has to wait for
+        /// the one before, those of others fill the gap.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn walk<const OPAQUE: bool>(
+            &self,
+            blocks: &mut [Walk],
+            driver: Channel,
+            s: &Settings,
+            r: &Resolved,
+        ) {
+            if driver == Channel::None {
+                return;
+            }
+            let mut alive = [0usize; GROUP];
+            let mut n = 0;
+            for (i, b) in blocks.iter().enumerate() {
+                if _mm256_movemask_ps(b.going) != 0 {
+                    alive[n] = i;
+                    n += 1;
+                }
+            }
+            for step in 0..s.steps {
+                let mut kept = 0;
+                for i in 0..n {
+                    let block = alive[i];
+                    alive[kept] = block;
+                    kept +=
+                        self.step::<OPAQUE>(&mut blocks[block], step == 0, driver, s, r) as usize;
+                }
+                n = kept;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+
+        /// One step of a block; whether another one could move it.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn step<const OPAQUE: bool>(
+            &self,
+            b: &mut Walk,
+            first: bool,
+            driver: Channel,
+            s: &Settings,
+            r: &Resolved,
+        ) -> bool {
+            let (x, y) = (b.x, b.y);
+            let (gx, gy) = self.gradient::<OPAQUE>(x, y, driver, b.value, s.edge_radius);
+            let sum = _mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy));
+            let len = _mm256_sqrt_ps(sum);
+            let still = _mm256_cmp_ps::<_CMP_LE_OQ>(len, _mm256_set1_ps(GRADIENT_EPSILON));
+            let mut going = _mm256_andnot_ps(still, b.going);
+            let inv_len = _mm256_div_ps(_mm256_set1_ps(1.0), len);
+            let (dir_x, dir_y) = (_mm256_mul_ps(gx, inv_len), _mm256_mul_ps(gy, inv_len));
+            let mut amount = clamp(times(len, s.edge_gain));
+            if s.edge_gamma != 1.0 {
+                let pow = |v: __m128| {
+                    let v = ae_detmath::x4::avx2::pow(_mm256_cvtps_pd(v), s.edge_gamma as f64);
+                    _mm256_cvtpd_ps(v)
+                };
+                let hi = pow(_mm256_extractf128_ps::<1>(amount));
+                amount = _mm256_set_m128(hi, pow(_mm256_castps256_ps128(amount)));
+            }
+            let rot_x = _mm256_sub_ps(times(dir_x, r.cos), times(dir_y, r.sin));
+            let rot_y = _mm256_add_ps(times(dir_x, r.sin), times(dir_y, r.cos));
+            let far = times(amount, s.intensity / s.steps as f32);
+            let nx = _mm256_add_ps(x, _mm256_mul_ps(rot_x, far));
+            let ny = _mm256_add_ps(y, _mm256_mul_ps(rot_y, far));
+            if !first {
+                // A position that stays would stay for ever.
+                let moved = _mm256_or_ps(
+                    _mm256_cmp_ps::<_CMP_NEQ_UQ>(nx, x),
+                    _mm256_cmp_ps::<_CMP_NEQ_UQ>(ny, y),
+                );
+                going = _mm256_and_ps(going, moved);
+            }
+            b.x = _mm256_blendv_ps(x, nx, going);
+            b.y = _mm256_blendv_ps(y, ny, going);
+            b.going = going;
+            _mm256_movemask_ps(going) != 0
+        }
+    }
+
+    /// Blocks of eight pixels computed together.
+    const GROUP: usize = 8;
+
+    /// Eight pixels on their way along a driver's gradient.
+    #[derive(Clone, Copy)]
+    struct Walk {
+        x: __m256,
+        y: __m256,
+        going: __m256,
+        /// The driver at the pixel itself, for transparent samples.
+        value: __m256,
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn luma(c: [__m256; 3]) -> __m256 {
+        _mm256_add_ps(
+            _mm256_add_ps(times(c[0], LUMA_WEIGHTS[0]), times(c[1], LUMA_WEIGHTS[1])),
+            times(c[2], LUMA_WEIGHTS[2]),
+        )
+    }
+
+    /// Row `y` of the output.
+    #[target_feature(enable = "avx2")]
+    pub fn row<const OPAQUE: bool>(
+        f: &Frame,
+        s: &Settings,
+        r: &Resolved,
+        y: usize,
+        out: &mut [[f32; 4]],
+    ) {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let steps = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+        let py = _mm256_set1_ps(y as f32);
+        let select = |center: &[__m256; 3], c: Channel| match c {
+            Channel::Luma => luma(*center),
+            Channel::None => one,
+            c => center[c.index()],
+        };
+        let rgb_of = |c: usize| Channel::from_popup(c as i32 + 1);
+        for (group, out) in out.chunks_mut(8 * GROUP).enumerate() {
+            let x0 = group * 8 * GROUP;
+            let n = out.len().div_ceil(8);
+            // The pixels themselves, as samples at their positions: v * 1
+            // and three times 0 * a neighbour.
+            let mut alpha = [one; GROUP];
+            let mut center = [[zero; 3]; GROUP];
+            let mut start = [Walk {
+                x: zero,
+                y: py,
+                going: zero,
+                value: one,
+            }; GROUP];
+            for i in 0..n {
+                let at = (y + PAD) * 4 * f.stride + PAD + x0 + 8 * i;
+                let texel = |c: usize| {
+                    let p = &f.data[at + c * f.stride..][..4 * f.stride + 9];
+                    // SAFETY: `p` reaches nine values into the next line.
+                    let load = |i: usize| unsafe { _mm256_loadu_ps(p.as_ptr().add(i)) };
+                    let below = 4 * f.stride;
+                    mix(
+                        mix(load(0), load(1), zero),
+                        mix(load(below), load(below + 1), zero),
+                        zero,
+                    )
+                };
+                if !OPAQUE {
+                    alpha[i] = texel(3);
+                }
+                let get = |c: usize| if c == 3 { alpha[i] } else { texel(c) };
+                for c in 0..3 {
+                    center[i][c] = Frame::straight::<OPAQUE>(get, rgb_of(c), zero);
+                }
+                start[i].x = _mm256_add_ps(_mm256_set1_ps((x0 + 8 * i) as f32), steps);
+                // The colour of transparent pixels is not computed.
+                start[i].going = _mm256_cmp_ps::<_CMP_GT_OQ>(alpha[i], zero);
+            }
+            let mut rgb = [[zero; 3]; GROUP];
+            let mut paths = [start; 3];
+            for c in 0..3 {
+                let driver = r.drivers[c];
+                // Channels with the same driver walk together.
+                if let Some(same) = r.drivers[..c].iter().position(|&d| d == driver) {
+                    paths[c] = paths[same];
+                } else {
+                    for i in 0..n {
+                        paths[c][i].value = select(&center[i], driver);
+                    }
+                    f.walk::<OPAQUE>(&mut paths[c][..n], driver, s, r);
+                }
+                for i in 0..n {
+                    let shown = start[i].going;
+                    if !OPAQUE && _mm256_movemask_ps(shown) == 0 {
+                        continue;
+                    }
+                    let (x, y, own) = (paths[c][i].x, paths[c][i].y, center[i][c]);
+                    let mut value = f.sample::<OPAQUE>(x, y, rgb_of(c), own);
+                    if r.filter_enabled {
+                        let m = select(&center[i], r.mods[c]);
+                        value = modulate::<OPAQUE>(f, (x, y), value, rgb_of(c), own, m, s);
+                    }
+                    let mixed = times(_mm256_sub_ps(value, own), s.mix);
+                    rgb[i][c] = _mm256_and_ps(clamp(_mm256_add_ps(own, mixed)), shown);
+                }
+            }
+            for (i, out) in out.chunks_mut(8).enumerate() {
+                store(rgb[i], alpha[i], out);
+            }
+        }
+    }
+
+    /// Up to eight pixels from their component vectors.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn store(rgb: [__m256; 3], alpha: __m256, out: &mut [[f32; 4]]) {
+        {
+            {
+                // Four planes to pixels.
+                let (a, b) = (
+                    _mm256_unpacklo_ps(rgb[0], rgb[1]),
+                    _mm256_unpackhi_ps(rgb[0], rgb[1]),
+                );
+                let (c, d) = (
+                    _mm256_unpacklo_ps(rgb[2], alpha),
+                    _mm256_unpackhi_ps(rgb[2], alpha),
+                );
+                let (p, q) = (
+                    _mm256_shuffle_ps::<0x44>(a, c),
+                    _mm256_shuffle_ps::<0xee>(a, c),
+                );
+                let (t, u) = (
+                    _mm256_shuffle_ps::<0x44>(b, d),
+                    _mm256_shuffle_ps::<0xee>(b, d),
+                );
+                let eight = [
+                    _mm256_permute2f128_ps::<0x20>(p, q),
+                    _mm256_permute2f128_ps::<0x20>(t, u),
+                    _mm256_permute2f128_ps::<0x31>(p, q),
+                    _mm256_permute2f128_ps::<0x31>(t, u),
+                ];
+                if out.len() == 8 {
+                    for (j, v) in eight.into_iter().enumerate() {
+                        // SAFETY: two of the eight pixels.
+                        unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(2 * j).cast(), v) };
+                    }
+                } else {
+                    let mut all = [[0.0f32; 4]; 8];
+                    for (j, v) in eight.into_iter().enumerate() {
+                        // SAFETY: as above.
+                        unsafe { _mm256_storeu_ps(all.as_mut_ptr().add(2 * j).cast(), v) };
+                    }
+                    out.copy_from_slice(&all[..out.len()]);
+                }
+            }
+        }
+    }
+
+    /// The modulation filter around the displaced position.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn modulate<const OPAQUE: bool>(
+        f: &Frame,
+        (x, y): (__m256, __m256),
+        mut value: __m256,
+        own: Channel,
+        center: __m256,
+        m: __m256,
+        s: &Settings,
+    ) -> __m256 {
+        let mut sum = _mm256_setzero_ps();
+        let (mut dilated, mut eroded) = (value, value);
+        let mut add = |tap: __m256| {
+            sum = _mm256_add_ps(sum, tap);
+            // Equal values keep the second operand, as in `f32::max`.
+            dilated = _mm256_max_ps(tap, dilated);
+            eroded = _mm256_min_ps(tap, eroded);
+        };
+        f.around::<OPAQUE>((x, y), s.filter_radius, own, center, |i, tap| {
+            if i == 5 {
+                // The centre tap is the displaced value itself.
+                add(value);
+            }
+            add(tap);
+        });
+        let blurred = _mm256_div_ps(sum, _mm256_set1_ps(9.0));
+        let m = if s.invert_modulation {
+            _mm256_sub_ps(_mm256_set1_ps(1.0), m)
+        } else {
+            m
+        };
+        for (to, k) in [
+            (blurred, s.blur),
+            (dilated, s.morphology),
+            (eroded, -s.morphology),
+        ] {
+            let k = clamp(_mm256_mul_ps(_mm256_set1_ps(k), m));
+            value = _mm256_add_ps(value, _mm256_mul_ps(_mm256_sub_ps(to, value), k));
+        }
+        value
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,23 +1868,6 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if w == 0 || h == 0 {
         return input.clone();
     }
-    // Finite values first (NaN is 0); alpha clipped to 0..1,
-    // colour kept (the algorithm's own per-pass clip handles
-    // the range, as in the original).
-    let mut clean = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut clean, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                *cell = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-            }
-        }
-    });
     let theta = ae_detmath::to_radians(s.angle_deg as f64);
     let (sin, cos) = ae_detmath::sin_cos(theta);
     let resolved = Resolved {
@@ -1166,9 +1877,12 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
         sin: sin as f32,
         cos: cos as f32,
     };
-    let mut cur = clean;
     // Iterations 0 is the identity (the sanitized input).
-    for _ in 0..s.iterations {
+    if s.iterations == 0 {
+        return Image::new(w, h, clean(&input.pixels, w, h, workers));
+    }
+    let mut cur = apply_once(&s, &resolved, &input.pixels, w, h, workers);
+    for _ in 1..s.iterations {
         cur = apply_once(&s, &resolved, &cur, w, h, workers);
     }
     Image::new(w, h, cur)
@@ -1177,6 +1891,56 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vector rows give the bits of [`pixel`], which machines without
+    /// AVX2 use.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vector_rows_match_the_scalar_pixel() {
+        if !ae_detmath::x4::available() {
+            return;
+        }
+        let noise = |x: usize, y: usize, c: usize| {
+            ((x * 73 + y * 179 + c * 283 + x * y * 7) % 256) as f32 / 255.0
+        };
+        for opaque in [true, false] {
+            for (w, h) in [(1, 1), (7, 5), (70, 9)] {
+                let img = image(w, h, |x, y| {
+                    let a = noise(y, x, 3);
+                    let a = if a < 0.3 { 0.0 } else { a };
+                    let a = if opaque { 1.0 } else { a };
+                    [noise(x, y, 0), noise(x, y, 1), noise(x, y, 2), a]
+                });
+                for (edge_radius, blur) in [(1.0, 0.0), (0.4, 0.5), (3.0, 0.5)] {
+                    let s = Settings {
+                        edge_radius,
+                        blur,
+                        morphology: blur,
+                        edge_gamma: 1.0 + blur,
+                        ..Default::default()
+                    };
+                    let (sin, cos) = ae_detmath::sin_cos(0.7);
+                    let r = Resolved {
+                        drivers: [Channel::Luma, Channel::R, Channel::Luma],
+                        mods: [Channel::G, Channel::None, Channel::Luma],
+                        sin: sin as f32,
+                        cos: cos as f32,
+                        filter_enabled: blur > 0.0,
+                    };
+                    let out = apply_once(&s, &r, &img.pixels, w, h, 1);
+                    let premul: Vec<[f32; 4]> = img
+                        .pixels
+                        .iter()
+                        .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+                        .collect();
+                    for (i, o) in out.iter().enumerate() {
+                        let want = pixel(&premul, w, h, i % w, i / w, &s, &r);
+                        assert_eq!(o.map(f32::to_bits), want.map(f32::to_bits), "{w}x{h} {i}");
+                    }
+                }
+            }
+        }
+    }
 
     fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Image {
         let mut px = Vec::with_capacity(w * h);
