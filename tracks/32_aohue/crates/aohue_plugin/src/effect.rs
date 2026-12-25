@@ -67,12 +67,14 @@
 )]
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{is_opaque, to_u8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::imaging::{linear_to_srgb, srgb_to_linear};
+use ae_plugin_kit::imaging::{linear_to_srgb_slice, srgb_to_linear_slice};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_range, new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use std::sync::OnceLock;
 
 /// Smallest Amount (the AE slider's valid range is 0..400 %).
 pub const MIN_AMOUNT: f32 = 0.0;
@@ -201,6 +203,7 @@ impl Settings {
 // Colour (core.h: unit / toLab / fromLab / gamut / chroma)
 
 /// The original's `unit`: clamp to 0..1, non-finite is 0.
+#[inline(always)]
 fn unit(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(0.0, 1.0)
@@ -246,47 +249,20 @@ fn gamut(rgb: [f32; 3]) -> bool {
     rgb.iter().all(|&v| (0.0..=1.0).contains(&v))
 }
 
-/// The original's `chroma`: scale the OKLab a/b by the largest
-/// gain up to `1 + amount * mask` whose result stays in the SDR
-/// gamut, found by binary search. HDR, negative and otherwise
-/// out-of-gamut colours are preserved verbatim.
-fn chroma(rgb: [f32; 3], mask: f32, amount: f32, linear: bool) -> [f32; 3] {
-    if amount <= 0.0 || mask <= 0.0 || !gamut(rgb) {
-        return rgb;
-    }
-    let c = if linear {
-        rgb
-    } else {
-        [
-            srgb_to_linear(rgb[0]),
-            srgb_to_linear(rgb[1]),
-            srgb_to_linear(rgb[2]),
-        ]
-    };
-    let lab = to_lab(c);
-    let (mut lo, mut hi) = (1.0f32, 1.0 + amount * mask);
+/// The search of the original's `chroma`: the largest gain of the OKLab a/b
+/// up to `hi` whose result stays in the SDR gamut, found by binary search.
+/// 1 (exactly) when none is found.
+fn largest_gain(lab: [f32; 3], mut hi: f32) -> f32 {
+    let mut lo = 1.0f32;
     for _ in 0..GAMUT_SEARCH_STEPS {
         let g = (lo + hi) * 0.5;
-        let q = from_lab([lab[0], lab[1] * g, lab[2] * g]);
-        if gamut(q) {
+        if gamut(from_lab([lab[0], lab[1] * g, lab[2] * g])) {
             lo = g;
         } else {
             hi = g;
         }
     }
-    if lo == 1.0 {
-        return rgb;
-    }
-    let c = from_lab([lab[0], lab[1] * lo, lab[2] * lo]);
-    if linear {
-        c
-    } else {
-        [
-            linear_to_srgb(c[0]),
-            linear_to_srgb(c[1]),
-            linear_to_srgb(c[2]),
-        ]
-    }
+    lo
 }
 
 // ---------------------------------------------------------------------------
@@ -323,31 +299,74 @@ pub(crate) fn disc_kernel(radius: f32) -> Vec<DiscTap> {
     taps
 }
 
-/// Validity-weighted disc average at one pixel; taps clamp to the
-/// frame edge (edge pixels replicate). Falls back to the pixel
-/// itself when no tap carries validity.
-fn disc_at(
-    v: &[f32],
-    valid: &[f32],
-    w: usize,
-    h: usize,
-    x: usize,
-    y: usize,
-    taps: &[DiscTap],
-) -> f32 {
-    let (mut acc, mut wsum) = (0.0f32, 0.0f32);
-    for tap in taps {
-        let xx = (x as i32 + tap.dx).clamp(0, w as i32 - 1) as usize;
-        let yy = (y as i32 + tap.dy).clamp(0, h as i32 - 1) as usize;
-        let j = yy * w + xx;
-        let wgt = tap.weight * valid[j];
-        acc += v[j] * wgt;
-        wsum += wgt;
-    }
-    if wsum > 0.0 {
-        acc / wsum
-    } else {
-        v[y * w + x]
+/// Defines a function whose loops are compiled twice, once with AVX2.
+macro_rules! vectorised {
+    ($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
+        $(#[$doc])*
+        #[allow(clippy::too_many_arguments)]
+        fn $name($($arg: $ty),*) {
+            #[inline(always)]
+            fn body($($arg: $ty),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn body_avx2($($arg: $ty),*) {
+                    body($($arg),*)
+                }
+                if ae_detmath::x4::available() {
+                    // SAFETY: AVX2 is present.
+                    return unsafe { body_avx2($($arg),*) };
+                }
+            }
+            body($($arg),*)
+        }
+    };
+}
+
+/// Rows handed to a worker at once: whole groups of the box pass's eight.
+const BLOCK: usize = 8;
+
+vectorised! {
+    /// Where row 1 of the padded rows `v` (above, here, below; pixel x at
+    /// index x + 1) has a line: 1 in `out`, else 0.
+    fn line_row(v: &[Vec<f32>; 3], valid: Option<&[Vec<f32>; 3]>, taps: &[DiscTap],
+                threshold: f32, invert: bool, out: &mut [f32]) {
+        const N: usize = 64;
+        for (g, out) in out.chunks_mut(N).enumerate() {
+            let (n, from) = (out.len(), g * N);
+            let (mut acc, mut wsum) = ([0.0f32; N], [0.0f32; N]);
+            for tap in taps {
+                let at = from + (tap.dx + 1) as usize;
+                let row = (tap.dy + 1) as usize;
+                let v = &v[row][at..at + n];
+                match valid {
+                    None => {
+                        for i in 0..n {
+                            acc[i] += v[i] * tap.weight;
+                            wsum[i] += tap.weight;
+                        }
+                    }
+                    Some(valid) => {
+                        let valid = &valid[row][at..at + n];
+                        for i in 0..n {
+                            let wgt = tap.weight * valid[i];
+                            acc[i] += v[i] * wgt;
+                            wsum[i] += wgt;
+                        }
+                    }
+                }
+            }
+            let v = &v[1][from + 1..][..n];
+            for i in 0..n {
+                let here = valid.map_or(1.0, |valid| valid[1][from + 1 + i]);
+                // The radius-1 disc is its centre tap alone, weight 1.
+                let small = if here > 0.0 { v[i] * here / here } else { v[i] };
+                let large = if wsum[i] > 0.0 { acc[i] / wsum[i] } else { v[i] };
+                let dog = small - large;
+                let line = if invert { dog > threshold } else { dog < -threshold };
+                out[i] = if line && here > 0.0 { 1.0 } else { 0.0 };
+            }
+        }
     }
 }
 
@@ -355,78 +374,268 @@ fn disc_at(
 /// prefix sums in the original's order: O(w) per row regardless of
 /// radius. The window truncates at the edges and the weights
 /// renormalize (unlike the disc stage, which replicates edges).
-fn box_pass_h(
+/// Eight rows at a time, side by side: a prefix sum is serial along its row.
+fn box_pass_h(v: &[f32], valid: Option<&[f32]>, w: usize, r: usize, workers: usize) -> Vec<f32> {
+    let run = |y0: usize, chunk: &mut [f32]| {
+        let mut sums = vec![[0.0f32; 8]; 2 * (w + 1)];
+        let mut lines = vec![[0.0f32; 8]; 2 * w];
+        for (k, out) in chunk.chunks_mut(8 * w).enumerate() {
+            let from = (y0 + 8 * k) * w..(y0 + 8 * k) * w + out.len();
+            let valid = valid.map(|valid| &valid[from.clone()]);
+            box_rows(&v[from], valid, w, r, &mut sums, &mut lines, out);
+        }
+    };
+    // SAFETY: every row is written.
+    unsafe { new_rows(v.len(), w, BLOCK, workers, run) }
+}
+
+/// Up to eight rows of `w` values as columns, each side by side.
+#[inline(always)]
+fn rows_to_columns(rows: &[f32], w: usize, columns: &mut [[f32; 8]]) {
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if rows.len() == 8 * w && ae_detmath::x4::available() {
+        done = w / 8 * 8;
+        // SAFETY: AVX2 is present; whole 8x8 blocks.
+        unsafe { transpose_avx2(rows, w, columns.as_flattened_mut(), 8, done, 8) };
+    }
+    for (row, values) in rows.chunks_exact(w).enumerate() {
+        for x in done..w {
+            columns[x][row] = values[x];
+        }
+    }
+}
+
+/// The inverse of [`rows_to_columns`].
+#[inline(always)]
+fn columns_to_rows(columns: &[[f32; 8]], w: usize, rows: &mut [f32]) {
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if rows.len() == 8 * w && ae_detmath::x4::available() {
+        done = w / 8 * 8;
+        // SAFETY: AVX2 is present; whole 8x8 blocks.
+        unsafe { transpose_avx2(columns.as_flattened(), 8, rows, w, 8, done) };
+    }
+    for (row, values) in rows.chunks_exact_mut(w).enumerate() {
+        for x in done..w {
+            values[x] = columns[x][row];
+        }
+    }
+}
+
+/// `to[y * to_stride + x] = from[x * from_stride + y]` for y < `rows`
+/// (of `to`), x < `columns`, one of them 8 and both multiples of it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn transpose_avx2(
+    from: &[f32],
+    from_stride: usize,
+    to: &mut [f32],
+    to_stride: usize,
+    rows: usize,
+    columns: usize,
+) {
+    use std::arch::x86_64::*;
+    let columns = columns / 8 * 8;
+    assert!(rows % 8 == 0 && rows <= from_stride && columns <= to_stride);
+    if rows == 0 || columns == 0 {
+        return;
+    }
+    assert!((columns - 1) * from_stride + rows <= from.len());
+    assert!((rows - 1) * to_stride + columns <= to.len());
+    for y in (0..rows).step_by(8) {
+        for x in (0..columns).step_by(8) {
+            // SAFETY: the 8x8 blocks at (x, y) are inside (checked above).
+            unsafe {
+                let load = |i: usize| _mm256_loadu_ps(from.as_ptr().add((x + i) * from_stride + y));
+                let pair = |a: usize| {
+                    let (p, q) = (load(a), load(a + 1));
+                    (_mm256_unpacklo_ps(p, q), _mm256_unpackhi_ps(p, q))
+                };
+                let ((a0, a1), (b0, b1), (c0, c1), (d0, d1)) = (pair(0), pair(2), pair(4), pair(6));
+                let four = |a: __m256, b: __m256| {
+                    (
+                        _mm256_shuffle_ps::<0x44>(a, b),
+                        _mm256_shuffle_ps::<0xee>(a, b),
+                    )
+                };
+                let ((e0, e1), (e2, e3)) = (four(a0, b0), four(a1, b1));
+                let ((f0, f1), (f2, f3)) = (four(c0, d0), four(c1, d1));
+                for (i, (e, f)) in [(e0, f0), (e1, f1), (e2, f2), (e3, f3)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let row = |i: usize| (y + i) * to_stride + x;
+                    let low = _mm256_permute2f128_ps::<0x20>(e, f);
+                    let high = _mm256_permute2f128_ps::<0x31>(e, f);
+                    _mm256_storeu_ps(to.as_mut_ptr().add(row(i)), low);
+                    _mm256_storeu_ps(to.as_mut_ptr().add(row(i + 4)), high);
+                }
+            }
+        }
+    }
+}
+
+vectorised! {
+    /// The horizontal box average of up to eight rows. `sums` and `lines`
+    /// are scratch: prefix sums and columns of the values, then of the
+    /// weights.
+    fn box_rows(v: &[f32], valid: Option<&[f32]>, w: usize, r: usize,
+                sums: &mut [[f32; 8]], lines: &mut [[f32; 8]], out: &mut [f32]) {
+        let (sum_v, sum_w) = sums.split_at_mut(w + 1);
+        let (line, weights) = lines.split_at_mut(w);
+        rows_to_columns(v, w, line);
+        sum_v[0] = [0.0; 8];
+        let mut acc = [0.0f32; 8];
+        match valid {
+            None => {
+                for (sum, v) in sum_v[1..].iter_mut().zip(&*line) {
+                    for i in 0..8 {
+                        acc[i] += v[i];
+                    }
+                    *sum = acc;
+                }
+            }
+            Some(valid) => {
+                rows_to_columns(valid, w, weights);
+                sum_w[0] = [0.0; 8];
+                let mut acc_w = [0.0f32; 8];
+                for x in 0..w {
+                    for i in 0..8 {
+                        acc[i] += line[x][i] * weights[x][i];
+                        acc_w[i] += weights[x][i];
+                    }
+                    sum_v[x + 1] = acc;
+                    sum_w[x + 1] = acc_w;
+                }
+            }
+        }
+        for x in 0..w {
+            let (lo, hi) = (x.saturating_sub(r), (x + r).min(w - 1) + 1);
+            let (a, b) = (&sum_v[lo], &sum_v[hi]);
+            if valid.is_none() {
+                // Weights of 1 add up exactly.
+                let wsum = (hi - lo) as f32;
+                for i in 0..8 {
+                    line[x][i] = (b[i] - a[i]) / wsum;
+                }
+            } else {
+                let (wa, wb) = (&sum_w[lo], &sum_w[hi]);
+                for i in 0..8 {
+                    let wsum = wb[i] - wa[i];
+                    let mean = (b[i] - a[i]) / wsum;
+                    line[x][i] = if wsum > 0.0 { mean } else { line[x][i] };
+                }
+            }
+        }
+        columns_to_rows(line, w, out);
+    }
+}
+
+/// A buffer whose columns are written by several threads.
+struct Columns(*mut f32);
+
+// SAFETY: every thread writes columns of its own.
+unsafe impl Sync for Columns {}
+
+impl Columns {
+    /// # Safety
+    /// `at..at + n` is inside the buffer and nobody else uses it.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn part(&self, at: usize, n: usize) -> &mut [f32] {
+        // SAFETY: the caller's promise.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(at), n) }
+    }
+}
+
+/// The vertical axis into `out`, columns shared between the workers. Each
+/// column's prefix sum runs top to bottom in a fixed order. Only its values
+/// at the two ends of the window are needed, so it runs twice, `2 r + 1`
+/// rows apart, instead of being stored.
+fn box_pass_v(
     v: &[f32],
-    valid: &[f32],
+    valid: Option<&[f32]>,
     out: &mut [f32],
     w: usize,
-    h: usize,
-    r: i32,
+    r: usize,
     workers: usize,
 ) {
-    let _ = h;
-    for_each_row_chunk(out, w, workers, |y0, chunk| {
-        let mut sum_v = vec![0.0f32; w + 1];
-        let mut sum_w = vec![0.0f32; w + 1];
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            let base = y * w;
-            sum_v[0] = 0.0;
-            sum_w[0] = 0.0;
-            for x in 0..w {
-                let idx = base + x;
-                sum_v[x + 1] = sum_v[x] + v[idx] * valid[idx];
-                sum_w[x + 1] = sum_w[x] + valid[idx];
+    const N: usize = 64;
+    let h = v.len() / w;
+    assert!(out.len() == v.len());
+    let columns = Columns(out.as_mut_ptr());
+    for_each_row_range(w.div_ceil(N), workers, |range| {
+        let x = range.start * N..(range.end * N).min(w);
+        let n = x.len();
+        let row = |plane: &'_ [f32], y: usize| -> *const [f32] { &plane[y * w..][x.clone()] };
+        // SAFETY: the slices above, only without their closure's lifetime.
+        let row = |plane: &[f32], y: usize| unsafe { &*row(plane, y) };
+        let mut sums = vec![0.0f32; 4 * n];
+        let (values, weights) = sums.split_at_mut(2 * n);
+        let ((lead, trail), (lead_w, trail_w)) = (values.split_at_mut(n), weights.split_at_mut(n));
+        for y in 0..r.min(h) {
+            accumulate(row(v, y), valid.map(|p| row(p, y)), lead, lead_w);
+        }
+        for y in 0..h {
+            if y + r < h {
+                let y = y + r;
+                accumulate(row(v, y), valid.map(|p| row(p, y)), lead, lead_w);
             }
-            for x in 0..w {
-                let lo = (x as i32 - r).max(0) as usize;
-                let hi = (x as i32 + r).min(w as i32 - 1) as usize;
-                let wsum = sum_w[hi + 1] - sum_w[lo];
-                row[x] = if wsum > 0.0 {
-                    (sum_v[hi + 1] - sum_v[lo]) / wsum
-                } else {
-                    v[base + x]
-                };
+            if y > r {
+                let y = y - r - 1;
+                accumulate(row(v, y), valid.map(|p| row(p, y)), trail, trail_w);
             }
+            let rows = (y + r).min(h - 1) + 1 - y.saturating_sub(r);
+            // SAFETY: this range's columns of row y.
+            let out = unsafe { columns.part(y * w + x.start, n) };
+            let weights = valid.map(|_| (&*lead_w, &*trail_w));
+            window(row(v, y), lead, trail, weights, rows as f32, out);
         }
     });
 }
 
-/// The vertical axis, in column blocks of 16 as in the original.
-/// Each column's prefix sum runs top to bottom in a fixed order,
-/// so the result does not depend on the block layout.
-fn box_pass_v(v: &[f32], valid: &[f32], out: &mut [f32], w: usize, h: usize, r: i32) {
-    let block = w.min(16);
-    let mut sum_v = vec![0.0f32; (h + 1) * block];
-    let mut sum_w = vec![0.0f32; (h + 1) * block];
-    for x0 in (0..w).step_by(block) {
-        let count = block.min(w - x0);
-        for c in 0..count {
-            sum_v[c] = 0.0;
-            sum_w[c] = 0.0;
-        }
-        for y in 0..h {
-            let prev = y * block;
-            let next = prev + block;
-            let base = y * w + x0;
-            for c in 0..count {
-                sum_v[next + c] = sum_v[prev + c] + v[base + c] * valid[base + c];
-                sum_w[next + c] = sum_w[prev + c] + valid[base + c];
+vectorised! {
+    /// Adds a row to the column sums.
+    fn accumulate(v: &[f32], valid: Option<&[f32]>, sum_v: &mut [f32], sum_w: &mut [f32]) {
+        match valid {
+            None => {
+                for (sum, v) in sum_v.iter_mut().zip(v) {
+                    *sum += v;
+                }
+            }
+            Some(valid) => {
+                for (((sum_v, sum_w), v), weight) in
+                    sum_v.iter_mut().zip(sum_w).zip(v).zip(valid)
+                {
+                    *sum_v += v * weight;
+                    *sum_w += weight;
+                }
             }
         }
-        for y in 0..h {
-            let lo = (y as i32 - r).max(0) as usize;
-            let hi = (y as i32 + r).min(h as i32 - 1) as usize;
-            let low = lo * block;
-            let high = (hi + 1) * block;
-            let base = y * w + x0;
-            for c in 0..count {
-                let wsum = sum_w[high + c] - sum_w[low + c];
-                out[base + c] = if wsum > 0.0 {
-                    (sum_v[high + c] - sum_v[low + c]) / wsum
-                } else {
-                    v[base + c]
-                };
+    }
+}
+
+vectorised! {
+    /// The means between two prefix sums; `v` where there is no weight.
+    /// Without weights every window holds `count` pixels.
+    fn window(v: &[f32], lead: &[f32], trail: &[f32], weights: Option<(&[f32], &[f32])>,
+              count: f32, out: &mut [f32]) {
+        match weights {
+            None => {
+                for ((out, a), b) in out.iter_mut().zip(lead).zip(trail) {
+                    *out = (a - b) / count;
+                }
+            }
+            Some((lead_w, trail_w)) => {
+                let sums = lead.iter().zip(trail);
+                let weights = lead_w.iter().zip(trail_w);
+                for (((out, v), (a, b)), (wa, wb)) in out.iter_mut().zip(v).zip(sums).zip(weights) {
+                    let wsum = wa - wb;
+                    let mean = (a - b) / wsum;
+                    *out = if wsum > 0.0 { mean } else { *v };
+                }
             }
         }
     }
@@ -435,68 +644,328 @@ fn box_pass_v(v: &[f32], valid: &[f32], out: &mut [f32], w: usize, h: usize, r: 
 /// Three box-average passes (H+V each) at the quantized radius
 /// `r = max(1, round(radius / sqrt(3)))` — the quantization is the
 /// original's, kept (KNOWN_ISSUES 2-1).
-fn fast_blur_in_place(
-    v: &mut [f32],
-    valid: &[f32],
-    w: usize,
-    h: usize,
-    radius: f32,
-    workers: usize,
-) {
+fn fast_blur_in_place(v: &mut [f32], valid: Option<&[f32]>, w: usize, radius: f32, workers: usize) {
     if radius < 0.5 {
         return;
     }
-    let r = ((radius / 3.0f32.sqrt()).round() as i32).max(1);
-    let mut scratch = vec![0.0f32; v.len()];
+    let r = ((radius / 3.0f32.sqrt()).round() as usize).max(1);
     for _ in 0..3 {
-        box_pass_h(v, valid, &mut scratch, w, h, r, workers);
-        box_pass_v(&scratch, valid, v, w, h, r);
+        let rows = box_pass_h(v, valid, w, r, workers);
+        box_pass_v(&rows, valid, v, w, r, workers);
     }
 }
 
-/// The cavity mask: binarized disc difference, blurred, gamma'd.
-/// `l` is the OKLab L field, `valid` the validity (alpha) plane.
+/// The cavity mask before its gamma: binarized disc difference, blurred.
+/// Row y of the OKLab L field starts at `lab[y * lab_stride]`; `valid` is
+/// the validity (alpha) plane, `None` for 1 everywhere.
 fn line_art(
-    l: &[f32],
-    valid: &[f32],
-    w: usize,
-    h: usize,
+    lab: &[f32],
+    lab_stride: usize,
+    valid: Option<&[f32]>,
+    (w, h): (usize, usize),
     s: &Settings,
     workers: usize,
 ) -> Vec<f32> {
     let threshold = s.line_threshold.clamp(0.0, 1.0) * LINE_THRESHOLD_SCALE;
-    let small = disc_kernel(1.0);
-    let large = disc_kernel(1.6);
-    let mut line = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut line, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (x, cell) in row.iter_mut().enumerate() {
-                let dog =
-                    disc_at(l, valid, w, h, x, y, &small) - disc_at(l, valid, w, h, x, y, &large);
-                let is_line = if s.invert_lines {
-                    dog > threshold
-                } else {
-                    dog < -threshold
-                };
-                *cell = if is_line && valid[y * w + x] > 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
+    let taps = disc_kernel(1.6);
+    let detect = |y0: usize, chunk: &mut [f32]| {
+        let mut l: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; w + 2]);
+        let mut weights = l.clone();
+        // A row with its edge pixels repeated.
+        let load = |plane: &[f32], stride: usize, y: usize, to: &mut [f32]| {
+            for (t, v) in to[1..].iter_mut().zip(&plane[y * stride..][..w]) {
+                *t = unit(*v);
             }
+            to[0] = to[1];
+            to[w + 1] = to[w];
+        };
+        for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = y0 + dy;
+            l.rotate_left(1);
+            weights.rotate_left(1);
+            for k in if dy == 0 { 0..3 } else { 2..3 } {
+                let y = (y + k).saturating_sub(1).min(h - 1);
+                load(lab, lab_stride, y, &mut l[k]);
+                if let Some(valid) = valid {
+                    load(valid, w, y, &mut weights[k]);
+                }
+            }
+            let weights = valid.map(|_| &weights);
+            line_row(&l, weights, &taps, threshold, s.invert_lines, row);
         }
-    });
-    fast_blur_in_place(&mut line, valid, w, h, s.radius, workers);
-    let exponent = 1.0 / s.contrast.max(0.1);
-    for v in line.iter_mut() {
-        *v = ae_detmath::pow(unit(*v) as f64, exponent as f64) as f32;
-    }
+    };
+    // SAFETY: every row is written.
+    let mut line = unsafe { new_rows(w * h, w, BLOCK, workers, detect) };
+    fast_blur_in_place(&mut line, valid, w, s.radius, workers);
     line
+}
+
+/// The gamma of the cavity mask, a row at a time.
+fn gamma_row(mask: &[f32], contrast: f32, out: &mut [f32], wide: &mut Vec<f64>) {
+    let exponent = 1.0 / contrast.max(0.1);
+    if exponent == 1.0 {
+        // `pow(x, 1)` is x.
+        for (o, v) in out.iter_mut().zip(mask) {
+            *o = unit(*v);
+        }
+        return;
+    }
+    wide.clear();
+    wide.extend(mask.iter().map(|v| unit(*v) as f64));
+    ae_detmath::x4::pow_slice(wide, exponent as f64);
+    for (o, v) in out.iter_mut().zip(wide.iter()) {
+        *o = *v as f32;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Render
+
+/// OKLab of a row of linear colours: three planes of `w` values each. `lab`
+/// may hold the first plane, L, only.
+fn lab_row(linear: &[f32], w: usize, lab: &mut [f32]) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present.
+        done = unsafe { avx2::lab_row(linear, w, lab) };
+    }
+    for x in done..w {
+        let v = to_lab([linear[x], linear[w + x], linear[2 * w + x]]);
+        for (plane, v) in lab.chunks_exact_mut(w).zip(v) {
+            plane[x] = v;
+        }
+    }
+}
+
+/// The boosted linear colours of a row and their gains: 1 where the pixel is
+/// to be left alone (mask 0 too).
+fn boost_row(lab: &[f32], mask: &[f32], amount: f32, gain: &mut [f32], linear: &mut [f32]) {
+    let w = mask.len();
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present.
+        done = unsafe { avx2::boost_row(lab, mask, amount, gain, linear) };
+    }
+    for x in done..w {
+        let lab = [lab[x], lab[w + x], lab[2 * w + x]];
+        gain[x] = if mask[x] > 0.0 {
+            largest_gain(lab, 1.0 + amount * mask[x])
+        } else {
+            1.0
+        };
+        let c = from_lab([lab[0], lab[1] * gain[x], lab[2] * gain[x]]);
+        for (plane, c) in linear.chunks_exact_mut(w).zip(c) {
+            plane[x] = c;
+        }
+    }
+}
+
+/// Eight pixels at once, the same operations as the scalar functions
+/// (designed in blood/effects/32_aohue/aohue.blood).
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::GAMUT_SEARCH_STEPS;
+    use ae_detmath::x4::avx2::pow;
+    use ae_plugin_kit::imaging::avx2::in_f64;
+    use std::arch::x86_64::*;
+
+    /// k0 a + k1 b + k2 c.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix(k: [f32; 3], v: [__m256; 3]) -> __m256 {
+        let t = |i: usize| _mm256_mul_ps(_mm256_set1_ps(k[i]), v[i]);
+        _mm256_add_ps(_mm256_add_ps(t(0), t(1)), t(2))
+    }
+
+    /// [`super::cbrt`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn cbrt(v: __m256) -> __m256 {
+        let sign = _mm256_and_ps(
+            _mm256_cmp_ps::<_CMP_LT_OQ>(v, _mm256_setzero_ps()),
+            _mm256_set1_ps(-0.0),
+        );
+        let root = in_f64(_mm256_xor_ps(v, sign), |v| pow(v, 1.0 / 3.0));
+        _mm256_xor_ps(root, sign)
+    }
+
+    /// Eight values of each of three planes of `w` values, from `x` on.
+    ///
+    /// # Safety
+    /// x + 8 <= w and `p` holds three planes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load3(p: &[f32], w: usize, x: usize) -> [__m256; 3] {
+        // SAFETY: the caller's promise.
+        [0, 1, 2].map(|c| unsafe { _mm256_loadu_ps(p.as_ptr().add(c * w + x)) })
+    }
+
+    /// Returns the number of pixels done, as below.
+    #[target_feature(enable = "avx2")]
+    pub fn lab_row(linear: &[f32], w: usize, lab: &mut [f32]) -> usize {
+        assert!(linear.len() >= 3 * w && (lab.len() == w || lab.len() == 3 * w));
+        let n = w / 8 * 8;
+        for x in (0..n).step_by(8) {
+            // SAFETY: x + 8 <= w.
+            let c = unsafe { load3(linear, w, x) };
+            let [l, m, s] = [
+                cbrt(mix([0.4122214708, 0.5363325363, 0.0514459929], c)),
+                cbrt(mix([0.2119034982, 0.6806995451, 0.1073969566], c)),
+                cbrt(mix([0.0883024619, 0.2817188376, 0.6299787005], c)),
+            ];
+            let term = |k: f32, v: __m256| _mm256_mul_ps(_mm256_set1_ps(k), v);
+            // Subtractions as in `to_lab`.
+            let planes = [
+                _mm256_sub_ps(
+                    _mm256_add_ps(term(0.2104542553, l), term(0.7936177850, m)),
+                    term(0.0040720468, s),
+                ),
+                _mm256_add_ps(
+                    _mm256_sub_ps(term(1.9779984951, l), term(2.4285922050, m)),
+                    term(0.4505937099, s),
+                ),
+                _mm256_sub_ps(
+                    _mm256_add_ps(term(0.0259040371, l), term(0.7827717662, m)),
+                    term(0.8086757660, s),
+                ),
+            ];
+            for (c, v) in planes.into_iter().enumerate().take(lab.len() / w) {
+                // SAFETY: plane c exists.
+                unsafe { _mm256_storeu_ps(lab.as_mut_ptr().add(c * w + x), v) };
+            }
+        }
+        n
+    }
+
+    /// [`super::from_lab`] of (l, a g, b g).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn from_lab([l, a, b]: [__m256; 3], g: __m256) -> [__m256; 3] {
+        let (a, b) = (_mm256_mul_ps(a, g), _mm256_mul_ps(b, g));
+        let term = |k: f32, v: __m256| _mm256_mul_ps(_mm256_set1_ps(k), v);
+        let cube = |v: __m256| _mm256_mul_ps(_mm256_mul_ps(v, v), v);
+        let (add, sub) = (
+            |a: __m256, b: __m256| _mm256_add_ps(a, b),
+            |a: __m256, b: __m256| _mm256_sub_ps(a, b),
+        );
+        let u = cube(add(add(l, term(0.3963377774, a)), term(0.2158037573, b)));
+        let v = cube(sub(sub(l, term(0.1055613458, a)), term(0.0638541728, b)));
+        let s = cube(sub(sub(l, term(0.0894841775, a)), term(1.2914855480, b)));
+        [
+            add(
+                sub(term(4.0767416621, u), term(3.3077115913, v)),
+                term(0.2309699292, s),
+            ),
+            sub(
+                add(term(-1.2684380046, u), term(2.6097574011, v)),
+                term(0.3413193965, s),
+            ),
+            add(
+                sub(term(-0.0041960863, u), term(0.7034186147, v)),
+                term(1.7076147010, s),
+            ),
+        ]
+    }
+
+    /// Two vectors side by side: the search's steps depend on each other.
+    #[target_feature(enable = "avx2")]
+    pub fn boost_row(
+        lab: &[f32],
+        mask: &[f32],
+        amount: f32,
+        gain: &mut [f32],
+        linear: &mut [f32],
+    ) -> usize {
+        const K: usize = 2;
+        let w = mask.len();
+        assert!(lab.len() >= 3 * w && gain.len() == w && linear.len() >= 3 * w);
+        let n = w / (8 * K) * (8 * K);
+        let one = _mm256_set1_ps(1.0);
+        let zero = _mm256_setzero_ps();
+        for x in (0..n).step_by(8 * K) {
+            // SAFETY: x + 8 K <= w, for all loads and stores below.
+            let m = [0, 1].map(|j| unsafe { _mm256_loadu_ps(mask.as_ptr().add(x + 8 * j)) });
+            let some = m.map(|m| _mm256_cmp_ps::<_CMP_GT_OQ>(m, zero));
+            if _mm256_movemask_ps(_mm256_or_ps(some[0], some[1])) == 0 {
+                gain[x..x + 8 * K].fill(1.0);
+                continue;
+            }
+            let lab = [0, 1].map(|j| unsafe { load3(lab, w, x + 8 * j) });
+            let mut lo = [one; K];
+            let mut hi = m.map(|m| _mm256_add_ps(one, _mm256_mul_ps(_mm256_set1_ps(amount), m)));
+            for _ in 0..GAMUT_SEARCH_STEPS {
+                for j in 0..K {
+                    let g = _mm256_mul_ps(_mm256_add_ps(lo[j], hi[j]), _mm256_set1_ps(0.5));
+                    let [r, gr, b] = from_lab(lab[j], g);
+                    // In 0..=1, false for NaN.
+                    let within = |v: __m256| {
+                        _mm256_and_ps(
+                            _mm256_cmp_ps::<_CMP_GE_OQ>(v, zero),
+                            _mm256_cmp_ps::<_CMP_LE_OQ>(v, one),
+                        )
+                    };
+                    let ok = _mm256_and_ps(_mm256_and_ps(within(r), within(gr)), within(b));
+                    lo[j] = _mm256_blendv_ps(lo[j], g, ok);
+                    hi[j] = _mm256_blendv_ps(g, hi[j], ok);
+                }
+            }
+            for j in 0..K {
+                let g = _mm256_blendv_ps(one, lo[j], some[j]);
+                let c = from_lab(lab[j], g);
+                // SAFETY: as above.
+                unsafe {
+                    _mm256_storeu_ps(gain.as_mut_ptr().add(x + 8 * j), g);
+                    for (c, v) in c.into_iter().enumerate() {
+                        _mm256_storeu_ps(linear.as_mut_ptr().add(c * w + x + 8 * j), v);
+                    }
+                }
+            }
+        }
+        n
+    }
+}
+
+/// The fields all output modes share.
+struct Fields {
+    /// Row by row: the OKLab planes L, a and b, or L alone.
+    lab: Vec<f32>,
+    lab_stride: usize,
+    /// The cavity mask before its gamma.
+    mask: Vec<f32>,
+}
+
+/// `linear_row(y, planes)` writes the linear r, g and b of row y.
+fn fields(
+    s: &Settings,
+    (w, h): (usize, usize),
+    linear_row: impl Fn(usize, &mut [f32]) + Sync,
+    valid: Option<&[f32]>,
+    workers: usize,
+) -> Fields {
+    let planes = if s.output_mode == OutputMode::Composite {
+        3
+    } else {
+        1
+    };
+    let lab_stride = planes * w;
+    let run = |y0: usize, chunk: &mut [f32]| {
+        let mut linear = vec![0.0f32; 3 * w];
+        for (dy, lab) in chunk.chunks_exact_mut(lab_stride).enumerate() {
+            linear_row(y0 + dy, &mut linear);
+            lab_row(&linear, w, lab);
+        }
+    };
+    // SAFETY: every row is written.
+    let lab = unsafe { new_rows(lab_stride * h, lab_stride, BLOCK, workers, run) };
+    let mask = line_art(&lab, lab_stride, valid, (w, h), s, workers);
+    Fields {
+        lab,
+        lab_stride,
+        mask,
+    }
+}
 
 /// The settings applied to `input` (whole frame).
 pub fn render(settings: Settings, input: &Image) -> Image {
@@ -526,21 +995,20 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
         return input.clone();
     }
     // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
-    let mut clean_pixels = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut clean_pixels, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                *cell = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-            }
+    let sanitized = |y0: usize, chunk: &mut [[f32; 4]]| {
+        for (cell, p) in chunk.iter_mut().zip(&input.pixels[y0 * w..]) {
+            *cell = [
+                finite_or_zero(p[0]),
+                finite_or_zero(p[1]),
+                finite_or_zero(p[2]),
+                sanitize(p[3], 0.0, 1.0, 0.0),
+            ];
         }
+    };
+    // SAFETY: every pixel is written.
+    let clean = Image::new(w, h, unsafe {
+        new_rows(w * h, w, BLOCK, workers, sanitized)
     });
-    let clean = Image::new(w, h, clean_pixels);
     // Composite at Amount = 0 is already an exact copy; the
     // original bypasses before building any field.
     if s.output_mode == OutputMode::Composite && s.amount == 0.0 {
@@ -551,62 +1019,335 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     // as the original builds it from the source alpha. In sRGB mode
     // the straight colour is clamped to 0..1 before decoding; in
     // Linear mode it feeds OKLab raw.
-    let mut l_field = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut l_field, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &clean.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                let c = if s.linear {
-                    [p[0], p[1], p[2]]
-                } else {
-                    [
-                        srgb_to_linear(unit(p[0])),
-                        srgb_to_linear(unit(p[1])),
-                        srgb_to_linear(unit(p[2])),
-                    ]
-                };
-                *cell = unit(to_lab(c)[0]);
+    let linear_row = |y: usize, planes: &mut [f32]| {
+        let src = &clean.pixels[y * w..(y + 1) * w];
+        for (c, plane) in planes.chunks_exact_mut(w).enumerate() {
+            for (v, p) in plane.iter_mut().zip(src) {
+                *v = if s.linear { p[c] } else { unit(p[c]) };
             }
         }
-    });
-    let valid: Vec<f32> = clean.pixels.iter().map(|p| unit(p[3])).collect();
-    let mask = line_art(&l_field, &valid, w, h, &s, workers);
+        if !s.linear {
+            srgb_to_linear_slice(planes);
+        }
+    };
+    let alpha = |y0: usize, chunk: &mut [f32]| {
+        for (v, p) in chunk.iter_mut().zip(&clean.pixels[y0 * w..]) {
+            *v = p[3];
+        }
+    };
+    // SAFETY: every value is written.
+    let valid = unsafe { new_rows(w * h, w, BLOCK, workers, alpha) };
+    let f = fields(&s, (w, h), linear_row, Some(&valid), workers);
 
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
+    let finish = |y0: usize, chunk: &mut [[f32; 4]]| {
+        let (mut mask, mut gain) = (vec![0.0f32; w], vec![0.0f32; w]);
+        let mut rgb = vec![0.0f32; 3 * w];
+        let mut wide = Vec::new();
+        for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
             let y = y0 + dy;
             let src = &clean.pixels[y * w..(y + 1) * w];
+            gamma_row(
+                &f.mask[y * w..(y + 1) * w],
+                s.contrast,
+                &mut mask,
+                &mut wide,
+            );
+            if s.output_mode != OutputMode::Composite {
+                for ((cell, p), &m) in row.iter_mut().zip(src).zip(&mask) {
+                    let v = if s.output_mode == OutputMode::Lines {
+                        1.0 - m
+                    } else {
+                        m
+                    };
+                    *cell = [v, v, v, p[3]];
+                }
+                continue;
+            }
+            // HDR, negative and otherwise out-of-gamut colours are
+            // preserved verbatim.
+            for (m, p) in mask.iter_mut().zip(src) {
+                if p[3] <= 0.0 || !gamut([p[0], p[1], p[2]]) {
+                    *m = 0.0;
+                }
+            }
+            let lab = &f.lab[y * f.lab_stride..][..f.lab_stride];
+            boost_row(lab, &mask, s.amount, &mut gain, &mut rgb);
+            if !s.linear {
+                linear_to_srgb_slice(&mut rgb);
+            }
             for (x, (cell, p)) in row.iter_mut().zip(src).enumerate() {
-                let i = y * w + x;
-                let rgb = match s.output_mode {
-                    OutputMode::Composite => {
-                        let m = mask[i];
-                        if s.amount == 0.0 || p[3] <= 0.0 || m == 0.0 {
-                            [p[0], p[1], p[2]]
-                        } else {
-                            chroma([p[0], p[1], p[2]], m, s.amount, s.linear)
+                *cell = if gain[x] == 1.0 {
+                    *p
+                } else {
+                    [rgb[x], rgb[w + x], rgb[2 * w + x], p[3]]
+                };
+            }
+        }
+    };
+    // SAFETY: every pixel is written.
+    Image::new(w, h, unsafe { new_rows(w * h, w, BLOCK, workers, finish) })
+}
+
+// ---------------------------------------------------------------------------
+// 8-bit frames without a float image in between
+
+/// The sRGB byte of a linear value, by its leading bits.
+///
+/// The curve (encoding, then rounding to 8 bits) is monotone and its computed
+/// values are within 1e-6 of the exact ones, so an interval of values whose
+/// two ends give the same byte, with a much larger margin than that, has one
+/// byte. The other intervals (about one value in 40) are marked
+/// [`Bytes::EXACT`] and computed.
+struct Bytes {
+    table: Vec<u16>,
+}
+
+impl Bytes {
+    const EXACT: u16 = 0x100;
+    /// An interval has 2^SHIFT consecutive floats.
+    const SHIFT: u32 = 12;
+    /// The table covers 2^-16..2; all smaller values are its first interval,
+    /// all larger ones its last.
+    const FIRST: u32 = (127 - 16) << (23 - Self::SHIFT);
+    const LEN: usize = 17 << (23 - Self::SHIFT);
+    const MARGIN: f32 = 1.0 / 256.0;
+
+    fn get() -> &'static Self {
+        static TABLE: OnceLock<Bytes> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut ends: Vec<f32> = (0..=Self::LEN as u32)
+                .map(|i| f32::from_bits((Self::FIRST + i) << Self::SHIFT))
+                .collect();
+            ends[0] = 0.0;
+            linear_to_srgb_slice(&mut ends);
+            let mut table: Vec<u16> = ends
+                .windows(2)
+                .map(|e| {
+                    let lo = e[0].min(1.0) * 255.0 + 0.5 - Self::MARGIN;
+                    let hi = e[1].min(1.0) * 255.0 + 0.5 + Self::MARGIN;
+                    if lo.max(0.0).floor() == hi.floor() {
+                        hi as u16
+                    } else {
+                        Self::EXACT
+                    }
+                })
+                .collect();
+            // The gather reads 32 bits per entry.
+            table.push(0);
+            Bytes { table }
+        })
+    }
+
+    #[inline(always)]
+    fn index(v: f32) -> usize {
+        let bits = v.to_bits() >> Self::SHIFT;
+        bits.clamp(Self::FIRST, Self::FIRST + Self::LEN as u32 - 1) as usize - Self::FIRST as usize
+    }
+
+    /// Writes the pixels of `src` (opaque BGRA8) whose gain is not 1 from
+    /// their linear colours, the others as they are.
+    fn write_row(&self, gain: &[f32], linear: &[f32], src: &[u8], out: &mut [u8]) {
+        let w = gain.len();
+        assert!(linear.len() >= 3 * w && src.len() == 4 * w && out.len() == 4 * w);
+        // Byte positions and values still to compute.
+        let mut exact: (Vec<u32>, Vec<f32>) = Default::default();
+        let mut start = 0;
+        #[cfg(target_arch = "x86_64")]
+        if ae_detmath::x4::available() {
+            // SAFETY: AVX2 is present, the sizes are checked.
+            start = unsafe { self.write_row_avx2(gain, linear, src, out, &mut exact) };
+        }
+        for x in start..w {
+            out[4 * x..4 * x + 4].copy_from_slice(&src[4 * x..4 * x + 4]);
+            if gain[x] == 1.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let v = linear[(2 - c) * w + x].max(0.0);
+                let byte = self.table[Self::index(v)];
+                if byte == Self::EXACT {
+                    exact.0.push((4 * x + c) as u32);
+                    exact.1.push(v);
+                }
+                out[4 * x + c] = byte as u8;
+            }
+        }
+        linear_to_srgb_slice(&mut exact.1);
+        for (&at, &v) in exact.0.iter().zip(&exact.1) {
+            out[at as usize] = to_u8(v);
+        }
+    }
+
+    /// Eight pixels per step; returns the number of pixels done.
+    ///
+    /// # Safety
+    /// The sizes as `write_row` checks them.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_row_avx2(
+        &self,
+        gain: &[f32],
+        linear: &[f32],
+        src: &[u8],
+        out: &mut [u8],
+        exact: &mut (Vec<u32>, Vec<f32>),
+    ) -> usize {
+        use std::arch::x86_64::*;
+        assert!(self.table.len() > Self::LEN);
+        let w = gain.len();
+        let n = w / 8 * 8;
+        let first = _mm256_set1_epi32(Self::FIRST as i32);
+        let last = _mm256_set1_epi32(Self::LEN as i32 - 1);
+        for x in (0..n).step_by(8) {
+            // SAFETY: eight pixels at x.
+            let (own, gain) = unsafe {
+                (
+                    _mm256_loadu_si256(src.as_ptr().add(4 * x).cast()),
+                    _mm256_loadu_ps(gain.as_ptr().add(x)),
+                )
+            };
+            let changed = _mm256_cmp_ps::<_CMP_NEQ_UQ>(gain, _mm256_set1_ps(1.0));
+            let mut px = own;
+            if _mm256_movemask_ps(changed) != 0 {
+                let mut new = _mm256_set1_epi32(0xff00_0000u32 as i32);
+                for c in 0..3 {
+                    // SAFETY: eight values of plane 2 - c; the index is
+                    // within the table.
+                    let (v, byte) = unsafe {
+                        let v = _mm256_loadu_ps(linear.as_ptr().add((2 - c) * w + x));
+                        let v = _mm256_max_ps(v, _mm256_setzero_ps());
+                        let i = _mm256_srli_epi32::<{ Self::SHIFT as i32 }>(_mm256_castps_si256(v));
+                        let i =
+                            _mm256_max_epi32(_mm256_sub_epi32(i, first), _mm256_setzero_si256());
+                        let i = _mm256_min_epi32(i, last);
+                        (
+                            v,
+                            _mm256_i32gather_epi32::<2>(self.table.as_ptr().cast(), i),
+                        )
+                    };
+                    // EXACT's bit as the sign.
+                    let flag = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(byte));
+                    let mut todo = _mm256_movemask_ps(_mm256_and_ps(flag, changed)) as u32;
+                    if todo != 0 {
+                        let mut values = [0.0f32; 8];
+                        // SAFETY: eight values.
+                        unsafe { _mm256_storeu_ps(values.as_mut_ptr(), v) };
+                        while todo != 0 {
+                            let lane = todo.trailing_zeros() as usize;
+                            exact.0.push((4 * (x + lane) + c) as u32);
+                            exact.1.push(values[lane]);
+                            todo &= todo - 1;
                         }
                     }
-                    OutputMode::Lines => {
-                        let v = 1.0 - mask[i];
-                        [v, v, v]
-                    }
-                    OutputMode::LinesInverted => {
-                        let v = mask[i];
-                        [v, v, v]
-                    }
-                };
-                *cell = [rgb[0], rgb[1], rgb[2], p[3]];
+                    let byte = _mm256_and_si256(byte, _mm256_set1_epi32(0xff));
+                    let byte = _mm256_sll_epi32(byte, _mm_cvtsi32_si128(8 * c as i32));
+                    new = _mm256_or_si256(new, byte);
+                }
+                px = _mm256_blendv_epi8(own, new, _mm256_castps_si256(changed));
+            }
+            // SAFETY: eight pixels at x.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(4 * x).cast(), px) };
+        }
+        n
+    }
+}
+
+/// [`render`] of an opaque BGRA8 frame into another (strides in bytes; the
+/// last output row may end after its pixels): the bytes of decoding,
+/// rendering and encoding it. `false`, and nothing is written, for frames
+/// that need the general path.
+#[allow(dead_code)] // the FFI's entry
+pub fn render_opaque_bgra8(
+    settings: Settings,
+    input: &[u8],
+    in_stride: usize,
+    output: &mut [u8],
+    out_stride: usize,
+    (w, h): (usize, usize),
+) -> bool {
+    let s = settings.sanitized();
+    let composite = s.output_mode == OutputMode::Composite;
+    if (composite && (s.amount == 0.0 || s.linear)) || !is_opaque(input, in_stride, w, h) {
+        return false;
+    }
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    let mut linear: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
+    if !s.linear {
+        srgb_to_linear_slice(&mut linear);
+    }
+    let source = |y: usize| &input[y * in_stride..][..4 * w];
+    let linear_row = |y: usize, planes: &mut [f32]| {
+        for (c, plane) in planes.chunks_exact_mut(w).enumerate() {
+            for (v, px) in plane.iter_mut().zip(source(y).chunks_exact(4)) {
+                *v = linear[px[2 - c] as usize];
+            }
+        }
+    };
+    let f = fields(&s, (w, h), linear_row, None, workers);
+    let bytes = Bytes::get();
+    par_rows(output, out_stride, BLOCK, workers, |y0, rows| {
+        let (mut mask, mut gain) = (vec![0.0f32; w], vec![0.0f32; w]);
+        let mut rgb = vec![0.0f32; 3 * w];
+        let mut wide = Vec::new();
+        for (dy, row) in rows.chunks_mut(out_stride).enumerate() {
+            let (y, row) = (y0 + dy, &mut row[..4 * w]);
+            gamma_row(
+                &f.mask[y * w..(y + 1) * w],
+                s.contrast,
+                &mut mask,
+                &mut wide,
+            );
+            if composite {
+                let lab = &f.lab[y * f.lab_stride..][..f.lab_stride];
+                boost_row(lab, &mask, s.amount, &mut gain, &mut rgb);
+                bytes.write_row(&gain, &rgb, source(y), row);
+                continue;
+            }
+            for (px, &m) in row.chunks_exact_mut(4).zip(&mask) {
+                let v = to_u8(if s.output_mode == OutputMode::Lines {
+                    1.0 - m
+                } else {
+                    m
+                });
+                px.copy_from_slice(&[v, v, v, 255]);
             }
         }
     });
-    Image::new(w, h, out)
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ae_plugin_kit::imaging::srgb_to_linear;
+
+    /// Validity-weighted disc average at one pixel; taps clamp to the
+    /// frame edge (edge pixels replicate). Falls back to the pixel
+    /// itself when no tap carries validity.
+    fn disc_at(
+        v: &[f32],
+        valid: &[f32],
+        w: usize,
+        h: usize,
+        x: usize,
+        y: usize,
+        taps: &[DiscTap],
+    ) -> f32 {
+        let (mut acc, mut wsum) = (0.0f32, 0.0f32);
+        for tap in taps {
+            let xx = (x as i32 + tap.dx).clamp(0, w as i32 - 1) as usize;
+            let yy = (y as i32 + tap.dy).clamp(0, h as i32 - 1) as usize;
+            let j = yy * w + xx;
+            let wgt = tap.weight * valid[j];
+            acc += v[j] * wgt;
+            wsum += wgt;
+        }
+        if wsum > 0.0 {
+            acc / wsum
+        } else {
+            v[y * w + x]
+        }
+    }
 
     fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Image {
         let mut px = Vec::with_capacity(w * h);
@@ -627,6 +1368,24 @@ mod tests {
                 [0.5, 0.5, 0.5, 1.0]
             }
         })
+    }
+
+    #[test]
+    fn byte_table_equals_the_curve() {
+        let w = 200_000;
+        let v: Vec<f32> = (0..3 * w as u32)
+            .map(|i| f32::from_bits(i.wrapping_mul(3_571) % 0x4100_0000))
+            .collect();
+        let mut got = vec![0u8; 4 * w];
+        Bytes::get().write_row(&vec![2.0; w], &v, &vec![255; 4 * w], &mut got);
+        let mut want = v.clone();
+        linear_to_srgb_slice(&mut want);
+        for x in 0..w {
+            for c in 0..3 {
+                let i = (2 - c) * w + x;
+                assert_eq!(got[4 * x + c], to_u8(want[i]), "{:e}", v[i]);
+            }
+        }
     }
 
     #[test]

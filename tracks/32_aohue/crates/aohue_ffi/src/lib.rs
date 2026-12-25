@@ -276,6 +276,18 @@ unsafe fn process_inner(
     // SAFETY: lengths and strides validated above; the caller guarantees
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+    let (in_at, out_at) = (in_ptr as usize, out_ptr as usize);
+    let apart = in_at + in_len <= out_at || out_at + out_len <= in_at;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
+        // The GPU has declined this frame already.
+        // SAFETY: the caller guarantees the buffer; it does not overlap the
+        // input.
+        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        let size = (w, h);
+        if effect::render_opaque_bgra8(settings, input, in_stride, output, out_stride, size) {
+            return ONMK_OK;
+        }
+    }
     let decoded = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {
