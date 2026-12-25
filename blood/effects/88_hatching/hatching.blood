@@ -135,11 +135,47 @@ const HALF_PI: f64 = 1.5707963267948966
     sel(ax + ay == zero, zero, sel(flat, near, steep))
 }
 
+/// Half of the angle of finite `(y, x)`, within 1e-12: one division and a
+/// Chebyshev fit of atan(q) / q in q^2 up to tan(pi/8)^2.
+@inline(always) fn half_angle(y: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = s4(0.0)
+    let ax = std.simd.f64x4.abs(x)
+    let ay = std.simd.f64x4.abs(y)
+    let steep = ay > ax
+    let n = sel(steep, ax, ay)
+    let d = std.simd.f64x4.max(sel(steep, ay, ax), s4(2.2250738585072014e-308))
+    let high = n > d * s4(0.414213562)
+    let q = sel(high, n - d, n) / sel(high, n + d, d)
+    let z = q * q
+    let p = s4(-0.03770166816592129)
+    p = s4(0.06977001185857164) + z * p
+    p = s4(-0.08993216352451312) + z * p
+    p = s4(0.11103534809736477) + z * p
+    p = s4(-0.14285391253030177) + z * p
+    p = s4(0.1999999318869682) + z * p
+    p = s4(-0.33333333278382177) + z * p
+    p = s4(0.999999999999271) + z * p
+    let a = q * p + sel(high, s4(PI / 4.0), zero)
+    a = sel(steep, s4(HALF_PI) - a, a)
+    a = sel(x < zero, s4(PI) - a, a)
+    s4(0.5) * sel(y < zero, -a, a)
+}
+
+/// Whether `a` is so close to the middle between two f32 that a number
+/// 1e-12 away may round to the other one.
+@inline(always) @overflow(wrap) fn unsure(a: f64) -> bool {
+    let low = a.to_bits() & 536870911
+    low >= 268435456 - 16384 && low < 268435456 + 16384
+}
+
 /// The line direction of the gradient tensor `(y, x) = (2 xy, xx - yy)`:
 /// (cos, sin) of half its angle plus a quarter turn, as f32 through f32. The
 /// angle is within [0, pi], so its quadrant is 0, 1 or 2.
 @inline(always) fn turn4(y: simd<f64, 4>, x: simd<f64, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
-    let theta = (s4(0.5) * atan2_finite(y, x)).to_array()
+    let theta = half_angle(y, x).to_array()
+    if unsure(theta[0]) || unsure(theta[1]) || unsure(theta[2]) || unsure(theta[3]) {
+        theta = (s4(0.5) * atan2_finite(y, x)).to_array()
+    }
     let v = std.simd.f64x4.from_array([
         theta[0].to_f32().to_f64(), theta[1].to_f32().to_f64(),
         theta[2].to_f32().to_f64(), theta[3].to_f32().to_f64()]) + s4(HALF_PI)
@@ -271,26 +307,15 @@ struct Paper { w: i64, h: i64, shift: i64, bit: u8 }
     }
 }
 
-/// The line from pixel a to b. Up to two pixels apart, whatever lies between
-/// them is one step from a towards b (or b itself): no loop, no branches.
-@inline(always) @overflow(wrap) fn draw(mut mask: [u8], p: Paper, ax: i64, ay: i64, bx: i64, by: i64) {
-    if abs_i(bx - ax) <= 2 && abs_i(by - ay) <= 2 {
-        dot(mut mask, p, ax, ay)
-        dot(mut mask, p, ax + sign(bx - ax), ay + sign(by - ay))
-        dot(mut mask, p, bx, by)
-    } else {
-        draw_long(mut mask, p, ax, ay, bx, by)
-    }
-}
+/// Seeds whose lines are traced together.
+const BATCH: u64 = 256
 
-/// Eight walks of up to seven steps from the points `(x, y)` in the unit
-/// directions `(vx, vy)`, side by side; walks that end stay where they are.
-/// The first four go backward: their segments are drawn towards the seed.
-@inline(always) fn walk8(field: [f32], w: u64, h: u64, x: [f32; 8], y: [f32; 8], u: [f32; 8], v: [f32; 8], level: [f32], paper: Paper, mut mask: [u8]) {
-    let cx = std.simd.f32x8.from_array(x)
-    let cy = std.simd.f32x8.from_array(y)
-    let vx = std.simd.f32x8.from_array(u)
-    let vy = std.simd.f32x8.from_array(v)
+/// Takes the first `count` points `(x, y)` for up to seven steps from the
+/// unit directions `(u, v)`, all by one step after the other. Those that go
+/// on are packed to the front, so that the lanes stay full. With `back` the
+/// segments are drawn towards the seed. A segment of up to two pixels needs
+/// no loop: what lies between its ends is one step from its start.
+@inline(always) @overflow(wrap) fn walk(field: [f32], w: u64, h: u64, mut x: [f32], mut y: [f32], mut u: [f32], mut v: [f32], count: u64, back: bool, level: [f32], p: Paper, mut mask: [u8]) {
     let step = s8(level[1])
     let co = s8(level[2])
     let si = s8(level[3])
@@ -299,43 +324,64 @@ struct Paper { w: i64, h: i64, shift: i64, bit: u8 }
     let limit = s8(level[0] + 0.08)
     let right = s8((w - 1).to_f32())
     let below = s8((h - 1).to_f32())
-    let alive = zero == zero
-    let from_x = cx.to_array()
-    let from_y = cy.to_array()
-    for _n in 0..7 {
-        let nx = cx + step * vx
-        let ny = cy + step * vy
-        let s = sample8(field, w, h, nx, ny)
-        let tx = if turned { s.x * co - s.y * si } else { s.x }
-        let ty = if turned { s.x * si + s.y * co } else { s.y }
-        let back = tx * vx + ty * vy < zero
-        let ax = std.simd.f32x8.select(back, -tx, tx)
-        let ay = std.simd.f32x8.select(back, -ty, ty)
-        alive = alive & (s.t < limit) & (ax * vx + ay * vy > s8(0.5))
-            & (nx > zero) & (nx < right) & (ny > zero) & (ny < below)
-        let bits = alive.bitmask().to_u64()
-        if bits == 0 { return }
-        cx = std.simd.f32x8.select(alive, nx, cx)
-        cy = std.simd.f32x8.select(alive, ny, cy)
-        vx = ax
-        vy = ay
-        let to_x = cx.to_array()
-        let to_y = cy.to_array()
-        for i in 0..8 {
-            if bits >> i & 1 == 1 {
-                let ax = from_x[i].to_i64()
-                let ay = from_y[i].to_i64()
-                let bx = to_x[i].to_i64()
-                let by = to_y[i].to_i64()
-                if i < 4 {
-                    draw(mut mask, paper, bx, by, ax, ay)
-                } else {
-                    draw(mut mask, paper, ax, ay, bx, by)
+    let n = count
+    for turn in 0..7 {
+        let kept: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let vx = std.simd.f32x8.load_slice(u, i)
+            let vy = std.simd.f32x8.load_slice(v, i)
+            let cx = std.simd.f32x8.load_slice(x, i)
+            let cy = std.simd.f32x8.load_slice(y, i)
+            let nx = cx + step * vx
+            let ny = cy + step * vy
+            let s = sample8(field, w, h, nx, ny)
+            let tx = if turned { s.x * co - s.y * si } else { s.x }
+            let ty = if turned { s.x * si + s.y * co } else { s.y }
+            let flip = tx * vx + ty * vy < zero
+            let ax = std.simd.f32x8.select(flip, -tx, tx)
+            let ay = std.simd.f32x8.select(flip, -ty, ty)
+            let ok = (s.t < limit) & (ax * vx + ay * vy > s8(0.5))
+                & (nx > zero) & (nx < right) & (ny > zero) & (ny < below)
+            let bits = ok.bitmask().to_u64()
+            if n - i < 8 { bits = bits & ((1u64 << (n - i)) - 1) }
+            if bits != 0 {
+                let from_x = cx.to_array()
+                let from_y = cy.to_array()
+                let to_x = nx.to_array()
+                let to_y = ny.to_array()
+                let to_u = ax.to_array()
+                let to_v = ay.to_array()
+                while bits != 0 {
+                    let k = bits.trailing_zeros()
+                    bits = bits & (bits - 1)
+                    let px = from_x[k].to_i64()
+                    let py = from_y[k].to_i64()
+                    let qx = to_x[k].to_i64()
+                    let qy = to_y[k].to_i64()
+                    let far = std.num.max(abs_i(qx - px), abs_i(qy - py))
+                    if far > 2 {
+                        if back { draw_long(mut mask, p, qx, qy, px, py) } else { draw_long(mut mask, p, px, py, qx, qy) }
+                    } else {
+                        if turn == 0 { dot(mut mask, p, px, py) }
+                        if far == 2 {
+                            let sx = sign(qx - px)
+                            let sy = sign(qy - py)
+                            if back { dot(mut mask, p, qx - sx, qy - sy) } else { dot(mut mask, p, px + sx, py + sy) }
+                        }
+                        if far > 0 { dot(mut mask, p, qx, qy) }
+                    }
+                    x[kept] = to_x[k]
+                    y[kept] = to_y[k]
+                    u[kept] = to_u[k]
+                    v[kept] = to_v[k]
+                    kept += 1
                 }
             }
+            i += 8
         }
-        from_x = to_x
-        from_y = to_y
+        n = kept
+        if n == 0 { return }
     }
 }
 
@@ -344,17 +390,21 @@ struct Paper { w: i64, h: i64, shift: i64, bit: u8 }
 /// level's angle, whether it is turned at all, and whether it is gated by
 /// the gradient. Consecutive points are at least a fifth of a pixel apart
 /// (the step is 0.4 or more, the direction at least 1/2 long), so no segment
-/// is empty; the seeds are repeated to fill the last group of eight.
+/// is empty.
 @export("fx_trace") pub fn trace(field: [f32], w: u64, h: u64, seeds: [f32], level: [f32], shift: i64, bit: u8, mut mask: [u8]) -> i32 {
     let co = level[2]
     let si = level[3]
     let turned = level[4] != 0.0
     let gated = level[5] != 0.0
     let paper = Paper { w: w.to_i64(), h: h.to_i64(), shift: shift, bit: bit }
-    let x: [f32; 8] = [0.0; 8]
-    let y: [f32; 8] = [0.0; 8]
-    let u: [f32; 8] = [0.0; 8]
-    let v: [f32; 8] = [0.0; 8]
+    let x: [f32; 264] = [0.0; 264]
+    let y: [f32; 264] = [0.0; 264]
+    let u: [f32; 264] = [0.0; 264]
+    let v: [f32; 264] = [0.0; 264]
+    let x2: [f32; 264] = [0.0; 264]
+    let y2: [f32; 264] = [0.0; 264]
+    let u2: [f32; 264] = [0.0; 264]
+    let v2: [f32; 264] = [0.0; 264]
     let have: u64 = 0
     let n = seeds.len() / 2
     let at: u64 = 0
@@ -379,22 +429,21 @@ struct Paper { w: i64, h: i64, shift: i64, bit: u8 }
             if bits >> i & 1 == 0 {
                 x[have] = sx[i]
                 y[have] = sy[i]
-                u[have] = -ux[i]
-                v[have] = -uy[i]
-                x[have + 4] = sx[i]
-                y[have + 4] = sy[i]
-                u[have + 4] = ux[i]
-                v[have + 4] = uy[i]
+                u[have] = ux[i]
+                v[have] = uy[i]
+                x2[have] = sx[i]
+                y2[have] = sy[i]
+                u2[have] = -ux[i]
+                v2[have] = -uy[i]
                 have += 1
-                if have == 4 {
-                    walk8(field, w, h, x, y, u, v, level, paper, mut mask)
-                    have = 0
-                }
             }
         }
         at += 8
+        if have > BATCH - 8 || (at >= n && have > 0) {
+            walk(field, w, h, mut x2, mut y2, mut u2, mut v2, have, true, level, paper, mut mask)
+            walk(field, w, h, mut x, mut y, mut u, mut v, have, false, level, paper, mut mask)
+            have = 0
+        }
     }
-    // What is left in the unused lanes was drawn already.
-    if have > 0 { walk8(field, w, h, x, y, u, v, level, paper, mut mask) }
     0
 }
