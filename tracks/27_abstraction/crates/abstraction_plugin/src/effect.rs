@@ -54,6 +54,7 @@ pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::gaussian_kernel;
+use ae_plugin_kit::imaging::weigh::{weigh_along, weigh_lines};
 use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
 use ae_plugin_kit::simd::with_avx2;
 
@@ -368,6 +369,13 @@ fn bilateral_rows(
     let (w, h) = (src.w, src.h);
     let height = rows.len() / (3 * w);
     let r = R as isize;
+    // Flat areas (backgrounds, transparent frames) skip most of the work:
+    // for every row in the ring and every 32 pixels, the bits of the one
+    // finite value that they and the `R` columns around them have, or this.
+    const MIXED: u32 = u32::MAX;
+    let mut flat = [[MIXED; STRIP / LANES]; D];
+    // The last flat window's value and mean.
+    let mut last = (MIXED, 0.0f32);
     for (c, x0) in (0..3).flat_map(|c| (0..w).step_by(STRIP).map(move |x0| (c, x0))) {
         let cols = STRIP.min(w - x0);
         let mut filled = 0;
@@ -384,8 +392,21 @@ fn bilateral_rows(
                         *v = line[(x0 + x).saturating_sub(PAD).min(w - 1)];
                     }
                 }
+                for (g, flat) in flat[filled % D].iter_mut().enumerate() {
+                    let around = &to[PAD + g * LANES - R..][..LANES + 2 * R];
+                    let first = around[0].to_bits();
+                    let differ = around.iter().fold(0, |d, v| d | (v.to_bits() ^ first));
+                    *flat = if differ == 0 && around[0].is_finite() {
+                        first
+                    } else {
+                        MIXED
+                    };
+                }
                 filled += 1;
             }
+            let value = flat[t % D][0];
+            let same = |row: usize| flat[row % D] == [value; STRIP / LANES];
+            let all_flat = value != MIXED && (t..=t + R).all(same);
             // The rows above the first one only matter to windows below.
             for dy in R.saturating_sub(t)..=R {
                 for dx in if dy == 0 { 1 } else { -r }..=r {
@@ -393,12 +414,18 @@ fn bilateral_rows(
                     // is in the strip.
                     let a = PAD - dx.max(0) as usize;
                     let n = (cols + dx.unsigned_abs()).next_multiple_of(8);
-                    let tap = (dy + R) * D + (dx + r) as usize;
+                    let s = spatial[(dy + R) * D + (dx + r) as usize];
+                    let to = &mut kept[kept_row(dx, dy, t) * STRIDE + a..][..n];
+                    if all_flat {
+                        // The range weight of equal values is 1.
+                        to.fill(s);
+                        continue;
+                    }
                     weigh(
                         &ring[t % D * STRIDE + a..][..n],
                         &ring[((t + dy) % D * STRIDE + a).wrapping_add_signed(dx)..][..n],
-                        &mut kept[kept_row(dx, dy, t) * STRIDE + a..][..n],
-                        spatial[tap],
+                        to,
+                        s,
                     );
                 }
             }
@@ -422,8 +449,23 @@ fn bilateral_rows(
             });
             let out = &mut rows[((t - R) * 3 + c) * w + x0..][..cols];
             for (g, out) in out.chunks_mut(LANES).enumerate() {
+                let value = flat[t % D][g];
+                if value != MIXED && flat.iter().all(|row| row[g] == value) {
+                    if last.0 != value {
+                        let v = f32::from_bits(value);
+                        let sums = spatial.iter().fold((0.0f32, 0.0f32), |(acc, total), &s| {
+                            (acc + s * v, total + s)
+                        });
+                        last = (value, sums.0 / sums.1);
+                    }
+                    out.fill(last.1);
+                    continue;
+                }
                 let mean = sum(&ring[g * LANES..], &kept[g * LANES..], &taps);
-                out.copy_from_slice(&mean[..out.len()]);
+                match <&mut [f32; LANES]>::try_from(&mut *out) {
+                    Ok(out) => *out = mean,
+                    Err(_) => out.copy_from_slice(&mean[..out.len()]),
+                }
             }
         }
     }
@@ -483,21 +525,23 @@ fn bilateral_rows_avx2(src: &Planes, y0: usize, rows: &mut [f32], weights: &Weig
                 // SAFETY: eight values each; table indexes are clamped.
                 unsafe {
                     let d = _mm256_sub_ps(_mm256_loadu_ps(b.as_ptr()), _mm256_loadu_ps(a.as_ptr()));
-                    let x = _mm256_mul_ps(_mm256_mul_ps(d, d), _mm256_set1_ps(RANGE_X));
-                    // `min` gives its second operand for NaN, like `f32::min`.
-                    let x = _mm256_min_ps(x, _mm256_set1_ps(RANGE_LUT_STEPS as f32));
-                    let last = _mm256_set1_epi32(RANGE_LUT_STEPS as i32 - 1);
-                    let i = _mm256_min_epi32(_mm256_cvttps_epi32(x), last);
-                    let f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
-                    let (value, step) = if _mm256_testz_si256(i, _mm256_set1_epi32(!7)) == 1 {
-                        (
-                            _mm256_permutevar8x32_ps(near_value, i),
-                            _mm256_permutevar8x32_ps(near_step, i),
-                        )
+                    let mut x = _mm256_mul_ps(_mm256_mul_ps(d, d), _mm256_set1_ps(RANGE_X));
+                    let near = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(8.0));
+                    let (value, step, f);
+                    if _mm256_movemask_ps(near) == 0xff {
+                        let i = _mm256_cvttps_epi32(x);
+                        f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
+                        value = _mm256_permutevar8x32_ps(near_value, i);
+                        step = _mm256_permutevar8x32_ps(near_step, i);
                     } else {
+                        // `min` gives its second operand for NaN, like `f32::min`.
+                        x = _mm256_min_ps(x, _mm256_set1_ps(RANGE_LUT_STEPS as f32));
+                        let last = _mm256_set1_epi32(RANGE_LUT_STEPS as i32 - 1);
+                        let i = _mm256_min_epi32(_mm256_cvttps_epi32(x), last);
+                        f = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
                         // Entries as 64-bit pairs; gathers are slow on many CPUs.
-                        let (lo, hi) =
-                            (_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
+                        let lo = _mm256_castsi256_si128(i);
+                        let hi = _mm256_extracti128_si256::<1>(i);
                         let four = |lo: i64, hi: i64| {
                             let two = |ij: u64| {
                                 let first = _mm_load_sd(entry.add(ij as u32 as usize));
@@ -507,11 +551,9 @@ fn bilateral_rows_avx2(src: &Planes, y0: usize, rows: &mut [f32], weights: &Weig
                         };
                         let p = four(_mm_cvtsi128_si64(lo), _mm_cvtsi128_si64(hi));
                         let q = four(_mm_extract_epi64::<1>(lo), _mm_extract_epi64::<1>(hi));
-                        (
-                            _mm256_shuffle_ps::<0x88>(p, q),
-                            _mm256_shuffle_ps::<0xdd>(p, q),
-                        )
-                    };
+                        value = _mm256_shuffle_ps::<0x88>(p, q);
+                        step = _mm256_shuffle_ps::<0xdd>(p, q);
+                    }
                     let v = _mm256_add_ps(value, _mm256_mul_ps(step, f));
                     _mm256_storeu_ps(to.as_mut_ptr(), _mm256_mul_ps(_mm256_set1_ps(s), v));
                 }
@@ -588,63 +630,6 @@ fn bilateral(src: &Planes, weights: &Weights, workers: usize) -> Planes {
 // ---------------------------------------------------------------------------
 // Difference of Gaussians
 
-/// `out[x]` = the sum of `lines[k][x] * kernel[k]` over `k`, in kernel
-/// order from 0: one pass of a convolution, along either axis.
-fn weighted_sum(lines: &[&[f32]], kernel: &[f32], out: &mut [f32]) {
-    assert!(lines.len() == kernel.len() && lines.iter().all(|l| l.len() >= out.len()));
-    #[cfg(target_arch = "x86_64")]
-    let done = if ae_detmath::x4::available() {
-        // SAFETY: AVX2 is present, and every line is long enough.
-        unsafe { weighted_sum_avx2(lines, kernel, out) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let done = 0;
-    let rest = &mut out[done..];
-    rest.fill(0.0);
-    for (line, &k) in lines.iter().zip(kernel) {
-        for (acc, &v) in rest.iter_mut().zip(&line[done..]) {
-            *acc += k * v;
-        }
-    }
-}
-
-/// Returns the number of values done.
-///
-/// # Safety
-/// No line may be shorter than `out`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn weighted_sum_avx2(lines: &[&[f32]], kernel: &[f32], out: &mut [f32]) -> usize {
-    use std::arch::x86_64::*;
-    #[inline(always)]
-    unsafe fn block<const N: usize>(lines: &[&[f32]], kernel: &[f32], out: *mut f32, x: usize) {
-        let mut acc = [_mm256_setzero_ps(); N];
-        for (line, k) in lines.iter().zip(kernel) {
-            let k = _mm256_broadcast_ss(k);
-            for (j, acc) in acc.iter_mut().enumerate() {
-                let v = _mm256_loadu_ps(line.as_ptr().add(x + j * 8));
-                *acc = _mm256_add_ps(*acc, _mm256_mul_ps(k, v));
-            }
-        }
-        for (j, acc) in acc.iter().enumerate() {
-            _mm256_storeu_ps(out.add(x + j * 8), *acc);
-        }
-    }
-    let (n, out) = (out.len(), out.as_mut_ptr());
-    let mut x = 0;
-    while x + 64 <= n {
-        block::<8>(lines, kernel, out, x);
-        x += 64;
-    }
-    while x + 8 <= n {
-        block::<1>(lines, kernel, out, x);
-        x += 8;
-    }
-    x
-}
-
 /// Blurred rows of the tones (channel 3 of `src`), clamped to the edge and
 /// asked for from top to bottom.
 struct Blur<'a> {
@@ -679,15 +664,14 @@ impl<'a> Blur<'a> {
             self.padded[..r].fill(line[0]);
             self.padded[r..r + w].copy_from_slice(line);
             self.padded[r + w..].fill(line[w - 1]);
-            let shifted: Vec<&[f32]> = (0..n).map(|k| &self.padded[k..]).collect();
             let to = &mut self.ring[self.filled % n * w..][..w];
-            weighted_sum(&shifted, &self.kernel, to);
+            weigh_along(&self.padded, 1, &self.kernel, to);
             self.filled += 1;
         }
         let rows: Vec<&[f32]> = (0..n)
             .map(|k| &self.ring[(y + k).saturating_sub(r).min(h - 1) % n * w..][..w])
             .collect();
-        weighted_sum(&rows, &self.kernel, out);
+        weigh_lines(&rows, &self.kernel, out);
     }
 }
 
