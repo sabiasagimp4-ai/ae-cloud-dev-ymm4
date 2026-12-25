@@ -37,7 +37,7 @@ pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::light::{copy_bgra8, Frame, Rows};
 use ae_plugin_kit::imaging::polar::{
-    blur_theta_row, theta_samples, widen, Columns, Grid, Spots, SPAN,
+    blur_theta_rows, polar_image, strips, theta_samples, widen, Columns, Grid, Spots, SPAN,
 };
 use ae_plugin_kit::imaging::weigh::{weigh_along, weigh_lines};
 use ae_plugin_kit::imaging::{
@@ -200,6 +200,9 @@ pub fn render_bgra8(
 /// Rows handed to a thread at a time.
 const ROWS: usize = 32;
 
+/// Rows of the first stage filtered together.
+const BLUR_ROWS: usize = 16;
+
 /// `CH` is 4, or 3 to leave out the alpha of an opaque frame where it is
 /// known. `own` writes an input pixel as it is.
 fn render_rows<const CH: usize, T: Send>(
@@ -242,12 +245,13 @@ fn render_rows<const CH: usize, T: Send>(
         // No unwrapping: the rows of the first stage are the result.
         let lin = weighted_linear::<CH>(frame, w, h, workers);
         let curvature = curvature(&lin);
-        par_rows(rows.out, row_len, ROWS, workers, |y0, chunk| {
+        par_rows(rows.out, row_len, BLUR_ROWS, workers, |y0, chunk| {
             let mut buffers = Buffers::default();
-            let mut px = vec![[0.0f32; 4]; w];
-            for (y, row) in (y0..).zip(chunk.chunks_mut(row_len)) {
-                curvature.row(y, &mut buffers, &mut px);
-                finish(0, y, &mut px, &mut row[..w * per]);
+            let mut px = vec![[0.0f32; 4]; chunk.len().div_ceil(row_len) * w];
+            curvature.rows(y0, &mut buffers, &mut px);
+            let rows = chunk.chunks_mut(row_len).zip(px.chunks_exact_mut(w));
+            for (y, (row, px)) in (y0..).zip(rows) {
+                finish(0, y, px, &mut row[..w * per]);
             }
         });
         return;
@@ -258,13 +262,10 @@ fn render_rows<const CH: usize, T: Send>(
     } else {
         let lin = weighted_linear::<CH>(frame, w, h, workers);
         let curvature = curvature(&lin);
-        // SAFETY: floats; `row` writes every pixel.
+        // SAFETY: floats; `rows` writes every pixel.
         unsafe {
-            new_rows(w * h, w, ROWS, workers, |y0, rows| {
-                let mut buffers = Buffers::default();
-                for (y, row) in (y0..).zip(rows.chunks_exact_mut(w)) {
-                    curvature.row(y, &mut buffers, row);
-                }
+            new_rows(w * h, w, BLUR_ROWS, workers, |y0, rows| {
+                curvature.rows(y0, &mut Buffers::default(), rows);
             })
         }
     };
@@ -293,18 +294,22 @@ fn render_rows<const CH: usize, T: Send>(
     let swirled = weights.iter().position(|&v| v > 0.0).unwrap_or(nr);
     let used = grid.used();
     let read = widen(&used, kernel.len() / 2);
-    let polar = polar_rows(nt, nr, &read, workers, |t, a, out, _| {
-        grid.unwrap_row(&base, t, a, out);
+    let plain = polar_image(&read, nr, workers, |t0, rows| {
+        grid.unwrap_rows(&base, t0, &read[t0..], rows, nr, |c| c);
     });
     drop(base);
-    let polar = polar_rows(nt, nr, &used, workers, |t, a, out, lines| {
-        let plain = &polar[t * nr + a..][..out.len()];
-        let first = swirled.saturating_sub(a).min(out.len());
-        let (inner, outer) = out.split_at_mut(first);
-        inner.copy_from_slice(&plain[..first]);
-        let from = a + first;
-        blur_theta_row(&polar, nr, nt, &kernel, t, from, lines, outer);
-        swirl_row(&plain[first..], &weights[from..], outer);
+    let blurred: Vec<(usize, usize)> = used.iter().map(|&(a, b)| (a.max(swirled), b)).collect();
+    let polar = polar_image(&used, nr, workers, |t0, rows| {
+        blur_theta_rows(&plain, nr, nt, &kernel, t0, &blurred[t0..], rows);
+        for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
+            let (a, b) = used[t];
+            let first = swirled.clamp(a, b.max(a));
+            let plain = &plain[t * nr..][..nr];
+            row[a..first].copy_from_slice(&plain[a..first]);
+            if first < b {
+                swirl_row(&plain[first..b], &weights[first..b], &mut row[first..b]);
+            }
+        }
     });
     let columns = Columns {
         pixels: &polar,
@@ -314,17 +319,16 @@ fn render_rows<const CH: usize, T: Send>(
     // Back, a tile at a time: its samples lie close together.
     par_rows(rows.out, row_len, ROWS, workers, |y0, chunk| {
         let count = chunk.len().div_ceil(row_len);
-        let mut spots = Spots::default();
         let mut px = [[0.0f32; 4]; SPAN];
         for x0 in (0..w).step_by(SPAN) {
             let n = SPAN.min(w - x0);
-            for dy in 0..count {
-                let y = y0 + dy;
-                grid.locate(y, x0, n, &mut spots);
-                columns.all(&spots, &mut px[..n]);
+            let ahead = |_, s: &Spots| columns.fetch(s, n);
+            grid.walk(x0, n, y0..y0 + count, ahead, |y, spots| {
+                let dy = y - y0;
+                columns.all(spots, &mut px[..n]);
                 let out = &mut chunk[dy * row_len + x0 * per..][..n * per];
                 finish(x0, y, &mut px[..n], out);
-            }
+            });
         }
     });
 }
@@ -363,32 +367,6 @@ fn frame_alpha(frame: &Frame, w: usize, x: usize, y: usize) -> f32 {
     }
 }
 
-/// A polar image of `nt` rows with `width` columns: `f(row, a, pixels, lines)`
-/// writes the columns `a..b` of the row's range, the others are 0. `lines` is
-/// a buffer.
-fn polar_rows<'a>(
-    nt: usize,
-    width: usize,
-    ranges: &[(usize, usize)],
-    workers: usize,
-    f: impl Fn(usize, usize, &mut [[f32; 4]], &mut Vec<&'a [f32]>) + Sync,
-) -> Vec<[f32; 4]> {
-    // SAFETY: floats; every pixel is written, and `f` only writes.
-    unsafe {
-        new_rows(nt * width, width, ROWS, workers, |t0, rows| {
-            let mut lines = Vec::new();
-            for (t, row) in (t0..).zip(rows.chunks_exact_mut(width)) {
-                let (a, b) = ranges[t];
-                row[..a].fill([0.0; 4]);
-                row[b..].fill([0.0; 4]);
-                if a < b {
-                    f(t, a, &mut row[a..b], &mut lines);
-                }
-            }
-        })
-    }
-}
-
 /// The first stage: every pixel is a mix of two of the frame's Gaussian
 /// blurs, which two depends on its distance from the centre.
 struct Curvature<'a, const CH: usize> {
@@ -402,15 +380,29 @@ struct Curvature<'a, const CH: usize> {
     alphas: Vec<f32>,
 }
 
-/// Working memory of [`Curvature::row`].
+/// Neighbouring pixels of a row.
+#[derive(Clone, Copy)]
+struct Span {
+    /// Counted from the first row at work.
+    row: usize,
+    from: usize,
+    to: usize,
+}
+
+/// Working memory of [`Curvature::rows`].
 #[derive(Default)]
 struct Buffers {
     /// Per pixel the first of its two layers, and the weight of the second.
     first: Vec<i32>,
     second: Vec<f32>,
-    /// Pixels `from..to` with the same first layer.
-    spans: Vec<(usize, usize, i32)>,
-    /// A row blurred vertically, with the kernel's radius on both sides.
+    /// The pixels with the same first layer.
+    spans: Vec<(Span, i32)>,
+    /// Neighbouring spans of a layer, which are blurred together, and the
+    /// index after the last of its spans.
+    runs: Vec<(Span, usize)>,
+    /// The columns that the horizontal pass reads for each run.
+    reads: Vec<(usize, usize)>,
+    /// The rows blurred vertically, with the kernel's radius on both sides.
     padded: Vec<f32>,
     layer: Vec<f32>,
 }
@@ -444,54 +436,103 @@ impl<'a, const CH: usize> Curvature<'a, CH> {
         }
     }
 
-    /// Row `y` of the result.
-    fn row(&self, y: usize, buf: &mut Buffers, out: &mut [[f32; 4]]) {
+    /// The rows of the result from `y0` on.
+    fn rows(&self, y0: usize, buf: &mut Buffers, out: &mut [[f32; 4]]) {
         let w = self.w;
-        buf.first.resize(w, 0);
-        buf.second.resize(w, 0.0);
+        buf.first.resize(out.len(), 0);
+        buf.second.resize(out.len(), 0.0);
         buf.layer.resize(w * CH, 0.0);
-        self.positions(y, &mut buf.first, &mut buf.second);
         buf.spans.clear();
-        let mut at = 0;
-        for same in buf.first.chunk_by(|a, b| a == b) {
-            buf.spans.push((at, at + same.len(), same[0]));
-            at += same.len();
-        }
-        out.fill([0.0; 4]);
-        for layer in 0..SIGMAS.len() {
-            let uses = |first: i32| first == layer as i32 || first + 1 == layer as i32;
-            let mut i = 0;
-            while i < buf.spans.len() {
-                if !uses(buf.spans[i].2) {
-                    i += 1;
-                    continue;
-                }
-                // Neighbouring spans are blurred together.
-                let mut end = i + 1;
-                while end < buf.spans.len() && uses(buf.spans[end].2) {
-                    end += 1;
-                }
-                let (a, b) = (buf.spans[i].0, buf.spans[end - 1].1);
-                let kernel = &self.kernels[layer];
-                let values: &[f32] = if kernel.len() == 1 {
-                    &self.lin[y * w..][..w].as_flattened()[a * CH..b * CH]
-                } else {
-                    let values = &mut buf.layer[a * CH..b * CH];
-                    self.blur(y, kernel, a, b, &mut buf.padded, values);
-                    values
-                };
-                for &(from, to, first) in &buf.spans[i..end] {
-                    add_layer::<CH>(
-                        &values[(from - a) * CH..(to - a) * CH],
-                        self.alphas[layer],
-                        &buf.second[from..to],
-                        first != layer as i32,
-                        &mut out[from..to],
-                    );
-                }
-                i = end;
+        let rows = buf.first.chunks_exact_mut(w);
+        for (row, (first, second)) in rows.zip(buf.second.chunks_exact_mut(w)).enumerate() {
+            self.positions(y0 + row, first, second);
+            let mut from = 0;
+            for same in first.chunk_by(|a, b| a == b) {
+                let to = from + same.len();
+                buf.spans.push((Span { row, from, to }, same[0]));
+                from = to;
             }
         }
+        out.fill([0.0; 4]);
+        for (layer, kernel) in self.kernels.iter().enumerate() {
+            let r = kernel.len() / 2;
+            buf.runs.clear();
+            for (i, (span, first)) in buf.spans.iter().enumerate() {
+                if *first != layer as i32 && first + 1 != layer as i32 {
+                    continue;
+                }
+                match buf.runs.last_mut() {
+                    Some((run, end)) if run.row == span.row && run.to == span.from => {
+                        run.to = span.to;
+                        *end = i + 1;
+                    }
+                    _ => buf.runs.push((*span, i + 1)),
+                }
+            }
+            if r > 0 {
+                self.blur_y(y0, kernel, buf);
+            }
+            for &(run, end) in &buf.runs {
+                let y = y0 + run.row;
+                let values: &[f32] = if r == 0 {
+                    &self.lin[y * w..][run.from..run.to].as_flattened()
+                } else {
+                    // Column c is at c + r.
+                    let row = w + 2 * r;
+                    let padded = &mut buf.padded[run.row * row * CH..][..row * CH];
+                    let (c0, c1) = (run.from.saturating_sub(r), (run.to + r).min(w));
+                    // Mirroring at an edge only reaches columns already there.
+                    for p in (run.from..c0 + r).chain(c1 + r..run.to + 2 * r) {
+                        let from = (reflect_index(p as isize - r as isize, w) + r) * CH;
+                        padded.copy_within(from..from + CH, p * CH);
+                    }
+                    let padded = &padded[run.from * CH..(run.to + 2 * r) * CH];
+                    let values = &mut buf.layer[..(run.to - run.from) * CH];
+                    weigh_along(padded, CH, kernel, values);
+                    values
+                };
+                let spans = buf.spans[..end].iter().rev();
+                for (span, first) in
+                    spans.take_while(|(s, _)| s.row == run.row && s.from >= run.from)
+                {
+                    let pixels = y - y0;
+                    let pixels = pixels * w + span.from..pixels * w + span.to;
+                    add_layer::<CH>(
+                        &values[(span.from - run.from) * CH..(span.to - run.from) * CH],
+                        self.alphas[layer],
+                        &buf.second[pixels.clone()],
+                        *first != layer as i32,
+                        &mut out[pixels],
+                    );
+                }
+            }
+        }
+    }
+
+    /// The columns of the rows from `y0` on that the runs need, convolved
+    /// with `kernel` along y (mirrored at the edges).
+    fn blur_y(&self, y0: usize, kernel: &[f32], buf: &mut Buffers) {
+        let (w, h, r) = (self.w, self.h, kernel.len() / 2);
+        let row = (w + 2 * r) * CH;
+        let rows = buf.runs.last().map_or(0, |(run, _)| run.row + 1);
+        if buf.padded.len() < rows * row {
+            buf.padded.resize(rows * row, 0.0);
+        }
+        buf.reads.clear();
+        let read = |(run, _): &(Span, usize)| (run.from.saturating_sub(r), (run.to + r).min(w));
+        buf.reads.extend(buf.runs.iter().map(read));
+        let lin = self.lin.as_flattened();
+        let mut lines = Vec::with_capacity(kernel.len());
+        strips(&buf.reads, 96, |i, a, b| {
+            let at = buf.runs[i].0.row;
+            lines.clear();
+            lines.extend((0..kernel.len()).map(|k| {
+                let y = (y0 + at + k) as isize - r as isize;
+                &lin[(reflect_index(y, h) * w + a) * CH..][..(b - a) * CH]
+            }));
+            let out = &mut buf.padded[at * row + (a + r) * CH..][..(b - a) * CH];
+            weigh_lines(&lines, kernel, out);
+        });
     }
 
     /// Where the pixels of row `y` lie between the layers.
@@ -519,43 +560,6 @@ impl<'a, const CH: usize> Curvature<'a, CH> {
             return unsafe { wide(self.circle, y, first, second) };
         }
         body(self.circle, y, first, second);
-    }
-
-    /// The pixels `a..b` of row `y` convolved with `kernel` along y, then
-    /// along x, mirrored at the edges.
-    fn blur(
-        &self,
-        y: usize,
-        kernel: &[f32],
-        a: usize,
-        b: usize,
-        padded: &mut Vec<f32>,
-        out: &mut [f32],
-    ) {
-        let (w, h, r) = (self.w, self.h, kernel.len() / 2);
-        // The columns that the horizontal pass reads; mirroring near an edge
-        // only reaches columns already among them.
-        let (c0, c1) = (a.saturating_sub(r), (b + r).min(w));
-        let n = (b - a + 2 * r) * CH;
-        if padded.len() < n {
-            padded.resize(n, 0.0);
-        }
-        let padded = &mut padded[..n];
-        let lin = self.lin.as_flattened();
-        let lines: Vec<&[f32]> = (0..kernel.len())
-            .map(|k| {
-                let sy = reflect_index(y as isize + k as isize - r as isize, h);
-                &lin[(sy * w + c0) * CH..(sy * w + c1) * CH]
-            })
-            .collect();
-        // Column c is at c + r - a.
-        let at = |c: usize| c + r - a;
-        weigh_lines(&lines, kernel, &mut padded[at(c0) * CH..at(c1) * CH]);
-        for p in (0..at(c0)).chain(at(c1)..n / CH) {
-            let from = at(reflect_index((p + a) as isize - r as isize, w)) * CH;
-            padded.copy_within(from..from + CH, p * CH);
-        }
-        weigh_along(padded, CH, kernel, out);
     }
 }
 
