@@ -2193,7 +2193,9 @@ mod tests {
         let plane: Vec<f32> = (0..w * h)
             .map(|i| (i % w) as f32 + 10.0 * (i / w) as f32)
             .collect();
-        let grad = gradient(&plane, w, h, 1);
+        let grad: Vec<[f32; 2]> = (0..w * h)
+            .map(|i| gradient_at(&plane, w, h, i % w, i / w))
+            .collect();
         for y in 0..h {
             for x in 0..w {
                 assert_eq!(grad[y * w + x][0], 1.0, "gx at ({x},{y})");
