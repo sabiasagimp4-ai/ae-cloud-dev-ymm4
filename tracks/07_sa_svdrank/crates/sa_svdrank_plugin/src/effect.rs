@@ -36,8 +36,11 @@ use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::for_each_row_chunk;
+use ae_plugin_kit::parallel::{for_each_row_chunk, new_rows};
 use ae_svd::{workers_for, Mat, Svd};
+
+#[path = "stream.rs"]
+mod stream;
 
 pub const MAX_RANK: i32 = 4096;
 pub const DEFAULT_RANK: i32 = 20;
@@ -418,7 +421,13 @@ fn premul(p: &[f32; 4], c: usize) -> f64 {
 
 #[inline]
 fn luma(p: &[f32; 4]) -> f64 {
-    LUMA[0] * premul(p, 0) + LUMA[1] * premul(p, 1) + LUMA[2] * premul(p, 2)
+    luma_of([premul(p, 0), premul(p, 1), premul(p, 2)])
+}
+
+/// The luma of premultiplied R, G, B.
+#[inline(always)]
+fn luma_of(p: [f64; 3]) -> f64 {
+    LUMA[0] * p[0] + LUMA[1] * p[1] + LUMA[2] * p[2]
 }
 
 pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
@@ -427,9 +436,19 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if w == 0 || h == 0 {
         return input.clone();
     }
+    let layout = matrix_layout(&s);
+    if let Some(out) = stream::render(&s, &layout, input, workers) {
+        return out;
+    }
+    render_matrices(&s, &layout, input, workers)
+}
+
+/// The render for any size: every matrix is built, decomposed and
+/// approximated as a whole.
+fn render_matrices(s: &Settings, layout: &[Vec<Source>], input: &Image, workers: usize) -> Image {
+    let (w, h) = (input.width, input.height);
     let decompose_alpha = s.alpha == AlphaMode::Decompose;
     let px = &input.pixels;
-    let layout = matrix_layout(&s);
     // The matrices are independent: build and decompose them
     // concurrently (much of an SVD is serial or barrier-bound, so one
     // matrix cannot fill the workers), splitting the workers between
@@ -440,16 +459,20 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
         std::thread::scope(|sc| {
             let jobs: Vec<_> = layout
                 .iter()
-                .map(|l| sc.spawn(move || decompose(build_matrix(l, input, each), &s, each)))
+                .map(|l| sc.spawn(move || decompose(build_matrix(l, input, each), s, each)))
                 .collect();
             ae_plugin_kit::scoped::join_all(jobs)
         })
     } else {
         layout
             .iter()
-            .map(|l| decompose(build_matrix(l, input, workers), &s, workers))
+            .map(|l| decompose(build_matrix(l, input, workers), s, workers))
             .collect()
     };
+    if s.view == View::Spectrum {
+        let dec: Vec<_> = dec.iter().map(|d| (&d.sigma[..], d.rank)).collect();
+        return spectrum(input, &dec, s, workers);
+    }
     // Value of the decomposition `kind` at pixel (x, y): premultiplied
     // [R, G, B] and alpha (None when alpha is not decomposed).
     #[derive(Clone, Copy)]
@@ -491,8 +514,6 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     } else {
         ([0.0; 3], [1.0; 3])
     };
-    let graph = (s.view == View::Spectrum).then(|| spectrum(input, &dec, &s));
-
     let mut out = vec![[0.0f32; 4]; w * h];
     for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
         for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
@@ -549,7 +570,7 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                             s.mix,
                         )
                     }
-                    View::Spectrum => mix_straight(*src, graph.as_ref().unwrap()[i], s.mix),
+                    View::Spectrum => unreachable!("drawn above"),
                 };
             }
         }
@@ -606,89 +627,113 @@ pub(crate) fn mix_straight(a: [f32; 4], b: [f32; 4], m: f32) -> [f32; 4] {
     o
 }
 
-/// The singular values as a graph over the darkened image (opaque): one
-/// curve per matrix, height √(σ_i / σ_1), a vertical line at the rank.
-fn spectrum(input: &Image, dec: &[Decomposed], s: &Settings) -> Vec<[f32; 4]> {
+/// The singular values as a graph over the darkened image (opaque), mixed
+/// with the input: one curve per matrix, height √(σ_i / σ_1), a vertical line
+/// at the rank. `dec`: the singular values and the rank of each matrix.
+fn spectrum(input: &Image, dec: &[(&[f64], usize)], s: &Settings, workers: usize) -> Image {
     let (w, h) = (input.width, input.height);
-    let mut img: Vec<[f32; 4]> = input
-        .pixels
-        .iter()
-        .map(|p| {
-            let q = |c| (premul(p, c) * 0.25) as f32;
-            [q(0), q(1), q(2), 1.0]
-        })
-        .collect();
-    let colors: Vec<[f32; 3]> = match s.channels {
-        Channels::Separate => vec![
+    let colors: &[[f32; 3]] = match s.channels {
+        Channels::Separate => &[
             [1.0, 0.25, 0.25],
             [0.25, 1.0, 0.25],
             [0.35, 0.5, 1.0],
             [0.7, 0.7, 0.7],
         ],
-        _ => vec![[1.0, 1.0, 1.0], [0.7, 0.7, 0.7]],
+        _ => &[[1.0, 1.0, 1.0], [0.7, 0.7, 0.7]],
     };
     let x0 = w / 20;
     let x1 = w - w / 20;
     let y_top = h / 12;
     let y_bot = h - h / 12;
-    if x1 <= x0 || y_bot <= y_top {
-        return img;
-    }
-    let (pw, ph) = (x1 - x0, (y_bot - y_top) as f64);
+    let shown = x1 > x0 && y_bot > y_top;
+    let ph = y_bot.saturating_sub(y_top) as f64;
     let thick = (h / 270).max(1);
-    let mut add = |x: usize, y: usize, c: [f32; 3], k: f32| {
-        let p = &mut img[y * w + x];
+
+    /// One matrix: per column the rows under the curve and the ones of the
+    /// curve, and the columns of the rank line.
+    struct Curve {
+        color: [f32; 3],
+        columns: Vec<[std::ops::Range<usize>; 2]>,
+        line: std::ops::Range<usize>,
+    }
+    let mut curves = Vec::new();
+    for (di, &(sigma, rank)) in dec.iter().enumerate().filter(|_| shown) {
+        let n = sigma.len();
+        let s0 = sigma.first().copied().unwrap_or(0.0);
+        if n == 0 || !(s0 > 0.0) {
+            continue;
+        }
+        let pw = x1 - x0;
+        let mut prev_y = None::<usize>;
+        let columns = (x0..x1).map(|x| {
+            let i = (x - x0) * n / pw;
+            let height = ((sigma[i.min(n - 1)] / s0).max(0.0)).sqrt() * ph;
+            let y = y_bot - (height as usize).min(y_bot - y_top);
+            // Connected vertically to the previous column.
+            let p = prev_y.replace(y).unwrap_or(y);
+            let (a, b) = (p.min(y), p.max(y));
+            let curve = a.saturating_sub(thick / 2)..(b + thick - thick / 2).min(h);
+            [y..y_bot, curve]
+        });
+        let columns = columns.collect();
+        let k = match s.view {
+            View::Component => (s.rank.max(1) as usize - 1).min(n - 1),
+            _ => rank.min(n),
+        };
+        let xk = x0 + (k * pw / n).min(pw - 1);
+        curves.push(Curve {
+            color: colors[di.min(colors.len() - 1)],
+            columns,
+            line: xk..(xk + thick.max(2)).min(w),
+        });
+    }
+
+    let add = |p: &mut [f32; 4], c: [f32; 3], k: f32| {
         for i in 0..3 {
             p[i] += c[i] * k;
         }
     };
-    // axes
-    for x in x0..x1 {
-        for t in 0..thick {
-            add(x, (y_bot + t).min(h - 1), [0.5, 0.5, 0.5], 1.0);
-        }
-    }
-    for (di, d) in dec.iter().enumerate() {
-        let col = colors[di.min(colors.len() - 1)];
-        let n = d.sigma.len();
-        let s0 = d.sigma.first().copied().unwrap_or(0.0);
-        if n == 0 || !(s0 > 0.0) {
-            continue;
-        }
-        let height = |i: usize| ((d.sigma[i.min(n - 1)] / s0).max(0.0)).sqrt() * ph;
-        let mut prev_y = None::<usize>;
-        for x in x0..x1 {
-            let i = (x - x0) * n / pw;
-            let y = y_bot - (height(i) as usize).min(y_bot - y_top);
-            // fill under the curve
-            for yy in y..y_bot {
-                add(x, yy, col, 0.12);
-            }
-            // the curve (connect vertically to the previous column)
-            let (a, b) = match prev_y {
-                Some(p) => (p.min(y), p.max(y)),
-                None => (y, y),
-            };
-            for yy in a.saturating_sub(thick / 2)..(b + thick - thick / 2).min(h) {
-                add(x, yy, col, 0.9);
-            }
-            prev_y = Some(y);
-        }
-        // rank line
-        let k = match s.view {
-            View::Component => (s.rank.max(1) as usize - 1).min(n - 1),
-            _ => d.rank.min(n),
-        };
-        let xk = x0 + (k * pw / n).min(pw - 1);
-        for y in y_top..y_bot {
-            for t in 0..thick.max(2) {
-                if xk + t < w {
-                    add(xk + t, y, [col[0] * 0.8, col[1] * 0.7, col[2] * 0.2], 0.8);
+    // SAFETY: every pixel is written.
+    let out = unsafe {
+        new_rows(w * h, w, 8, workers, |first, rows| {
+            for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                let y = first + dy;
+                let src = &input.pixels[y * w..][..w];
+                for (o, p) in row.iter_mut().zip(src) {
+                    let q = |c| (premul(p, c) * 0.25) as f32;
+                    *o = [q(0), q(1), q(2), 1.0];
+                }
+                if shown {
+                    // The axis; rows beyond the image land on the last one.
+                    for _ in (0..thick).filter(|t| (y_bot + t).min(h - 1) == y) {
+                        for p in &mut row[x0..x1] {
+                            add(p, [0.5, 0.5, 0.5], 1.0);
+                        }
+                    }
+                }
+                for c in &curves {
+                    for (p, [under, curve]) in row[x0..x1].iter_mut().zip(&c.columns) {
+                        if under.contains(&y) {
+                            add(p, c.color, 0.12);
+                        }
+                        if curve.contains(&y) {
+                            add(p, c.color, 0.9);
+                        }
+                    }
+                    if (y_top..y_bot).contains(&y) {
+                        let [r, g, b] = c.color;
+                        for p in &mut row[c.line.clone()] {
+                            add(p, [r * 0.8, g * 0.7, b * 0.2], 0.8);
+                        }
+                    }
+                }
+                for (o, p) in row.iter_mut().zip(src) {
+                    *o = mix_straight(*p, *o, s.mix);
                 }
             }
-        }
-    }
-    img
+        })
+    };
+    Image::new(w, h, out)
 }
 
 #[cfg(test)]
