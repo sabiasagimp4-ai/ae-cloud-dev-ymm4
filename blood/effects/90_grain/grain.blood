@@ -1,0 +1,171 @@
+namespace grain
+
+// The three loops of the grain: hashing a row of noise, the weighted sum of
+// rows (or of shifts of one row) that blurs it, and putting it on a row of
+// opaque BGRA8 pixels. Row lengths are multiples of 8.
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+@inline(always) fn u8s(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+
+@inline(always) fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always) fn max8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+@inline(always) @overflow(wrap) fn scramble(v: simd<u32, 8>) -> simd<u32, 8> {
+    let a = v ^ (v >> u8s(15))
+    let b = a * u8s(0x2c1b3c6d)
+    let c = b ^ (b >> u8s(12))
+    let d = c * u8s(0x297a2d39)
+    d ^ (d >> u8s(15))
+}
+
+/// `out[i] = noise(x0 + i) * gain`, or added to what is there. Each value is
+/// the sum of the four bytes of a hash, centred.
+@export("fx_grain_noise") @overflow(wrap) pub fn noise(
+    key: u32, x0: u32, gain: f32, first: u64, mut out: [f32]) -> i32 {
+    let keys = u8s(key)
+    let low = u8s(0x00ff00ff)
+    let x = (u8s(x0) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])) * u8s(0x9e3779b1)
+    let step = u8s(0x9e3779b1u32 * 8)
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = scramble(scramble(x ^ keys) + keys)
+        x = x + step
+        let pairs = (v & low) + ((v >> u8s(8)) & low)
+        let sum = (pairs + (pairs >> u8s(16))) & u8s(0xffff)
+        let g = (sum.to_f32() - s8(510.0)) * s8(gain)
+        (if first == 1 { g } else { std.simd.f32x8.load_slice(out, i) + g }).store_slice(mut out, i)
+        i += 8
+    }
+    0
+}
+
+@inline(always) fn finish(v: simd<f32, 8>, crisp: f32, gain: f32) -> simd<f32, 8> {
+    if crisp > 0.0 {
+        return s8(gain) * v / std.simd.f32x8.sqrt(s8(1.0) + s8(crisp) * v * v)
+    }
+    v
+}
+
+/// `out[x] = sum of rows[at[k] + x] * kernel[k]` in the order of k, then
+/// flattened by `crisp`, then (`over`) mixed with what `out` held.
+@export("fx_grain_blur") pub fn blur(
+    rows: [f32], at: [u32], kernel: [f32], crisp: f32, gain: f32, over: u64, fine: f32, coarse: f32,
+    mut out: [f32]) -> i32 {
+    let n = out.len()
+    let taps = kernel.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        let a = s8(0.0)
+        let b = s8(0.0)
+        let c = s8(0.0)
+        let d = s8(0.0)
+        for k in 0..taps {
+            let kw = s8(kernel[k])
+            let from = at[k].to_u64() + x
+            let row = rows[from..from + 32]
+            a = a + kw * std.simd.f32x8.load_slice(row, 0)
+            b = b + kw * std.simd.f32x8.load_slice(row, 8)
+            c = c + kw * std.simd.f32x8.load_slice(row, 16)
+            d = d + kw * std.simd.f32x8.load_slice(row, 24)
+        }
+        put(finish(a, crisp, gain), over, fine, coarse, mut out, x)
+        put(finish(b, crisp, gain), over, fine, coarse, mut out, x + 8)
+        put(finish(c, crisp, gain), over, fine, coarse, mut out, x + 16)
+        put(finish(d, crisp, gain), over, fine, coarse, mut out, x + 24)
+        x += 32
+    }
+    while x + 8 <= n {
+        let a = s8(0.0)
+        for k in 0..taps {
+            a = a + s8(kernel[k]) * std.simd.f32x8.load_slice(rows, at[k].to_u64() + x)
+        }
+        put(finish(a, crisp, gain), over, fine, coarse, mut out, x)
+        x += 8
+    }
+    0
+}
+
+@inline(always) fn put(v: simd<f32, 8>, over: u64, fine: f32, coarse: f32, mut out: [f32], x: u64) {
+    let w = if over == 1 { s8(fine) * std.simd.f32x8.load_slice(out, x) + s8(coarse) * v } else { v }
+    w.store_slice(mut out, x)
+}
+
+/// Colour `c`, within 0..=1, with grain `g`.
+@inline(always) fn apply(mode: u64, c: simd<f32, 8>, g: simd<f32, 8>) -> simd<f32, 8> {
+    let one = s8(1.0)
+    if mode == 1 { return c + s8(4.0) * c * (one - c) * g }
+    if mode == 2 { return c * (one + s8(2.0) * g) }
+    if mode == 3 { return c + g }
+    if mode == 4 { return one - (one - c) * (one - s8(2.0) * g) }
+    if mode == 5 { return c + s8(2.0) * g * max8(min8(c, one - c), s8(0.0)) }
+    if mode == 6 {
+        return c + s8(5.2) * c * std.simd.f32x8.sqrt(c) * (one - c) * g * s8(0.70710677)
+    }
+    if mode == 7 { return c + s8(1.7) * min8(g, s8(0.0)) }
+    c + s8(1.7) * max8(g, s8(0.0))
+}
+
+@inline(always) fn ease(t: simd<f32, 8>) -> simd<f32, 8> { t * t * (s8(3.0) - s8(2.0) * t) }
+
+/// `v`: shadows, midtones, highlights, midpoint, saturation, mix, then the
+/// strength and the tint of R, G and B.
+@inline(always) fn row(mode: u64, v: [f32], r: [f32], g: [f32], b: [f32], src: [u8], mut dst: [u8]) {
+    let flat = v[0] == v[1] && v[1] == v[2]
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    let magic = s8(8388608.0)
+    let byte = u8s(255)
+    let shift: [u32; 3] = [16, 8, 0]
+    let tmp: [u8; 32] = [0; 32]
+    let n = src.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        let px = std.simd.u32x8.load(src, x)
+        let red = ((px >> u8s(16)) & byte).to_f32() / s8(255.0)
+        let green = ((px >> u8s(8)) & byte).to_f32() / s8(255.0)
+        let blue = (px & byte).to_f32() / s8(255.0)
+        let tone = s8(v[0])
+        if !flat {
+            let sum = s8(0.2126) * red + s8(0.7152) * green + s8(0.0722) * blue
+            let luma = min8(max8(sum, zero), one)
+            let below = min8(luma / s8(v[3]), one)
+            let above = max8((luma - s8(v[3])) / s8(1.0 - v[3]), zero)
+            tone = s8(v[0]) + s8(v[1] - v[0]) * ease(below) + s8(v[2] - v[1]) * ease(above)
+        }
+        let gr = std.simd.f32x8.load_slice(r, x / 4)
+        let gg = std.simd.f32x8.load_slice(g, x / 4)
+        let gb = std.simd.f32x8.load_slice(b, x / 4)
+        let grey = (gr + gg + gb) * s8(1.0 / 3.0)
+        let out = px & u8s(0xff000000)
+        for c in 0..3 {
+            let p = if c == 0 { red } else if c == 1 { green } else { blue }
+            let own = if c == 0 { gr } else if c == 1 { gg } else { gb }
+            let k = (grey + (own - grey) * s8(v[4])) * s8(v[6 + c]) * s8(v[9 + c]) * tone
+            let w = min8(max8(apply(mode, p, k), zero), one)
+            let q = (p + (w - p) * s8(v[5])) * s8(255.0) + s8(0.5)
+            // Truncation: beside 2^23 the low bits are the rounded integer.
+            let m = q + magic
+            std.simd.f32x8.select(m - magic > q, m - one, m).store(mut tmp, 0)
+            out = out | ((std.simd.u32x8.load(tmp, 0) & byte) << u8s(shift[c]))
+        }
+        out.store(mut dst, x)
+        x += 32
+    }
+}
+
+/// One row of opaque pixels, a loop per blend mode.
+@export("fx_grain_mix") pub fn mix(
+    mode: u64, v: [f32], r: [f32], g: [f32], b: [f32], src: [u8], mut dst: [u8]) -> i32 {
+    if mode == 1 { row(1, v, r, g, b, src, mut dst) }
+    else if mode == 2 { row(2, v, r, g, b, src, mut dst) }
+    else if mode == 3 { row(3, v, r, g, b, src, mut dst) }
+    else if mode == 4 { row(4, v, r, g, b, src, mut dst) }
+    else if mode == 5 { row(5, v, r, g, b, src, mut dst) }
+    else if mode == 6 { row(6, v, r, g, b, src, mut dst) }
+    else if mode == 7 { row(7, v, r, g, b, src, mut dst) }
+    else { row(8, v, r, g, b, src, mut dst) }
+    0
+}
