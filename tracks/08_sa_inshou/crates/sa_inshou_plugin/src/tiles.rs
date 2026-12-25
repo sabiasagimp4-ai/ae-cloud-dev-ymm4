@@ -1060,6 +1060,9 @@ pub mod avx2 {
             let (k, start) = tile.spans[i];
             let (range, rank) = (start as usize..end, k as i32 + 1);
             end = start as usize;
+            if i >= 8 {
+                fetch(&strokes[order[tile.spans[i - 8].0 as usize] as usize]);
+            }
             let s = &strokes[order[k as usize] as usize];
             let n = collect(tile, s, rank, range);
             if n == 0 {
@@ -1197,6 +1200,16 @@ pub mod avx2 {
         }
     }
 
+    /// Strokes lie in the order they were made, not in that of the painting.
+    #[inline(always)]
+    fn fetch(s: &Stroke) {
+        for i in 0..size_of::<Stroke>().div_ceil(64) {
+            let at = std::ptr::from_ref(s).cast::<i8>().wrapping_add(64 * i);
+            // SAFETY: a hint; any address will do.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(at) };
+        }
+    }
+
     /// More than the error of the distances in [`find`].
     #[inline(always)]
     fn rough(p: &Plan, s: &Stroke) -> f64 {
@@ -1265,6 +1278,9 @@ pub mod avx2 {
             unreachable!()
         };
         for (k, &i) in order.iter().enumerate().rev() {
+            if k >= 8 {
+                fetch(&strokes[order[k - 8] as usize]);
+            }
             let s = &strokes[i as usize];
             let Some((xs, ys)) = place.covered(s) else {
                 continue;
