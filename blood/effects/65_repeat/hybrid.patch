@@ -1,0 +1,309 @@
+diff --git a/tracks/65_repeat/crates/repeat_ffi/src/lib.rs b/tracks/65_repeat/crates/repeat_ffi/src/lib.rs
+index 032b947..1eff1e6 100644
+--- a/tracks/65_repeat/crates/repeat_ffi/src/lib.rs
++++ b/tracks/65_repeat/crates/repeat_ffi/src/lib.rs
+@@ -279,6 +279,18 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len, w, h);
++    let (from, to) = (in_ptr as usize, out_ptr as usize);
++    let apart = from + in_len <= to || to + out_len <= from;
++    if format == ONMK_FORMAT_BGRA8_PREMULT
++        && apart
++        && w >= 4
++        && ae_plugin_kit::host_pixels::is_opaque(input, in_stride, w, h)
++    {
++        // SAFETY: same guarantee as the input buffer, which it does not touch.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, (w, h));
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/65_repeat/crates/repeat_plugin/src/effect.rs b/tracks/65_repeat/crates/repeat_plugin/src/effect.rs
+index d43501a..ffbfcbe 100644
+--- a/tracks/65_repeat/crates/repeat_plugin/src/effect.rs
++++ b/tracks/65_repeat/crates/repeat_plugin/src/effect.rs
+@@ -684,6 +684,281 @@ fn encode(acc: [f64; 4]) -> [f32; 4] {
+ // ---------------------------------------------------------------------------
+ // Render entry points
+ 
++/// The copies that can show, front-most first, and the source they read:
++/// what one frame needs to draw any of its rows.
++///
++/// A copy only matters inside the stretch of a row where its source pixel can
++/// lie on the source at all (elsewhere it is empty, and an empty sample changes
++/// nothing), and only for the pixels that are still open: not yet covered by
++/// the copies before it. Those are bits, so finished pixels cost nothing.
++struct Walk {
++    copies: Vec<Copy>,
++    bilinear: bool,
++    source: (usize, usize),
++    /// Layer position of the source's top left pixel.
++    origin: (f64, f64),
++}
++
++#[derive(Clone, Copy)]
++struct Copy {
++    /// Output to source.
++    inv: Aff2,
++    opacity: f64,
++    /// The copy is only moved, by whole pixels: source = output + this.
++    shift: Option<(i64, i64)>,
++}
++
++/// One copy seen from one row: `u = a * lx + bu + e`, `v = c * lx + bv + f`.
++#[derive(Clone, Copy)]
++struct Line {
++    copy: Copy,
++    bu: f64,
++    bv: f64,
++    y: usize,
++}
++
++impl Walk {
++    fn new(s: &Settings, source: (usize, usize), origin: (i32, i32)) -> Self {
++        let stack = build_stack(s);
++        let mut copies: Vec<Copy> = stack
++            .inv
++            .iter()
++            .zip(&stack.op)
++            .filter(|(_, &o)| o > 0.0)
++            .map(|(&inv, &opacity)| {
++                let whole = |v: f64| v.fract() == 0.0 && v.abs() < 1e9;
++                let moved = inv.a == 1.0 && inv.b == 0.0 && inv.c == 0.0 && inv.d == 1.0;
++                Copy {
++                    inv,
++                    opacity,
++                    shift: (moved && whole(inv.e) && whole(inv.f) && origin == (0, 0))
++                        .then_some((inv.e as i64, inv.f as i64)),
++                }
++            })
++            .collect();
++        /* Walk the stack front-to-back so the "under"
++        composite can stop early. Which end is the front
++        depends on the stacking order. */
++        if s.order == Stacking::InFront {
++            copies.reverse();
++        }
++        Self {
++            copies,
++            bilinear: s.sampling == Sampling::Bilinear,
++            source,
++            origin: (origin.0 as f64, origin.1 as f64),
++        }
++    }
++
++    /// Source position of a layer column, rebased into the source buffer's own
++    /// indices. For bilinear, -0.5 puts the interpolation weights on tap
++    /// centres.
++    #[inline(always)]
++    fn at(&self, l: &Line, lx: f64) -> (f64, f64) {
++        let m = &l.copy.inv;
++        let u = m.a * lx + l.bu + m.e - self.origin.0;
++        let v = m.c * lx + l.bv + m.f - self.origin.1;
++        if self.bilinear {
++            (u - 0.5, v - 0.5)
++        } else {
++            (u, v)
++        }
++    }
++
++    /// Calls `run(line, first, n, fresh)` for every stretch of up to 64 open
++    /// columns that a copy can reach, front-most copy first; `fresh` stretches
++    /// were not reached by any before. `run` returns which of its columns are
++    /// covered now and which of them it left for the caller to encode, as bits.
++    /// `out(first, n, touched)` gets the columns no copy finished by itself.
++    ///
++    /// Column 0 lies at layer x `x0 + 0.5`, the row at `ly`.
++    #[inline(always)]
++    #[allow(clippy::too_many_arguments)]
++    fn row(
++        &self,
++        x0: f64,
++        ly: f64,
++        y: usize,
++        masks: &mut Vec<[u64; 2]>,
++        w: usize,
++        mut run: impl FnMut(&Line, usize, usize, bool) -> (u64, u64),
++        mut out: impl FnMut(usize, usize, bool),
++    ) {
++        masks.clear();
++        masks.extend((0..w.div_ceil(64)).map(|k| [bits(0, (w - k * 64).min(64)), 0]));
++        for copy in &self.copies {
++            let line = Line {
++                copy: *copy,
++                bu: copy.inv.b * ly,
++                bv: copy.inv.d * ly,
++                y,
++            };
++            let reach = self.reach(&line, x0, w);
++            let mut left = 0;
++            for (k, [open, touched]) in masks.iter_mut().enumerate() {
++                let from = reach.start.max(k * 64);
++                let to = reach.end.min(k * 64 + 64);
++                if *open != 0 && from < to {
++                    let here = *open & bits(from - k * 64, to - from);
++                    for (fresh, part) in [(true, here & !*touched), (false, here & *touched)] {
++                        each_run(part, |at, n| {
++                            let (covered, kept) = run(&line, k * 64 + at, n, fresh);
++                            *open &= !(covered << at);
++                            *touched |= kept << at;
++                        });
++                    }
++                }
++                left |= *open;
++            }
++            if left == 0 {
++                break;
++            }
++        }
++        for (k, [open, touched]) in masks.iter().enumerate() {
++            each_run(*touched, |at, n| out(k * 64 + at, n, true));
++            each_run(*open & !*touched, |at, n| out(k * 64 + at, n, false));
++        }
++    }
++
++    /// The columns whose source pixel is not certain to be empty. Both source
++    /// coordinates only rise or only fall along a row, also after rounding.
++    #[inline(always)]
++    fn reach(&self, l: &Line, x0: f64, w: usize) -> std::ops::Range<usize> {
++        let lx = |x: usize| x0 + x as f64 + 0.5;
++        let low = if self.bilinear { -1.0 } else { 0.0 };
++        let within = |slope: f64, size: usize, at: &dyn Fn(usize) -> f64| {
++            let high = size as f64;
++            let first = |bound: f64, rising: bool| {
++                let near = (bound - at(0)) / slope;
++                first(w, near, |x| {
++                    if rising {
++                        at(x) >= bound
++                    } else {
++                        at(x) < bound
++                    }
++                })
++            };
++            if slope > 0.0 {
++                first(low, true)..first(high, true)
++            } else if slope < 0.0 {
++                first(high, false)..first(low, false)
++            } else if (low..high).contains(&at(0)) {
++                0..w
++            } else {
++                0..0
++            }
++        };
++        let a = within(l.copy.inv.a, self.source.0, &|x| self.at(l, lx(x)).0);
++        let b = within(l.copy.inv.c, self.source.1, &|x| self.at(l, lx(x)).1);
++        a.start.max(b.start)..a.end.min(b.end)
++    }
++}
++
++/// The first of `0..n` for which `is` holds (it holds from there on), else `n`.
++/// `near` is a guess.
++#[inline(always)]
++fn first(n: usize, near: f64, is: impl Fn(usize) -> bool) -> usize {
++    let g = (near.ceil().max(0.0) as usize).min(n);
++    if (g == n || is(g)) && (g == 0 || !is(g - 1)) {
++        return g;
++    }
++    let (mut lo, mut hi) = (0, n);
++    while lo < hi {
++        let mid = (lo + hi) / 2;
++        if is(mid) {
++            hi = mid;
++        } else {
++            lo = mid + 1;
++        }
++    }
++    lo
++}
++
++/// `n` ones (0..=64) from bit `at`.
++#[inline(always)]
++fn bits(at: usize, n: usize) -> u64 {
++    if n == 0 {
++        0
++    } else {
++        (u64::MAX >> (64 - n)) << at
++    }
++}
++
++/// `f(first bit, length)` for every run of ones.
++#[inline(always)]
++fn each_run(mut v: u64, mut f: impl FnMut(usize, usize)) {
++    while v != 0 {
++        let at = v.trailing_zeros() as usize;
++        let n = (!(v >> at)).trailing_zeros() as usize;
++        let n = n.min(64 - at);
++        f(at, n);
++        v &= !bits(at, n);
++    }
++}
++
++#[link(name = "blood_repeat")]
++extern "C" {
++    fn fx_repeat_run(src: *const u8, src_len: usize, stride: u64, w: i64, h: i64,
++        map: *const f64, map_len: usize, opacity: f64, bilinear: u64, x0: u64,
++        acc: *mut f64, acc_len: usize, dst: *mut u8, dst_len: usize,
++        state: *mut u8, state_len: usize) -> i32;
++}
++
++/// An opaque BGRA8 frame, runs composited by `blood/effects/65_repeat/repeat.blood`.
++#[allow(dead_code)]
++pub fn render_bgra8(
++    settings: Settings,
++    src: &[u8],
++    src_stride: usize,
++    dst: &mut [u8],
++    dst_stride: usize,
++    (w, h): (usize, usize),
++) {
++    let walk = Walk::new(&settings.sanitized(), (w, h), (0, 0));
++    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    ae_plugin_kit::parallel::par_rows(dst, dst_stride, 16, workers, |y0, rows| {
++        let mut acc = vec![[0.0f64; 4]; w];
++        let mut masks = Vec::new();
++        for (y, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
++            let to = row[..w * 4].as_mut_ptr();
++            let acc = acc.as_mut_ptr();
++            walk.row(0.0, y as f64 + 0.5, y, &mut masks, w,
++                |l, x, n, fresh| {
++                    if let (true, Some((dx, dy))) = (fresh && l.copy.opacity >= 1.0, l.copy.shift) {
++                        let at = (y as i64 + dy) as usize * src_stride + (x as i64 + dx) as usize * 4;
++                        if (0..h as i64).contains(&(y as i64 + dy)) && x as i64 + dx >= 0 && x as i64 + dx + n as i64 <= w as i64 {
++                            // SAFETY: inside the row, checked above.
++                            unsafe { std::ptr::copy_nonoverlapping(src[at..][..n * 4].as_ptr(), to.add(x * 4), n * 4) };
++                            return (bits(0, n), 0);
++                        }
++                    }
++                    let m = l.copy.inv;
++                    let map = [m.a, l.bu, m.e, m.c, l.bv, m.f];
++                    let mut state = [if fresh { 0u8 } else { 2 }; 64];
++                    // SAFETY: `x..x + n` is inside the row; Blood checks the rest.
++                    unsafe {
++                        fx_repeat_run(src.as_ptr(), src.len(), src_stride as u64, w as i64, h as i64,
++                            map.as_ptr(), 6, l.copy.opacity, walk.bilinear as u64, x as u64,
++                            acc.add(x).cast(), n * 4, to.add(x * 4), n * 4, state.as_mut_ptr(), n);
++                    }
++                    state[..n].iter().enumerate().fold((0, 0), |(c, k), (i, s)| {
++                        (c | ((s & 1) as u64) << i, k | ((s >> 1) as u64) << i)
++                    })
++                },
++                |x, n, touched| {
++                    for x in x..x + n {
++                        // SAFETY: inside the row.
++                        unsafe {
++                            let v = if touched { encode(*acc.add(x)) } else { [0.0; 4] };
++                            let v = [v[2], v[1], v[0], v[3]];
++                            to.add(x * 4).cast::<[u8; 4]>().write(ae_plugin_kit::host_pixels::to_bgra8(v));
++                        }
++                    }
++                });
++        }
++    });
++}
++
+ /// The settings applied to `input` (whole frame).
+ pub fn render(settings: Settings, input: &Image) -> Image {
+     let workers = workers_for(
