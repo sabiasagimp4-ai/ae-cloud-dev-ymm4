@@ -53,6 +53,98 @@ pub fn linear_to_srgb(v: f32) -> f32 {
     linear_to_srgb_f64(v) as f32
 }
 
+/// [`srgb_to_linear`] of every value, eight at a time.
+pub fn srgb_to_linear_slice(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present.
+        let done = unsafe { avx2::map(values, |v| avx2::srgb_to_linear(v)) };
+        values[done..]
+            .iter_mut()
+            .for_each(|v| *v = srgb_to_linear(*v));
+        return;
+    }
+    values.iter_mut().for_each(|v| *v = srgb_to_linear(*v));
+}
+
+/// [`linear_to_srgb`] of every value, eight at a time.
+pub fn linear_to_srgb_slice(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ae_detmath::x4::available() {
+        // SAFETY: AVX2 is present.
+        let done = unsafe { avx2::map(values, |v| avx2::linear_to_srgb(v)) };
+        values[done..]
+            .iter_mut()
+            .for_each(|v| *v = linear_to_srgb(*v));
+        return;
+    }
+    values.iter_mut().for_each(|v| *v = linear_to_srgb(*v));
+}
+
+/// Eight values at once, the same bits as the scalar functions.
+#[cfg(target_arch = "x86_64")]
+pub mod avx2 {
+    use ae_detmath::x4::avx2::pow;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn map(values: &mut [f32], f: impl Fn(__m256) -> __m256) -> usize {
+        let n = values.len() / 8 * 8;
+        for c in values.chunks_exact_mut(8) {
+            // SAFETY: eight values.
+            unsafe { _mm256_storeu_ps(c.as_mut_ptr(), f(_mm256_loadu_ps(c.as_ptr()))) };
+        }
+        n
+    }
+
+    /// `f` of the lanes as doubles, rounded back to f32.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn in_f64(v: __m256, f: impl Fn(__m256d) -> __m256d) -> __m256 {
+        let lo = f(_mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+        let hi = f(_mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)));
+        _mm256_set_m128(_mm256_cvtpd_ps(hi), _mm256_cvtpd_ps(lo))
+    }
+
+    /// [`super::srgb_to_linear`] of every lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn srgb_to_linear(v: __m256) -> __m256 {
+        let line = _mm256_div_ps(v, _mm256_set1_ps(12.92));
+        let low = _mm256_cmp_ps::<_CMP_LE_OQ>(v, _mm256_set1_ps(0.04045));
+        if _mm256_movemask_ps(low) == 0xff {
+            return line;
+        }
+        // 1 where the line is used, so that `pow` stays on its fast path.
+        let x = _mm256_blendv_ps(v, _mm256_set1_ps(1.0), low);
+        let curve = in_f64(x, |x| {
+            let x = _mm256_add_pd(x, _mm256_set1_pd(0.055));
+            pow(_mm256_div_pd(x, _mm256_set1_pd(1.055)), 2.4)
+        });
+        _mm256_blendv_ps(curve, line, low)
+    }
+
+    /// [`super::linear_to_srgb`] of every lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn linear_to_srgb(v: __m256) -> __m256 {
+        // The second operand, 0, for NaN.
+        let v = _mm256_max_ps(v, _mm256_setzero_ps());
+        let line = _mm256_mul_ps(v, _mm256_set1_ps(12.92));
+        let low = _mm256_cmp_ps::<_CMP_LE_OQ>(v, _mm256_set1_ps(0.0031308));
+        if _mm256_movemask_ps(low) == 0xff {
+            return line;
+        }
+        let x = _mm256_blendv_ps(v, _mm256_set1_ps(1.0), low);
+        let curve = in_f64(x, |x| {
+            let p = _mm256_mul_pd(_mm256_set1_pd(1.055), pow(x, 1.0 / 2.4));
+            _mm256_sub_pd(p, _mm256_set1_pd(0.055))
+        });
+        _mm256_blendv_ps(curve, line, low)
+    }
+}
+
 /// Rec. 709 luminance of a linear RGB triple.
 pub fn luma709(p: [f32; 3]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
@@ -480,6 +572,29 @@ mod tests {
     use super::*;
 
     // -- sRGB ---------------------------------------------------------------
+
+    #[test]
+    fn transfer_slices_equal_the_scalar_pair() {
+        let mut v: Vec<f32> = (0..40_003).map(|i| (i as f32 - 2000.0) / 9000.0).collect();
+        v.extend([f32::NAN, f32::INFINITY, -f32::INFINITY, -0.0, 1e-42, 3e38]);
+        v.extend([0.04045, 0.0031308]);
+        type Pair = (fn(&mut [f32]), fn(f32) -> f32);
+        let pairs: [Pair; 2] = [
+            (srgb_to_linear_slice, srgb_to_linear),
+            (linear_to_srgb_slice, linear_to_srgb),
+        ];
+        for (many, one) in pairs {
+            let mut a = v.clone();
+            many(&mut a);
+            for (x, a) in v.iter().zip(a) {
+                let b = one(*x);
+                assert!(
+                    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                    "{x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn srgb_known_values_never_change() {

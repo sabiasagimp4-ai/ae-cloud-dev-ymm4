@@ -1,0 +1,81 @@
+namespace shared
+
+/// Premultiplied BGRA8 to straight RGBA f32, two pixels per step.
+@export("fx_decode_bgra8") pub fn decode_bgra8(src: [u8], mut dst: [f32]) -> i32 {
+    let n = dst.len()
+    let full = std.simd.f32x8.splat(255.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    // Eight f32 (two pixels) come from eight bytes; the load wants 16.
+    let rgba = std.simd.u8x16.from_array([2, 255, 255, 255, 1, 255, 255, 255, 0, 255, 255, 255, 3, 255, 255, 255])
+    let rgba2 = std.simd.u8x16.from_array([6, 255, 255, 255, 5, 255, 255, 255, 4, 255, 255, 255, 7, 255, 255, 255])
+    let tmp: [u8; 32] = [0; 32]
+    while i + 16 <= n {
+        let px = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.swizzle(px, rgba).store(mut tmp, 0)
+        std.simd.u8x16.swizzle(px, rgba2).store(mut tmp, 16)
+        let c = std.simd.u32x8.load(tmp, 0).to_f32() / full
+        let a0 = src[i + 3].to_f32() / 255.0
+        let a1 = src[i + 7].to_f32() / 255.0
+        let a = std.simd.f32x8.from_array([a0, a0, a0, 1.0, a1, a1, a1, 1.0])
+        std.simd.f32x8.select(a > zero, c / a, zero).store_slice(mut dst, i)
+        i += 8
+    }
+    while i < n {
+        let a = src[i + 3].to_f32() / 255.0
+        dst[i] = if a > 0.0 { src[i + 2].to_f32() / 255.0 / a } else { 0.0 }
+        dst[i + 1] = if a > 0.0 { src[i + 1].to_f32() / 255.0 / a } else { 0.0 }
+        dst[i + 2] = if a > 0.0 { src[i].to_f32() / 255.0 / a } else { 0.0 }
+        dst[i + 3] = a
+        i += 4
+    }
+    0
+}
+
+@inline(always) fn to_u8(v: f32) -> u8 {
+    let c = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u8()
+}
+
+/// Straight RGBA f32 to premultiplied BGRA8, eight pixels per step.
+@export("fx_encode_bgra8") pub fn encode_bgra8(src: [f32], mut dst: [u8]) -> i32 {
+    let n = src.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let full = std.simd.f32x8.splat(255.0)
+    let half = std.simd.f32x8.splat(0.5)
+    let magic = std.simd.f32x8.splat(8388608.0)
+    let first = std.simd.u8x16.from_array([8, 4, 0, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])
+    let second = std.simd.u8x16.from_array([255, 255, 255, 255, 8, 4, 0, 12, 255, 255, 255, 255, 255, 255, 255, 255])
+    let tmp: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    // The store writes 16 bytes, eight of them ahead.
+    while i + 16 <= n {
+        let a0 = src[i + 3]
+        let a1 = src[i + 7]
+        let a = std.simd.f32x8.from_array([a0, a0, a0, 1.0, a1, a1, a1, 1.0])
+        let v = std.simd.f32x8.load_slice(src, i) * a
+        // NaN fails both comparisons of the first select, so it becomes 0.
+        let lo = std.simd.f32x8.select(v > zero, v, zero)
+        let c = std.simd.f32x8.select(lo < one, lo, one)
+        // Truncation without a conversion (Blood's `to_i32` is scalar): beside
+        // 2^23 the low mantissa byte is the rounded integer.
+        let q = c * full + half
+        let m = q + magic
+        std.simd.f32x8.select(m - magic > q, m - one, m).store(mut tmp, 0)
+        // Low byte of each lane, in the order B G R A.
+        let lo2 = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0), first)
+        let hi2 = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16), second)
+        (lo2 | hi2).store(mut dst, i)
+        i += 8
+    }
+    while i < n {
+        let a = src[i + 3]
+        dst[i] = to_u8(src[i + 2] * a)
+        dst[i + 1] = to_u8(src[i + 1] * a)
+        dst[i + 2] = to_u8(src[i] * a)
+        dst[i + 3] = to_u8(a)
+        i += 4
+    }
+    0
+}

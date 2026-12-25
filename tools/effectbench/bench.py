@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Compare two builds of the effect DLLs: speed and exact output.
+
+    bench.py --old DIR [--blood DIR] [--new DIR] [--only 86,40] [--rounds N] [--json FILE]
+    bench.py --old DIR --new DIR --verify
+
+Calls every `onmk_<effect>_process` in process, like the YMM4 plug-ins do
+(BGRA8 premultiplied, all CPU threads), on docs/images/original.jpg at
+1920x1080. Old and new run alternately. `--verify` instead compares the
+output bytes of both builds on several images, sizes and both pixel formats.
+Linux only (`cargo build --release` there gives .so files).
+"""
+import argparse
+import ctypes
+import json
+import os
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+import cases
+
+os.environ.setdefault("ONMK_NO_GPU", "1")
+ROOT = Path(__file__).resolve().parents[2]
+PAST = 23
+
+
+class Lib:
+    def __init__(self, directory, effect):
+        lib = ctypes.CDLL(str(Path(directory).resolve() / f"lib{effect}_ffi.so"))
+        self.count = getattr(lib, f"onmk_{effect}_param_count")
+        self.count.restype = ctypes.c_size_t
+        self.window = effect == "stepprint"
+        self.fn = getattr(lib, f"onmk_{effect}_process" + ("_window" if self.window else ""))
+        self.fn.restype = ctypes.c_int32
+
+    def run(self, frames, out, params, fmt=0):
+        img = frames[0]
+        h, w = img.shape[:2]
+        stride = w * img.shape[2] * img.itemsize
+        p = (ctypes.c_double * len(params))(*params)
+        size = ctypes.c_size_t(len(params))
+        ptr = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+        head = [ptr(img), stride]
+        if self.window:
+            past = (ctypes.c_void_p * PAST)(*[frames[1 + i % (len(frames) - 1)].ctypes.data for i in range(PAST)])
+            strides = (ctypes.c_int32 * PAST)(*[stride] * PAST)
+            head += [past, strides]
+        t = time.perf_counter()
+        code = self.fn(*head, ptr(out), stride, w, h, fmt, p, size)
+        t = time.perf_counter() - t
+        if code != 0:
+            raise RuntimeError(f"error {code}")
+        return t * 1000
+
+
+def photo():
+    img = np.asarray(Image.open(ROOT / "docs/images/original.jpg").convert("RGBA"))
+    assert img.shape == (cases.H, cases.W, 4)
+    return np.ascontiguousarray(img[:, :, [2, 1, 0, 3]])
+
+
+def frames_of(img):
+    """The image and three shifted copies (for the temporal effect)."""
+    return [img] + [np.ascontiguousarray(np.roll(img, (3 * i, 7 * i), (0, 1))) for i in (1, 2, 3)]
+
+
+def with_alpha(img):
+    """Premultiplied with an alpha ramp that has 0 and 255 areas."""
+    h, w = img.shape[:2]
+    a = np.clip(np.add.outer(np.arange(h) * 2, np.arange(w)) - 40, 0, 255).astype(np.uint16)
+    out = (img.astype(np.uint16) * a[:, :, None] // 255).astype(np.uint8)
+    out[:, :, 3] = a
+    return np.ascontiguousarray(out)
+
+
+def verify_inputs():
+    img = photo()
+    small = np.ascontiguousarray(img[300:300 + 211, 700:700 + 317])
+    yield "photo 1920x1080 bgra8", img, 0, False
+    yield "crop 317x211 alpha", with_alpha(small), 0, True
+    yield "crop 7x5", np.ascontiguousarray(img[500:505, 900:907]), 0, True
+    rgba = small[:, :, [2, 1, 0, 3]].astype(np.float32) / 255
+    rgba[:, :, :3] = rgba[:, :, :3] * 2.5 - 0.3
+    yield "crop 317x211 float HDR", np.ascontiguousarray(rgba), 1, True
+
+
+def center_params(track, params, w, h):
+    """Slots whose default is the frame centre."""
+    p = list(params)
+    for slot in {"36_coolblur": (1, 2), "65_repeat": (5, 6), "67_attractor": (5, 6)}.get(track, ()):
+        p[slot] = p[slot] * (w / cases.W if slot % 2 == (1 if track != "36_coolblur" else 1) else h / cases.H)
+    return p
+
+
+def pick(args):
+    for track, (effect, defaults, _) in cases.EFFECTS.items():
+        if args.only and not any(track.startswith(o + "_") for o in args.only.split(",")):
+            continue
+        yield track, effect, len(defaults)
+
+
+def verify(args):
+    bad = total = 0
+    for track, effect, _ in pick(args):
+        old, new = Lib(args.old, effect), Lib(args.new, effect)
+        worst = []
+        for label, img, fmt, small in verify_inputs():
+            if args.small and not small:
+                continue
+            frames = frames_of(img)
+            for name, params in cases.cases(track):
+                if args.case and not re.search(args.case, name):
+                    continue
+                p = center_params(track, params, img.shape[1], img.shape[0])
+                a, b = np.zeros_like(img), np.zeros_like(img)
+                old.run(frames, a, p, fmt)
+                new.run(frames, b, p, fmt)
+                total += 1
+                if a.tobytes() != b.tobytes():
+                    if fmt == 1 and np.array_equal(a, b, equal_nan=True):
+                        continue
+                    d = np.nanmax(np.abs(a.astype(np.float64) - b.astype(np.float64)))
+                    worst.append(f"  {label}: {name}: {(a != b).sum()} values, max {d:g}")
+        bad += len(worst)
+        print(f"{track}: {'identical' if not worst else 'DIFFERENT'}", flush=True)
+        print("\n".join(worst[:20]), end="\n" if worst else "")
+    print(f"{total} comparisons, {bad} different")
+    return 1 if bad else 0
+
+
+def bench(args):
+    img = photo()
+    frames = frames_of(img)
+    out = np.zeros_like(img)
+    results = {}
+    for track, effect, slots in pick(args):
+        libs = {"old": Lib(args.old, effect)}
+        for k, d in (("blood", args.blood), ("new", args.new)):
+            if d:
+                libs[k] = Lib(d, effect)
+        assert libs["old"].count() == slots, (track, libs["old"].count(), slots)
+        rows = []
+        for name, params in cases.cases(track):
+            if args.case and not re.search(args.case, name):
+                continue
+            times = {k: [] for k in libs}
+            spent = 0
+            while True:
+                n = len(times["old"])
+                if n >= args.rounds or (n >= args.min_rounds and spent > args.seconds * 1000):
+                    break
+                order = list(libs)[n % len(libs):] + list(libs)[:n % len(libs)]
+                for k in order:
+                    t = libs[k].run(frames, out, params)
+                    times[k].append(t)
+                    spent += t
+            # the first call also starts threads and faults memory in
+            use = {k: (v[1:] if len(v) > 2 else v) for k, v in times.items()}
+            row = {"case": name, **{k: statistics.median(v) for k, v in use.items()},
+                   **{k + "_min": min(v) for k, v in use.items()}, "n": len(use["old"])}
+            rows.append(row)
+            line = f"{track:24} {name:44} {row['old']:10.2f} ms"
+            for k in list(libs)[1:]:
+                line += f" {k} {row[k]:10.2f} ms  x{row['old'] / row[k]:.2f}"
+            print(line, flush=True)
+        results[track] = rows
+        if args.json:
+            old = json.loads(Path(args.json).read_text()) if Path(args.json).exists() else {}
+            Path(args.json).write_text(json.dumps({**old, track: rows}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--old", required=True)
+    ap.add_argument("--new")
+    ap.add_argument("--blood", help="build with Blood kernels (build_blood.sh), timed as a third column")
+    ap.add_argument("--only", help="track numbers, comma separated")
+    ap.add_argument("--case", help="regular expression on the pattern name")
+    ap.add_argument("--rounds", type=int, default=9)
+    ap.add_argument("--min-rounds", type=int, default=3)
+    ap.add_argument("--seconds", type=float, default=2.0, help="per pattern, after the minimum rounds")
+    ap.add_argument("--json")
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--small", action="store_true", help="verify on the small images only")
+    a = ap.parse_args()
+    sys.exit(verify(a) if a.verify else bench(a))

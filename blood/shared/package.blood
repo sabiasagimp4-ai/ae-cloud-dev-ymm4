@@ -1,0 +1,4 @@
+Package {
+    name: "shared"
+    ffi: Ffi { symbols: ["fx_*"] }
+}
