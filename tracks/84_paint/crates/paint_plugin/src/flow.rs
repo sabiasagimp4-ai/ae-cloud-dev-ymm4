@@ -88,12 +88,12 @@ impl<T: Fn(usize, usize) -> [f32; 3]> Flow<'_, T> {
     /// The directions at (x0, y0), (x1, y0), (x0, y1), (x1, y1).
     #[inline(always)]
     fn four(&self, [x0, x1]: [usize; 2], [y0, y1]: [usize; 2]) -> [[f32; 2]; 4] {
-        let at = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
-        let tensors = at.map(|(x, y)| (self.tensor)(x, y));
-        let phi = self
-            .swirl
-            .as_ref()
-            .map(|s| at.map(|(x, y)| (s.field[y * self.w + x] / s.most) as f64 * s.amp));
+        let t = &self.tensor;
+        let tensors = [t(x0, y0), t(x1, y0), t(x0, y1), t(x1, y1)];
+        let phi = self.swirl.as_ref().map(|s| {
+            let phi = |x: usize, y: usize| (s.field[y * self.w + x] / s.most) as f64 * s.amp;
+            [phi(x0, y0), phi(x1, y0), phi(x0, y1), phi(x1, y1)]
+        });
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is present.

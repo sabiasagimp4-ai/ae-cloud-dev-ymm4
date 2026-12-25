@@ -58,6 +58,29 @@ pub fn lumas(row: &[Rgb], out: &mut [f32]) {
     }
 }
 
+/// The sums of the channels. The flag tells whether all numbers are whole
+/// multiples of 2^-31 from 0 to 1, as those of 8-bit material are: then up
+/// to 2^22 of them add up exactly, in any order.
+pub fn sums(px: &[Rgb]) -> ([f64; 3], bool) {
+    let mut done = 0;
+    let (mut sum, mut whole) = ([0.0f64; 3], true);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        done = px.len() / 8 * 8;
+        // SAFETY: AVX2 is present, and so are the pixels.
+        (sum, whole) = unsafe { avx2::sums(px.as_ptr().cast(), done) };
+    }
+    const UNIT: f32 = (1u32 << 31) as f32;
+    for px in &px[done..] {
+        for (s, v) in sum.iter_mut().zip(px) {
+            let u = v * UNIT;
+            whole &= (0.0..=UNIT).contains(&u) && u.floor() == u;
+            *s += *v as f64;
+        }
+    }
+    (sum, whole)
+}
+
 /// The colours of a painted row.
 #[derive(Clone, Copy)]
 pub enum Paint<'a> {
@@ -190,6 +213,37 @@ pub mod avx2 {
             let v = _mm256_add_ps(_mm256_mul_ps(r, k[0]), _mm256_mul_ps(g, k[1]));
             _mm256_storeu_ps(out.add(i), _mm256_add_ps(v, _mm256_mul_ps(b, k[2])));
         }
+    }
+
+    /// # Safety
+    /// Needs AVX2 and `n` (a multiple of 8) pixels.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sums(px: *const f32, n: usize) -> ([f64; 3], bool) {
+        let unit = _mm256_set1_ps((1u32 << 31) as f32);
+        let mut whole = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+        let mut acc = [_mm256_setzero_pd(); 6];
+        for i in (0..n).step_by(8) {
+            for k in 0..3 {
+                let v = _mm256_loadu_ps(px.add(3 * i + 8 * k));
+                let u = _mm256_mul_ps(v, unit);
+                let least = _mm256_cmp_ps::<_CMP_GE_OQ>(u, _mm256_setzero_ps());
+                let most = _mm256_cmp_ps::<_CMP_LE_OQ>(u, unit);
+                let even = _mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_floor_ps(u), u);
+                whole = _mm256_and_ps(whole, _mm256_and_ps(even, _mm256_and_ps(least, most)));
+                let (a, b) = (_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+                acc[2 * k] = _mm256_add_pd(acc[2 * k], _mm256_cvtps_pd(a));
+                acc[2 * k + 1] = _mm256_add_pd(acc[2 * k + 1], _mm256_cvtps_pd(b));
+            }
+        }
+        let mut all = [0.0f64; 24];
+        for (o, a) in all.chunks_exact_mut(4).zip(acc) {
+            _mm256_storeu_pd(o.as_mut_ptr(), a);
+        }
+        let mut sum = [0.0; 3];
+        for (i, v) in all.iter().enumerate() {
+            sum[i % 3] += v;
+        }
+        (sum, _mm256_movemask_ps(whole) == 255)
     }
 
     #[inline]

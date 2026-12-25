@@ -1546,33 +1546,12 @@ fn jitter_colour(c: Rgb, rng: &mut Rng, amt: f64) -> Rgb {
 /// The frame's mean colour (the Hays & Essa colour
 /// equalisation target).
 fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
-    const UNIT: f32 = (1u32 << 31) as f32;
     // 8-bit material is made of whole multiples of 2^-31, whose f64 sums
     // are exact in any order. Anything else is added up in order.
     let parts = workers.max(1);
     let per = src.len().div_ceil(parts).max(1);
     let sums = par_map(parts, workers, |p| {
-        with_avx2(|| {
-            let some = &src[(p * per).min(src.len())..((p + 1) * per).min(src.len())];
-            let (eights, rest) = some.as_flattened().as_chunks::<24>();
-            let odd = |v: f32| {
-                let v = v * UNIT;
-                !(0.0..=UNIT).contains(&v) | (v.floor() != v)
-            };
-            let (mut sum, mut any) = ([0.0f64; 24], [false; 24]);
-            for px in eights {
-                for ((s, any), &v) in sum.iter_mut().zip(&mut any).zip(px) {
-                    *any |= odd(v);
-                    *s += v as f64;
-                }
-            }
-            for ((s, any), &v) in sum.iter_mut().zip(&mut any).zip(rest) {
-                *any |= odd(v);
-                *s += v as f64;
-            }
-            let of = |c: usize| sum.iter().skip(c).step_by(3).sum::<f64>();
-            ([of(0), of(1), of(2)], !any.contains(&true))
-        })
+        frame::sums(&src[(p * per).min(src.len())..((p + 1) * per).min(src.len())])
     });
     let mut sum = [0.0f64; 3];
     if src.len() < 1 << 21 && sums.iter().all(|s| s.1) {

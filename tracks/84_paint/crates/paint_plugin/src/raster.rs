@@ -136,103 +136,350 @@ impl Strokes {
         if self.items.is_empty() || px.is_empty() {
             return;
         }
+        assert!(labels.is_none_or(|l| l.len() == px.len()));
         let h = px.len() / w;
-        let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND)];
-        for (i, it) in self.items.iter().enumerate() {
-            if it.y1 < 0 || it.y0 >= h as i32 {
-                continue;
-            }
-            let (a, b) = (
-                it.y0.max(0) as usize / BAND,
-                (it.y1 as usize).min(h - 1) / BAND,
-            );
-            for band in &mut bands[a..=b] {
-                band.push(i as u32);
-            }
-        }
+        let bands = self.bands(h);
         let workers = if self.items.len() < 64 { 1 } else { workers };
         par_rows(px, w, BAND, workers, |first, rows| {
             with_avx2(|| {
-                let last = first + rows.len() / w - 1;
-                for &i in &bands[first / BAND] {
-                    let it = &self.items[i as usize];
-                    let mut fill = |y: usize, (x0, x1): (usize, usize)| {
-                        let row = &mut rows[(y - first) * w..][x0..=x1];
-                        match labels {
-                            None => row.fill(it.colour),
-                            Some(labels) => {
-                                for (p, &l) in row.iter_mut().zip(&labels[y * w + x0..]) {
-                                    if l == it.keep {
-                                        *p = it.colour;
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    match it.form {
-                        Form::One(shape) => {
-                            for y in
-                                it.y0.max(first as i32) as usize..=it.y1.min(last as i32) as usize
-                            {
-                                if let Some(x) = span(&shape, y as f64, w) {
-                                    fill(y, x);
-                                }
-                            }
-                        }
-                        Form::Line { first: a, end, r } => {
-                            // Neighbouring pieces overlap: fill what they cover
-                            // together in a row once.
-                            let mut open: [Option<(usize, usize)>; BAND] = [None; BAND];
-                            for s in self.points[a as usize..end as usize].windows(2) {
-                                capsule_spans(s[0], s[1], r, first, last, w, |y, (x0, x1)| {
-                                    let o = &mut open[y - first];
-                                    match o {
-                                        Some(o) if x0 <= o.1 + 1 && o.0 <= x1 + 1 => {
-                                            *o = (o.0.min(x0), o.1.max(x1))
-                                        }
-                                        _ => {
-                                            if let Some(o) = o.replace((x0, x1)) {
-                                                fill(y, o);
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            for (k, o) in open.iter().enumerate() {
-                                if let Some(o) = o {
-                                    fill(first + k, *o);
-                                }
-                            }
-                        }
+                let mut band = Band {
+                    w,
+                    first,
+                    count: rows.len() / w,
+                    left: rows.len(),
+                    done: vec![[0; BAND]; w.div_ceil(64)],
+                    labels: labels.map(|l| &l[first * w..][..rows.len()]),
+                    px: rows,
+                };
+                // The last ones first: each pixel is painted once.
+                for piece in bands[first / BAND].iter().rev() {
+                    self.paint(piece, &mut band);
+                    if band.left == 0 {
+                        break;
                     }
                 }
             })
         });
     }
+
+    /// What each band of rows sees, in order.
+    fn bands(&self, h: usize) -> Vec<Vec<Piece>> {
+        let mut bands: Vec<Vec<Piece>> = vec![Vec::new(); h.div_ceil(BAND)];
+        let range = |lo: f64, hi: f64| {
+            let (lo, hi) = (lo.floor().max(0.0), hi.ceil().min(h as f64 - 1.0));
+            if lo <= hi {
+                lo as usize / BAND..hi as usize / BAND + 1
+            } else {
+                0..0
+            }
+        };
+        for (i, it) in self.items.iter().enumerate() {
+            let item = i as u32;
+            let Form::Line { first, end, r } = it.form else {
+                for band in &mut bands[range(it.y0 as f64, it.y1 as f64)] {
+                    band.push(Piece {
+                        item,
+                        first: 0,
+                        end: 0,
+                    });
+                }
+                continue;
+            };
+            for k in first..end - 1 {
+                let (a, b) = (self.points[k as usize].1, self.points[k as usize + 1].1);
+                for band in &mut bands[range(a.min(b) - r, a.max(b) + r)] {
+                    match band.last_mut() {
+                        // The previous segment is seen, too.
+                        Some(p) if p.item == item && p.end == k + 1 => p.end += 1,
+                        _ => band.push(Piece {
+                            item,
+                            first: k,
+                            end: k + 2,
+                        }),
+                    }
+                }
+            }
+        }
+        bands
+    }
+
+    #[inline(always)]
+    fn paint(&self, piece: &Piece, band: &mut Band) {
+        let it = &self.items[piece.item as usize];
+        let (first, last) = (band.first, band.first + band.count - 1);
+        match it.form {
+            Form::One(shape) => {
+                let y0 = it.y0.max(first as i32) as usize;
+                let y1 = (it.y1.min(last as i32) + 1) as usize;
+                if !band.open(shape.columns(), y0..y1) {
+                    return;
+                }
+                for y in y0..y1 {
+                    if let Some(x) = span(&shape, y as f64, band.w) {
+                        band.fill(y - first, x, it);
+                    }
+                }
+            }
+            Form::Line { r, .. } => {
+                for s in self.points[piece.first as usize..piece.end as usize].windows(2) {
+                    let (a, b) = (s[0], s[1]);
+                    let y0 = (a.1.min(b.1) - r).floor().max(first as f64);
+                    let y1 = (a.1.max(b.1) + r).ceil().min(last as f64);
+                    if !(y0 <= y1) {
+                        continue;
+                    }
+                    let (y0, y1) = (y0 as usize, y1 as usize + 1);
+                    let columns = (a.0.min(b.0) - r, a.0.max(b.0) + r);
+                    if band.open(columns, y0..y1) {
+                        let w = band.w;
+                        capsule_spans(a, b, r, y0, y1 - y0, w, |y, x| band.fill(y - first, x, it));
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// The spans of the capsule a-b in the rows `first..=last` (at most
-/// [`BAND`] of them): [`span`] for all rows at once.
+/// The part of an item that a band sees: for a line its points
+/// `first..end`.
+#[derive(Clone, Copy)]
+struct Piece {
+    item: u32,
+    first: u32,
+    end: u32,
+}
+
+/// A band of rows being painted from the last stroke to the first.
+struct Band<'a> {
+    w: usize,
+    first: usize,
+    count: usize,
+    /// Pixels not painted yet.
+    left: usize,
+    /// For 64 columns and every row: a bit per painted pixel.
+    done: Vec<[u64; BAND]>,
+    labels: Option<&'a [i32]>,
+    px: &'a mut [u32],
+}
+
+/// The bits `a..=b` of the word that starts with column `at`.
+#[inline(always)]
+fn bits(at: usize, a: usize, b: usize) -> u64 {
+    let (a, b) = (a.max(at) - at, (b - at).min(63));
+    u64::MAX << a & u64::MAX >> (63 - b)
+}
+
+impl Band<'_> {
+    /// Whether something in this rectangle has not been painted yet.
+    #[inline(always)]
+    fn open(&self, (x0, x1): (f64, f64), rows: std::ops::Range<usize>) -> bool {
+        let (x0, x1) = (x0.floor().max(0.0), x1.ceil().min(self.w as f64 - 1.0));
+        if !(x0 <= x1) {
+            return false;
+        }
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        let rows = rows.start - self.first..rows.end - self.first;
+        (x0 / 64..=x1 / 64).any(|word| {
+            let want = bits(word * 64, x0, x1);
+            let done = &self.done[word][rows.clone()];
+            done.iter().fold(false, |any, d| any | (want & !d != 0))
+        })
+    }
+
+    /// The pixels x0..=x1 of a row, as far as they still show.
+    #[inline(always)]
+    fn fill(&mut self, y: usize, (x0, x1): (usize, usize), it: &Item) {
+        for word in x0 / 64..=x1 / 64 {
+            let done = &mut self.done[word][y];
+            let new = bits(word * 64, x0, x1) & !*done;
+            if new == 0 {
+                continue;
+            }
+            let row = y * self.w + word * 64;
+            // SAFETY: the bits stand for pixels of the row, x1 < w.
+            let new = unsafe {
+                put(
+                    self.px.as_mut_ptr().add(row),
+                    self.labels.map(|l| l.as_ptr().add(row)),
+                    new,
+                    it,
+                )
+            };
+            *done |= new;
+            self.left -= new.count_ones() as usize;
+        }
+    }
+}
+
+/// Paints the pixels of `new` whose label fits; returns them.
+///
+/// # Safety
+/// The pixels (and labels) that the bits stand for exist.
+#[inline(always)]
+unsafe fn put(px: *mut u32, labels: Option<*const i32>, new: u64, it: &Item) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return avx2::put(px, labels, new, it.colour, it.keep);
+    }
+    let (mut open, mut put) = (new, 0);
+    while open != 0 {
+        let i = open.trailing_zeros() as usize;
+        open &= open - 1;
+        if labels.is_none_or(|l| *l.add(i) == it.keep) {
+            *px.add(i) = it.colour;
+            put |= 1 << i;
+        }
+    }
+    put
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{BAND, CLOSE};
+    use std::arch::x86_64::*;
+
+    /// See [`super::put`].
+    ///
+    /// # Safety
+    /// Needs AVX2, and as there.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn put(
+        px: *mut u32,
+        labels: Option<*const i32>,
+        new: u64,
+        colour: u32,
+        keep: i32,
+    ) -> u64 {
+        let colour = _mm256_set1_epi32(colour as i32);
+        let lane = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        let (mut open, mut put) = (new, 0);
+        while open != 0 {
+            let at = open.trailing_zeros() as usize & !7;
+            let some = open >> at & 255;
+            open &= !(255 << at);
+            let to = px.add(at).cast::<i32>();
+            if labels.is_none() && some == 255 {
+                _mm256_storeu_si256(to.cast(), colour);
+                continue;
+            }
+            let v = _mm256_and_si256(_mm256_set1_epi32(some as i32), lane);
+            let mut v = _mm256_cmpeq_epi32(v, lane);
+            if let Some(labels) = labels {
+                let l = _mm256_maskload_epi32(labels.add(at), v);
+                v = _mm256_and_si256(v, _mm256_cmpeq_epi32(l, _mm256_set1_epi32(keep)));
+                put |= (_mm256_movemask_ps(_mm256_castsi256_ps(v)) as u64) << at;
+            }
+            _mm256_maskstore_epi32(to, v, colour);
+        }
+        if labels.is_none() {
+            new
+        } else {
+            put
+        }
+    }
+
+    /// First and last columns of the rows from `y0` on, and a bit for every
+    /// row where they are sure; as [`super::capsule_spans`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn capsule(
+        (top, low): ((f64, f64), (f64, f64)),
+        r: f64,
+        y0: usize,
+        n: usize,
+        w: usize,
+    ) -> ([i32; BAND], [i32; BAND], u32) {
+        let set = |v: f64| _mm256_set1_pd(v);
+        let (dx, dy) = (low.0 - top.0, low.1 - top.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (nx, ny) = (dy / len * r, -dx / len * r);
+        let slope = set(dx / dy);
+        let (r2, zero) = (set(r * r), _mm256_setzero_pd());
+        let inner = (set(top.1 - r * (1.0 - 1e-9)), set(low.1 + r * (1.0 - 1e-9)));
+        let (mut lo, mut hi, mut sure) = ([0i32; BAND], [0i32; BAND], 0);
+        for k in (0..n).step_by(4) {
+            let y = _mm256_add_pd(set((y0 + k) as f64), _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
+            let half = |c: f64| {
+                let d = _mm256_sub_pd(y, set(c));
+                _mm256_sqrt_pd(_mm256_max_pd(_mm256_sub_pd(r2, _mm256_mul_pd(d, d)), zero))
+            };
+            let (s0, s1) = (half(top.1), half(low.1));
+            let side = |sign: f64| {
+                let flip = set(if sign < 0.0 { -0.0 } else { 0.0 });
+                let (e0, e1) = (set(top.1 + sign * ny), set(low.1 + sign * ny));
+                let arc0 = _mm256_add_pd(set(top.0), _mm256_xor_pd(s0, flip));
+                let arc1 = _mm256_add_pd(set(low.0), _mm256_xor_pd(s1, flip));
+                let edge = _mm256_add_pd(
+                    set(top.0 + sign * nx),
+                    _mm256_mul_pd(_mm256_sub_pd(y, e0), slope),
+                );
+                let v = _mm256_blendv_pd(edge, arc1, _mm256_cmp_pd::<_CMP_GT_OQ>(y, e1));
+                _mm256_blendv_pd(v, arc0, _mm256_cmp_pd::<_CMP_LT_OQ>(y, e0))
+            };
+            let (l, h) = (side(-1.0), side(1.0));
+            // Not next to a whole number.
+            let clear = |v: __m256d| {
+                let whole = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v);
+                let off = _mm256_andnot_pd(set(-0.0), _mm256_sub_pd(v, whole));
+                _mm256_cmp_pd::<_CMP_GT_OQ>(off, set(CLOSE))
+            };
+            let ok = _mm256_and_pd(
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GT_OQ>(y, inner.0),
+                    _mm256_cmp_pd::<_CMP_LT_OQ>(y, inner.1),
+                ),
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_sub_pd(h, l), set(1e-3)),
+                    _mm256_and_pd(clear(l), clear(h)),
+                ),
+            );
+            sure |= (_mm256_movemask_pd(ok) as u32) << k;
+            // Within the range of the integers, whatever they are.
+            let l = _mm256_min_pd(_mm256_max_pd(_mm256_ceil_pd(l), zero), set(w as f64));
+            let h = _mm256_max_pd(h, set(-1.0));
+            let h = _mm256_min_pd(_mm256_floor_pd(h), set(w as f64 - 1.0));
+            // SAFETY: k + 4 <= BAND, a multiple of 4.
+            unsafe {
+                _mm_storeu_si128(lo.as_mut_ptr().add(k).cast(), _mm256_cvttpd_epi32(l));
+                _mm_storeu_si128(hi.as_mut_ptr().add(k).cast(), _mm256_cvttpd_epi32(h));
+            }
+        }
+        (lo, hi, sure)
+    }
+}
+
+/// The spans of the capsule a-b in the `n` rows from `y0` on (at most
+/// [`BAND`]): [`span`] for all rows at once.
 #[inline(always)]
 fn capsule_spans(
     a: (f64, f64),
     b: (f64, f64),
     r: f64,
-    first: usize,
-    last: usize,
+    y0: usize,
+    n: usize,
     w: usize,
     mut put: impl FnMut(usize, (usize, usize)),
 ) {
-    let y0 = (a.1.min(b.1) - r).floor().max(first as f64);
-    let y1 = (a.1.max(b.1) + r).ceil().min(last as f64);
-    if !(y0 <= y1) {
-        return;
-    }
-    let (y0, n) = (y0 as usize, (y1 - y0) as usize + 1);
     // Each side is a straight edge between two tangent points and the
     // arcs of the end discs beyond them.
     let (top, low) = if a.1 <= b.1 { (a, b) } else { (b, a) };
     let (dx, dy) = (low.0 - top.0, low.1 - top.1);
+    #[cfg(target_arch = "x86_64")]
+    if dy > 1e-9 * r && dy > 0.0 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        let (lo, hi, sure) = unsafe { avx2::capsule((top, low), r, y0, n, w) };
+        for k in 0..n {
+            if sure >> k & 1 == 0 {
+                if let Some(x) = span(&Shape::Capsule { a, b, r }, (y0 + k) as f64, w) {
+                    put(y0 + k, x);
+                }
+            } else if lo[k] <= hi[k] {
+                put(y0 + k, (lo[k] as usize, hi[k] as usize));
+            }
+        }
+        return;
+    }
     let len = (dx * dx + dy * dy).sqrt();
     let (nx, ny) = if len > 0.0 {
         (dy / len * r, -dx / len * r)
@@ -277,6 +524,18 @@ fn capsule_spans(
         };
         if let Some(x) = x {
             put(y0 + k, x);
+        }
+    }
+}
+
+impl Shape {
+    /// First and last column, roughly.
+    #[inline(always)]
+    fn columns(&self) -> (f64, f64) {
+        match self {
+            Shape::Capsule { a, b, r } => (a.0.min(b.0) - r, a.0.max(b.0) + r),
+            Shape::Disc { c, r } => (c.0 - r, c.0 + r),
+            Shape::Quad(q) => q.iter().fold(EMPTY, |m, c| (m.0.min(c.0), m.1.max(c.0))),
         }
     }
 }
