@@ -1,0 +1,344 @@
+namespace coolblur
+
+// The per-pixel passes, eight pixels per step, on the multiple of eight that
+// starts a row (the caller does the rest one by one). A kernel that meets
+// values its `pow` is not made for returns 1 and the caller does it all.
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn load8(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always) fn store8(v: simd<f32, 8>, mut x: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut x, at) }
+/// max(v, 0), 0 for NaN.
+@inline(always) fn above0(v: simd<f32, 8>) -> simd<f32, 8> { sel(v > s8(0.0), v, s8(0.0)) }
+@inline(always) fn min1(v: simd<f32, 8>) -> simd<f32, 8> { sel(v < s8(1.0), v, s8(1.0)) }
+/// 0 for infinities and NaN.
+@inline(always) fn finite(v: simd<f32, 8>) -> simd<f32, 8> { sel(v.abs() < s8(std.f32.INFINITY), v, s8(0.0)) }
+@inline(always) fn tame(v: simd<f32, 8>) -> bool { std.simd.boolx8.all(v.abs() < s8(1e30)) }
+
+@inline(always) fn small(v: simd<f32, 8>) -> bool { std.simd.boolx8.all(v.abs() < s8(1e6)) }
+
+@inline(always) fn half8(v: [f32; 8], at: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([v[at].to_f64(), v[at + 1].to_f64(), v[at + 2].to_f64(), v[at + 3].to_f64()])
+}
+@inline(always) fn join8(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+/// v^y in f64, rounded: for lanes that are 0 or positive and finite.
+@inline(always) fn pow8(v: simd<f32, 8>, y: f64) -> simd<f32, 8> {
+    let a = v.to_array()
+    join8(shared.pow4(half8(a, 0), y), shared.pow4(half8(a, 4), y))
+}
+@inline(always) fn to_linear(v: simd<f32, 8>) -> simd<f32, 8> {
+    let line = v / s8(12.92)
+    let low = v <= s8(0.04045)
+    if std.simd.boolx8.all(low) { return line }
+    let x = (v + s8(0.055)) / s8(1.055)
+    sel(low, line, pow8(sel(low, s8(1.0), x), 2.4000000953674316))
+}
+@inline(always) fn to_srgb(v: simd<f32, 8>) -> simd<f32, 8> {
+    let line = s8(12.92) * v
+    let low = v <= s8(0.0031308)
+    if std.simd.boolx8.all(low) { return line }
+    let p = pow8(sel(low, s8(1.0), v), 0.4166666567325592)
+    sel(low, line, s8(1.055) * p - s8(0.055))
+}
+/// pivot (max(v, 0) / pivot)^y: the highlight boost, or its inverse.
+@inline(always) fn curve(v: simd<f32, 8>, pivot: f32, y: f64) -> simd<f32, 8> {
+    let x = above0(v)
+    if !std.simd.boolx8.any(x > s8(0.0)) { return s8(0.0) }
+    s8(pivot) * pow8(x / s8(pivot), y)
+}
+
+@inline(always) fn to_bits8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let a = v.to_array()
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits()])
+}
+
+@derive(Copy) pub struct Four { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
+
+/// Eight RGBA pixels as four channels.
+@inline(always) fn channels(px: [f32], at: u64) -> Four {
+    let p = px[at..at + 32]
+    let v0 = load8(p, 0).to_array()
+    let v1 = load8(p, 8).to_array()
+    let v2 = load8(p, 16).to_array()
+    let v3 = load8(p, 24).to_array()
+    Four {
+        a: std.simd.f32x8.from_array([v0[0], v0[4], v1[0], v1[4], v2[0], v2[4], v3[0], v3[4]]),
+        b: std.simd.f32x8.from_array([v0[1], v0[5], v1[1], v1[5], v2[1], v2[5], v3[1], v3[5]]),
+        c: std.simd.f32x8.from_array([v0[2], v0[6], v1[2], v1[6], v2[2], v2[6], v3[2], v3[6]]),
+        d: std.simd.f32x8.from_array([v0[3], v0[7], v1[3], v1[7], v2[3], v2[7], v3[3], v3[7]]),
+    }
+}
+
+const GRID: f32 = 8388608.0
+const GRID_BITS: u32 = 0x4b000000
+
+/// The bytes k with v = k / 255 to the bit, and which lanes have one.
+@derive(Copy) pub struct Bytes { k: [u32; 8], on: simd<bool, 8> }
+@inline(always) @overflow(wrap) fn bytes8(v: simd<f32, 8>) -> Bytes {
+    let sum = v * s8(255.0) + s8(GRID)
+    let back = (sum - s8(GRID)) / s8(255.0)
+    let at = to_bits8(sum) - std.simd.u32x8.splat(GRID_BITS)
+    // The comparison of bits tells -0 from 0; at most 255.
+    let same = to_bits8(back) == to_bits8(v)
+    let range = at < std.simd.u32x8.splat(256)
+    Bytes { k: at.to_array(), on: same & range }
+}
+@inline(always) fn look_up(table: [f32], k: [u32; 8], step: u64, first: u64) -> simd<f32, 8> {
+    let t = table[first..first + 256 * step - (step - 1)]
+    std.simd.f32x8.from_array([
+        t[(k[0] & 255).to_u64() * step], t[(k[1] & 255).to_u64() * step],
+        t[(k[2] & 255).to_u64() * step], t[(k[3] & 255).to_u64() * step],
+        t[(k[4] & 255).to_u64() * step], t[(k[5] & 255).to_u64() * step],
+        t[(k[6] & 255).to_u64() * step], t[(k[7] & 255).to_u64() * step]])
+}
+
+/// Straight pixels to premultiplied planes: linearised if `linear`, and the
+/// same with the boost (gamma > 0). `bytes` has both for k / 255. Planes that
+/// nobody wants are empty.
+@export("fx_decode") pub fn decode(
+    px: [f32], linear: u32, gamma: f64, pivot: f32, bytes: [f32],
+    mut r: [f32], mut g: [f32], mut b: [f32], mut r2: [f32], mut g2: [f32], mut b2: [f32], mut alpha: [f32],
+) -> i32 {
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    let plain = r.len() > 0
+    let boosted = r2.len() > 0
+    for i in 0..alpha.len() / 8 {
+        let x = 8 * i
+        let p = channels(px, 4 * x)
+        let a = finite(p.d)
+        a = sel(a < zero, zero, a)
+        a = sel(a > one, one, a)
+        store8(a, mut alpha, x)
+        let c = [finite(p.a) * a, finite(p.b) * a, finite(p.c) * a]
+        // Small enough for the linear and boosted values to be finite.
+        if !(small(c[0]) && small(c[1]) && small(c[2])) { return 1 }
+        let k = [bytes8(c[0]), bytes8(c[1]), bytes8(c[2])]
+        let by_table = std.simd.boolx8.all((a == one) & k[0].on & k[1].on & k[2].on)
+        let seen = a > s8(1e-6)
+        let inv = one / a
+        for j in 0..3 {
+            let v = if by_table {
+                look_up(bytes, k[j].k, 2, 0)
+            } else if linear != 0 {
+                sel(seen, to_linear(sel(seen, c[j] * inv, zero)) * a, zero)
+            } else {
+                c[j]
+            }
+            if plain {
+                if j == 0 { store8(v, mut r, x) }
+                if j == 1 { store8(v, mut g, x) }
+                if j == 2 { store8(v, mut b, x) }
+            }
+            if boosted {
+                if gamma > 0.0 { v = if by_table { look_up(bytes, k[j].k, 2, 1) } else { curve(v, pivot, gamma) } }
+                if j == 0 { store8(v, mut r2, x) }
+                if j == 1 { store8(v, mut g2, x) }
+                if j == 2 { store8(v, mut b2, x) }
+            }
+        }
+    }
+    0
+}
+
+/// The radius of a tap: amount * max, times `scale` unless that is negative
+/// zero, not negative.
+@inline(always) fn tap_radius(amount: simd<f32, 8>, max: f32, scaled: bool, scale: f32) -> simd<f32, 8> {
+    let r = above0(amount) * s8(max)
+    if scaled { above0(r * s8(scale)) } else { r }
+}
+
+/// Bit k for the bins (at most 31) that some pixel has a share of.
+@export("fx_used_bins") pub fn used_bins(amount: [f32], max: f32, scaled: u32, scale: f32, bins: [f32]) -> i32 {
+    let none = std.simd.u32x8.splat(0)
+    let one = s8(1.0)
+    let mask: u32 = 0
+    let inner = bins.len() - 1
+    for i in 0..amount.len() / 8 {
+        let r = tap_radius(load8(amount, 8 * i), max, scaled != 0, scale)
+        let lo = s8(bins[0])
+        let hi = s8(bins[1])
+        let bit = std.simd.u32x8.splat(1)
+        for b in 1..inner {
+            let past = r > s8(bins[b])
+            lo = sel(past, s8(bins[b]), lo)
+            hi = sel(past, s8(bins[b + 1]), hi)
+            bit = std.simd.u32x8.select(past, std.simd.u32x8.splat(1u32 << b.to_u32()), bit)
+        }
+        let t = min1((r - lo) / (hi - lo))
+        let lower = std.simd.u32x8.select(one - t == s8(0.0), none, bit).to_array()
+        let upper = std.simd.u32x8.select(t == s8(0.0), none, bit).to_array()
+        let m: u32 = 0
+        let n: u32 = 0
+        for j in 0..8 {
+            m |= lower[j]
+            n |= upper[j]
+        }
+        mask |= m | (n << 1)
+    }
+    mask.to_i32()
+}
+
+/// dst += weight of this bin * colour weight * layer, for each tap (max,
+/// has a scale, scale, colour weight) of `taps`.
+@export("fx_accumulate") pub fn accumulate(
+    mut dst: [f32], layer: [f32], amount: [f32], bin: u64, bins: [f32], taps: [f32],
+) -> i32 {
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    let last = bins.len() - 2
+    for i in 0..dst.len() / 8 {
+        let x = 8 * i
+        let a = load8(amount, x)
+        let sum = load8(dst, x)
+        let any = false
+        for j in 0..taps.len() / 4 {
+            let r = tap_radius(a, taps[4 * j], taps[4 * j + 1] != 0.0, taps[4 * j + 2])
+            let f = zero
+            let mine = zero
+            if bin <= last {
+                let lo = s8(bins[bin])
+                let hi = s8(bins[bin + 1])
+                let m = if bin > 0 { sel(r > lo, one, zero) } else { one }
+                if bin < last { m = sel(r <= hi, m, zero) }
+                f = sel(m == one, one - min1((r - lo) / (hi - lo)), zero)
+                mine = m
+            }
+            if bin > 0 {
+                let lo = s8(bins[bin - 1])
+                let hi = s8(bins[bin])
+                let m = if bin > 1 { sel(r > lo, one, zero) } else { one }
+                if bin <= last { m = sel(r <= hi, m, zero) }
+                f = sel(m == one, min1((r - lo) / (hi - lo)), f)
+                mine = sel(m == one, one, mine)
+            }
+            let m = mine == one
+            if std.simd.boolx8.any(m) {
+                any = true
+                sum = sel(m, sum + f * s8(taps[4 * j + 3]) * load8(layer, x), sum)
+            }
+        }
+        if any { store8(sum, mut dst, x) }
+    }
+    0
+}
+
+/// The sum of all bins' shares of v.
+@export("fx_accumulate_constant") pub fn accumulate_constant(
+    mut dst: [f32], v: f32, amount: [f32], bins: [f32], max: f32, scaled: u32, scale: f32,
+) -> i32 {
+    let value = s8(v)
+    for i in 0..dst.len() / 8 {
+        let r = tap_radius(load8(amount, 8 * i), max, scaled != 0, scale)
+        let lo = s8(bins[0])
+        let hi = s8(bins[1])
+        for b in 1..bins.len() - 1 {
+            let past = r > s8(bins[b])
+            lo = sel(past, s8(bins[b]), lo)
+            hi = sel(past, s8(bins[b + 1]), hi)
+        }
+        let t = min1((r - lo) / (hi - lo))
+        store8((s8(1.0) - t) * value + t * value, mut dst, 8 * i)
+    }
+    0
+}
+
+/// Undoes the boost: y = 1 / gamma.
+@export("fx_unboost") pub fn unboost(mut row: [f32], pivot: f32, y: f64) -> i32 {
+    for i in 0..row.len() / 8 {
+        if !tame(load8(row, 8 * i)) { return 1 }
+    }
+    for i in 0..row.len() / 8 { store8(curve(load8(row, 8 * i), pivot, y), mut row, 8 * i) }
+    0
+}
+
+/// `y`: 1 / gamma of the boost to undo, or 0. `fused` (then `e` > 0): undoes
+/// it and encodes at once where the pixel is opaque.
+@derive(Copy) @repr(C) pub struct Encode { y: f64, e: f64, pivot: f32, v_toe: f32, k: f32, linear: u32 }
+
+/// Premultiplied planes to straight pixels.
+@export("fx_encode") pub fn encode(e: Encode, r: [f32], g: [f32], b: [f32], alpha: [f32], mut out: [f32]) -> i32 {
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    for i in 0..alpha.len() / 8 {
+        let x = 8 * i
+        let a = load8(alpha, x)
+        let c = [load8(r, x), load8(g, x), load8(b, x)]
+        if !(tame(c[0]) && tame(c[1]) && tame(c[2]) && tame(a)) { return 1 }
+        let opaque = a == one
+        let o = [zero, zero, zero]
+        let oa = one
+        if !(e.e > 0.0 && std.simd.boolx8.all(opaque)) {
+            let seen = a > s8(1e-6)
+            let inv = one / a
+            oa = sel(a < zero, zero, a)
+            oa = sel(oa > one, one, oa)
+            let full = oa == one
+            let none = oa <= s8(1e-6)
+            for j in 0..3 {
+                let v = c[j]
+                if e.y > 0.0 { v = curve(v, e.pivot, e.y) }
+                if e.linear != 0 { v = sel(seen, to_srgb(sel(seen, v * inv, zero)) * a, zero) }
+                v = finite(v)
+                o[j] = sel(none, zero, sel(full, v, v / oa))
+            }
+        }
+        if e.e > 0.0 && std.simd.boolx8.any(opaque) {
+            for j in 0..3 { o[j] = sel(opaque, fused(e, c[j]), o[j]) }
+        }
+        pixels8(o[0], o[1], o[2], oa, mut out, 4 * x)
+    }
+    0
+}
+
+@inline(always) fn fused(e: Encode, v: simd<f32, 8>) -> simd<f32, 8> {
+    let toe = v <= s8(e.v_toe)
+    let o = s8(0.0)
+    if !std.simd.boolx8.all(toe) {
+        o = s8(e.k) * pow8(sel(toe, s8(1.0), v / s8(e.pivot)), e.e) - s8(0.055)
+    }
+    if std.simd.boolx8.any(toe) {
+        o = sel(toe, to_srgb(curve(sel(toe, v, s8(0.0)), e.pivot, e.y)), o)
+    }
+    o
+}
+
+@inline(always) fn pixels8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, mut out: [f32], at: u64) {
+    let p = a.to_array()
+    let q = b.to_array()
+    let r = c.to_array()
+    let s = d.to_array()
+    store8(std.simd.f32x8.from_array([p[0], q[0], r[0], s[0], p[1], q[1], r[1], s[1]]), mut out, at)
+    store8(std.simd.f32x8.from_array([p[2], q[2], r[2], s[2], p[3], q[3], r[3], s[3]]), mut out, at + 8)
+    store8(std.simd.f32x8.from_array([p[4], q[4], r[4], s[4], p[5], q[5], r[5], s[5]]), mut out, at + 16)
+    store8(std.simd.f32x8.from_array([p[6], q[6], r[6], s[6], p[7], q[7], r[7], s[7]]), mut out, at + 24)
+}
+
+/// The results for opaque 8-bit pixels from `table` (256 for each channel);
+/// 1 if a pixel is none.
+@export("fx_sharp") pub fn sharp(px: [f32], table: [f32], mut out: [f32]) -> i32 {
+    let t = table[0..768]
+    for i in 0..px.len() / 32 {
+        let bad = false
+        for j in 0..4 {
+            let at = 32 * i + 8 * j
+            let v = bytes8(load8(px, at))
+            let k = v.k
+            if !std.simd.boolx8.all(v.on) || k[3] != 255 || k[7] != 255 { bad = true }
+            store8(std.simd.f32x8.from_array([
+                t[(k[0] & 255).to_u64()], t[256 + (k[1] & 255).to_u64()], t[512 + (k[2] & 255).to_u64()], 1.0,
+                t[(k[4] & 255).to_u64()], t[256 + (k[5] & 255).to_u64()], t[512 + (k[6] & 255).to_u64()], 1.0]),
+                mut out, at)
+        }
+        if bad { return 1 }
+    }
+    0
+}

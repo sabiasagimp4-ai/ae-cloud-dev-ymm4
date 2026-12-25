@@ -1,0 +1,524 @@
+namespace coolblur
+
+// The disc gather of a row: eight neighbouring pixels walk through their
+// taps together, each with its own radius. Discs whose box has at most 169
+// pixels use every pixel under them (`exact`), larger ones a spiral of
+// bilinear taps (`spiral`).
+
+const AREA: i64 = 169
+/// Floats of the caller's scratch memory for the weights of an exact disc.
+const ROOM: u64 = 1024
+
+/// The picture: planes padded by mx, my pixels (rows `stride` apart), and
+/// pixels with one of zeros at the end. `finite`: neither infinities nor NaN.
+@derive(Copy) @repr(C) pub struct Field {
+    w: u64, h: u64, stride: u64, mx: u64, my: u64, repeat: u32, finite: u32,
+}
+/// The discs: half axes radius / srt and radius * srt; `tier` picks the
+/// spiral (0..3, by radius if 4).
+@derive(Copy) @repr(C) pub struct Disc { srt: f32, edge: f32, tier: u32, zeros: u32 }
+
+@inline(always) fn max32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) fn min32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) fn up(x: f32) -> i64 {
+    let t = x.to_i64()
+    if t.to_f32() < x { t + 1 } else { t }
+}
+@inline(always) fn axis(r: f32) -> f32 { max32(r, 0.5) }
+@inline(always) fn sqrt8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(v) }
+
+const LN2_HI: f64 = 0.6931471803691238
+const LN2_LO: f64 = 1.9082149292705877e-10
+const LOG2_E: f64 = 1.4426950408889634
+const MAGIC: f64 = 6755399441055744.0
+const MAGIC_BITS: u64 = 0x4338000000000000
+fn exp_series(x: f64) -> f64 {
+    let p: f64 = 1.0
+    let n: u64 = 30
+    while n > 0 {
+        p = 1.0 + p * x / n.to_f64()
+        n -= 1
+    }
+    p
+}
+fn exp_table() -> [f64; 128] {
+    let t: [f64; 128] = [0.0; 128]
+    for j in 0..128 { t[j] = exp_series(j.to_f64() * (0.6931471805599453 / 128.0)) }
+    t
+}
+const EXP_T: [f64; 128] = exp_table()
+
+/// The bits of `ae_detmath::exp` for small arguments.
+@inline(always) @overflow(wrap) fn exp4(y: simd<f64, 4>) -> simd<f64, 4> {
+    let magic = std.simd.f64x4.splat(MAGIC)
+    let sum = y * std.simd.f64x4.splat(128.0 * LOG2_E) + magic
+    let k = sum - magic
+    let b = sum.to_array()
+    let t: [f64; 4] = [0.0; 4]
+    let two: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let n = b[i].to_bits() - MAGIC_BITS
+        t[i] = EXP_T[n & 127]
+        two[i] = std.f64.from_bits(((n + (1023u64 << 7)) >> 7) << 52)
+    }
+    let r = (y - k * std.simd.f64x4.splat(LN2_HI / 128.0)) - k * std.simd.f64x4.splat(LN2_LO / 128.0)
+    let p = std.simd.f64x4.splat(1.0 / 720.0)
+    p = std.simd.f64x4.splat(1.0 / 120.0) + r * p
+    p = std.simd.f64x4.splat(1.0 / 24.0) + r * p
+    p = std.simd.f64x4.splat(1.0 / 6.0) + r * p
+    p = std.simd.f64x4.splat(1.0 / 2.0) + r * p
+    p = std.simd.f64x4.splat(1.0) + r * p
+    let tv = std.simd.f64x4.from_array(t)
+    (tv + tv * (r * p)) * std.simd.f64x4.from_array(two)
+}
+
+@inline(always) fn edge_weight(edge: f32, rn: simd<f32, 8>, rn2: simd<f32, 8>) -> simd<f32, 8> {
+    if edge == 0.0 { return s8(1.0) }
+    if edge > 0.0 { return s8(1.0 - edge) + s8(edge) * (s8(0.15) + s8(0.85) * rn * rn2) }
+    let x = (-rn2 * s8(2.0)).to_array()
+    s8(1.0 + edge) - s8(edge) * join8(exp4(half8(x, 0)), exp4(half8(x, 4)))
+}
+
+/// The spiral of a radius.
+@inline(always) fn tier(d: Disc, radius: f32) -> u64 {
+    if d.tier < 4 { d.tier.to_u64() } else if radius <= 16.0 { 0 } else if radius <= 40.0 { 1 } else { 2 }
+}
+
+/// Whether the box of columns x0..=x1 and rows y0..=y1 reads zeros only:
+/// `sat` counts the other pixels above and left of a pixel.
+@inline(always) fn empty(sat: [u32], w: u64, h: u64, x0: i64, x1: i64, y0: i64, y1: i64) -> bool {
+    let mw = w.to_i64() - 1
+    let mh = h.to_i64() - 1
+    let a = std.num.min(std.num.max(x0, 0i64), mw).to_u64()
+    let b = std.num.min(std.num.max(x1, 0i64), mw).to_u64() + 1
+    let c = std.num.min(std.num.max(y0, 0i64), mh).to_u64() * (w + 1)
+    let e = (std.num.min(std.num.max(y1, 0i64), mh).to_u64() + 1) * (w + 1)
+    sat[e + b] - sat[e + a] == sat[c + b] - sat[c + a]
+}
+@inline(always) fn unlit(sat: [u32], f: Field, d: Disc, x0: u64, x1: u64, y: u64, radius: f32) -> bool {
+    let bx = up(axis(radius / d.srt) * 1.01) + 2
+    let by = up(axis(radius * d.srt) * 1.01) + 2
+    empty(sat, f.w, f.h, x0.to_i64() - bx, x1.to_i64() + bx, y.to_i64() - by, y.to_i64() + by)
+}
+
+/// Sums of `count` times eight pixels: the weights, and up to two planes.
+@derive(Copy) pub struct Sums { w: [simd<f32, 8>; 2], p: [simd<f32, 8>; 2], q: [simd<f32, 8>; 2] }
+
+/// The taps of a quadrant: weights (0 where a lane has none), eight by
+/// (dy * side + dx) * count + group, and the last dx of each dy.
+@inline(always) fn sums(
+    count: u64, two: bool, mask: bool, weights: [f32], side: u64, rows: u64, ends: [i64; 28],
+    p: [f32], q: [f32], at: u64, stride: u64,
+) -> Sums {
+    let z = s8(0.0)
+    let w0 = z
+    let w1 = z
+    let p0 = z
+    let p1 = z
+    let q0 = z
+    let q1 = z
+    let table = weights[0..ROOM]
+    for row in 0..2 * rows - 1 {
+        let dy = if row < rows { rows - 1 - row } else { row - (rows - 1) }
+        let end = ends[dy]
+        if end >= 0 {
+            let e = end.to_u64()
+            let from = at + row * stride - (rows - 1) * stride - e
+            let n = 2 * e + 1 + 8 * count - 1
+            let a = p[from..from + n]
+            let b = if two { q[from..from + n] } else { p }
+            for i in 0..2 * e + 1 {
+                let dx = if i < e { e - i } else { i - e }
+                let k = (dy * side + dx) * count
+                let g0 = load8(table, (k & 127) * 8)
+                w0 = w0 + g0
+                p0 = p0 + times(mask, load8(a, i), g0)
+                if two { q0 = q0 + times(mask, load8(b, i), g0) }
+                if count == 2 {
+                    let g1 = load8(table, ((k + 1) & 127) * 8)
+                    w1 = w1 + g1
+                    p1 = p1 + times(mask, load8(a, i + 8), g1)
+                    if two { q1 = q1 + times(mask, load8(b, i + 8), g1) }
+                }
+            }
+        }
+    }
+    Sums { w: [w0, w1], p: [p0, p1], q: [q0, q1] }
+}
+/// Every weight that counts is positive.
+@inline(always) fn times(mask: bool, v: simd<f32, 8>, w: simd<f32, 8>) -> simd<f32, 8> {
+    if mask { sel(w > s8(0.0), v * w, s8(0.0)) } else { v * w }
+}
+
+@inline(always) fn normalised(v: simd<f32, 8>, w: simd<f32, 8>, own: simd<f32, 8>) -> simd<f32, 8> {
+    sel(w > s8(0.0), v / w, own)
+}
+
+/// The exact path for `count` (1 or 2) times eight pixels from x on, where
+/// `lanes` is set; the box of the largest disc serves all.
+@inline(always) fn exact(
+    count: u64, f: Field, d: Disc, x: u64, y: u64, rx: [simd<f32, 8>; 2], ry: [simd<f32, 8>; 2],
+    lanes: [simd<bool, 8>; 2], irx: u64, iry: u64,
+    p0: [f32], p1: [f32], p2: [f32], p3: [f32],
+    mut o0: [f32], mut o1: [f32], mut o2: [f32], mut o3: [f32], mut weights: [f32],
+) {
+    let zero = s8(0.0)
+    let one = s8(1.0)
+    let side = irx + 1
+    let rows = iry + 1
+    // Such a disc has at most 28 columns or rows in a quadrant.
+    let ends: [i64; 28] = [-1; 28]
+    for g in 0..count {
+        let aa_scale = sel(rx[g] < ry[g], rx[g], ry[g])
+        let nx2: [simd<f32, 8>; 28] = [zero; 28]
+        for dx in 0..side {
+            let nx = s8(dx.to_f32()) / rx[g]
+            nx2[dx] = nx * nx
+        }
+        for dy in 0..rows {
+            let ny = s8(dy.to_f32()) / ry[g]
+            let ny2 = ny * ny
+            for dx in 0..side {
+                let rn2 = nx2[dx] + ny2
+                let inside = sel(rn2 <= one, one, zero)
+                inside = sel(lanes[g], inside, zero)
+                let k = (((dy * side + dx) * count + g) & 127) * 8
+                let kept = zero
+                if std.simd.boolx8.any(inside == one) {
+                    let rn = sqrt8(rn2)
+                    let aa = min1(above0((one - rn) * aa_scale))
+                    let w = edge_weight(d.edge, rn, rn2) * aa
+                    w = sel(inside == one, above0(w), zero)
+                    kept = w
+                    if std.simd.boolx8.any(w > zero) { ends[dy] = std.num.max(ends[dy], dx.to_i64()) }
+                }
+                store8(kept, mut weights, k)
+            }
+        }
+    }
+    let at = (y + f.my) * f.stride + f.mx + x
+    let mask = f.finite == 0
+    // Two planes at a time.
+    if p0.len() > 0 && p1.len() > 0 {
+        let s = sums(count, true, mask, weights, side, rows, ends, p0, p1, at, f.stride)
+        for g in 0..count {
+            finish(s.p[g], s.w[g], lanes[g], p0, at + 8 * g, mut o0, x + 8 * g)
+            finish(s.q[g], s.w[g], lanes[g], p1, at + 8 * g, mut o1, x + 8 * g)
+        }
+    } else {
+        if p0.len() > 0 { single(count, mask, weights, side, rows, ends, p0, at, f.stride, lanes, mut o0, x) }
+        if p1.len() > 0 { single(count, mask, weights, side, rows, ends, p1, at, f.stride, lanes, mut o1, x) }
+    }
+    if p2.len() > 0 && p3.len() > 0 {
+        let s = sums(count, true, mask, weights, side, rows, ends, p2, p3, at, f.stride)
+        for g in 0..count {
+            finish(s.p[g], s.w[g], lanes[g], p2, at + 8 * g, mut o2, x + 8 * g)
+            finish(s.q[g], s.w[g], lanes[g], p3, at + 8 * g, mut o3, x + 8 * g)
+        }
+    } else {
+        if p2.len() > 0 { single(count, mask, weights, side, rows, ends, p2, at, f.stride, lanes, mut o2, x) }
+        if p3.len() > 0 { single(count, mask, weights, side, rows, ends, p3, at, f.stride, lanes, mut o3, x) }
+    }
+}
+@inline(always) fn single(
+    count: u64, mask: bool, weights: [f32], side: u64, rows: u64, ends: [i64; 28],
+    p: [f32], at: u64, stride: u64, lanes: [simd<bool, 8>; 2], mut o: [f32], x: u64,
+) {
+    let s = sums(count, false, mask, weights, side, rows, ends, p, p, at, stride)
+    for g in 0..count { finish(s.p[g], s.w[g], lanes[g], p, at + 8 * g, mut o, x + 8 * g) }
+}
+@inline(always) fn finish(v: simd<f32, 8>, w: simd<f32, 8>, lanes: simd<bool, 8>, p: [f32], at: u64, mut o: [f32], x: u64) {
+    store8(sel(lanes, normalised(v, w, load8(p, at)), load8(o, x)), mut o, x)
+}
+
+const FLOOR: f32 = 12582912.0
+const FLOOR_BITS: i32 = 0x4b400000
+
+@inline(always) fn whole(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t = (v + s8(FLOOR)) - s8(FLOOR)
+    sel(t > v, t - s8(1.0), t)
+}
+@inline(always) @overflow(wrap) fn index(v: simd<f32, 8>) -> simd<i32, 8> {
+    let a = (v + s8(FLOOR)).to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_bits().to_i32() - FLOOR_BITS, a[1].to_bits().to_i32() - FLOOR_BITS,
+        a[2].to_bits().to_i32() - FLOOR_BITS, a[3].to_bits().to_i32() - FLOOR_BITS,
+        a[4].to_bits().to_i32() - FLOOR_BITS, a[5].to_bits().to_i32() - FLOOR_BITS,
+        a[6].to_bits().to_i32() - FLOOR_BITS, a[7].to_bits().to_i32() - FLOOR_BITS])
+}
+@inline(always) fn range8(v: simd<f32, 8>) -> [f32; 2] {
+    let a = v.to_array()
+    let lo = a[0]
+    let hi = a[0]
+    for i in 1..8 {
+        lo = min32(lo, a[i])
+        hi = max32(hi, a[i])
+    }
+    [lo, hi]
+}
+/// Pixels i and j side by side.
+@inline(always) fn pair(px: [f32], i: i32, j: i32) -> simd<f32, 8> {
+    let a = std.simd.f32x4.load_slice(px, 4 * i.to_u64()).to_array()
+    let b = std.simd.f32x4.load_slice(px, 4 * j.to_u64()).to_array()
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+@inline(always) fn both(v: [f32; 8], i: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([v[i], v[i], v[i], v[i], v[i + 4], v[i + 4], v[i + 4], v[i + 4]])
+}
+
+/// The weighted sums of the spiral path for eight radii: `samples` are
+/// (u, v, weight) each.
+@inline(always) @overflow(wrap) fn spiral(
+    f: Field, d: Disc, px: [f32], sat: [u32], samples: [f32], x: u64, y: u64, rx: simd<f32, 8>, ry: simd<f32, 8>,
+) -> [simd<f32, 8>; 4] {
+    let half = s8(0.5)
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let cx = s8(fx) + steps + half
+    let cy = s8(fy + 0.5)
+    let xs = range8(rx)
+    let ys = range8(ry)
+    let one = std.simd.i32x8.splat(1)
+    let zero = std.simd.i32x8.splat(0)
+    let w = std.simd.i32x8.splat(f.w.to_i32())
+    let wm = std.simd.i32x8.splat(f.w.to_i32() - 1)
+    let hm = std.simd.i32x8.splat(f.h.to_i32() - 1)
+    let outside = std.simd.i32x8.splat((f.w * f.h).to_i32())
+    let acc: [simd<f32, 8>; 4] = [s8(0.0); 4]
+    for i in 0..samples.len() / 3 {
+        let s = samples[3 * i..3 * i + 3]
+        let u = s[0]
+        let v = s[1]
+        let dark = false
+        if d.zeros != 0 {
+            // The bounds of the eight samples, a pixel wider.
+            let a = u * xs[0]
+            let b = u * xs[1]
+            let c = v * ys[0]
+            let e = v * ys[1]
+            dark = empty(sat, f.w, f.h,
+                (fx + min32(a, b)).to_i64() - 2, (fx + 7.0 + max32(a, b)).to_i64() + 2,
+                (fy + min32(c, e)).to_i64() - 2, (fy + 0.0 + max32(c, e)).to_i64() + 2)
+        }
+        if !dark {
+            let gx = cx + s8(u) * rx - half
+            let gy = cy + s8(v) * ry - half
+            let x0f = whole(gx)
+            let y0f = whole(gy)
+            let tx = (gx - x0f).to_array()
+            let ty = (gy - y0f).to_array()
+            let x0 = index(x0f)
+            let y0 = index(y0f)
+            let x1 = x0 + one
+            let y1 = y0 + one
+            let kx0 = std.simd.i32x8.min(std.simd.i32x8.max(x0, zero), wm)
+            let kx1 = std.simd.i32x8.min(std.simd.i32x8.max(x1, zero), wm)
+            let ky0 = std.simd.i32x8.min(std.simd.i32x8.max(y0, zero), hm)
+            let ky1 = std.simd.i32x8.min(std.simd.i32x8.max(y1, zero), hm)
+            let a = ky0 * w + kx0
+            let b = ky0 * w + kx1
+            let c = ky1 * w + kx0
+            let e = ky1 * w + kx1
+            if f.repeat == 0 {
+                a = std.simd.i32x8.select(ky0 == y0, std.simd.i32x8.select(kx0 == x0, a, outside), outside)
+                b = std.simd.i32x8.select(ky0 == y0, std.simd.i32x8.select(kx1 == x1, b, outside), outside)
+                c = std.simd.i32x8.select(ky1 == y1, std.simd.i32x8.select(kx0 == x0, c, outside), outside)
+                e = std.simd.i32x8.select(ky1 == y1, std.simd.i32x8.select(kx1 == x1, e, outside), outside)
+            }
+            let ia = a.to_array()
+            let ib = b.to_array()
+            let ic = c.to_array()
+            let ie = e.to_array()
+            let wgt = s8(s[2])
+            for k in 0..4 {
+                let pa = pair(px, ia[k], ia[k + 4])
+                let pb = pair(px, ib[k], ib[k + 4])
+                let pc = pair(px, ic[k], ic[k + 4])
+                let pe = pair(px, ie[k], ie[k + 4])
+                let t = both(tx, k)
+                let top = pa + (pb - pa) * t
+                let bot = pc + (pe - pc) * t
+                acc[k] = acc[k] + (top + (bot - top) * both(ty, k)) * wgt
+            }
+        }
+    }
+    // Pixels (0, 4), (1, 5), (2, 6), (3, 7) to four channels of eight.
+    let a = acc[0].to_array()
+    let b = acc[1].to_array()
+    let c = acc[2].to_array()
+    let e = acc[3].to_array()
+    let o: [simd<f32, 8>; 4] = [s8(0.0); 4]
+    for k in 0..4 {
+        o[k] = std.simd.f32x8.from_array([a[k], b[k], c[k], e[k], a[k + 4], b[k + 4], c[k + 4], e[k + 4]])
+    }
+    o
+}
+
+@inline(always) fn copy_own(p: [f32], at: u64, lanes: simd<bool, 8>, mut o: [f32], x: u64) {
+    if p.len() > 0 { store8(sel(lanes, load8(p, at), load8(o, x)), mut o, x) }
+}
+
+/// Gathers row y of the planes that are not empty; the outputs have the row's
+/// pixels rounded up to a multiple of eight. Where the radius is negative
+/// nobody wants the result. `spirals` are the tiers' samples one after the
+/// other, `first` where they start, `sums` their weights' sums; `sat` see
+/// `empty`, used if `d.zeros`.
+@export("fx_gather_row") pub fn gather_row(
+    f: Field, d: Disc, y: u64, p0: [f32], p1: [f32], p2: [f32], p3: [f32], px: [f32], radius: [f32],
+    spirals: [f32], first: [u32], wsums: [f32], sat: [u32],
+    mut o0: [f32], mut o1: [f32], mut o2: [f32], mut o3: [f32], mut weights: [f32],
+) -> i32 {
+    let half = s8(0.5)
+    let srt = s8(d.srt)
+    let all = std.simd.boolx8.splat(true)
+    let base = (y + f.my) * f.stride + f.mx
+    let next: u64 = 0
+    while next < f.w {
+        let x = next
+        next += 8
+        let r0 = load8(radius, x)
+        if d.zeros == 0 && x + 16 <= f.w {
+            let r1 = load8(radius, x + 8)
+            let hi = max32(range8(r0)[1], range8(r1)[1])
+            let irx = up(axis(hi / d.srt))
+            let iry = up(axis(hi * d.srt))
+            if std.simd.boolx8.all(r0 >= half) && std.simd.boolx8.all(r1 >= half)
+                && (2 * irx + 1) * (2 * iry + 1) <= AREA {
+                let a0 = r0 / srt
+                let a1 = r1 / srt
+                let b0 = r0 * srt
+                let b1 = r1 * srt
+                exact(2, f, d, x, y, [sel(a0 > half, a0, half), sel(a1 > half, a1, half)],
+                    [sel(b0 > half, b0, half), sel(b1 > half, b1, half)], [all, all],
+                    irx.to_u64(), iry.to_u64(), p0, p1, p2, p3, mut o0, mut o1, mut o2, mut o3, mut weights)
+                next += 8
+                continue
+            }
+        }
+        mixed(f, d, x, y, base, p0, p1, p2, p3, px, r0, spirals, first, wsums, sat,
+            mut o0, mut o1, mut o2, mut o3, mut weights)
+    }
+    0
+}
+
+/// Eight pixels of any kind.
+@inline(never) fn mixed(
+    f: Field, d: Disc, x: u64, y: u64, base: u64, p0: [f32], p1: [f32], p2: [f32], p3: [f32], px: [f32],
+    r0: simd<f32, 8>, spirals: [f32], first: [u32], wsums: [f32], sat: [u32],
+    mut o0: [f32], mut o1: [f32], mut o2: [f32], mut o3: [f32], mut weights: [f32],
+) {
+    let r = r0.to_array()
+    let all = std.simd.boolx8.splat(true)
+    let top = range8(r0)[1]
+    let lit = top >= 0.0
+    if lit && d.zeros != 0 { lit = !unlit(sat, f, d, x, std.num.min(x + 7, f.w - 1), y, top) }
+    if !lit {
+        if o0.len() > 0 { store8(s8(0.0), mut o0, x) }
+        if o1.len() > 0 { store8(s8(0.0), mut o1, x) }
+        if o2.len() > 0 { store8(s8(0.0), mut o2, x) }
+        if o3.len() > 0 { store8(s8(0.0), mut o3, x) }
+        return
+    }
+    copy_own(p0, base + x, all, mut o0, x)
+    copy_own(p1, base + x, all, mut o1, x)
+    copy_own(p2, base + x, all, mut o2, x)
+    copy_own(p3, base + x, all, mut o3, x)
+    // Which lanes take which path; a lane that is not concerned gets a
+    // radius that is harmless.
+    let small: [bool; 8] = [false; 8]
+    let large: [bool; 8] = [false; 8]
+    let rx: [f32; 8] = [0.5; 8]
+    let ry: [f32; 8] = [0.5; 8]
+    let irx: i64 = 0
+    let iry: i64 = 0
+    let left: u64 = 0
+    for i in 0..8 {
+        if r[i] >= 0.5 {
+            rx[i] = axis(r[i] / d.srt)
+            ry[i] = axis(r[i] * d.srt)
+            let ix = up(rx[i])
+            let iy = up(ry[i])
+            if (2 * ix + 1) * (2 * iy + 1) <= AREA {
+                small[i] = true
+                irx = std.num.max(irx, ix)
+                iry = std.num.max(iry, iy)
+            } else {
+                large[i] = true
+                left += 1
+            }
+        }
+    }
+    let vx = std.simd.f32x8.from_array(rx)
+    let vy = std.simd.f32x8.from_array(ry)
+    if irx > 0 {
+        let m = std.simd.boolx8.from_array(small)
+        exact(1, f, d, x, y, [vx, vx], [vy, vy], [m, m], irx.to_u64(), iry.to_u64(),
+            p0, p1, p2, p3, mut o0, mut o1, mut o2, mut o3, mut weights)
+    }
+    while left > 0 {
+        // The lanes with the spiral of the first one left.
+        let i: u64 = 0
+        while !large[i] { i += 1 }
+        let t = tier(d, r[i])
+        let now: [bool; 8] = [false; 8]
+        for k in 0..8 {
+            if large[k] && tier(d, r[k]) == t {
+                now[k] = true
+                large[k] = false
+                left -= 1
+            }
+        }
+        let m = std.simd.boolx8.from_array(now)
+        let v = spiral(f, d, px, sat, spirals[first[t].to_u64()..first[t + 1].to_u64()], x, y,
+            sel(m, vx, s8(rx[i])), sel(m, vy, s8(ry[i])))
+        let w = s8(wsums[t])
+        if p0.len() > 0 { finish(v[0], w, m, p0, base + x, mut o0, x) }
+        if p1.len() > 0 { finish(v[1], w, m, p1, base + x, mut o1, x) }
+        if p2.len() > 0 { finish(v[2], w, m, p2, base + x, mut o2, x) }
+        if p3.len() > 0 { finish(v[3], w, m, p3, base + x, mut o3, x) }
+    }
+}
+
+/// A row of one radius: `offsets` and `weights` are those of its taps, pixel 0
+/// is at `at` of the padded plane.
+@export("fx_exact_run") pub fn exact_run(
+    plane: [f32], at: u64, offsets: [i32], weights: [f32], wsum: f32, mut out: [f32],
+) -> i32 {
+    let n = offsets.len()
+    let tap = weights[0..n]
+    let w = s8(wsum)
+    let x: u64 = 0
+    while x < out.len() {
+        if x + 32 <= out.len() {
+            let a = s8(0.0)
+            let b = s8(0.0)
+            let c = s8(0.0)
+            let d = s8(0.0)
+            for i in 0..n {
+                let from = (at + x).wrapping_add(offsets[i].to_i64().to_u64())
+                let p = plane[from..from + 32]
+                let k = s8(tap[i])
+                a = a + load8(p, 0) * k
+                b = b + load8(p, 8) * k
+                c = c + load8(p, 16) * k
+                d = d + load8(p, 24) * k
+            }
+            let own = plane[at + x..at + x + 32]
+            store8(normalised(a, w, load8(own, 0)), mut out, x)
+            store8(normalised(b, w, load8(own, 8)), mut out, x + 8)
+            store8(normalised(c, w, load8(own, 16)), mut out, x + 16)
+            store8(normalised(d, w, load8(own, 24)), mut out, x + 24)
+            x += 32
+        } else {
+            let a = s8(0.0)
+            for i in 0..n {
+                let from = (at + x).wrapping_add(offsets[i].to_i64().to_u64())
+                a = a + load8(plane, from) * s8(tap[i])
+            }
+            store8(normalised(a, w, load8(plane, at + x)), mut out, x)
+            x += 8
+        }
+    }
+    0
+}
