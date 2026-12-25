@@ -59,7 +59,7 @@ use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::polar::{
     blur_radius, blur_theta, sample_polar, theta_samples, to_polar,
 };
-use ae_plugin_kit::imaging::{gaussian_kernel, linear_to_srgb, smoothstep32, srgb_to_linear};
+use ae_plugin_kit::imaging::{gaussian_kernel, smoothstep32};
 use ae_plugin_kit::parallel::{
     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
@@ -199,18 +199,13 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if s.amount == 0.0 {
         return clean;
     }
-    // To linear light.
-    let lin: Vec<[f32; 3]> = clean
-        .pixels
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
+    let mut lin = vec![[0.0f32; 3]; w * h];
+    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
+        for (dst, p) in rows.iter_mut().zip(&clean.pixels[first * w..]) {
+            *dst = [p[0], p[1], p[2]];
+        }
+        ae_plugin_kit::imaging::srgb_to_linear_slice(rows.as_flattened_mut());
+    });
     // Geometry: the centre in pixels, the farthest corner distance
     // (the prototype's r.max() at the default centre), and one polar
     // column per pixel of radius out to just past that corner.
@@ -235,9 +230,10 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     let gain = STRENGTH_GAIN * (s.amount / 100.0);
     let mut pixels = vec![[0.0f32; 4]; w * h];
     for_each_row_chunk(&mut pixels, w, workers, |y0, chunk| {
+        let mut rgb_row = vec![[0.; 3]; w];
         for (dy, row) in chunk.chunks_mut(w).enumerate() {
             let y = y0 + dy;
-            for (x, px) in row.iter_mut().enumerate() {
+            for (x, px) in rgb_row.iter_mut().enumerate() {
                 let dx = x as f32 - cx;
                 let dyy = y as f32 - cy;
                 let r = (dx * dx + dyy * dyy).sqrt();
@@ -259,9 +255,14 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                 let mut rgb = [0.0f32; 3];
                 for c in 0..3 {
                     let direc = (1.0 - wgt) * a_tan[c] + wgt * a_rad[c];
-                    rgb[c] = linear_to_srgb((1.0 - strength) * src[c] + strength * direc);
+                    rgb[c] = (1.0 - strength) * src[c] + strength * direc;
                 }
-                *px = [rgb[0], rgb[1], rgb[2], clean.pixels[y * w + x][3]];
+                *px = rgb;
+            }
+            ae_plugin_kit::imaging::linear_to_srgb_slice(rgb_row.as_flattened_mut());
+            for (x, px) in row.iter_mut().enumerate() {
+                let [r, g, b] = rgb_row[x];
+                *px = [r, g, b, clean.pixels[y * w + x][3]];
             }
         }
     });
