@@ -32,6 +32,12 @@ SAIDO_SPACES = (
 ).split()
 SIKIITI_MODES = [f"mode{i}" for i in range(1, 16)]
 
+# Effects that keep a table from one frame to the next while the settings it
+# depends on stay the same, and a slot value that makes the table another one
+# (the picture's size does it as well in 26 and 84). They are also timed
+# without a fitting table: "the first frame after a change".
+KEEPS = {"26_stringart": {}, "28_powerblur": {0: 3.7}, "84_paint": {}}
+
 EFFECTS = {
     "04_color_kuwahara": (
         "color_kuwahara",

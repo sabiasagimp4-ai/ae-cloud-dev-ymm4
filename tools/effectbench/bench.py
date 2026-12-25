@@ -149,8 +149,27 @@ def verify(args):
     return 1 if bad else 0
 
 
+def timed(libs, args, run):
+    """Runs the builds in turn; run(lib) gives the ms of one call."""
+    times = {k: [] for k in libs}
+    spent = 0
+    while True:
+        n = len(times["old"])
+        if n >= args.rounds or (n >= args.min_rounds and spent > args.seconds * 1000):
+            break
+        order = list(libs)[n % len(libs):] + list(libs)[:n % len(libs)]
+        for k in order:
+            t = run(libs[k])
+            times[k].append(t)
+            spent += t
+    # the first call also starts threads and faults memory in
+    return {k: (v[1:] if len(v) > 2 else v) for k, v in times.items()}
+
+
 def bench(args):
     img = photo()
+    other = np.ascontiguousarray(img[300:348, 700:764])
+    other_out = np.zeros_like(other)
     frames = frames_of(img)
     out = np.zeros_like(img)
     results = {}
@@ -164,25 +183,24 @@ def bench(args):
         for name, params in cases.cases(track):
             if args.case and not re.search(args.case, name):
                 continue
-            times = {k: [] for k in libs}
-            spent = 0
-            while True:
-                n = len(times["old"])
-                if n >= args.rounds or (n >= args.min_rounds and spent > args.seconds * 1000):
-                    break
-                order = list(libs)[n % len(libs):] + list(libs)[:n % len(libs)]
-                for k in order:
-                    t = libs[k].run(frames, out, params, case=name)
-                    times[k].append(t)
-                    spent += t
-            # the first call also starts threads and faults memory in
-            use = {k: (v[1:] if len(v) > 2 else v) for k, v in times.items()}
+            use = timed(libs, args, lambda lib: lib.run(frames, out, params, case=name))
             row = {"case": name, **{k: statistics.median(v) for k, v in use.items()},
                    **{k + "_min": min(v) for k, v in use.items()}, "n": len(use["old"])}
+            if track in cases.KEEPS:
+                # Another small picture in between, not timed, so that nothing
+                # kept from the call before fits.
+                def first(lib):
+                    lib.run([other], other_out, {**dict(enumerate(params)), **cases.KEEPS[track]}.values())
+                    return lib.run(frames, out, params, case=name)
+
+                use = timed(libs, args, first)
+                row.update({k + "_first": statistics.median(v) for k, v in use.items()})
             rows.append(row)
             line = f"{track:24} {name:44} {row['old']:10.2f} ms"
             for k in list(libs)[1:]:
                 line += f" {k} {row[k]:10.2f} ms  x{row['old'] / row[k]:.2f}"
+                if k + "_first" in row:
+                    line += f" (first {row[k + '_first']:.2f} ms  x{row['old_first'] / row[k + '_first']:.2f})"
             print(line, flush=True)
         results[track] = rows
         if args.json:
