@@ -13,7 +13,7 @@ use ae_plugin_kit::image::finite_or_zero;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::imaging::{gaussian_kernel_ruled, KernelRadius};
 use ae_plugin_kit::parallel::{
-    new_rows, par_map, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_map, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -202,7 +202,7 @@ fn filter_y(ring: &Ring, band: usize, h: usize, kernel: &[f32], out: &mut [f32])
 
 /// From this scale on the lines are so far apart that they touch only a few
 /// pixels, whose directions are cheaper to compute when they are needed.
-const SPARSE_SCALE: f32 = 1.5;
+const SPARSE_SCALE: f32 = 1.25;
 
 /// What the lines follow, side by side because it is sampled together.
 struct Field {
@@ -217,8 +217,9 @@ struct Field {
 
 /// The field of the image whose tones `tone_row(y, row)` gives. The filters
 /// run as a stream of rows through small rings, so that nothing but the
-/// result goes to memory.
+/// result goes to memory: that of `pixels` if it has the size.
 fn tangent_field(
+    mut pixels: Vec<[f32; 4]>,
     w: usize,
     h: usize,
     turned: bool,
@@ -301,8 +302,12 @@ fn tangent_field(
         }
         SCRATCH.set(scratch);
     };
-    // SAFETY: every pixel of every row is written.
-    let pixels = unsafe { new_rows(w * h, w, block, workers, run) };
+    if pixels.len() == w * h {
+        par_rows(&mut pixels, w, block, workers, run);
+    } else {
+        // SAFETY: every pixel of every row is written.
+        pixels = unsafe { new_rows(w * h, w, block, workers, run) };
+    }
     Field {
         w,
         h,
@@ -549,8 +554,9 @@ pub fn draw(
     };
     let turn = params.scale < SPARSE_SCALE;
     let mut next = 0;
+    let mut pixels = Vec::new();
     for (i, &(plane, shift)) in plates.iter().enumerate() {
-        let field = tangent_field(w, h, turn, workers, |y, tone| read(y, plane, tone));
+        let field = tangent_field(pixels, w, h, turn, workers, |y, tone| read(y, plane, tone));
         let paper = Paper {
             mask: &drawing.mask,
             w,
@@ -560,6 +566,7 @@ pub fn draw(
         };
         let levels = levels(w, h, params.scale, &mut next);
         trace_plate(&field, &levels, rng, paper, workers);
+        pixels = field.pixels;
     }
     for (bits, color) in drawing.colors.iter_mut().enumerate() {
         for (c, v) in color.iter_mut().enumerate() {
@@ -1872,9 +1879,12 @@ mod tests {
             tones(Plane::Channel(2));
             let tone = tones(Plane::Luminance);
             let read = |y: usize, row: &mut [f32]| row.copy_from_slice(&tone[y * w..(y + 1) * w]);
-            let field = tangent_field(w, h, true, 1, read);
-            assert_eq!(field.pixels, tangent_field(w, h, true, 3, read).pixels);
-            let raw = tangent_field(w, h, false, 2, read);
+            let field = tangent_field(Vec::new(), w, h, true, 1, read);
+            assert_eq!(
+                field.pixels,
+                tangent_field(vec![[7.0; 4]; w * h], w, h, true, 3, read).pixels
+            );
+            let raw = tangent_field(Vec::new(), w, h, false, 2, read);
             let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
 
             let kernel = gaussian_kernel_ruled(4.0, KernelRadius::Sigma4Rounded);
