@@ -38,7 +38,8 @@ static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
+use ae_plugin_kit::host_pixels::{decode_rgba32f, encode_rgba32f};
+use ae_plugin_kit::imaging::light::separate;
 use effect::Settings;
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
@@ -255,31 +256,26 @@ unsafe fn process_inner(
     {
         return ONMK_OK;
     }
-    // SAFETY: lengths and strides validated above; the caller guarantees
-    // the buffers are at least this large (see the ABI contract).
-    let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
-    let decoded = match format {
-        ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
-        _ => {
-            // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
-            // the float format (Direct2D map pitch is 4-byte aligned, and
-            // hosts must not pass unaligned buffers); length in f32 units
-            // is in_len / 4, exact because strides are multiples of 4.
-            let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
-            decode_rgba32f(floats, in_stride / 4, w, h)
-        }
-    };
-    let rendered = gpu::render(settings, &decoded);
-    // SAFETY: same guarantee as the input buffer.
-    let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
-    match format {
-        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
-        _ => {
-            // SAFETY: same alignment contract as the input side.
-            let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-            encode_rgba32f(&rendered, floats, out_stride / 4);
-        }
+    if format == ONMK_FORMAT_BGRA8_PREMULT {
+        // SAFETY: lengths and strides validated above; the caller guarantees
+        // that the buffers are at least this large and that nothing else
+        // uses them meanwhile.
+        let (input, output) = unsafe { separate(in_ptr, in_len, out_ptr, out_len) };
+        effect::render_bgra8(settings, (&input, in_stride), w, h, (output, out_stride));
+        return ONMK_OK;
     }
+    // The float format. In f32 units the lengths are a quarter, exactly
+    // because strides are multiples of 4.
+    // SAFETY: as above, and in_ptr is 4-byte aligned per the ABI contract for
+    // this format (Direct2D map pitch is 4-byte aligned, and hosts must not
+    // pass unaligned buffers).
+    let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
+    let decoded = decode_rgba32f(floats, in_stride / 4, w, h);
+    let rendered = gpu::render(settings, &decoded);
+    // SAFETY: same guarantee and alignment contract as the input side, which
+    // is not used any more.
+    let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
+    encode_rgba32f(&rendered, floats, out_stride / 4);
     ONMK_OK
 }
 
