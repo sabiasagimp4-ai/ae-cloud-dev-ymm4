@@ -70,6 +70,18 @@ impl Steps {
             flags,
         }
     }
+
+    /// Whether pixel `i` differs from the one to its right.
+    #[inline(always)]
+    fn across(&self, i: i32) -> bool {
+        self.flags[i as usize] & RIGHT != 0
+    }
+
+    /// Whether pixel `i` differs from the one below it.
+    #[inline(always)]
+    fn down(&self, i: i32) -> bool {
+        self.flags[i as usize] & DOWN != 0
+    }
 }
 
 /// Eight pixels ahead of the walk along the corners of a row, so that their
@@ -169,24 +181,6 @@ unsafe fn steps_wide(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> (u
     (i, _mm256_movemask_ps(opaque) & 0x88 == 0x88)
 }
 
-/// `b` is a neighbour of `a`: beside, above or below it.
-#[inline(always)]
-fn corner_differ(steps: &Steps, a: i32, b: i32) -> bool {
-    let (first, flag) = if b == a + 1 {
-        (a, RIGHT)
-    } else if a == b + 1 {
-        (b, RIGHT)
-    } else {
-        debug_assert_eq!((a - b).abs(), steps.width);
-        (a.min(b), DOWN)
-    };
-    steps.flags[first as usize] & flag != 0
-}
-
-fn corner_same(steps: &Steps, a: i32, b: i32) -> bool {
-    !corner_differ(steps, a, b)
-}
-
 /// Blended pixels: where they belong and their values, in the order in which
 /// they are to be written, by bands of rows.
 struct Writes {
@@ -243,14 +237,14 @@ fn corner_up_left_count(
     let mut len = 1i32;
     loop {
         let ct = in_target - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
+        if buf.across(ct - 1) {
             core[0].start = (i + 1) as f32;
             core[0].end = (i + 1) as f32 - len as f32;
             core[0].fill = 1;
             break;
         }
         let ct = in_target - width - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
+        if buf.across(ct - 1) {
             core[0].start = (i + 1) as f32;
             core[0].end = (i + 1) as f32 - len as f32;
             if width - 2 > i
@@ -258,7 +252,7 @@ fn corner_up_left_count(
                 && height - 2 > j
                 && j > 2
                 && !recheck
-                && corner_differ(buf, ct - 1, ct - 1 - width)
+                && buf.down(ct - 1 - width)
             {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i - len;
@@ -294,7 +288,7 @@ fn corner_up_right_count(
 ) {
     let mut len = 0i32;
     let ct = in_target + width;
-    if corner_differ(buf, ct, ct + 1) && corner_same(buf, in_target + 1, in_target + 1 + width) {
+    if buf.across(ct) && !buf.down(in_target + 1) {
         core[1].length = 0;
         return;
     }
@@ -308,23 +302,17 @@ fn corner_up_right_count(
     }
     loop {
         let ct = in_target + len;
-        if corner_differ(buf, ct, ct + 1) {
+        if buf.across(ct) {
             core[1].start = (i + 1) as f32;
             core[1].end = (i + 1 + len) as f32;
             core[1].fill = 1;
             break;
         }
         let ct = in_target + width + len;
-        if corner_differ(buf, ct, ct + 1) {
+        if buf.across(ct) {
             core[1].start = (i + 1) as f32;
             core[1].end = (i + 1 + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
+            if width - 2 > i && i > 2 && height - 2 > j && j > 2 && !recheck && buf.across(ct) {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i + len;
                 let sj = j + 1;
@@ -359,9 +347,7 @@ fn corner_up_top_count(
 ) {
     let mut len = 0i32;
     let ct = in_target - 1;
-    if corner_differ(buf, ct, ct - width)
-        && corner_same(buf, in_target - width, in_target - 1 - width)
-    {
+    if buf.down(ct - width) && !buf.across(in_target - 1 - width) {
         core[2].length = 0;
         core[2].start = j as f32;
         core[2].end = core[2].start;
@@ -377,23 +363,17 @@ fn corner_up_top_count(
     }
     loop {
         let ct = in_target - len * width;
-        if corner_differ(buf, ct, ct - width) {
+        if buf.down(ct - width) {
             core[2].start = j as f32;
             core[2].end = (j - len) as f32;
             core[2].fill = 1;
             break;
         }
         let ct = in_target - len * width - 1;
-        if corner_differ(buf, ct, ct - width) {
+        if buf.down(ct - width) {
             core[2].start = j as f32;
             core[2].end = (j - len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
+            if width - 2 > i && i > 2 && height - 2 > j && j > 2 && !recheck && buf.across(ct) {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i - 1;
                 let sj = j - len;
@@ -429,14 +409,14 @@ fn corner_up_bottom_count(
     let mut len = 1i32;
     loop {
         let ct = in_target + (len - 1) * width;
-        if corner_differ(buf, ct, ct + width) {
+        if buf.down(ct) {
             core[3].start = j as f32;
             core[3].end = (j + len) as f32;
             core[3].fill = 1;
             break;
         }
         let ct = in_target + (len - 1) * width + 1;
-        if corner_differ(buf, ct, ct + width) {
+        if buf.down(ct) {
             core[3].start = j as f32;
             core[3].end = (j + len) as f32;
             if width - 2 > i
@@ -444,7 +424,7 @@ fn corner_up_bottom_count(
                 && height - 2 > j
                 && j > 2
                 && !recheck
-                && corner_differ(buf, ct + width, ct + width + 1)
+                && buf.across(ct + width)
             {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i + 1;
@@ -483,23 +463,17 @@ fn corner_down_left_count(
     let mut len = 1i32;
     loop {
         let ct = in_target - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
+        if buf.across(ct - 1) {
             core[0].start = (i + 1) as f32;
             core[0].end = (i + 1) as f32 - len as f32;
             core[0].fill = 1;
             break;
         }
         let ct = in_target + width - (len - 1);
-        if corner_differ(buf, ct, ct - 1) {
+        if buf.across(ct - 1) {
             core[0].start = (i + 1) as f32;
             core[0].end = (i + 1) as f32 - len as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct - 1, ct - 1 + width)
-            {
+            if width - 2 > i && i > 2 && height - 2 > j && j > 2 && !recheck && buf.down(ct - 1) {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i - len;
                 let sj = j + 1;
@@ -534,7 +508,7 @@ fn corner_down_right_count(
 ) {
     let mut len = 0i32;
     let ct = in_target - width;
-    if corner_differ(buf, ct, ct + 1) && corner_same(buf, ct + 1, ct + 1 + width) {
+    if buf.across(ct) && !buf.down(ct + 1) {
         core[1].length = 0;
         return;
     }
@@ -548,23 +522,17 @@ fn corner_down_right_count(
     }
     loop {
         let ct = in_target + len;
-        if corner_differ(buf, ct, ct + 1) {
+        if buf.across(ct) {
             core[1].start = (i + 1) as f32;
             core[1].end = (i + 1 + len) as f32;
             core[1].fill = 1;
             break;
         }
         let ct = in_target - width + len;
-        if corner_differ(buf, ct, ct + 1) {
+        if buf.across(ct) {
             core[1].start = (i + 1) as f32;
             core[1].end = (i + 1 + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
+            if width - 2 > i && i > 2 && height - 2 > j && j > 2 && !recheck && buf.across(ct) {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i + len;
                 let sj = j - 1;
@@ -600,14 +568,14 @@ fn corner_down_top_count(
     let mut len = 1i32;
     loop {
         let ct = in_target - (len - 1) * width;
-        if corner_differ(buf, ct, ct - width) {
+        if buf.down(ct - width) {
             core[2].start = j as f32;
             core[2].end = (j - len) as f32;
             core[2].fill = 1;
             break;
         }
         let ct = in_target - (len - 1) * width + 1;
-        if corner_differ(buf, ct, ct - width) {
+        if buf.down(ct - width) {
             core[2].start = j as f32;
             core[2].end = (j - len) as f32;
             if width - 2 > i
@@ -615,7 +583,7 @@ fn corner_down_top_count(
                 && height - 2 > j
                 && j > 2
                 && !recheck
-                && corner_differ(buf, ct - width, ct - width + 1)
+                && buf.across(ct - width)
             {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i + 1;
@@ -651,7 +619,7 @@ fn corner_down_bottom_count(
 ) {
     let mut len = 0i32;
     let ct = in_target - 1;
-    if corner_differ(buf, ct, ct + width) && corner_same(buf, ct + width, ct + 1 + width) {
+    if buf.down(ct) && !buf.across(ct + width) {
         core[3].length = 0;
         return;
     }
@@ -665,23 +633,17 @@ fn corner_down_bottom_count(
     }
     loop {
         let ct = in_target + (len - 1) * width;
-        if corner_differ(buf, ct, ct + width) {
+        if buf.down(ct) {
             core[3].start = j as f32;
             core[3].end = (j + len) as f32;
             core[3].fill = 1;
             break;
         }
         let ct = in_target + len * width - 1;
-        if corner_differ(buf, ct, ct + width) {
+        if buf.down(ct) {
             core[3].start = j as f32;
             core[3].end = (j + len) as f32;
-            if width - 2 > i
-                && i > 2
-                && height - 2 > j
-                && j > 2
-                && !recheck
-                && corner_differ(buf, ct, ct + 1)
-            {
+            if width - 2 > i && i > 2 && height - 2 > j && j > 2 && !recheck && buf.across(ct) {
                 let mut sc = [CornerRun::default(); 4];
                 let si = i - 1;
                 let sj = j + len;
