@@ -26,14 +26,61 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use ae_kuwahara::sector::orientations;
+use ae_plugin_kit::parallel::{for_each_row_range, new_rows};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_arch = "x86_64")]
+pub mod x4;
 
 /// Length of one tracing step, in rendered pixels.
 pub const STEP: f64 = 0.5;
+
+/// How far the squared length of a unit vector may be from 1.
+const UNIT_ERROR: f64 = 1.0 / (1u64 << 49) as f64;
+
+/// `at(i)` for every pixel `i` of a `width x height` image, surrounded by a
+/// border of one repeated pixel: `(width + 2) * (height + 2)` values.
+pub fn bordered<T: Copy + Send + Pod>(
+    width: usize,
+    height: usize,
+    workers: usize,
+    at: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let stride = width + 2;
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    // SAFETY: every element is written, and `T` has no invalid bit patterns.
+    unsafe {
+        new_rows(stride * (height + 2), stride, 16, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                let y = ((y0 + dy).clamp(1, height) - 1) * width;
+                for (x, v) in row[1..=width].iter_mut().enumerate() {
+                    *v = at(y + x);
+                }
+                row[0] = row[1];
+                row[width + 1] = row[width];
+            }
+        })
+    }
+}
+
+/// Types [`bordered`] may leave unset until it writes them.
+///
+/// # Safety
+/// Every bit pattern must be valid.
+pub unsafe trait Pod {}
+// SAFETY: floats and arrays of them.
+unsafe impl Pod for f32 {}
+unsafe impl Pod for [f32; 4] {}
+unsafe impl Pod for [f64; 2] {}
 
 /// A unit tangent vector per pixel of a `width x height` image (row-major).
 pub struct TangentField {
     width: usize,
     height: usize,
+    /// The vectors with a border of one repeated pixel (see [`bordered`]), so
+    /// that the pixels of a bilinear sample need no clamping.
     t: Vec<[f64; 2]>,
     /// Whether every tangent is a unit vector (within rounding). True for
     /// fields built from an image (the tensor eigenvector code only returns
@@ -57,7 +104,7 @@ impl TangentField {
         Self {
             width,
             height,
-            t: o.into_iter().map(|o| [o.c, o.s]).collect(),
+            t: bordered(width, height, workers, |i| [o[i].c, o[i].s]),
             unit: true,
         }
     }
@@ -68,7 +115,7 @@ impl TangentField {
         Self {
             width,
             height,
-            t,
+            t: bordered(width, height, 1, |i| t[i]),
             unit: false,
         }
     }
@@ -96,7 +143,22 @@ impl TangentField {
     /// The tangent of pixel `i`.
     #[inline]
     pub fn get(&self, i: usize) -> [f64; 2] {
-        self.t[i]
+        self.t[(i / self.width + 1) * (self.width + 2) + i % self.width + 1]
+    }
+
+    /// Whether every tangent has length 1 within a few ulp, so that every
+    /// step of a streamline is [`STEP`] within a few ulp too.
+    pub fn is_unit(&self, workers: usize) -> bool {
+        let stride = self.width + 2;
+        let bad = AtomicBool::new(false);
+        for_each_row_range(self.t.len() / stride, workers, |rows| {
+            let near = |t: &[f64; 2]| (t[0] * t[0] + t[1] * t[1] - 1.0).abs() <= UNIT_ERROR;
+            let row = |y: usize| &self.t[y * stride..(y + 1) * stride];
+            if !rows.map(row).all(|r| r.iter().all(near)) {
+                bad.store(true, Ordering::Relaxed);
+            }
+        });
+        !bad.into_inner()
     }
 
     /// The tangent at `(x, y)`, interpolated bilinearly and pointing the way
@@ -125,7 +187,7 @@ impl TangentField {
         let (idx, w) = bilinear(self.width, self.height, x, y);
         let (mut u, mut v) = (0.0, 0.0);
         for k in 0..4 {
-            let t = align(self.t[idx[k]]);
+            let t = align(self.get(idx[k]));
             u += w[k] * t[0];
             v += w[k] * t[1];
         }
@@ -133,7 +195,7 @@ impl TangentField {
         if len > 0.0 {
             [u / len, v / len]
         } else {
-            align(self.t[nearest])
+            align(self.get(nearest))
         }
     }
 }

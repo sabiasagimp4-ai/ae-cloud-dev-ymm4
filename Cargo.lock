@@ -34,6 +34,7 @@ name = "ae_flow"
 version = "0.1.0"
 dependencies = [
  "ae_kuwahara",
+ "ae_plugin_kit",
 ]
 
 [[package]]
