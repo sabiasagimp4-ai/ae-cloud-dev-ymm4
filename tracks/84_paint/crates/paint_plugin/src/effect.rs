@@ -114,6 +114,8 @@ mod flow;
 mod frame;
 #[path = "raster.rs"]
 mod raster;
+#[path = "relief.rs"]
+mod relief;
 #[path = "segment.rs"]
 mod segment;
 #[path = "steps.rs"]
@@ -124,7 +126,7 @@ mod windows;
 use axes::Framed;
 use blur::{blurred, Blur, SIDE};
 use flow::{Flow, Swirl};
-use raster::{dist2_to_segment, Strokes};
+use raster::Strokes;
 #[cfg(test)]
 use segment::segment;
 
@@ -616,7 +618,24 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
 /// Separable Gaussian blur of a single plane, edge-clamped
 /// (scipy's mode "nearest"). Sigma 0 is the identity.
 fn gauss_plane(plane: &[f32], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<f32> {
-    gauss_map(w, h, sigma, workers, |i| [plane[i]], |v| v[0])
+    let kernel = if sigma <= 0.0 {
+        vec![]
+    } else {
+        gaussian_kernel(sigma)
+    };
+    if kernel.is_empty() || kernel.len() > 49 {
+        return gauss_map(w, h, sigma, workers, |i| [plane[i]], |v| v[0]);
+    }
+    // SAFETY: numbers, all written.
+    unsafe {
+        blurred::<1, f32>(
+            (w, h),
+            &kernel,
+            workers,
+            |y, x, out| out.copy_from_slice(&plane[y * w + x..][..out.len()]),
+            |_, _, sums, out| out.copy_from_slice(sums),
+        )
+    }
 }
 
 /// [`gauss_plane`] for an RGB field — per channel, with the
@@ -971,173 +990,6 @@ fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> V
 // ---------------------------------------------------------------------------
 // Paint Texture (Hertzmann 2002)
 
-/// Deposits the strokes' heights into the height field: the
-/// nested brush profile (widest = faintest, drawn widest
-/// first) plus the end discs, modulated by the grain; where
-/// the profile is visible the new height is
-/// profile · hscale + 0.45 · existing (paint builds up).
-fn deposit_heights(
-    strokes: &[Stroke],
-    w: usize,
-    h: usize,
-    grain: impl Fn(usize) -> f32 + Sync,
-    workers: usize,
-) -> Vec<f32> {
-    const BAND: usize = 16;
-    // Strokes per band of rows, in order: every row has one thread.
-    let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(BAND)];
-    for (i, st) in strokes.iter().enumerate() {
-        let lo = st.pts.iter().fold(f64::INFINITY, |m, p| m.min(p.1)) - st.r - 1.0;
-        let hi = st.pts.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.1)) + st.r + 1.0;
-        if hi < 0.0 || lo >= h as f64 {
-            continue;
-        }
-        for band in &mut bands[lo.max(0.0) as usize / BAND..=(hi as usize).min(h - 1) / BAND] {
-            band.push(i as u32);
-        }
-    }
-    let mut hmap = vec![0.0f32; w * h];
-    par_rows(&mut hmap, w, BAND, workers, |first, rows| {
-        // Squared distance to the stroke, where one has been near. Single
-        // precision tells on which side of a brush edge nearly every
-        // pixel is; the few in doubt are measured again.
-        let mut near = vec![f32::INFINITY; w];
-        for &i in &bands[first / BAND] {
-            let Stroke { pts, r } = &strokes[i as usize];
-            let r = *r;
-            let reach = r + 1.0;
-            let hscale = (0.55 + 0.05 * r) as f32;
-            let ends = [pts[0], pts[pts.len() - 1]];
-            let end_r = r * 0.95;
-            let halves = [(2.0f64, 80u8), (1.45, 140), (0.95, 195), (0.45, 255)]
-                .map(|(wf, val)| (((wf * r) as i64).max(1) as f64 / 2.0, val));
-            let exact = |px: f64, py: f64| {
-                let d = pts
-                    .windows(2)
-                    .map(|s| dist2_to_segment(px, py, s[0].0, s[0].1, s[1].0, s[1].1))
-                    .fold(f64::INFINITY, f64::min)
-                    .sqrt();
-                halves
-                    .iter()
-                    .fold(0u8, |v, &(half, val)| if d <= half { val } else { v })
-            };
-            let edges = halves.map(|(half, val)| ((half * half) as f32, val));
-            let doubt = 1e-3 * (reach * reach) as f32;
-            for (dy, row) in rows.chunks_mut(w).enumerate() {
-                let y = first + dy;
-                let py = y as f64;
-                let (mut lo, mut hi) = (w, 0);
-                for s in pts.windows(2) {
-                    let ((ax, ay), (bx, by)) = (s[0], s[1]);
-                    if py < ay.min(by) - reach || py > ay.max(by) + reach {
-                        continue;
-                    }
-                    let x0 = (ax.min(bx) - reach).max(0.0) as usize;
-                    let x1 = ((ax.max(bx) + reach).max(0.0) as usize + 1).min(w);
-                    if x0 >= x1 {
-                        continue;
-                    }
-                    (lo, hi) = (lo.min(x0), hi.max(x1));
-                    // Relative to a, so that nothing large is squared.
-                    let (dx, dy) = ((bx - ax) as f32, (by - ay) as f32);
-                    let (ox, oy) = ((x0 as f64 - ax) as f32, (py - ay) as f32);
-                    let len2 = dx * dx + dy * dy;
-                    let inv = if len2 > 0.0 { 1.0 / len2 } else { 0.0 };
-                    with_avx2(|| {
-                        for (k, d) in near[x0..x1].iter_mut().enumerate() {
-                            let qx = ox + k as i32 as f32;
-                            let t = ((qx * dx + oy * dy) * inv).clamp(0.0, 1.0);
-                            let (ex, ey) = (qx - t * dx, oy - t * dy);
-                            *d = d.min(ex * ex + ey * ey);
-                        }
-                    });
-                }
-                for x in lo..hi {
-                    let d = std::mem::replace(&mut near[x], f32::INFINITY);
-                    let px = x as f64;
-                    let mut v = 0u8;
-                    let mut close = false;
-                    for (edge, val) in edges {
-                        close |= (d - edge).abs() < doubt;
-                        if d <= edge {
-                            v = val;
-                        }
-                    }
-                    if close {
-                        v = exact(px, py);
-                    }
-                    for &(ex, ey) in &ends {
-                        let (dx, dy) = (px - ex, py - ey);
-                        if dx * dx + dy * dy <= end_r * end_r {
-                            v = 195;
-                        }
-                    }
-                    if v == 0 {
-                        continue;
-                    }
-                    let prof = (v as f32 / 255.0) * grain(y * w + x);
-                    if prof > 0.01 {
-                        row[x] = prof * hscale + 0.45 * row[x];
-                    }
-                }
-            }
-        }
-    });
-    hmap
-}
-
-/// Light the painting from the height field (the
-/// prototype's `_shade_relief`): normals from the smoothed
-/// height gradient, fixed directional light, diffuse +
-/// Blinn specular (the ^26 by repeated squaring — pure IEEE
-/// multiplication, identical on every platform).
-#[allow(clippy::too_many_arguments)]
-fn shade_relief(
-    colour: &[u32],
-    height: &[f32],
-    w: usize,
-    h: usize,
-    strength: f32,
-    ambient: f32,
-    kd: f32,
-    ks: f32,
-    workers: usize,
-) -> Vec<Rgb> {
-    let hs = gauss_plane(height, w, h, 0.7, workers);
-    let l = {
-        let v = [-0.5f64, -0.72, 0.48];
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        [v[0] / n, v[1] / n, v[2] / n]
-    };
-    let hv = {
-        let v = [l[0], l[1], l[2] + 1.0];
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        [v[0] / n, v[1] / n, v[2] / n]
-    };
-    per_pixel(w * h, w, workers, |i| {
-        let [gx, gy] = gradient_at(&hs, w, h, i % w, i / w);
-        let (mut nx, mut ny, mut nz) = (-gx * strength, -gy * strength, 1.0f32);
-        let nl = (nx * nx + ny * ny + nz * nz).sqrt();
-        nx /= nl;
-        ny /= nl;
-        nz /= nl;
-        let diff = (nx * l[0] as f32 + ny * l[1] as f32 + nz * l[2] as f32).clamp(0.0, 1.0);
-        let ndh = (nx * hv[0] as f32 + ny * hv[1] as f32 + nz * hv[2] as f32).clamp(0.0, 1.0);
-        let p2 = ndh * ndh;
-        let p4 = p2 * p2;
-        let p8 = p4 * p4;
-        let p16 = p8 * p8;
-        let spec = p16 * p8 * p2; // ndh^26
-        let light = ambient + kd * diff;
-        let c = unpack(colour[i]);
-        [
-            (c[0] * light + ks * spec).clamp(0.0, 1.0),
-            (c[1] * light + ks * spec).clamp(0.0, 1.0),
-            (c[2] * light + ks * spec).clamp(0.0, 1.0),
-        ]
-    })
-}
-
 /// Mode::PaintTexture — the 1998 painting re-struck as an
 /// impasto relief. The Relief parameter interpolates the
 /// prototype's two documented lightings: at 1 the default
@@ -1167,27 +1019,22 @@ fn paint_texture(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) 
         1.1,
         workers,
     );
-    let (mn, mx) = (noise.min, noise.max);
-    let grain = |i: usize| 0.8 + 0.4 * (noise.field[i] - mn) / (mx - mn + 1e-9);
-    let hmap = deposit_heights(&strokes, w, h, grain, workers);
-    let relief = s.relief;
-    let t = (relief - 1.0).clamp(0.0, 1.0);
-    let strength = if relief <= 1.0 {
-        2.3 * relief
+    let heights = relief::heights(&strokes, w, h, &noise, workers);
+    let heights = gauss_plane(&heights, w, h, 0.7, workers);
+    let height = s.relief;
+    let t = (height - 1.0).clamp(0.0, 1.0);
+    let strength = if height <= 1.0 {
+        2.3 * height
     } else {
-        2.3 + 2.9 * (relief - 1.0)
+        2.3 + 2.9 * (height - 1.0)
     };
-    shade_relief(
-        &canvas.px,
-        &hmap,
-        w,
-        h,
+    let light = relief::Light {
         strength,
-        0.42 - 0.12 * t,
-        0.85 + 0.20 * t,
-        0.33 + 0.29 * t,
-        workers,
-    )
+        ambient: 0.42 - 0.12 * t,
+        diffuse: 0.85 + 0.20 * t,
+        specular: 0.33 + 0.29 * t,
+    };
+    relief::shade(&canvas.px, &heights, w, h, &light, workers)
 }
 
 // ---------------------------------------------------------------------------
