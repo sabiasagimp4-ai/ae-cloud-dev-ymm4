@@ -142,11 +142,18 @@ pub fn render_with_workers(
     let region = region.clipped(w, h);
     let lambdas: [f64; 3] = std::array::from_fn(|c| s.lambda(c));
     if region.is_empty() || lambdas.iter().all(|&l| l == 0.0) {
-        let mut out = input.crop(region);
-        for p in &mut out.pixels {
-            *p = p.map(finite_or_zero);
-        }
-        return out;
+        let rows = |first: usize, out: &mut [[f32; 4]]| {
+            for (r, out) in out.chunks_exact_mut(region.width).enumerate() {
+                let at = region.input_index(w, 0, first + r);
+                for (q, p) in out.iter_mut().zip(&input.pixels[at..]) {
+                    *q = p.map(finite_or_zero);
+                }
+            }
+        };
+        let len = region.width * region.height;
+        // SAFETY: `rows` writes every pixel and reads none.
+        let out = unsafe { new_rows(len, region.width.max(1), ROWS, workers, rows) };
+        return Image::new(region.width, region.height, out);
     }
 
     let opaque = input.pixels.iter().all(|&p| alpha(p) == 1.0);
