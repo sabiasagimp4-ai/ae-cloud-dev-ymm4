@@ -1,0 +1,14 @@
+namespace spectral
+
+// Cache the horizontal interpolation for both neighbouring output rows.
+@export("fx_horizontal") pub fn horizontal(
+    src: [f32], left: [u64], t: [f64], r: f64, g: f64, b: f64, mut dst: [f64]) -> i32 {
+    for i in 0..dst.len() {
+        let x = left[i] * 4
+        let y = if x + 4 < src.len() { x + 4 } else { x }
+        let a = r * src[x].to_f64() + g * src[x+1].to_f64() + b * src[x+2].to_f64()
+        let c = r * src[y].to_f64() + g * src[y+1].to_f64() + b * src[y+2].to_f64()
+        dst[i] = a * (1.0 - t[i]) + c * t[i]
+    }
+    0
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "spectral"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

@@ -17,12 +17,12 @@ import cases
 ROOT = Path(__file__).resolve().parents[2]
 BEGIN, END = "<!-- speed:begin -->", "<!-- speed:end -->"
 HOW = """1920×1080 の写真（`docs/images/original.jpg`）1 枚を BGRA8 で処理した時間（ms、中央値）。
-BGRA8 と内部形式の変換を含む DLL 呼び出し全体の時間で、Intel Xeon 2.1 GHz の 4 スレッドで計測。
-倍率は「旧 Rust ÷ 新 Rust」。どのパターンも出力は旧版と 1 バイトも違わない。"""
+BGRA8 と内部形式の変換を含む DLL 呼び出し全体の時間で、AMD EPYC 9V74（Linux、CPU 0・1 に固定）の 2 スレッドで計測。
+倍率は「旧 Rust ÷ 新 Rust」。各パターンで BGRA8 と RGBA32F の計 7 入力を旧版とバイト比較。"""
 
 
 def ms(v):
-    return f"{v:.1f}" if v < 100 else f"{v:.0f}"
+    return f"{v:.2f}"
 
 
 def table(rows):
@@ -55,8 +55,8 @@ def main():
     results = {t: data[t] for t in cases.EFFECTS if t in data}
     rows = [r for v in results.values() for r in v]
     doc = [
-        "# 速度: 書き直し前と後\n",
-        "全エフェクトの計算の中心を Rust → [Blood](../blood/README.md) → Rust と書き直した前後の比較です。\n",
+        "# 速度（書き直し前と後）\n",
+        "計測済みのエフェクトについて、計算の中心を Rust → [Blood](../blood/README.md) → Rust と書き直した前後の比較です。\n",
         HOW + "\n",
         "- **旧 Rust**: 書き直し前（コミット `0b223c4`）",
         "- **Blood**: 旧 Rust の重い計算だけを Blood 版に差し替えたもの（設計の途中段階。配布はしない）",

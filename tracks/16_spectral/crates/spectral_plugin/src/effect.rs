@@ -73,13 +73,6 @@ fn srgb_to_linear(v: f32) -> f32 {
     x.clamp(-(MAX_LINEAR as f64), MAX_LINEAR as f64) as f32
 }
 
-/// Encode linear light held in f64: clamp to the working range,
-/// then the shared plain pair (its negative clip is a no-op here).
-fn linear_to_srgb(v: f64) -> f32 {
-    let v = v.clamp(0.0, MAX_LINEAR as f64) as f32;
-    ae_plugin_kit::imaging::linear_to_srgb(v)
-}
-
 /// Camera RGB response at wavelength index `k`, using the prototype's
 /// Gaussian sensitivity curves (red 605/55, green 535/48, blue 460/42 nm).
 pub(crate) fn response(k: usize) -> [f64; 3] {
@@ -165,9 +158,7 @@ impl Sampler<'_> {
         };
         let lerp = |a: f64, b: f64, t: f64| a * (1.0 - t) + b * t;
         let bilinear = |[a, b, c, d]: [f64; 4]| lerp(lerp(a, b, tx), lerp(c, d, tx), ty);
-        if self.opaque {
-            return bilinear(source.map(project));
-        }
+
         let coverage = bilinear(source.map(|pixel| pixel[3] as f64));
         if coverage > 0.0 {
             bilinear(source.map(|pixel| project(pixel) * pixel[3] as f64)) / coverage
@@ -177,6 +168,69 @@ impl Sampler<'_> {
     }
 }
 
+fn horizontal(src: &[[f32; 4]], left: &[usize], t: &[f64], [r, g, b]: [f64; 3], dst: &mut [f64]) {
+    let project = |p: [f32; 4]| r * p[0] as f64 + g * p[1] as f64 + b * p[2] as f64;
+    for ((out, &i), &t) in dst.iter_mut().zip(left).zip(t) {
+        *out = project(src[i]) * (1. - t) + project(src[(i + 1).min(src.len() - 1)]) * t;
+    }
+}
+
+struct BandRows {
+    left: Vec<usize>,
+    t: Vec<f64>,
+    rows: [Vec<f64>; 2],
+    tags: [usize; 2],
+}
+
+impl BandRows {
+    fn new(region: Region, w: usize, cx: f64, scale: f64) -> Self {
+        let (left, t) = (region.x..region.x + region.width)
+            .map(|x| {
+                let u = (cx + (x as f64 - cx) / scale).clamp(0.0, (w - 1) as f64);
+                let i = u.floor() as usize;
+                (i, u - i as f64)
+            })
+            .unzip();
+        Self {
+            left,
+            t,
+            rows: std::array::from_fn(|_| vec![0.; region.width]),
+            tags: [usize::MAX; 2],
+        }
+    }
+
+    fn accumulate(&mut self, sampler: &Sampler, y: f64, response: [f64; 3], sums: &mut [[f64; 3]]) {
+        let y = y.clamp(0., (sampler.height - 1) as f64);
+        let top = y.floor() as usize;
+        let bottom = (top + 1).min(sampler.height - 1);
+        let t = y - top as f64;
+        // Adjacent rows occupy different slots even when scaling skips a row.
+        for j in [top, bottom] {
+            let slot = j % 2;
+            if self.tags[slot] != j {
+                let start = j * sampler.width;
+                horizontal(
+                    &sampler.linear[start..start + sampler.width],
+                    &self.left,
+                    &self.t,
+                    response,
+                    &mut self.rows[slot],
+                );
+                self.tags[slot] = j;
+            }
+        }
+        for ((sum, &a), &b) in sums
+            .iter_mut()
+            .zip(&self.rows[top % 2])
+            .zip(&self.rows[bottom % 2])
+        {
+            let v = a * (1. - t) + b * t;
+            for c in 0..3 {
+                sum[c] += v * response[c];
+            }
+        }
+    }
+}
 pub fn render(settings: Settings, input: &Image) -> Image {
     render_region(settings, input, Region::full(input.width, input.height))
 }
@@ -198,18 +252,31 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
         }
         return output;
     }
-    let linear: Vec<[f32; 4]> = input
-        .pixels
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-                finite_or_zero(p[3]).clamp(0.0, 1.0),
-            ]
-        })
-        .collect();
+    // Match decoded byte values by bits so HDR and negative zero keep the original path.
+    let table: [(u32, f32); 256] = std::array::from_fn(|i| {
+        let x = i as f32 / 255.;
+        (x.to_bits(), srgb_to_linear(x))
+    });
+    let decode = |x: f32| {
+        let (key, value) = table[(x * 255. + 0.5) as u8 as usize];
+        if key == x.to_bits() {
+            value
+        } else {
+            srgb_to_linear(x)
+        }
+    };
+    let mut linear = vec![[0.; 4]; w * h];
+    let workers = workers_for(linear.len(), DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    for_each_row_chunk(&mut linear, w, workers, |first, rows| {
+        for (out, p) in rows.iter_mut().zip(&input.pixels[first * w..]) {
+            *out = [
+                decode(p[0]),
+                decode(p[1]),
+                decode(p[2]),
+                finite_or_zero(p[3]).clamp(0., 1.),
+            ];
+        }
+    });
     let resp: [[f64; 3]; BAND_COUNT] = std::array::from_fn(response);
     let inv = normal_inverse(&resp);
     let sampler = Sampler {
@@ -224,32 +291,57 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
     let mut out = vec![[0.0f32; 4]; region.width * region.height];
     let workers = workers_for(out.len(), DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
     for_each_row_chunk(&mut out, region.width, workers, |first, rows| {
+        let mut bands: Vec<_> = if sampler.opaque {
+            scales
+                .iter()
+                .map(|&scale| BandRows::new(region, w, cx, scale))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut rgb = vec![0.0; region.width * 3];
+        let mut sums = vec![[0.; 3]; region.width];
         for (dy, row) in rows.chunks_exact_mut(region.width).enumerate() {
             let y = region.y + first + dy;
             let dy = y as f64 - cy;
-            for (ox, pixel) in row.iter_mut().enumerate() {
+            sums.fill([0.; 3]);
+            for ((band, &scale), &response) in bands.iter_mut().zip(&scales).zip(&resp) {
+                band.accumulate(&sampler, cy + dy / scale, response, &mut sums);
+            }
+            for (ox, pixel) in rgb.chunks_exact_mut(3).enumerate() {
                 let x = region.x + ox;
                 let src = y * w + x;
                 let dx = x as f64 - cx;
-                let mut response_sum = [0.0f64; 3];
-                for (&scale, &response) in scales.iter().zip(&resp) {
-                    let value = sampler.sample_band(
-                        cx + dx / scale,
-                        cy + dy / scale,
-                        response,
-                        linear[src],
-                    );
-                    for (sum, weight) in response_sum.iter_mut().zip(response) {
-                        *sum += value * weight;
+                let mut response_sum = sums[ox];
+                if !sampler.opaque {
+                    for (&scale, &response) in scales.iter().zip(&resp) {
+                        let value = sampler.sample_band(
+                            cx + dx / scale,
+                            cy + dy / scale,
+                            response,
+                            linear[src],
+                        );
+                        for (sum, weight) in response_sum.iter_mut().zip(response) {
+                            *sum += value * weight;
+                        }
                     }
                 }
                 let [r, g, b] = inv.map(|row| {
                     let v = row[0] * response_sum[0]
                         + row[1] * response_sum[1]
                         + row[2] * response_sum[2];
-                    linear_to_srgb(v)
+                    v.clamp(0.0, MAX_LINEAR as f64) as f32
                 });
-                *pixel = [r, g, b, finite_or_zero(input.pixels[src][3])];
+                pixel.copy_from_slice(&[r, g, b]);
+            }
+            ae_plugin_kit::imaging::linear_to_srgb_slice(&mut rgb);
+            for (ox, (pixel, c)) in row.iter_mut().zip(rgb.chunks_exact(3)).enumerate() {
+                *pixel = [
+                    c[0],
+                    c[1],
+                    c[2],
+                    finite_or_zero(input.pixels[y * w + region.x + ox][3]),
+                ];
             }
         }
     });
