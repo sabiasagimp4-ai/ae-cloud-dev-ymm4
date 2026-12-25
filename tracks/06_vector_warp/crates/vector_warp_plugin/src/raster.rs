@@ -10,11 +10,13 @@
 //! crossings computed the same way for every polygon, so two polygons that
 //! share an edge split its sub-samples exactly between them.
 
+use std::borrow::Cow;
+
+use super::kernels::{self, Columns, Plane};
 use super::shape_ops::{CopyMap, MergeMode};
 use super::trace::{Anchor, Pt};
-use ae_plugin_kit::parallel::par_rows;
+use ae_plugin_kit::parallel::{new_rows, par_map};
 use ae_plugin_kit::pixels::Rgba;
-use std::collections::BTreeMap;
 
 pub const SS: usize = 4;
 
@@ -38,7 +40,7 @@ pub struct Shading<'a> {
 const BAND: usize = 8;
 const SUB_ROWS: usize = BAND * SS;
 
-pub struct Poly {
+pub struct Poly<'a> {
     pub rank: u32,
     /// Merge Paths group (0 = none): polygons of one group are combined.
     pub group: u32,
@@ -47,16 +49,16 @@ pub struct Poly {
     /// turned inside out is not drawn (the sign of the outline's own area
     /// decides which direction counts; see `positive_winding`).
     pub sign: i32,
-    pub pts: Vec<Pt>,
+    pub pts: Cow<'a, [Pt]>,
 }
 
-impl Poly {
-    pub fn new(rank: u32, pts: Vec<Pt>) -> Self {
+impl<'a> Poly<'a> {
+    pub fn new(rank: u32, pts: impl Into<Cow<'a, [Pt]>>) -> Self {
         Self {
             rank,
             group: 0,
             sign: 0,
-            pts,
+            pts: pts.into(),
         }
     }
 
@@ -164,151 +166,439 @@ pub fn rasterize_merged(
     shading: Option<&Shading>,
     workers: usize,
 ) -> Vec<Rgba> {
-    let mut out = vec![[0.0f32; 4]; w * h];
     if w == 0 || h == 0 {
-        return out;
+        return Vec::new();
     }
-    let mut plain: Vec<usize> = Vec::new();
-    let mut by_group: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, p) in polys.iter().enumerate() {
-        if merge == MergeMode::Off || p.group == 0 {
-            plain.push(i);
+    // What any path of a group covers, at the rank of the topmost: that is the
+    // same as painting all of them in rising rank.
+    let merge = if merge == MergeMode::Add {
+        MergeMode::Off
+    } else {
+        merge
+    };
+    let bands = h.div_ceil(BAND);
+    let scan: Vec<ScanPoly> = in_blocks(polys.len(), workers, |i| ScanPoly::new(&polys[i], h * SS));
+    // Painted in rising rank; group by group for Merge Paths.
+    let mut order: Vec<u32> = (0..polys.len() as u32).collect();
+    let group_of = |i: u32| {
+        if merge == MergeMode::Off {
+            0
         } else {
-            by_group.entry(p.group).or_default().push(i);
+            polys[i as usize].group
         }
-    }
-    let groups: Vec<(Vec<usize>, u32)> = by_group
-        .into_values()
-        .map(|m| {
-            let low = m.iter().map(|&i| polys[i].rank).min().unwrap_or(0);
-            (m, low)
-        })
-        .collect();
-    let scan: Vec<_> = polys.iter().map(|p| ScanPoly::new(p, h * SS)).collect();
-    plain.sort_unstable_by_key(|&i| polys[i].rank);
-    let mut plain_bands = vec![Vec::new(); h.div_ceil(BAND)];
-    for i in plain {
-        for band in &mut plain_bands[scan[i].bands.clone()] {
-            band.push(i);
+    };
+    order.sort_by_key(|&i| (group_of(i), polys[i as usize].rank));
+    let by_band = Lists::new(bands, || {
+        order
+            .iter()
+            .flat_map(|&i| scan[i as usize].bands.clone().map(move |b| (b, i)))
+    });
+    // Per group its number of paths and its lowest rank.
+    let groups = if merge == MergeMode::Off {
+        Vec::new()
+    } else {
+        let mut groups =
+            vec![(0u32, u32::MAX); order.last().map_or(0, |&i| group_of(i) as usize) + 1];
+        for p in polys {
+            let g = &mut groups[p.group as usize];
+            *g = (g.0 + 1, g.1.min(p.rank));
         }
-    }
+        groups
+    };
+    let plane = CopyMap::default();
+    let shade = Shade::new(
+        w,
+        colors,
+        shading.map_or(&[], |s| s.grads),
+        shading.map_or(&plane, |s| s.map),
+    );
     let block_rows = if workers == 1 { h } else { 4 * BAND };
-    par_rows(&mut out, w, block_rows, workers, |first_row, chunk| {
-        let rows = chunk.len() / w;
-        let sw = w * SS;
-        let cells = SUB_ROWS * sw;
-        let mut z = vec![0u32; cells];
-        let (mut cnt, mut top, mut has_low) = if groups.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new())
+    // SAFETY: every pixel is written (`resolve_row`), none is read.
+    unsafe {
+        new_rows(w * h, w, block_rows, workers, |first_row, chunk| {
+            let sw = w * SS;
+            let mut canvas = Canvas::new(sw);
+            let mut hits: [Vec<u32>; SUB_ROWS] = std::array::from_fn(|_| Vec::new());
+            let mut merging = Merging::default();
+            for (b, rows) in chunk.chunks_mut(BAND * w).enumerate() {
+                let band = first_row / BAND + b;
+                let sub_rows = rows.len() / w * SS;
+                let members = by_band.get(band);
+                canvas.clear();
+                let mut paint = |canvas: &mut Canvas, i: u32| {
+                    let (poly, scan) = (&polys[i as usize], &scan[i as usize]);
+                    fill(poly, scan, band, sub_rows, sw, &mut hits, |row, a, b| {
+                        canvas.paint(row, a, b, poly.rank);
+                    });
+                };
+                if merge == MergeMode::Off {
+                    for &i in members {
+                        paint(&mut canvas, i);
+                    }
+                } else {
+                    merging.spans.clear();
+                    for part in members.chunk_by(|&a, &b| group_of(a) == group_of(b)) {
+                        let group = group_of(part[0]);
+                        for &i in part {
+                            let (poly, scan) = (&polys[i as usize], &scan[i as usize]);
+                            fill(poly, scan, band, sub_rows, sw, &mut hits, |row, a, b| {
+                                merging.add(row, a, b, poly.rank);
+                            });
+                        }
+                        let (count, low) = groups[group as usize];
+                        let mode = if group == 0 { MergeMode::Off } else { merge };
+                        merging.combine(mode, count, low);
+                    }
+                    // The groups are stacked by the ranks that are left.
+                    merging.spans.sort_unstable();
+                    for &(rank, row, a, b) in &merging.spans {
+                        canvas.paint(row as usize, a as usize, b as usize, rank);
+                    }
+                }
+                for (r, line) in rows.chunks_mut(w).enumerate() {
+                    let y = band * BAND + r;
+                    let back = if backing.is_empty() {
+                        backing
+                    } else {
+                        &backing[y * w..][..w]
+                    };
+                    shade.resolve_row(&canvas, r * SS, y, back, line);
+                }
+            }
+        })
+    }
+}
+
+/// `f(0) .. f(n - 1)` in order, in blocks: for many cheap items.
+pub fn in_blocks<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let per = n.div_ceil(8 * ae_plugin_kit::pool::pieces(workers)).max(1);
+    let parts = par_map(n.div_ceil(per), workers, |b| {
+        (b * per..((b + 1) * per).min(n))
+            .map(&f)
+            .collect::<Vec<T>>()
+    });
+    let mut out = Vec::with_capacity(n);
+    for p in parts {
+        out.extend(p);
+    }
+    out
+}
+
+/// Lists of numbers, end to end in one buffer.
+#[derive(Default)]
+struct Lists {
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Lists {
+    /// `n` lists from pairs (list, item), which are gone through twice.
+    fn new<I: Iterator<Item = (usize, u32)>>(n: usize, pairs: impl Fn() -> I) -> Self {
+        let mut starts = vec![0u32; n + 1];
+        for (l, _) in pairs() {
+            starts[l + 1] += 1;
+        }
+        for l in 0..n {
+            starts[l + 1] += starts[l];
+        }
+        let mut items = vec![0u32; starts[n] as usize];
+        let mut at = starts.clone();
+        for (l, item) in pairs() {
+            items[at[l] as usize] = item;
+            at[l] += 1;
+        }
+        Self { starts, items }
+    }
+
+    fn get(&self, l: usize) -> &[u32] {
+        &self.items[self.starts[l] as usize..self.starts[l + 1] as usize]
+    }
+}
+
+/// The sub-sample rows of one band: which rank is on top where. Only the places
+/// where it changes are kept: a bit per sub-sample, and the rank that starts
+/// there. So painting a long run costs a few words, not all its sub-samples.
+struct Canvas {
+    sw: usize,
+    words: usize,
+    marks: Vec<u64>,
+    ranks: Vec<u32>,
+}
+
+impl Canvas {
+    fn new(sw: usize) -> Self {
+        let words = sw.div_ceil(64);
+        Self {
+            sw,
+            words,
+            marks: vec![0; words * SUB_ROWS],
+            ranks: vec![0; sw * SUB_ROWS],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.marks.fill(0);
+        for row in 0..SUB_ROWS {
+            self.marks[row * self.words] = 1;
+            self.ranks[row * self.sw] = 0;
+        }
+    }
+
+    /// Sub-samples `a..b` (not empty) of `row` become `rank`.
+    fn paint(&mut self, row: usize, a: usize, b: usize, rank: u32) {
+        let marks = &mut self.marks[row * self.words..][..self.words];
+        let ranks = &mut self.ranks[row * self.sw..][..self.sw];
+        if b < self.sw && marks[b / 64] >> (b % 64) & 1 == 0 {
+            // What was there goes on behind the run.
+            let mut i = b / 64;
+            let mut word = marks[i] & ((1 << (b % 64)) - 1);
+            while word == 0 {
+                i -= 1;
+                word = marks[i];
+            }
+            ranks[b] = ranks[i * 64 + 63 - word.leading_zeros() as usize];
+            marks[b / 64] |= 1 << (b % 64);
+        }
+        let (first, last) = (a / 64, (b - 1) / 64);
+        let from = u64::MAX << (a % 64);
+        let to = u64::MAX >> (63 - (b - 1) % 64);
+        if first == last {
+            marks[first] &= !(from & to);
         } else {
-            (vec![0u32; cells], vec![0u32; cells], vec![false; cells])
+            marks[first] &= !from;
+            marks[first + 1..last].fill(0);
+            marks[last] &= !to;
+        }
+        marks[first] |= 1 << (a % 64);
+        ranks[a] = rank;
+    }
+}
+
+/// Merge Paths within one band.
+#[derive(Default)]
+struct Merging {
+    /// Per sub-row the starts and ends of the runs of one group's paths:
+    /// column, 1 for a start, rank.
+    events: [Vec<u64>; SUB_ROWS],
+    /// What is left of the groups: rank, sub-row, from, to.
+    spans: Vec<(u32, u32, u32, u32)>,
+    ranks: Vec<u32>,
+}
+
+impl Merging {
+    fn add(&mut self, row: usize, a: usize, b: usize, rank: u32) {
+        self.events[row].push((a as u64) << 33 | 1 << 32 | rank as u64);
+        self.events[row].push((b as u64) << 33 | rank as u64);
+    }
+
+    /// Combines the runs added since the last time. `count` paths are in the
+    /// group, `low` is its lowest rank.
+    fn combine(&mut self, mode: MergeMode, count: u32, low: u32) {
+        for (row, events) in self.events.iter_mut().enumerate() {
+            events.sort_unstable();
+            // The paths that cover the place, by rising rank.
+            let ranks = &mut self.ranks;
+            let (mut shown, mut from) = (0u32, 0u32);
+            for at in events.chunk_by(|a, b| a >> 33 == b >> 33) {
+                for e in at {
+                    let rank = *e as u32;
+                    let i = ranks.partition_point(|&r| r < rank);
+                    if e >> 32 & 1 == 1 {
+                        ranks.insert(i, rank);
+                    } else {
+                        ranks.remove(i);
+                    }
+                }
+                let top = ranks.last().copied().unwrap_or(0);
+                let now = match mode {
+                    MergeMode::Subtract if ranks[..] != [low] => 0,
+                    MergeMode::Intersect if ranks.len() as u32 != count => 0,
+                    MergeMode::Exclude if ranks.len() % 2 == 0 => 0,
+                    _ => top,
+                };
+                if now != shown {
+                    let column = (at[0] >> 33) as u32;
+                    if shown != 0 {
+                        self.spans.push((shown, row as u32, from, column));
+                    }
+                    (shown, from) = (now, column);
+                }
+            }
+            events.clear();
+        }
+    }
+}
+
+/// From ranks to colours.
+struct Shade<'a> {
+    colors: &'a [[f32; 4]],
+    grads: &'a [Grad],
+    map: &'a CopyMap,
+    /// The columns' part of the way back to the picture: at the pixel centres
+    /// and at the sub-samples.
+    centres: Columns,
+    samples: Columns,
+}
+
+impl<'a> Shade<'a> {
+    fn new(w: usize, colors: &'a [[f32; 4]], grads: &'a [Grad], map: &'a CopyMap) -> Self {
+        let used = grads.iter().any(|g| g.on);
+        let columns = |n: usize, x: &dyn Fn(usize) -> f64| {
+            Columns::new((0..if used { n } else { 0 }).map(|i| map.column(x(i))))
         };
-        let mut hits: [Vec<usize>; SUB_ROWS] = std::array::from_fn(|_| Vec::new());
-        for y0 in (first_row..first_row + rows).step_by(BAND) {
-            let band = y0 / BAND;
-            let y1 = (y0 + BAND).min(first_row + rows);
-            let sub_rows = (y1 - y0) * SS;
-            let used = sub_rows * sw;
-            let plain = &plain_bands[band];
-            if plain.is_empty() && groups.is_empty() && backing.is_empty() {
-                continue;
+        let s = SS as f64;
+        Self {
+            colors,
+            grads,
+            map,
+            centres: columns(w, &|x| x as f64 + 0.5),
+            samples: columns(w * SS, &|i| (i / SS) as f64 + ((i % SS) as f64 + 0.5) / s),
+        }
+    }
+
+    fn plane(&self, rank: u32) -> Option<&Grad> {
+        self.grads.get(rank as usize).filter(|g| g.on)
+    }
+
+    /// Pixel row `y` into `out`: sub-rows `row..row + SS` of the canvas.
+    fn resolve_row(&self, canvas: &Canvas, row: usize, y: usize, back: &[u32], out: &mut [Rgba]) {
+        let marks: [&[u64]; SS] =
+            std::array::from_fn(|j| &canvas.marks[(row + j) * canvas.words..][..canvas.words]);
+        let ranks: [&[u32]; SS] =
+            std::array::from_fn(|j| &canvas.ranks[(row + j) * canvas.sw..][..canvas.sw]);
+        let line = Line {
+            shade: self,
+            back,
+            centre: self.map.row(y as f64 + 0.5),
+            samples: std::array::from_fn(|j| self.map.row(y as f64 + (j as f64 + 0.5) / SS as f64)),
+        };
+        // The ranks that go on from the left, and the first pixel that is
+        // still to be drawn: up to the next change they are all alike.
+        let mut now = [0u32; SS];
+        let mut next = 0usize;
+        for i in 0..canvas.words {
+            let mut any = marks[0][i] | marks[1][i] | marks[2][i] | marks[3][i];
+            while any != 0 {
+                let p = any.trailing_zeros() as usize / SS;
+                let nibble = any >> (p * SS) & 15;
+                any &= !(15 << (p * SS));
+                let x = i * (64 / SS) + p;
+                if x > next {
+                    line.run(now, next..x, out);
+                }
+                next = x;
+                let mut cells = [[0u32; SS]; SS];
+                for j in 0..SS {
+                    let bits = marks[j][i] >> (p * SS) & 15;
+                    for (s, cell) in cells[j].iter_mut().enumerate() {
+                        if bits >> s & 1 == 1 {
+                            now[j] = ranks[j][x * SS + s];
+                        }
+                        *cell = now[j];
+                    }
+                }
+                if nibble != 1 {
+                    // It changes within the pixel.
+                    out[x] = line.pixel(&cells, x);
+                    next = x + 1;
+                }
             }
-            z[..used].fill(0);
-            for &i in plain {
-                let poly = &polys[i];
-                // Plain paths are painted in ascending rank.
-                fill(
-                    poly,
-                    &scan[i],
-                    band,
-                    sub_rows,
-                    sw,
-                    &mut hits,
-                    |row, a, b| {
-                        z[row * sw + a..row * sw + b].fill(poly.rank);
-                    },
-                );
+        }
+        if next < out.len() {
+            line.run(now, next..out.len(), out);
+        }
+    }
+}
+
+/// One pixel row on its way from ranks to colours.
+struct Line<'a> {
+    shade: &'a Shade<'a>,
+    back: &'a [u32],
+    /// The row's part of the way back to the picture: at the pixel centres and
+    /// at the sub-sample rows.
+    centre: Pt,
+    samples: [Pt; SS],
+}
+
+impl Line<'_> {
+    /// Pixels `xs`, whose sub-rows all have the ranks `now` throughout.
+    fn run(&self, now: [u32; SS], xs: std::ops::Range<usize>, out: &mut [Rgba]) {
+        if now != [now[0]; SS] {
+            let cells = now.map(|r| [r; SS]);
+            for x in xs {
+                out[x] = self.pixel(&cells, x);
             }
-            for (members, low) in &groups {
-                if !members.iter().any(|&i| scan[i].bands.contains(&band)) {
+        } else if now[0] != 0 || self.back.is_empty() {
+            self.flat(now[0], xs.start, &mut out[xs]);
+        } else {
+            let mut x = xs.start;
+            for same in self.back[xs].chunk_by(|a, b| a == b) {
+                self.flat(same[0], x, &mut out[x..x + same.len()]);
+                x += same.len();
+            }
+        }
+    }
+
+    /// The pixels from `x` on, all of `rank`: the colour at each centre.
+    fn flat(&self, rank: u32, x: usize, out: &mut [Rgba]) {
+        let s = self.shade;
+        let c = s.colors[rank as usize];
+        if c[3] <= 0.5 || c[3].is_nan() {
+            out.fill([0.0; 4]);
+        } else if let Some(g) = s.plane(rank) {
+            let plane = Plane {
+                colour: c,
+                at: g.centre,
+                gx: g.gx,
+                gy: g.gy,
+            };
+            kernels::shade_run(&s.centres, x, self.centre, s.map.centre(), &plane, out);
+        } else {
+            out.fill(c);
+        }
+    }
+
+    /// The mean colour of the sub-samples of pixel `x`.
+    fn pixel(&self, cells: &[[u32; SS]; SS], x: usize) -> Rgba {
+        let s = self.shade;
+        let back = self.back.get(x).copied().unwrap_or(0);
+        let ranks = cells.map(|r| r.map(|r| if r == 0 { back } else { r }));
+        let first = ranks[0][0];
+        if ranks == [[first; SS]; SS] {
+            let mut one = [[0.0; 4]];
+            self.flat(first, x, &mut one);
+            return one[0];
+        }
+        let mut sum = [0.0f32; 4];
+        let mut opaque = 0u32;
+        let centre = s.map.centre();
+        for (j, row) in ranks.iter().enumerate() {
+            for (i, &rank) in row.iter().enumerate() {
+                let mut c = s.colors[rank as usize];
+                if c[3] <= 0.5 || c[3].is_nan() {
                     continue;
                 }
-                cnt[..used].fill(0);
-                top[..used].fill(0);
-                has_low[..used].fill(false);
-                for &i in members {
-                    let poly = &polys[i];
-                    if !scan[i].bands.contains(&band) {
-                        continue;
+                if let Some(g) = s.plane(rank) {
+                    let col = s.samples.at(x * SS + i);
+                    let at = self.samples[j];
+                    let dx = (centre[0] + (col[0] + at[0]) - g.centre[0]) as f32;
+                    let dy = (centre[1] + (col[1] + at[1]) - g.centre[1]) as f32;
+                    for k in 0..3 {
+                        c[k] = (c[k] + g.gx[k] * dx + g.gy[k] * dy).clamp(0.0, 1.0);
                     }
-                    fill(
-                        poly,
-                        &scan[i],
-                        band,
-                        sub_rows,
-                        sw,
-                        &mut hits,
-                        |row, a, b| {
-                            for k in row * sw + a..row * sw + b {
-                                cnt[k] += 1;
-                                top[k] = top[k].max(poly.rank);
-                                has_low[k] |= poly.rank == *low;
-                            }
-                        },
-                    );
                 }
-                let n = members.len() as u32;
-                for k in 0..used {
-                    let c = cnt[k];
-                    let rank = match merge {
-                        _ if c == 0 => 0,
-                        MergeMode::Subtract => {
-                            if c == 1 && has_low[k] {
-                                *low
-                            } else {
-                                0
-                            }
-                        }
-                        MergeMode::Intersect => {
-                            if c == n {
-                                top[k]
-                            } else {
-                                0
-                            }
-                        }
-                        MergeMode::Exclude => {
-                            if c % 2 == 1 {
-                                top[k]
-                            } else {
-                                0
-                            }
-                        }
-                        _ => top[k],
-                    };
-                    z[k] = z[k].max(rank);
+                for k in 0..4 {
+                    sum[k] += c[k];
                 }
-            }
-            for py in y0..y1 {
-                for px in 0..w {
-                    chunk[(py - first_row) * w + px] = resolve(
-                        &z,
-                        sw,
-                        (py - y0) * SS,
-                        px * SS,
-                        colors,
-                        if backing.is_empty() {
-                            0
-                        } else {
-                            backing[py * w + px]
-                        },
-                        (px, py),
-                        shading,
-                    );
-                }
+                opaque += 1;
             }
         }
-    });
-    out
+        if opaque == 0 {
+            return [0.0; 4];
+        }
+        let o = opaque as f32;
+        [sum[0] / o, sum[1] / o, sum[2] / o, o / (SS * SS) as f32]
+    }
 }
 
 /// First sub-sample centre at or past a coordinate, clipped to the frame.
@@ -328,14 +618,18 @@ fn sample_index(x: f64, limit: usize) -> usize {
 
 struct ScanPoly {
     bands: std::ops::Range<usize>,
-    short_edges: Vec<Vec<usize>>,
-    long_edges: Vec<usize>,
+    /// Which edges to look at in each band (no lists: all of them).
+    short_edges: Lists,
+    long_edges: Vec<u32>,
 }
 
 impl ScanPoly {
     fn new(poly: &Poly, sub_height: usize) -> Self {
-        let min_y = poly.pts.iter().fold(f64::INFINITY, |m, p| m.min(p[1]));
-        let max_y = poly.pts.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p[1]));
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in poly.pts.iter() {
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
         let first = sample_index(min_y, sub_height);
         let last = sample_index(max_y, sub_height);
         let start = first / SUB_ROWS;
@@ -345,29 +639,32 @@ impl ScanPoly {
             start
         };
         let bands = start..end;
-        let mut short_edges = Vec::new();
+        let mut short_edges = Lists::default();
         let mut long_edges = Vec::new();
         // Long contours (in particular after turbulence) can have millions
         // of small edges. Each band walks only the edges that cross it.
         // Keep long edges in one list to bound the size of the index.
         if poly.pts.len() >= 96 && bands.len() >= 3 {
-            short_edges = vec![Vec::new(); bands.len()];
+            let mut crossed = Vec::with_capacity(poly.pts.len());
             for (i, (p, q)) in edges(&poly.pts).enumerate() {
                 let a = sample_index(p[1].min(q[1]), sub_height);
                 let b = sample_index(p[1].max(q[1]), sub_height);
                 if a >= b {
                     continue;
                 }
-                let lo = a / SUB_ROWS - start;
-                let hi = b.div_ceil(SUB_ROWS) - start;
+                let lo = (a / SUB_ROWS - start) as u32;
+                let hi = (b.div_ceil(SUB_ROWS) - start) as u32;
                 if hi - lo <= 4 {
-                    for bin in &mut short_edges[lo..hi] {
-                        bin.push(i);
-                    }
+                    crossed.push((lo, hi, i as u32));
                 } else {
-                    long_edges.push(i);
+                    long_edges.push(i as u32);
                 }
             }
+            short_edges = Lists::new(bands.len(), || {
+                crossed
+                    .iter()
+                    .flat_map(|&(lo, hi, i)| (lo..hi).map(move |b| (b as usize, i)))
+            });
         }
         Self {
             bands,
@@ -378,7 +675,9 @@ impl ScanPoly {
 }
 
 fn edges(pts: &[Pt]) -> impl Iterator<Item = (Pt, Pt)> + '_ {
-    pts.iter().copied().zip(pts.iter().copied().cycle().skip(1))
+    let steps = pts.windows(2).map(|w| (w[0], w[1]));
+    let last = pts.first().map(|&p| (pts[pts.len() - 1], p));
+    steps.chain(last)
 }
 
 /// Calls `sink(row, x0, x1)` for every run of sub-samples the polygon covers.
@@ -388,7 +687,7 @@ fn fill(
     band: usize,
     sub_rows: usize,
     sw: usize,
-    hits: &mut [Vec<usize>; SUB_ROWS],
+    hits: &mut [Vec<u32>; SUB_ROWS],
     mut sink: impl FnMut(usize, usize, usize),
 ) {
     let base_y = band * SUB_ROWS;
@@ -410,17 +709,18 @@ fn fill(
             let x = p[0] + (yc - p[1]) * dx / dy;
             // Crossings quantized to the same column can be ordered either
             // way: any spans between them contain zero sub-sample centres.
-            row.push((sample_index(x, sw) << 1) | usize::from(!up));
+            row.push((sample_index(x, sw) as u32) << 1 | u32::from(!up));
         }
     };
     let pts = &poly.pts;
-    if scan.short_edges.is_empty() {
+    if scan.short_edges.starts.is_empty() {
         for (p, q) in edges(pts) {
             edge(p, q);
         }
     } else {
-        let short = &scan.short_edges[band - scan.bands.start];
+        let short = scan.short_edges.get(band - scan.bands.start);
         for &i in short.iter().chain(&scan.long_edges) {
+            let i = i as usize;
             let next = if i + 1 == pts.len() { 0 } else { i + 1 };
             edge(pts[i], pts[next]);
         }
@@ -442,72 +742,10 @@ fn fill(
             if now && !inside {
                 start = column;
             } else if !now && inside && column > start {
-                sink(r, start, column);
+                sink(r, start as usize, column as usize);
             }
             inside = now;
         }
         row.clear();
     }
-}
-
-/// Colour of `rank` at the output position `at` (a sub-sample or pixel centre).
-fn colour_at(colors: &[[f32; 4]], rank: u32, at: Pt, shading: Option<&Shading>) -> [f32; 4] {
-    let c = colors[rank as usize];
-    if let Some(sh) = shading {
-        if let Some(g) = sh.grads.get(rank as usize).filter(|g| g.on) {
-            let p = sh.map.invert(at);
-            let (dx, dy) = ((p[0] - g.centre[0]) as f32, (p[1] - g.centre[1]) as f32);
-            let ch = |k: usize| (c[k] + g.gx[k] * dx + g.gy[k] * dy).clamp(0.0, 1.0);
-            return [ch(0), ch(1), ch(2), c[3]];
-        }
-    }
-    c
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve(
-    z: &[u32],
-    sw: usize,
-    sy: usize,
-    sx: usize,
-    colors: &[[f32; 4]],
-    back: u32,
-    (px, py): (usize, usize),
-    shading: Option<&Shading>,
-) -> Rgba {
-    let at = |j: usize, i: usize| match z[(sy + j) * sw + sx + i] {
-        0 => back,
-        r => r,
-    };
-    let raw = z[sy * sw + sx];
-    let first = if raw == 0 { back } else { raw };
-    let same = (0..SS).all(|j| z[(sy + j) * sw + sx..][..SS] == [raw; SS])
-        || (back == first && (0..SS).all(|j| (0..SS).all(|i| at(j, i) == first)));
-    if same {
-        let c = colour_at(colors, first, [px as f64 + 0.5, py as f64 + 0.5], shading);
-        return if c[3] > 0.5 { c } else { [0.0; 4] };
-    }
-    let mut sum = [0.0f32; 3];
-    let mut opaque = 0u32;
-    let s = SS as f64;
-    for j in 0..SS {
-        for i in 0..SS {
-            let pos = [
-                px as f64 + (i as f64 + 0.5) / s,
-                py as f64 + (j as f64 + 0.5) / s,
-            ];
-            let c = colour_at(colors, at(j, i), pos, shading);
-            if c[3] > 0.5 {
-                sum[0] += c[0];
-                sum[1] += c[1];
-                sum[2] += c[2];
-                opaque += 1;
-            }
-        }
-    }
-    if opaque == 0 {
-        return [0.0; 4];
-    }
-    let o = opaque as f32;
-    [sum[0] / o, sum[1] / o, sum[2] / o, o / (SS * SS) as f32]
 }

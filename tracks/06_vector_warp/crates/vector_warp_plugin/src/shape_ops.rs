@@ -932,6 +932,20 @@ pub struct CopyMap {
     identity: bool,
 }
 
+impl Default for CopyMap {
+    /// Everything stays where it is.
+    fn default() -> Self {
+        Self {
+            center: [0.0; 2],
+            shift: [0.0; 2],
+            scale: 1.0,
+            sin: 0.0,
+            cos: 1.0,
+            identity: true,
+        }
+    }
+}
+
 impl CopyMap {
     pub fn new(o: &ShapeOps, center: Pt, px: f64, index: i32) -> Self {
         let position = [
@@ -962,6 +976,7 @@ impl CopyMap {
     }
 
     /// The point that `apply` sends to `p`.
+    #[cfg(test)]
     pub fn invert(&self, p: Pt) -> Pt {
         let d = sub(sub(p, self.center), self.shift);
         let d = [d[0] / self.scale, d[1] / self.scale];
@@ -972,6 +987,23 @@ impl CopyMap {
                 -d[0] * self.sin + d[1] * self.cos,
             ],
         )
+    }
+
+    /// `invert` split into what depends on the column and what on the row:
+    /// `invert([x, y])` is `centre + (column(x) + row(y))`, with the same
+    /// operations.
+    pub fn column(&self, x: f64) -> Pt {
+        let d = (x - self.center[0] - self.shift[0]) / self.scale;
+        [d * self.cos, -d * self.sin]
+    }
+
+    pub fn row(&self, y: f64) -> Pt {
+        let d = (y - self.center[1] - self.shift[1]) / self.scale;
+        [d * self.sin, d * self.cos]
+    }
+
+    pub fn centre(&self) -> Pt {
+        self.center
     }
 
     pub fn is_identity(&self) -> bool {

@@ -74,10 +74,10 @@ pub use shape_ops::{
 };
 
 use ae_plugin_kit::image::finite_or;
-use ae_plugin_kit::parallel::par_map;
 use ae_plugin_kit::parallel::{
     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use ae_plugin_kit::parallel::{new_rows, par_map};
 use ae_plugin_kit::pixels::Rgba;
 use quantize::{quantize, CLEAR, MAX_COLORS};
 use raster::{flatten, rasterize_merged, Poly};
@@ -455,7 +455,7 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
         smooth: s.path_type == PathType::Smooth,
         size: (w as i32, h as i32),
     };
-    let fitted = par_map(chains.len(), workers, |i| fit(&chains[i], &params));
+    let fitted = raster::in_blocks(chains.len(), workers, |i| fit(&chains[i], &params));
     for (c, anchors) in chains.iter_mut().zip(fitted) {
         c.anchors = anchors;
     }
@@ -474,7 +474,15 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     scene.backing = if ops.gap == Gap::Transparent {
         vec![0; comps.id.len()]
     } else {
-        comps.id.iter().map(|&id| rank_of[id as usize]).collect()
+        let rows = h.div_ceil(ae_plugin_kit::pool::pieces(workers));
+        // SAFETY: every element is written, none is read.
+        unsafe {
+            new_rows(w * h, w, rows, workers, |first, chunk| {
+                for (r, &id) in chunk.iter_mut().zip(&comps.id[first * w..]) {
+                    *r = rank_of[id as usize];
+                }
+            })
+        }
     };
     let pxf = px_full as f64;
     let turbulence = shape_ops::Turbulence::new(&ops, pxf, (w, h));
@@ -491,40 +499,30 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     let shaped = par_map(conts.len(), shape_workers, |i| {
         let c = &conts[i];
         let label = comps.label[c.comp as usize];
+        let own = OwnPixels {
+            runs: comps.runs(c.comp as usize),
+            labels: &labels0,
+            label,
+            pixels: &input.pixels,
+            w,
+            unit: prep.unit,
+        };
+        let mut grad = raster::Grad::default();
         let colour = if label == CLEAR {
             [0.0; 4]
         } else {
             // The region's own colour: the mean of the original pixels in it
             // that were this colour before small regions were merged in (so a
             // merged-away line does not tint it).
-            let px = comps.pixels(c.comp as usize);
-            let mean = |only_own: bool| {
-                let (mut sum, mut n) = ([0.0f64; 3], 0usize);
-                for p in px.clone() {
-                    if only_own && labels0[p as usize] != label {
-                        continue;
-                    }
-                    let v = input.pixels[p as usize];
-                    if v[..3].iter().all(|x| x.is_finite()) {
-                        sum[0] += v[0] as f64;
-                        sum[1] += v[1] as f64;
-                        sum[2] += v[2] as f64;
-                        n += 1;
-                    }
-                }
-                (sum, n)
-            };
-            let (mut sum, mut n) = mean(true);
-            if n == 0 {
-                (sum, n) = mean(false);
+            let mut sum = own.sums(true);
+            if sum.count == 0 {
+                sum = own.sums(false);
+            } else if grad_k > 0.0 {
+                grad = own.plane(grad_k, &sum);
             }
-            let m = |v: f64| ((v / n.max(1) as f64) as f32).clamp(0.0, 1.0);
-            [m(sum[0]), m(sum[1]), m(sum[2]), 1.0]
-        };
-        let grad = if label == CLEAR || grad_k <= 0.0 {
-            raster::Grad::default()
-        } else {
-            fit_plane(&comps, c.comp as usize, &labels0, label, input, w, grad_k)
+            let n = sum.count.max(1) as f64;
+            let m = |v: f64| ((v / n) as f32).clamp(0.0, 1.0);
+            [m(sum.rgb[0]), m(sum.rgb[1]), m(sum.rgb[2]), 1.0]
         };
         let mut path = shape_ops::before_pucker(
             contour_path(&chains, c),
@@ -598,81 +596,115 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     scene
 }
 
-/// Least-squares colour plane over the region's own pixels (centred
-/// coordinates, serial f64 sums: deterministic). The plane keeps the region's
-/// mean colour at its centroid; `k` scales the slope.
-fn fit_plane(
-    comps: &regions::Components,
-    comp: usize,
-    labels0: &[u16],
+/// The pixels of a region that had its label from the start.
+struct OwnPixels<'a> {
+    runs: &'a [regions::Run],
+    labels: &'a [u16],
     label: u16,
-    input: &Image,
+    pixels: &'a [Rgba],
     w: usize,
-    k: f32,
-) -> raster::Grad {
-    let px = comps.pixels(comp);
-    let mut n = 0usize;
-    let (mut mx, mut my) = (0.0f64, 0.0f64);
-    for p in px.clone() {
-        if labels0[p as usize] != label
-            || !input.pixels[p as usize][..3].iter().all(|x| x.is_finite())
-        {
-            continue;
-        }
-        mx += (p as usize % w) as f64 + 0.5;
-        my += (p as usize / w) as f64 + 0.5;
-        n += 1;
+    /// Every opaque pixel's colour is within 0..1.
+    unit: bool,
+}
+
+/// Sums over pixels in raster order.
+struct Sums {
+    rgb: [f64; 3],
+    count: usize,
+    /// Of the pixel centres.
+    x: f64,
+    y: f64,
+}
+
+impl OwnPixels<'_> {
+    /// The runs with their first pixel, column and row (of the centre).
+    fn runs(&self) -> impl Iterator<Item = (std::ops::Range<usize>, f64, f64)> + '_ {
+        self.runs.iter().map(|&(s, l)| {
+            let (s, l) = (s as usize, l as usize);
+            let (x, y) = ((s % self.w) as f64 + 0.5, (s / self.w) as f64 + 0.5);
+            (s..s + l, x, y)
+        })
     }
-    if n < GRAD_MIN_PIXELS {
-        return raster::Grad::default();
-    }
-    let nf = n as f64;
-    let (cx, cy) = (mx / nf, my / nf);
-    let (mut sxx, mut sxy, mut syy) = (0.0f64, 0.0f64, 0.0f64);
-    let (mut sc, mut sx, mut sy) = ([0.0f64; 3], [0.0f64; 3], [0.0f64; 3]);
-    let mut sq = [0.0f64; 3];
-    for p in px {
-        if labels0[p as usize] != label
-            || !input.pixels[p as usize][..3].iter().all(|x| x.is_finite())
-        {
-            continue;
+
+    /// Over the region's pixels with a finite colour; `only_own`: only those
+    /// that had its label.
+    fn sums(&self, only_own: bool) -> Sums {
+        let (mut acc, mut count, mut my) = ([0.0f64; 4], 0usize, 0.0f64);
+        for (at, x, y) in self.runs() {
+            let (px, labels) = (&self.pixels[at.clone()], &self.labels[at]);
+            let n = if only_own && self.unit {
+                kernels::sum_run(px, labels, self.label, x, &mut acc)
+            } else {
+                let mut n = 0;
+                for (i, (v, &l)) in px.iter().zip(labels).enumerate() {
+                    if (only_own && l != self.label) || !v[..3].iter().all(|x| x.is_finite()) {
+                        continue;
+                    }
+                    let v = [v[0] as f64, v[1] as f64, v[2] as f64, x + i as f64];
+                    acc = std::array::from_fn(|c| acc[c] + v[c]);
+                    n += 1;
+                }
+                n
+            };
+            // Sums of whole halves: exact.
+            my += n as f64 * y;
+            count += n;
         }
-        let dx = (p as usize % w) as f64 + 0.5 - cx;
-        let dy = (p as usize / w) as f64 + 0.5 - cy;
-        sxx += dx * dx;
-        sxy += dx * dy;
-        syy += dy * dy;
-        let v = input.pixels[p as usize];
+        Sums {
+            rgb: [acc[0], acc[1], acc[2]],
+            count,
+            x: acc[3],
+            y: my,
+        }
+    }
+
+    /// Least-squares colour plane over the region's own pixels (centred
+    /// coordinates, serial f64 sums: deterministic). The plane keeps the
+    /// region's mean colour at its centroid; `k` scales the slope.
+    /// `own`: what `sums(true)` gives.
+    fn plane(&self, k: f32, own: &Sums) -> raster::Grad {
+        let n = own.count;
+        if n < GRAD_MIN_PIXELS {
+            return raster::Grad::default();
+        }
+        let nf = n as f64;
+        let (cx, cy) = (own.x / nf, own.y / nf);
+        // Rows of sums over the colour and one more value: the colour and dx;
+        // that times dx; that times dy; the squares of the colour and dy.
+        let mut acc = [[0.0f64; 4]; 4];
+        for (at, x, y) in self.runs() {
+            let (px, labels) = (&self.pixels[at.clone()], &self.labels[at]);
+            if self.unit {
+                kernels::plane_run(px, labels, self.label, [x, cx, y - cy], &mut acc);
+            } else {
+                kernels::plain::plane_run(px, labels, self.label, [x, cx, y - cy], &mut acc);
+            }
+        }
+        let [sc, sx, sy, sq] = acc;
+        let (sxx, sxy, syy) = (sx[3], sy[3], sq[3]);
+        let det = sxx * syy - sxy * sxy;
+        if det <= 1e-9 * (sxx + syy).max(1.0) * (sxx + syy).max(1.0) {
+            return raster::Grad::default();
+        }
+        let (mut gx, mut gy) = ([0.0f32; 3], [0.0f32; 3]);
+        let (mut explained, mut total) = (0.0f64, 0.0f64);
         for c in 0..3 {
-            let val = v[c].clamp(0.0, 1.0) as f64;
-            sc[c] += val;
-            sx[c] += val * dx;
-            sy[c] += val * dy;
-            sq[c] += val * val;
+            let a = (sx[c] * syy - sy[c] * sxy) / det;
+            let b = (sy[c] * sxx - sx[c] * sxy) / det;
+            explained += a * sx[c] + b * sy[c];
+            total += sq[c] - sc[c] * sc[c] / nf;
+            gx[c] = a as f32 * k;
+            gy[c] = b as f32 * k;
         }
-    }
-    let det = sxx * syy - sxy * sxy;
-    if det <= 1e-9 * (sxx + syy).max(1.0) * (sxx + syy).max(1.0) {
-        return raster::Grad::default();
-    }
-    let (mut gx, mut gy) = ([0.0f32; 3], [0.0f32; 3]);
-    let (mut explained, mut total) = (0.0f64, 0.0f64);
-    for c in 0..3 {
-        let a = (sx[c] * syy - sy[c] * sxy) / det;
-        let b = (sy[c] * sxx - sx[c] * sxy) / det;
-        explained += a * sx[c] + b * sy[c];
-        total += sq[c] - sc[c] * sc[c] / nf;
-        gx[c] = a as f32 * k;
-        gy[c] = b as f32 * k;
-    }
-    if total <= 1e-12 || explained / total < GRAD_MIN_R2 {
-        return raster::Grad::default();
-    }
-    raster::Grad {
-        on: true,
-        centre: [cx, cy],
-        gx,
-        gy,
+        if total <= 1e-12 || explained / total < GRAD_MIN_R2 {
+            return raster::Grad::default();
+        }
+        raster::Grad {
+            on: true,
+            centre: [cx, cy],
+            gx,
+            gy,
+        }
     }
 }
 
@@ -845,38 +877,40 @@ pub fn draw(s: &Settings, input: &Image, scene: &Scene) -> Image {
     if s.view == View::Result && opacities.iter().all(|&a| a == 0.0) {
         return Image::new(w, h, vec![[0.0; 4]; w * h]);
     }
-    let flat: Vec<(u32, bool, Vec<Pt>)> = scene
-        .regions
-        .iter()
-        .filter(|r| r.path.len() >= 2)
-        .map(|r| (r.rank, r.positive, flatten(&r.path)))
-        .collect();
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    let mut flat: Vec<(u32, bool, Vec<Pt>)> =
+        raster::in_blocks(scene.regions.len(), workers, |i| {
+            let r = &scene.regions[i];
+            let drawn = r.path.len() >= 2;
+            let pts = if drawn { flatten(&r.path) } else { Vec::new() };
+            (r.rank, r.positive, pts)
+        });
+    flat.retain(|(_, _, pts)| !pts.is_empty());
     // The polygons of repeater copy `i` (copy 0 is the picture itself).
     let map_of = |i| shape_ops::CopyMap::new(&ops, center, px as f64, i);
     let polys_of = |map: &shape_ops::CopyMap| -> Vec<Poly> {
-        flat.iter()
-            .map(|(rank, positive, pts)| {
-                let pts = if map.is_identity() {
-                    pts.clone()
-                } else {
-                    pts.iter().map(|&p| map.apply(p)).collect()
-                };
-                let poly = Poly::new(*rank, pts).in_group(scene.groups[*rank as usize]);
-                if *positive {
-                    poly.positive_winding()
-                } else {
-                    poly
-                }
-            })
-            .collect()
+        raster::in_blocks(flat.len(), workers, |i| {
+            let (rank, positive, pts) = &flat[i];
+            let group = scene.groups[*rank as usize];
+            let poly = if map.is_identity() {
+                Poly::new(*rank, &pts[..])
+            } else {
+                Poly::new(*rank, pts.iter().map(|&p| map.apply(p)).collect::<Vec<_>>())
+            };
+            let poly = poly.in_group(group);
+            if *positive {
+                poly.positive_winding()
+            } else {
+                poly
+            }
+        })
     };
     let maps: Vec<_> = (0..copies).map(map_of).collect();
     let coincident = maps.iter().all(shape_ops::CopyMap::is_identity);
     let polys = polys_of(&maps[0]);
     let width = finite_or(s.outline_width, 0.0).clamp(0.0, MAX_OUTLINE as f32) * px;
-    let mut pixels = match s.view {
+    let pixels = match s.view {
         View::Result => {
-            let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
             let draw_copy = |polys: &[Poly], map: &shape_ops::CopyMap, back: &[u32]| {
                 let shading = raster::Shading {
                     grads: &scene.grads,
@@ -985,14 +1019,16 @@ pub fn draw(s: &Settings, input: &Image, scene: &Scene) -> Image {
                     }
                 }
             }
+            for_each_row_chunk(&mut img, w, workers, |_, chunk| {
+                for p in chunk {
+                    if p[3] <= 0.0 {
+                        *p = [0.0; 4];
+                    }
+                }
+            });
             img
         }
     };
-    for p in &mut pixels {
-        if p[3] <= 0.0 {
-            *p = [0.0; 4];
-        }
-    }
     Image::new(w, h, pixels)
 }
 

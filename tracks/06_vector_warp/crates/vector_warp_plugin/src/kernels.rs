@@ -201,6 +201,69 @@ pub fn corner_row(up: &[u32], dn: &[u32], out: &mut [u8]) {
     pick!(corner_row(up, dn, out, 0))
 }
 
+/// The part of each column in the way from the output back to the picture
+/// (see `CopyMap::column`).
+#[derive(Default)]
+pub struct Columns {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl Columns {
+    pub fn new(at: impl Iterator<Item = [f64; 2]>) -> Self {
+        let (x, y) = at.map(|p| (p[0], p[1])).unzip();
+        Self { x, y }
+    }
+
+    pub fn at(&self, i: usize) -> [f64; 2] {
+        [self.x[i], self.y[i]]
+    }
+}
+
+/// A colour that changes evenly: `colour` at `at`, `gx` / `gy` more per pixel.
+pub struct Plane {
+    pub colour: [f32; 4],
+    pub at: [f64; 2],
+    pub gx: [f32; 3],
+    pub gy: [f32; 3],
+}
+
+/// The plane's colour, within 0..1, at the pixels from `x` on: the place of
+/// pixel `i` is `centre + (cols.at(i) + row)`.
+pub fn shade_run(
+    cols: &Columns,
+    x: usize,
+    row: [f64; 2],
+    centre: [f64; 2],
+    plane: &Plane,
+    out: &mut [[f32; 4]],
+) {
+    let (cx, cy) = (&cols.x[x..][..out.len()], &cols.y[x..][..out.len()]);
+    pick!(shade_run(cx, cy, row, centre, plane, out))
+}
+
+/// Adds the pixels with `label` to `acc` in order: R, G, B and the column
+/// (`x` is that of the first pixel). Returns how many there are.
+pub fn sum_run(px: &[[f32; 4]], labels: &[u16], label: u16, x: f64, acc: &mut [f64; 4]) -> usize {
+    assert!(px.len() == labels.len());
+    pick!(sum_run(px, labels, label, x, acc))
+}
+
+/// Adds the pixels with `label` to the sums of a plane fit, in order. With
+/// `v` = the colour (needs 0..1 here) and `dx`, the first three rows of `acc`
+/// get `v`, `v * dx` and `v * dy`, the last one the squares of the colour and
+/// `dy`. `x`: the column of the first pixel, less `cx`.
+pub fn plane_run(
+    px: &[[f32; 4]],
+    labels: &[u16],
+    label: u16,
+    [x, cx, dy]: [f64; 3],
+    acc: &mut [[f64; 4]; 4],
+) {
+    assert!(px.len() == labels.len());
+    pick!(plane_run(px, labels, label, [x, cx, dy], acc))
+}
+
 /// The nearest of some points in three dimensions, the first one on a tie:
 /// eight are looked at side by side. The lanes left over at the end hold a
 /// point that is too far away to be the nearest.
@@ -587,6 +650,73 @@ pub mod plain {
                 | u8::from(tl > bl) << 2
                 | u8::from(tr > tl) << 3
                 | u8::from(deg >= 3) << 4;
+        }
+    }
+
+    pub fn shade_run(
+        cx: &[f64],
+        cy: &[f64],
+        row: [f64; 2],
+        centre: [f64; 2],
+        g: &Plane,
+        out: &mut [[f32; 4]],
+    ) {
+        for ((o, x), y) in out.iter_mut().zip(cx).zip(cy) {
+            let dx = (centre[0] + (x + row[0]) - g.at[0]) as f32;
+            let dy = (centre[1] + (y + row[1]) - g.at[1]) as f32;
+            let ch = |k: usize| (g.colour[k] + g.gx[k] * dx + g.gy[k] * dy).clamp(0.0, 1.0);
+            *o = [ch(0), ch(1), ch(2), g.colour[3]];
+        }
+    }
+
+    pub fn sum_run(
+        px: &[[f32; 4]],
+        labels: &[u16],
+        label: u16,
+        x: f64,
+        acc: &mut [f64; 4],
+    ) -> usize {
+        let mut n = 0;
+        for (i, (v, _)) in px
+            .iter()
+            .zip(labels)
+            .enumerate()
+            .filter(|e| *e.1 .1 == label)
+        {
+            for c in 0..3 {
+                acc[c] += v[c] as f64;
+            }
+            acc[3] += x + i as f64;
+            n += 1;
+        }
+        n
+    }
+
+    /// Any colours: pixels that are not finite are left out, the others are
+    /// clamped.
+    pub fn plane_run(
+        px: &[[f32; 4]],
+        labels: &[u16],
+        label: u16,
+        [x, cx, dy]: [f64; 3],
+        acc: &mut [[f64; 4]; 4],
+    ) {
+        for (i, (v, &l)) in px.iter().zip(labels).enumerate() {
+            if l != label || !v[..3].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let dx = x + i as f64 - cx;
+            let mut v = v.map(|v| v.clamp(0.0, 1.0) as f64);
+            v[3] = dx;
+            for c in 0..4 {
+                acc[0][c] += v[c];
+                acc[1][c] += v[c] * dx;
+                acc[2][c] += v[c] * dy;
+            }
+            v[3] = dy;
+            for c in 0..4 {
+                acc[3][c] += v[c] * v[c];
+            }
         }
     }
 }
@@ -1069,5 +1199,111 @@ mod avx2 {
             x += 8;
         }
         plain::corner_row(up, dn, out, x);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn shade_run(
+        cx: &[f64],
+        cy: &[f64],
+        row: [f64; 2],
+        centre: [f64; 2],
+        g: &Plane,
+        out: &mut [[f32; 4]],
+    ) {
+        let n = out.len();
+        let to = |c: *const f64, k: usize| {
+            let (r, m, a) = (
+                _mm256_set1_pd(row[k]),
+                _mm256_set1_pd(centre[k]),
+                _mm256_set1_pd(g.at[k]),
+            );
+            let half = |p: *const f64| {
+                let v = _mm256_add_pd(m, _mm256_add_pd(_mm256_loadu_pd(p), r));
+                _mm256_cvtpd_ps(_mm256_sub_pd(v, a))
+            };
+            _mm256_set_m128(half(c.add(4)), half(c))
+        };
+        let gx = g.gx.map(|v| _mm256_set1_ps(v));
+        let gy = g.gy.map(|v| _mm256_set1_ps(v));
+        let c = g.colour.map(|v| _mm256_set1_ps(v));
+        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let mut x = 0;
+        while x + 8 <= n {
+            let (dx, dy) = (to(cx.as_ptr().add(x), 0), to(cy.as_ptr().add(x), 1));
+            let ch = |k: usize| {
+                let v = _mm256_add_ps(c[k], _mm256_mul_ps(gx[k], dx));
+                let v = _mm256_add_ps(v, _mm256_mul_ps(gy[k], dy));
+                // The value second: NaN and -0 stay, as with `clamp`.
+                _mm256_min_ps(one, _mm256_max_ps(zero, v))
+            };
+            let (r, g, b) = (ch(0), ch(1), ch(2));
+            let (rg0, rg1) = (_mm256_unpacklo_ps(r, g), _mm256_unpackhi_ps(r, g));
+            let (ba0, ba1) = (_mm256_unpacklo_ps(b, c[3]), _mm256_unpackhi_ps(b, c[3]));
+            let q = [
+                _mm256_shuffle_ps::<0x44>(rg0, ba0),
+                _mm256_shuffle_ps::<0xee>(rg0, ba0),
+                _mm256_shuffle_ps::<0x44>(rg1, ba1),
+                _mm256_shuffle_ps::<0xee>(rg1, ba1),
+            ];
+            for (i, q) in q.into_iter().enumerate() {
+                let to = out.as_mut_ptr().add(x + i).cast::<f32>();
+                _mm_storeu_ps(to, _mm256_castps256_ps128(q));
+                _mm_storeu_ps(to.add(16), _mm256_extractf128_ps::<1>(q));
+            }
+            x += 8;
+        }
+        plain::shade_run(&cx[x..], &cy[x..], row, centre, g, &mut out[x..]);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sum_run(
+        px: &[[f32; 4]],
+        labels: &[u16],
+        label: u16,
+        x: f64,
+        acc: &mut [f64; 4],
+    ) -> usize {
+        let mut sum = _mm256_loadu_pd(acc.as_ptr());
+        let mut at = _mm256_set1_pd(x);
+        let one = _mm256_set1_pd(1.0);
+        let mut n = 0;
+        for (v, &l) in px.iter().zip(labels) {
+            if l == label {
+                let v = _mm256_cvtps_pd(_mm_loadu_ps(v.as_ptr()));
+                sum = _mm256_add_pd(sum, _mm256_blend_pd::<8>(v, at));
+                n += 1;
+            }
+            at = _mm256_add_pd(at, one);
+        }
+        _mm256_storeu_pd(acc.as_mut_ptr(), sum);
+        n
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn plane_run(
+        px: &[[f32; 4]],
+        labels: &[u16],
+        label: u16,
+        [x, cx, dy]: [f64; 3],
+        acc: &mut [[f64; 4]; 4],
+    ) {
+        let mut a = acc.map(|r| _mm256_loadu_pd(r.as_ptr()));
+        let mut at = _mm256_set1_pd(x);
+        let (one, cx, dy) = (_mm256_set1_pd(1.0), _mm256_set1_pd(cx), _mm256_set1_pd(dy));
+        for (v, &l) in px.iter().zip(labels) {
+            if l == label {
+                let v = _mm256_cvtps_pd(_mm_loadu_ps(v.as_ptr()));
+                let dx = _mm256_sub_pd(at, cx);
+                let (vx, vy) = (_mm256_blend_pd::<8>(v, dx), _mm256_blend_pd::<8>(v, dy));
+                a[0] = _mm256_add_pd(a[0], vx);
+                a[1] = _mm256_add_pd(a[1], _mm256_mul_pd(vx, dx));
+                a[2] = _mm256_add_pd(a[2], _mm256_mul_pd(vx, dy));
+                a[3] = _mm256_add_pd(a[3], _mm256_mul_pd(vy, vy));
+            }
+            at = _mm256_add_pd(at, one);
+        }
+        for (r, a) in acc.iter_mut().zip(a) {
+            _mm256_storeu_pd(r.as_mut_ptr(), a);
+        }
     }
 }
