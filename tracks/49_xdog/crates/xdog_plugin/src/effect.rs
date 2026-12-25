@@ -8,7 +8,7 @@ pub(crate) const K: f32 = 1.6;
 const SIGMA_MIN: f32 = 0.1;
 const SIGMA_MAX: f32 = 20.0;
 const MAX_RADIUS: usize = 64;
-const ALPHA_EPSILON: f32 = 1.0e-6;
+pub(crate) const ALPHA_EPSILON: f32 = 1.0e-6;
 const HDR_LIMIT: f32 = f32::MAX / 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,7 +111,7 @@ pub(crate) fn kernel(sigma: f32) -> (Vec<f32>, usize) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn convolve(src: &[f32], weights: &[f32], out: &mut [f32]) -> usize {
+pub(crate) unsafe fn convolve(src: &[f32], weights: &[f32], out: &mut [f32]) -> usize {
     use std::arch::x86_64::*;
     assert!(src.len() >= out.len() + weights.len() - 1);
     let mut x = 0;
@@ -180,7 +180,7 @@ fn finite_hdr(v: f32) -> f32 {
     }
 }
 
-fn threshold(u: f32, epsilon: f32, phi: f32) -> f32 {
+pub(crate) fn threshold(u: f32, epsilon: f32, phi: f32) -> f32 {
     if u >= epsilon {
         return 1.0;
     }
@@ -218,7 +218,7 @@ fn premul_to_straight(p: [f32; 4]) -> [f32; 4] {
     }
 }
 
-fn composite(effect: [f32; 4], source: [f32; 4], amount: f32) -> [f32; 4] {
+pub(crate) fn composite(effect: [f32; 4], source: [f32; 4], amount: f32) -> [f32; 4] {
     let mut mixed = effect;
     if amount < 1.0 {
         let original = straight_to_premul(source);
