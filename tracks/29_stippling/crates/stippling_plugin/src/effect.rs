@@ -630,57 +630,73 @@ const PADDING: usize = 8;
 /// The dots sorted into square buckets, row by row. The place of a dot in
 /// this order is its rank.
 struct Dots {
-    x: Vec<f64>,
-    y: Vec<f64>,
-    /// `x` and `y` in units of 1 / [`FIXED`], rounded.
-    fx: Vec<i32>,
-    fy: Vec<i32>,
-    /// The order in which the dots were sampled: it decides ties.
-    id: Vec<u32>,
+    /// The dots in the order of the last round, and the numbers they were
+    /// sampled with, which decide ties.
+    points: Vec<[f64; 2]>,
+    ids: Vec<u32>,
+    /// Where the dot of a rank is in `points`.
+    order: Vec<u32>,
+    /// The positions by rank, in units of 1 / [`FIXED`], rounded.
+    fixed: [Vec<i32>; 2],
     /// The first rank of every bucket, and the number of dots.
     start: Vec<u32>,
-    /// Side of a bucket, and their number per row and column.
+    grid: Buckets,
+}
+
+/// The buckets' side, and their number per row and column.
+#[derive(Clone, Copy)]
+struct Buckets {
     cell: f64,
     bw: usize,
     bh: usize,
 }
 
-impl Dots {
+impl Buckets {
     fn new(n: usize, iw: usize, ih: usize) -> Self {
         let cell = (BUCKET * (iw * ih) as f64 / n as f64)
             .sqrt()
             .clamp(2.0, 64.0);
-        let bw = (iw as f64 / cell).ceil() as usize;
-        let bh = (ih as f64 / cell).ceil() as usize;
         Self {
-            x: vec![0.0; n + PADDING],
-            y: vec![0.0; n + PADDING],
-            fx: vec![0; n + PADDING],
-            fy: vec![0; n + PADDING],
-            id: vec![0; n],
-            start: vec![0; bw * bh + 1],
             cell,
-            bw,
-            bh,
+            bw: (iw as f64 / cell).ceil() as usize,
+            bh: (ih as f64 / cell).ceil() as usize,
         }
     }
 
-    fn bucket(&self, x: f64, y: f64) -> (usize, usize) {
+    fn at(&self, x: f64, y: f64) -> (usize, usize) {
         (
             ((x / self.cell) as usize).min(self.bw - 1),
             ((y / self.cell) as usize).min(self.bh - 1),
         )
     }
 
-    /// Sorts the dots `points` with the numbers `ids`.
-    fn sort(&mut self, points: &[[f64; 2]], ids: &[u32], buckets: &mut Vec<u32>) {
-        buckets.clear();
-        buckets.extend(points.iter().map(|p| {
-            let (bx, by) = self.bucket(p[0], p[1]);
-            (by * self.bw + bx) as u32
-        }));
+    fn index(&self, p: [f64; 2]) -> u32 {
+        let (bx, by) = self.at(p[0], p[1]);
+        (by * self.bw + bx) as u32
+    }
+}
+
+impl Dots {
+    fn new(points: Vec<[f64; 2]>, iw: usize, ih: usize) -> Self {
+        let n = points.len();
+        let grid = Buckets::new(n, iw, ih);
+        let mut dots = Self {
+            points,
+            ids: (0..n as u32).collect(),
+            order: vec![0; n],
+            fixed: [0, 1].map(|_| vec![0; n + PADDING]),
+            start: vec![0; grid.bw * grid.bh + 1],
+            grid,
+        };
+        let buckets: Vec<u32> = dots.points.iter().map(|p| grid.index(*p)).collect();
+        dots.sort(&buckets);
+        dots
+    }
+
+    /// Sorts the dots, which are in the given buckets.
+    fn sort(&mut self, buckets: &[u32]) {
         self.start.fill(0);
-        for &b in &*buckets {
+        for &b in buckets {
             self.start[b as usize] += 1;
         }
         let mut sum = 0;
@@ -688,22 +704,30 @@ impl Dots {
             sum += *s;
             *s = sum;
         }
-        for (i, &b) in buckets.iter().enumerate().rev() {
+        for (i, (&b, p)) in buckets.iter().zip(&self.points).enumerate().rev() {
             let to = &mut self.start[b as usize];
             *to -= 1;
             let to = *to as usize;
-            let [x, y] = points[i];
-            (self.x[to], self.y[to], self.id[to]) = (x, y, ids[i]);
-            self.fx[to] = (x * FIXED + 0.5) as i32;
-            self.fy[to] = (y * FIXED + 0.5) as i32;
+            self.order[to] = i as u32;
+            for (fixed, v) in self.fixed.iter_mut().zip(p) {
+                fixed[to] = (v * FIXED + 0.5) as i32;
+            }
         }
+    }
+
+    /// Position and number of the dot of a rank.
+    #[inline(always)]
+    fn dot(&self, rank: usize) -> ([f64; 2], u32) {
+        let i = self.order[rank] as usize;
+        (self.points[i], self.ids[i])
     }
 }
 
 /// Dots per bucket, on average.
 const BUCKET: f64 = 1.0;
 
-/// Rows and columns of the blocks whose pixels share a list of candidates.
+/// Columns and rows of the blocks whose pixels share a list of candidates.
+const BLOCK_W: usize = 16;
 const BLOCK: usize = 8;
 
 /// Lloyd relaxation: `iterations` rounds of assigning every buffer
@@ -712,7 +736,7 @@ const BLOCK: usize = 8;
 /// Dots whose cell is empty keep their position (the prototype's rule).
 /// Gives the dots in another order.
 fn lloyd_relax(
-    mut points: Vec<[f64; 2]>,
+    points: Vec<[f64; 2]>,
     weights: &[f64],
     iw: usize,
     iterations: usize,
@@ -723,18 +747,24 @@ fn lloyd_relax(
         return points;
     }
     let ih = weights.len() / iw;
-    let stride = iw.div_ceil(BLOCK) * BLOCK;
-    let mut dots = Dots::new(n, iw, ih);
-    let mut ids: Vec<u32> = (0..n as u32).collect();
-    let mut buckets = Vec::new();
+    let stride = iw.div_ceil(BLOCK_W) * BLOCK_W;
+    let mut dots = Dots::new(points, iw, ih);
+    let grid = dots.grid;
+    // The dots by rank with their centroids, and their new buckets.
+    let mut moved = vec![([0.0f64; 2], 0u32, 0u32); n];
+    let mut buckets = vec![0u32; n];
     let mut owner = vec![0u32; stride * ih];
     // The ranks that may own pixels of a row of blocks.
     let reach: Vec<[AtomicU32; 2]> = (0..ih.div_ceil(BLOCK))
         .map(|_| Default::default())
         .collect();
-    for _ in 0..iterations {
-        dots.sort(&points, &ids, &mut buckets);
-        ids.copy_from_slice(&dots.id);
+    for round in 0..iterations {
+        if round > 0 {
+            for (i, &(p, id, b)) in moved.iter().enumerate() {
+                (dots.points[i], dots.ids[i], buckets[i]) = (p, id, b);
+            }
+            dots.sort(&buckets);
+        }
         let dots = &dots;
         par_rows(&mut owner, stride, BLOCK, workers, |y0, rows| {
             let mut scratch = SCRATCH.take();
@@ -747,8 +777,8 @@ fn lloyd_relax(
         // its own share of the dots, over all rows that may have some of
         // their pixels; what it sums for the others is left unused.
         let share = n.div_ceil(workers).max(256);
-        par_rows(&mut points, 1, share, workers, |from, points| {
-            let to = from + points.len();
+        par_rows(&mut moved, 1, share, workers, |from, moved| {
+            let to = from + moved.len();
             let mut first = from;
             let mut end = to;
             let blocks: Vec<usize> = (0..reach.len())
@@ -771,21 +801,21 @@ fn lloyd_relax(
                     kernels::moments(owner, &weights[y * iw..][..iw], y, first, sums);
                 }
             }
-            for (i, p) in points.iter_mut().enumerate() {
+            for (i, to) in moved.iter_mut().enumerate() {
+                let (mut p, id) = dots.dot(from + i);
                 let [mass, sx, sy, _] = sums[from + i - first];
-                *p = if mass > 1e-9 {
-                    [
+                if mass > 1e-9 {
+                    p = [
                         (sx / mass).clamp(0.5, iw as f64 - 0.5),
                         (sy / mass).clamp(0.5, ih as f64 - 0.5),
-                    ]
-                } else {
-                    [dots.x[from + i], dots.y[from + i]]
-                };
+                    ];
+                }
+                *to = (p, id, grid.index(p));
             }
             SCRATCH.set(scratch);
         });
     }
-    points
+    moved.into_iter().map(|m| m.0).collect()
 }
 
 /// Memory of a thread's kernels, kept between their calls.
@@ -1151,7 +1181,7 @@ mod kernels {
 
     /// The ranks of the nearest dots of the pixel rows from `y0` on, a
     /// multiple of [`BLOCK`]; there are at most that many. `stride` is a
-    /// multiple of it too. Gives the range of ranks that were looked at.
+    /// multiple of [`BLOCK_W`]. Gives the range of ranks that were looked at.
     pub fn assign(
         dots: &Dots,
         y0: usize,
@@ -1159,8 +1189,8 @@ mod kernels {
         near: &mut Vec<f32>,
         owner: &mut [u32],
     ) -> Range<u32> {
-        assert!(stride % BLOCK == 0 && owner.len() % stride == 0 && owner.len() <= BLOCK * stride);
-        assert!(!dots.id.is_empty());
+        assert!(stride % BLOCK_W == 0 && owner.len() % stride == 0);
+        assert!(owner.len() <= BLOCK * stride && !dots.points.is_empty());
         on_avx2!(avx2::assign(dots, y0, stride, near, owner));
         plain::assign(dots, y0, stride, owner)
     }
@@ -1263,11 +1293,12 @@ mod kernels {
 
         /// A dot of the nearest ring of buckets that has any.
         pub fn some_near(dots: &Dots, qx: f64, qy: f64) -> usize {
-            let (bx, by) = dots.bucket(qx, qy);
+            let Buckets { bw, bh, .. } = dots.grid;
+            let (bx, by) = dots.grid.at(qx, qy);
             for ring in 0.. {
-                let columns = bx.saturating_sub(ring)..(bx + ring + 1).min(dots.bw);
-                for j in by.saturating_sub(ring)..(by + ring + 1).min(dots.bh) {
-                    let row = &dots.start[j * dots.bw..];
+                let columns = bx.saturating_sub(ring)..(bx + ring + 1).min(bw);
+                for j in by.saturating_sub(ring)..(by + ring + 1).min(bh) {
+                    let row = &dots.start[j * bw..];
                     if row[columns.start] < row[columns.end] {
                         return row[columns.start] as usize;
                     }
@@ -1277,8 +1308,8 @@ mod kernels {
         }
 
         fn nearest(dots: &Dots, qx: f64, qy: f64) -> u32 {
-            let (bw, bh) = (dots.bw as i64, dots.bh as i64);
-            let (bx, by) = dots.bucket(qx, qy);
+            let (bw, bh) = (dots.grid.bw as i64, dots.grid.bh as i64);
+            let (bx, by) = dots.grid.at(qx, qy);
             let (bx, by) = (bx as i64, by as i64);
             let mut best = (f64::INFINITY, u32::MAX, 0);
             for ring in 0..=bw.max(bh) {
@@ -1290,10 +1321,9 @@ mod kernels {
                         if (0..bw).contains(&i) {
                             let b = (j * bw + i) as usize;
                             for rank in dots.start[b]..dots.start[b + 1] {
-                                let dx = dots.x[rank as usize] - qx;
-                                let dy = dots.y[rank as usize] - qy;
+                                let ([x, y], id) = dots.dot(rank as usize);
+                                let (dx, dy) = (x - qx, y - qy);
                                 let d2 = dx * dx + dy * dy;
-                                let id = dots.id[rank as usize];
                                 if d2 < best.0 || (d2 == best.0 && id < best.1) {
                                     best = (d2, id, rank);
                                 }
@@ -1301,7 +1331,7 @@ mod kernels {
                         }
                     }
                 }
-                if best.1 != u32::MAX && ring as f64 * dots.cell > best.0.sqrt() {
+                if best.1 != u32::MAX && ring as f64 * dots.grid.cell > best.0.sqrt() {
                     break;
                 }
             }
@@ -1518,32 +1548,31 @@ mod kernels {
         };
 
         /// Dots that may be nearest to some pixels: x and y relative to the
-        /// centre of the pixels, and the ranks. They are read and written
-        /// eight at a time.
-        #[derive(Clone, Copy)]
+        /// centre of the pixels, `x^2 + y^2`, and the ranks. They are read
+        /// and written eight at a time.
         struct List {
             at: *mut f32,
-            /// Room for x, for y and for the ranks, each.
+            /// Room for each of the four.
             room: usize,
             len: usize,
         }
 
         impl List {
             /// # Safety
-            /// `i` must be less than `room - 8`.
+            /// `i` must be at most `room - 8`.
             #[inline]
             #[target_feature(enable = "avx2")]
-            unsafe fn get(&self, i: usize) -> [__m256; 3] {
+            unsafe fn get(&self, i: usize) -> [__m256; 4] {
                 debug_assert!(i + 8 <= self.room);
-                [0, 1, 2].map(|f| _mm256_loadu_ps(self.at.add(f * self.room + i)))
+                [0, 1, 2, 3].map(|f| _mm256_loadu_ps(self.at.add(f * self.room + i)))
             }
             /// Adds the lanes of `v` that are set in `bits`.
             ///
             /// # Safety
-            /// `len` must be less than `room - 8`.
+            /// `len` must be at most `room - 8`.
             #[inline]
             #[target_feature(enable = "avx2")]
-            unsafe fn push(&mut self, v: [__m256; 3], bits: u32) {
+            unsafe fn push(&mut self, v: [__m256; 4], bits: u32) {
                 debug_assert!(self.len + 8 <= self.room);
                 let order = _mm_loadl_epi64(ORDER[bits as usize].as_ptr().cast());
                 let order = _mm256_cvtepu8_epi32(order);
@@ -1553,10 +1582,15 @@ mod kernels {
                 }
                 self.len += bits.count_ones() as usize;
             }
-            fn rank(&self, i: usize) -> u32 {
+            /// Field `f` of dot `i`.
+            #[inline(always)]
+            fn one(&self, f: usize, i: usize) -> f32 {
                 assert!(i < self.len);
                 // SAFETY: in the list.
-                unsafe { self.at.add(2 * self.room + i).read().to_bits() }
+                unsafe { self.at.add(f * self.room + i).read() }
+            }
+            fn rank(&self, i: usize) -> usize {
+                self.one(3, i).to_bits() as usize
             }
         }
 
@@ -1598,19 +1632,25 @@ mod kernels {
                     hy: _mm256_set1_ps(2.0 * hy),
                 }
             }
-            /// Which of the dots `(x, y)` can be nearest.
+            /// Which of the dots `(x, y)` at the squared distance `d` can be
+            /// nearest.
             #[inline]
             #[target_feature(enable = "avx2")]
-            fn admits(&self, x: __m256, y: __m256) -> u32 {
+            fn admits(&self, x: __m256, y: __m256, d: __m256) -> u32 {
                 let abs = |v| _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
                 let gain = _mm256_add_ps(
                     _mm256_mul_ps(self.hx, abs(_mm256_sub_ps(x, self.x))),
                     _mm256_mul_ps(self.hy, abs(_mm256_sub_ps(y, self.y))),
                 );
-                let d = _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y));
                 let limit = _mm256_add_ps(self.limit, gain);
                 _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(d, limit)) as u32
             }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn square(x: __m256, y: __m256) -> __m256 {
+            _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y))
         }
 
         /// Which dot of the list is nearest to `(ox, oy)`, about.
@@ -1624,9 +1664,8 @@ mod kernels {
             let len = _mm256_set1_epi32(list.len as i32);
             for i in (0..list.len).step_by(8) {
                 // SAFETY: `i` is in the list.
-                let [x, y, _] = unsafe { list.get(i) };
-                let (x, y) = (_mm256_sub_ps(x, ox), _mm256_sub_ps(y, oy));
-                let d = _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y));
+                let [x, y, ..] = unsafe { list.get(i) };
+                let d = square(_mm256_sub_ps(x, ox), _mm256_sub_ps(y, oy));
                 let less = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(d, best));
                 let less = _mm256_and_si256(less, _mm256_cmpgt_epi32(len, here));
                 best = _mm256_blendv_ps(best, d, _mm256_castsi256_ps(less));
@@ -1642,7 +1681,7 @@ mod kernels {
         }
 
         /// Every block of pixels gets the list of the dots that can be
-        /// nearest to one of them, and each of its tiles of 4 x 4 the ones of
+        /// nearest to one of them, and each of its tiles of 8 x 4 the ones of
         /// this list that can be so there. Those are compared at every pixel
         /// in f32, and in f64 where two are too close to call.
         #[target_feature(enable = "avx2")]
@@ -1653,51 +1692,54 @@ mod kernels {
             near: &mut Vec<f32>,
             owner: &mut [u32],
         ) -> Range<u32> {
-            let n = dots.id.len();
-            assert!(dots.fx.len() == n + PADDING && dots.fy.len() == n + PADDING);
-            assert_eq!(dots.start.len(), dots.bw * dots.bh + 1);
+            let n = dots.points.len();
+            let [fx, fy] = &dots.fixed;
+            let Buckets { cell, bw, bh } = dots.grid;
+            assert!(fx.len() == n + PADDING && fy.len() == n + PADDING);
+            assert_eq!(dots.start.len(), bw * bh + 1);
             let room = n + 16;
-            if near.len() < 6 * room {
-                near.resize(6 * room, 0.0);
+            if near.len() < 8 * room {
+                near.resize(8 * room, 0.0);
             }
-            let list = |i: usize, near: &mut [f32]| List {
-                at: near[3 * room * i..].as_mut_ptr(),
+            let (for_block, for_tile) = near.split_at_mut(4 * room);
+            let list = |near: &mut [f32]| List {
+                at: near[..4 * room].as_mut_ptr(),
                 room,
                 len: 0,
             };
-            let mut block = list(0, near);
-            let mut tile = list(1, near);
+            let (mut block, mut tile) = (list(for_block), list(for_tile));
 
             let rows = owner.len() / stride;
-            let cy = y0 as f64 + rows as f64 * 0.5;
-            let (hx, hy) = (BLOCK as f64 * 0.5 - 0.5, rows as f64 * 0.5 - 0.5);
+            let half = [BLOCK_W, BLOCK].map(|n| n as f64 * 0.5);
+            let [hx, hy] = half.map(|n| n - 0.5);
             // From a pixel to the centre and back.
             let around = 2.0 * (hx * hx + hy * hy).sqrt() + 1.0e-2;
             let unit = _mm256_set1_ps((1.0 / FIXED) as f32);
-            let per_bucket = 1.0 / dots.cell;
-            let bucket = |v: f64, n: usize| ((v.max(0.0) * per_bucket) as usize).min(n - 1);
+            let bucket = |v: f64, n: usize| ((v.max(0.0) / cell) as usize).min(n - 1);
             let fixed = |v: f64| _mm256_set1_epi32((v * FIXED) as i32);
+            let cy = y0 as f64 + half[1];
             let mut ranks = u32::MAX..0;
-            for x0 in (0..stride).step_by(BLOCK) {
-                let cx = x0 as f64 + BLOCK as f64 * 0.5;
+            for x0 in (0..stride).step_by(BLOCK_W) {
+                let cx = x0 as f64 + half[0];
                 // Any dot nearby will do as the rival: the nearest one of the
                 // last block's.
                 let rival = if block.len > 0 {
-                    block.rank(nearest(&block, BLOCK as f32, 0.0)) as usize
+                    block.rank(nearest(&block, BLOCK_W as f32, 0.0))
                 } else {
                     plain::some_near(dots, cx, cy)
                 };
-                let (rx, ry) = (dots.x[rival] - cx, dots.y[rival] - cy);
+                let ([rx, ry], _) = dots.dot(rival);
+                let (rx, ry) = (rx - cx, ry - cy);
                 let reach = (rx * rx + ry * ry).sqrt() * (1.0 + 1.0e-5) + around;
                 let rival = Rival::new(rx as f32, ry as f32, hx as f32, hy as f32);
-                let (bx0, bx1) = (bucket(cx - reach, dots.bw), bucket(cx + reach, dots.bw));
-                let (by0, by1) = (bucket(cy - reach, dots.bh), bucket(cy + reach, dots.bh));
-                ranks.start = ranks.start.min(dots.start[by0 * dots.bw + bx0]);
-                ranks.end = ranks.end.max(dots.start[by1 * dots.bw + bx1 + 1]);
+                let (bx0, bx1) = (bucket(cx - reach, bw), bucket(cx + reach, bw));
+                let (by0, by1) = (bucket(cy - reach, bh), bucket(cy + reach, bh));
+                ranks.start = ranks.start.min(dots.start[by0 * bw + bx0]);
+                ranks.end = ranks.end.max(dots.start[by1 * bw + bx1 + 1]);
                 block.len = 0;
                 let (fcx, fcy) = (fixed(cx), fixed(cy));
                 for by in by0..=by1 {
-                    let row = &dots.start[by * dots.bw..][..dots.bw + 1];
+                    let row = &dots.start[by * bw..][..bw + 1];
                     let (from, to) = (row[bx0] as usize, row[bx1 + 1] as usize);
                     for i in (from..to).step_by(8) {
                         // SAFETY: `i < n`, and the arrays have a padding of
@@ -1708,49 +1750,42 @@ mod kernels {
                                 let v = _mm256_loadu_si256(v.as_ptr().add(i).cast());
                                 _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(v, c)), unit)
                             };
-                            let (x, y) = (offset(&dots.fx, fcx), offset(&dots.fy, fcy));
-                            let bits = rival.admits(x, y) & front(to - i);
+                            let (x, y) = (offset(fx, fcx), offset(fy, fcy));
+                            let d = square(x, y);
+                            let bits = rival.admits(x, y, d) & front(to - i);
                             let rank = _mm256_add_epi32(
                                 _mm256_set1_epi32(i as i32),
                                 _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
                             );
-                            block.push([x, y, _mm256_castsi256_ps(rank)], bits);
+                            block.push([x, y, d, _mm256_castsi256_ps(rank)], bits);
                         }
                     }
                 }
-                for ty in (0..rows).step_by(4) {
-                    let high = (rows - ty).min(4);
-                    let oy = (ty as f32 + high as f32 * 0.5) - rows as f32 * 0.5;
-                    let hy = high as f32 * 0.5 - 0.5;
-                    for tx in (0..BLOCK).step_by(4) {
-                        let ox = tx as f32 + 2.0 - BLOCK as f32 * 0.5;
+                for ty in (0..rows).step_by(TILE.1) {
+                    let oy = (ty as f64 + TILE.1 as f64 * 0.5 - half[1]) as f32;
+                    for tx in (0..BLOCK_W).step_by(TILE.0) {
+                        let ox = (tx as f64 + TILE.0 as f64 * 0.5 - half[0]) as f32;
                         let i = nearest(&block, ox, oy);
-                        tile.len = 0;
+                        let (x, y) = (block.one(0, i) - ox, block.one(1, i) - oy);
+                        let [hx, hy] = [TILE.0, TILE.1].map(|n| n as f32 * 0.5 - 0.5);
+                        let rival = Rival::new(x, y, hx, hy);
                         let shift = (_mm256_set1_ps(ox), _mm256_set1_ps(oy));
-                        // SAFETY: `i` is in the list; the tile's list has the
-                        // same room.
-                        unsafe {
-                            let (x, y) = (block.at.add(i).read(), block.at.add(room + i).read());
-                            let rival = Rival::new(x - ox, y - oy, 1.5, hy);
-                            for i in (0..block.len).step_by(8) {
-                                let [x, y, rank] = block.get(i);
+                        tile.len = 0;
+                        for i in (0..block.len).step_by(8) {
+                            // SAFETY: `i` is in the list; the tile's list has
+                            // the same room.
+                            unsafe {
+                                let [x, y, _, rank] = block.get(i);
                                 let x = _mm256_sub_ps(x, shift.0);
                                 let y = _mm256_sub_ps(y, shift.1);
-                                let bits = rival.admits(x, y) & front(block.len - i);
-                                tile.push([x, y, rank], bits);
+                                let d = square(x, y);
+                                let bits = rival.admits(x, y, d) & front(block.len - i);
+                                tile.push([x, y, d, rank], bits);
                             }
                         }
-                        let at = ty * stride + x0 + tx;
-                        if !compare(&tile, high, stride, &mut owner[at..]) {
-                            exact(
-                                dots,
-                                &tile,
-                                x0 + tx,
-                                y0 + ty,
-                                high,
-                                stride,
-                                &mut owner[at..],
-                            );
+                        let rows = &mut owner[ty * stride + x0 + tx..];
+                        if !compare(&tile, stride, rows) {
+                            exact(dots, &tile, x0 + tx, y0 + ty, stride, rows);
                         }
                     }
                 }
@@ -1758,58 +1793,60 @@ mod kernels {
             ranks
         }
 
-        /// The nearest dots of a tile of 4 x `high` pixels, unless the
-        /// distances of the first two are nearly the same somewhere. They are
-        /// known to `1.5e-6 d + 5e-7 d^2`.
+        /// Columns and rows of a tile.
+        const TILE: (usize, usize) = (8, 4);
+
+        /// The nearest dots of a tile, unless the distances of the first two
+        /// are nearly the same somewhere. The dot `p` is compared by its
+        /// squared distance from the pixel `q` less that of the tile's centre:
+        /// `p^2 - 2 q p`. It is known to `1e-5 + 5e-6 |p| + 7e-7 p^2`.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn compare(list: &List, high: usize, stride: usize, owner: &mut [u32]) -> bool {
-            // Two rows in one vector.
-            let far = _mm256_set1_ps(1.0e30);
-            let mut best = [far; 2];
-            let mut second = [far; 2];
-            let mut own = [_mm256_castsi256_ps(_mm256_set1_epi32(list.rank(0) as i32)); 2];
+        fn compare(list: &List, stride: usize, owner: &mut [u32]) -> bool {
+            let far = _mm256_set1_ps(f32::INFINITY);
+            let mut best = [far; TILE.1];
+            let mut second = [far; TILE.1];
+            let mut own = [_mm256_set1_ps(list.one(3, 0)); TILE.1];
             if list.len > 1 {
-                let qx = _mm256_setr_ps(-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5);
-                let top = 0.5 - high as f32 * 0.5;
-                let rows = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
-                let qy0 = _mm256_add_ps(_mm256_set1_ps(top), rows);
-                let qy = [qy0, _mm256_add_ps(qy0, _mm256_set1_ps(2.0))];
+                let qx = _mm256_setr_ps(7.0, 5.0, 3.0, 1.0, -1.0, -3.0, -5.0, -7.0);
+                let mut most = _mm256_setzero_ps();
                 for i in 0..list.len {
-                    // SAFETY: `i` is in the list.
-                    let [x, y, rank] = unsafe {
-                        [0, 1, 2].map(|f| _mm256_broadcast_ss(&*list.at.add(f * list.room + i)))
-                    };
-                    let dx = _mm256_sub_ps(x, qx);
-                    let dx2 = _mm256_mul_ps(dx, dx);
-                    for k in 0..2 {
-                        let dy = _mm256_sub_ps(y, qy[k]);
-                        let d = _mm256_add_ps(dx2, _mm256_mul_ps(dy, dy));
-                        let less = _mm256_cmp_ps::<_CMP_LT_OQ>(d, best[k]);
-                        second[k] = _mm256_min_ps(second[k], _mm256_max_ps(d, best[k]));
-                        best[k] = _mm256_min_ps(best[k], d);
+                    let [x, y, p2, rank] = [0, 1, 2, 3].map(|f| _mm256_set1_ps(list.one(f, i)));
+                    most = _mm256_max_ps(most, p2);
+                    let base = _mm256_add_ps(p2, _mm256_mul_ps(x, qx));
+                    let y3 = _mm256_mul_ps(y, _mm256_set1_ps(3.0));
+                    let d = [
+                        _mm256_add_ps(base, y3),
+                        _mm256_add_ps(base, y),
+                        _mm256_sub_ps(base, y),
+                        _mm256_sub_ps(base, y3),
+                    ];
+                    for k in 0..TILE.1 {
+                        let less = _mm256_cmp_ps::<_CMP_LT_OQ>(d[k], best[k]);
+                        second[k] = _mm256_min_ps(second[k], _mm256_max_ps(d[k], best[k]));
+                        best[k] = _mm256_min_ps(best[k], d[k]);
                         own[k] = _mm256_blendv_ps(own[k], rank, less);
                     }
                 }
-                let close = [0, 1].map(|k| {
-                    let slack = _mm256_add_ps(
-                        _mm256_set1_ps(1.0e-4),
-                        _mm256_mul_ps(second[k], _mm256_set1_ps(8.0e-6)),
-                    );
+                let slack = _mm256_mul_ps(most, _mm256_set1_ps(4.0e-6));
+                let slack = _mm256_add_ps(slack, _mm256_set1_ps(1.0e-4));
+                let close = |k: usize| {
                     _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_sub_ps(second[k], best[k]), slack)
-                });
-                if _mm256_movemask_ps(_mm256_or_ps(close[0], close[1])) != 0 {
+                };
+                let close = _mm256_or_ps(
+                    _mm256_or_ps(close(0), close(1)),
+                    _mm256_or_ps(close(2), close(3)),
+                );
+                if _mm256_movemask_ps(close) != 0 {
                     return false;
                 }
             }
-            for (y, row) in owner.chunks_mut(stride).take(high).enumerate() {
-                let v = if y % 2 == 0 {
-                    _mm256_castps256_ps128(own[y / 2])
-                } else {
-                    _mm256_extractf128_ps::<1>(own[y / 2])
-                };
-                // SAFETY: four values.
-                unsafe { _mm_storeu_si128(row[..4].as_mut_ptr().cast(), _mm_castps_si128(v)) };
+            for (row, own) in owner.chunks_mut(stride).zip(own) {
+                // SAFETY: eight values.
+                unsafe {
+                    let to = row[..TILE.0].as_mut_ptr().cast();
+                    _mm256_storeu_si256(to, _mm256_castps_si256(own));
+                }
             }
             true
         }
@@ -1817,27 +1854,18 @@ mod kernels {
         /// [`compare`] for the tile at `(x0, y0)` with the real distances.
         #[cold]
         #[inline(never)]
-        fn exact(
-            dots: &Dots,
-            list: &List,
-            x0: usize,
-            y0: usize,
-            high: usize,
-            stride: usize,
-            owner: &mut [u32],
-        ) {
-            for (y, row) in owner.chunks_mut(stride).take(high).enumerate() {
-                for (x, owner) in row[..4].iter_mut().enumerate() {
+        fn exact(dots: &Dots, list: &List, x0: usize, y0: usize, stride: usize, owner: &mut [u32]) {
+            for (y, row) in owner.chunks_mut(stride).take(TILE.1).enumerate() {
+                for (x, owner) in row[..TILE.0].iter_mut().enumerate() {
                     let (qx, qy) = ((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5);
                     let mut best = (f64::INFINITY, u32::MAX);
                     for i in 0..list.len {
-                        let rank = list.rank(i);
-                        let dx = dots.x[rank as usize] - qx;
-                        let dy = dots.y[rank as usize] - qy;
-                        let d = (dx * dx + dy * dy, dots.id[rank as usize]);
+                        let ([x, y], id) = dots.dot(list.rank(i));
+                        let (dx, dy) = (x - qx, y - qy);
+                        let d = (dx * dx + dy * dy, id);
                         if d < best {
                             best = d;
-                            *owner = rank;
+                            *owner = list.rank(i) as u32;
                         }
                     }
                 }
@@ -2100,10 +2128,8 @@ mod tests {
             (5, 640, 64, 9),
         ] {
             let points = some_dots(n, iw, ih, twin);
-            let ids: Vec<u32> = (0..n as u32).collect();
-            let mut dots = Dots::new(n, iw, ih);
-            dots.sort(&points, &ids, &mut Vec::new());
-            let stride = iw.next_multiple_of(BLOCK);
+            let dots = Dots::new(points.clone(), iw, ih);
+            let stride = iw.next_multiple_of(BLOCK_W);
             for y0 in (0..ih).step_by(BLOCK) {
                 let rows = BLOCK.min(ih - y0);
                 let mut fast = vec![0; rows * stride];
@@ -2121,7 +2147,7 @@ mod tests {
                             want = (d2, i as u32);
                         }
                     }
-                    assert_eq!(dots.id[rank as usize], want.1, "pixel ({qx}, {qy})");
+                    assert_eq!(dots.dot(rank as usize).1, want.1, "pixel ({qx}, {qy})");
                 }
             }
         }
