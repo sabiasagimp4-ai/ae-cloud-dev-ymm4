@@ -105,11 +105,16 @@ use ae_plugin_kit::simd::with_avx2;
 use std::sync::{Arc, Mutex};
 
 // This file is also compiled by path into the preview and the FFI.
+#[path = "blur.rs"]
+mod blur;
 #[path = "raster.rs"]
 mod raster;
 #[path = "segment.rs"]
 mod segment;
+#[path = "steps.rs"]
+mod steps;
 
+use blur::{Blur, SIDE};
 use raster::{dist2_to_segment, Strokes};
 #[cfg(test)]
 use segment::{edt_squared, segment, thin};
@@ -484,15 +489,19 @@ fn unpremul(rgba: [f32; 4]) -> [f32; 4] {
     [rgba[0] * k, rgba[1] * k, rgba[2] * k, a]
 }
 
-/// The PIL canvas quantisation: (clip(v, 0, 1) · 255)
-/// truncated to an integer step, as a float (the prototypes'
-/// `int(c * 255)` colours and uint8 canvas values).
-fn quantize_u8(v: f32) -> f32 {
-    (v.clamp(0.0, 1.0) * 255.0) as i32 as f32 / 255.0
+/// The PIL canvas quantisation: (clip(v, 0, 1) · 255) truncated to an
+/// integer step (the prototypes' `int(c * 255)` colours and uint8 canvas
+/// values), the three channels in one number.
+#[inline(always)]
+fn pack(c: Rgb) -> u32 {
+    let step = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as i32 as u32;
+    step(c[0]) | step(c[1]) << 8 | step(c[2]) << 16
 }
 
-fn quantize3(c: Rgb) -> Rgb {
-    [quantize_u8(c[0]), quantize_u8(c[1]), quantize_u8(c[2])]
+/// The colour of [`pack`]ed steps.
+#[inline(always)]
+fn unpack(c: u32) -> Rgb {
+    [c & 255, c >> 8 & 255, c >> 16 & 255].map(|v| v as i32 as f32 / 255.0)
 }
 
 /// The value at percentile `pct` (0..100) of an ascending
@@ -675,35 +684,55 @@ fn sample_bilinear(
     })
 }
 
-/// An RGB painting in progress. Values written through the
-/// drawing primitives are the prototypes' uint8 steps
-/// (see [`quantize_u8`]); grounds are quantised on creation.
+/// An RGB painting in progress: [`pack`]ed colours, or [`BARE`] where the
+/// ground still shows.
 struct Canvas {
     w: usize,
-    px: Vec<Rgb>,
+    px: Vec<u32>,
 }
 
+/// Not a colour: nothing has been painted here.
+const BARE: u32 = u32::MAX;
+
 impl Canvas {
+    fn bare(w: usize, h: usize, workers: usize) -> Self {
+        // SAFETY: numbers, all written.
+        let px = unsafe { new_rows(w * h, w, 64, workers, |_, rows| rows.fill(BARE)) };
+        Self { w, px }
+    }
+
     /// A ground from a float field, quantised to u8 steps
     /// (the prototypes build their PIL canvas from a uint8
     /// conversion of the blurred source).
     fn from_field(w: usize, h: usize, field: &[Rgb], workers: usize) -> Self {
         Self {
             w,
-            px: per_pixel(w * h, w, workers, |i| quantize3(field[i])),
-        }
-    }
-
-    /// The blurred picture as the ground.
-    fn blurred(w: usize, h: usize, src: &[Rgb], sigma: f32, workers: usize) -> Self {
-        Self {
-            w,
-            px: gauss_map(w, h, sigma, workers, |i| src[i], quantize3),
+            px: per_pixel(w * h, w, workers, |i| pack(field[i])),
         }
     }
 
     fn draw(&mut self, strokes: Strokes, workers: usize) {
         strokes.draw(&mut self.px, self.w, None, workers);
+    }
+
+    /// Puts the ground, a blurred picture, where nothing has been painted.
+    fn ground(&mut self, blurred: &Blur, workers: usize) {
+        let (w, h) = (self.w, self.px.len() / self.w);
+        let px = blur::Shared(self.px.as_mut_ptr());
+        // SAFETY (all three): every pixel belongs to one cell, and a cell to
+        // one thread.
+        let row = |x: usize, y: usize| unsafe { px.part(y * w + x, SIDE.min(w - x)) };
+        let wanted = |x: usize, y: usize| {
+            (y..(y + SIDE).min(h))
+                .any(|y| row(x, y).iter().fold(false, |any, &p| any | (p == BARE)))
+        };
+        blurred.for_cells(workers, wanted, |x, y, colours| {
+            for (p, c) in row(x, y).iter_mut().zip(colours) {
+                if *p == BARE {
+                    *p = pack(*c);
+                }
+            }
+        });
     }
 }
 
@@ -726,7 +755,7 @@ struct Stroke {
 /// leaves the frame. Positions are f64, as in Python.
 #[allow(clippy::too_many_arguments)]
 fn trace_stroke(
-    ref_img: &[Rgb],
+    ref_img: impl Fn(usize, usize) -> Rgb,
     grad: impl Fn(usize, usize) -> [f32; 2],
     w: usize,
     h: usize,
@@ -748,7 +777,7 @@ fn trace_stroke(
             break;
         }
         let (ix, iy) = (ix as usize, iy as usize);
-        let rp = ref_img[iy * w + ix];
+        let rp = ref_img(ix, iy);
         let drift = (rp[0] - colour[0])
             .abs()
             .max((rp[1] - colour[1]).abs())
@@ -788,6 +817,49 @@ fn trace_stroke(
     pts
 }
 
+/// [`gradient`] at a pixel of the blur (by the 9 numbers of `kernel`) of the
+/// luma of `img`.
+#[inline(always)]
+fn gray_gradient(
+    img: &Blur,
+    kernel: &[f32; 9],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+) -> [f32; 2] {
+    let lumas = img.lumas(x, y);
+    // Along x for the columns before, at and after x.
+    let mut rows = [[0.0f32; 4]; 11];
+    for (row, l) in rows.iter_mut().zip(&lumas) {
+        for (k, &kw) in kernel.iter().enumerate() {
+            for (a, v) in row.iter_mut().zip(&l[k..k + 4]) {
+                *a += v * kw;
+            }
+        }
+    }
+    let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
+    let (up, dn) = (y.saturating_sub(1), (y + 1).min(h - 1));
+    // The columns and the first rows of the four neighbours.
+    let at = [
+        (r + 1 - x, 1),
+        (l + 1 - x, 1),
+        (1, dn + 1 - y),
+        (1, up + 1 - y),
+    ];
+    let mut near = [0.0f32; 4];
+    for (k, &kw) in kernel.iter().enumerate() {
+        for (a, (x, y)) in near.iter_mut().zip(at) {
+            *a += rows[y + k][x] * kw;
+        }
+    }
+    let half = |gap: usize| if gap == 2 { 0.5 } else { 1.0 };
+    [
+        (near[0] - near[1]) * half(r - l),
+        (near[2] - near[3]) * half(dn - up),
+    ]
+}
+
 /// The shared engine of `fx_painterly` / `paint98`: layers
 /// of decreasing radius over a quantised ground; each layer
 /// seeds a jittered-free grid where |canvas − ref| exceeds
@@ -807,26 +879,31 @@ fn paint98(
     workers: usize,
 ) -> (Canvas, Vec<Stroke>) {
     let scale = image_scale(w, h);
-    let mut canvas = Canvas::blurred(w, h, src, (radii[0] * scale) as f32, workers);
+    let mut canvas = Canvas {
+        w,
+        px: Blur::new(src, w, h, gaussian_kernel((radii[0] * scale) as f32)).packed(workers),
+    };
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
+    let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
     for &radius in radii {
         let rs = (radius * scale).max(2.0);
-        let ref_img = gauss_rgb(src, w, h, (rs * 0.6) as f32, workers);
-        let gray = blurred_luma(&ref_img, w, h, 1.0, workers);
-        let grad = |x: usize, y: usize| gradient_at(&gray, w, h, x, y);
+        // Only looked at where a stroke might start and along the strokes.
+        let ref_img = Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32));
+        let grad = |x: usize, y: usize| gray_gradient(&ref_img, &gray_kernel, w, h, x, y);
         let step = ((rs * 0.9) as i64).max(3) as usize;
         let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
+        let columns: Vec<usize> = (step / 2..w).step_by(step).collect();
+        let refs = ref_img.grid(&columns, &rows, workers);
         let seeds = par_map(rows.len(), workers, |k| {
             let y = rows[k];
-            let mut seeds: Vec<(usize, usize)> = Vec::new();
-            for x in (step / 2..w).step_by(step) {
-                let c = canvas.px[y * w + x];
-                let rp = ref_img[y * w + x];
+            let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();
+            for (&x, &rp) in columns.iter().zip(&refs[k * columns.len()..]) {
+                let c = unpack(canvas.px[y * w + x]);
                 let err =
                     ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                 if err as f64 > thresh {
-                    seeds.push((x, y));
+                    seeds.push((x, y, rp));
                 }
             }
             seeds
@@ -843,10 +920,10 @@ fn paint98(
             cell(lo)..cell(hi).max(cell(lo))
         };
         let mut drawn = Strokes::default();
-        let cell = |(x, y): (usize, usize)| y / step * gw + x / step;
-        let trace = |(x, y): (usize, usize)| {
-            let colour = ref_img[y * w + x];
-            let pts = trace_stroke(&ref_img, grad, w, h, x, y, rs, colour, max_steps, tol);
+        let cell = |(x, y, _): (usize, usize, Rgb)| y / step * gw + x / step;
+        let trace = |(x, y, colour): (usize, usize, Rgb)| {
+            let at = |x, y| ref_img.at(x, y);
+            let pts = trace_stroke(at, grad, w, h, x, y, rs, colour, max_steps, tol);
             if pts.len() < 2 {
                 vec![(x as f64, y as f64), (x as f64 + rs, y as f64)]
             } else {
@@ -858,7 +935,7 @@ fn paint98(
         // few that an earlier one of them covers are dropped in order.
         let mut order = order.into_iter().map(|i| seeds[i]).peekable();
         while order.peek().is_some() {
-            let batch: Vec<(usize, usize)> = order
+            let batch: Vec<(usize, usize, Rgb)> = order
                 .by_ref()
                 .filter(|&s| !painted[cell(s)])
                 .take(1024)
@@ -872,12 +949,12 @@ fn paint98(
             })
             .into_iter()
             .flatten();
-            for &(x, y) in &batch {
+            for &s in &batch {
                 let pts = traced.next().expect("one path per seed");
-                if painted[cell((x, y))] {
+                if painted[cell(s)] {
                     continue;
                 }
-                drawn.capsule(&pts, rs, quantize3(ref_img[y * w + x]), 0);
+                drawn.capsule(&pts, rs, pack(s.2), 0);
                 // Mark the stroke's footprint so later seeds skip it.
                 for &(px, py) in &pts {
                     let across = cells(px - rs, px + rs, w, gw);
@@ -895,7 +972,7 @@ fn paint98(
 
 /// Mode::Painterly — Hertzmann 1998 at the settings the
 /// user approved (Detail divides the seed threshold).
-fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<Rgb> {
+fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
     let ss = s.stroke_scale as f64;
     let radii: Vec<f64> = PAINTERLY_RADII.iter().map(|r| r * ss).collect();
     let (canvas, _) = paint98(
@@ -1037,7 +1114,7 @@ fn deposit_heights(
 /// multiplication, identical on every platform).
 #[allow(clippy::too_many_arguments)]
 fn shade_relief(
-    colour: &[Rgb],
+    colour: &[u32],
     height: &[f32],
     w: usize,
     h: usize,
@@ -1073,7 +1150,7 @@ fn shade_relief(
         let p16 = p8 * p8;
         let spec = p16 * p8 * p2; // ndh^26
         let light = ambient + kd * diff;
-        let c = colour[i];
+        let c = unpack(colour[i]);
         [
             (c[0] * light + ks * spec).clamp(0.0, 1.0),
             (c[1] * light + ks * spec).clamp(0.0, 1.0),
@@ -1274,7 +1351,7 @@ fn moment_strokes(
 
 /// Mode::Moments — rotated flat tiles fitted to local
 /// colour blobs, largest first over a blurred ground.
-fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<Rgb> {
+fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
     let scale = image_scale(w, h);
     let ss = s.stroke_scale as f64;
     let src_blur = gauss_rgb(src, w, h, 1.2, workers);
@@ -1299,7 +1376,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
             .partial_cmp(&(a.len * a.wid))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut canvas = Canvas::blurred(w, h, src, (16.0 * scale) as f32, workers);
+    let mut canvas = Canvas::bare(w, h, workers);
     let mut drawn = Strokes::default();
     for st in &strokes {
         let (sin, cos) = ae_detmath::sin_cos(st.theta);
@@ -1315,9 +1392,11 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
                 st.cy + a * hl * u.1 + b * hw * v.1,
             );
         }
-        drawn.quad(corners, quantize3(st.colour));
+        drawn.quad(corners, pack(st.colour));
     }
     canvas.draw(drawn, workers);
+    let ground = Blur::new(src, w, h, gaussian_kernel((16.0 * scale) as f32));
+    canvas.ground(&ground, workers);
     canvas.px
 }
 
@@ -1341,13 +1420,17 @@ fn bounds(runs: &[segment::Run], w: usize) -> (usize, usize, usize, usize) {
 
 /// Mode::ArtisticVision — a pale region wash with sparse
 /// strokes along each region's medial axis.
-fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<Rgb> {
+fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
     let seg = segment::segment(src, w, h, AV_STEP, AV_MIN_SIZE, AV_BLUR, workers);
     // Ground: region means lightened toward white, softened.
     let pale = seg.per_pixel(workers, |l| {
         seg.means[l].map(|m| m + (1.0 - m) * AV_LIGHTEN)
     });
-    let mut canvas = Canvas::blurred(w, h, &pale, 1.0, workers);
+    let mut canvas = Canvas {
+        w,
+        // SAFETY: numbers, all written.
+        px: gauss_map(w, h, 1.0, workers, |i| pale[i], pack),
+    };
     let ss = s.stroke_scale as f64;
     let members = seg.members();
     // Every region's strokes are independent of the canvas: make them in
@@ -1387,7 +1470,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
         });
         let skel = segment::thin(&ridge, bw, bh, workers);
         let mut drawn = Strokes::default();
-        let colour = quantize3(seg.means[r]);
+        let colour = pack(seg.means[r]);
         if !skel.contains(&true) {
             // Skeleton-less region: a dot at its centroid.
             let (mut mx, mut my) = (0.0f64, 0.0f64);
@@ -1632,11 +1715,11 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
 
 /// Mode::Pointillism — two jittered dot layers over a
 /// blurred ground, with the preset's saturation lift.
-fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<Rgb> {
+fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
     let scale = image_scale(w, h);
     let eff = scale * s.stroke_scale as f64;
     let mut rng = Rng::new(stream_seed(SEED_HAYS_ESSA, s.seed));
-    let mut canvas = Canvas::blurred(w, h, src, (7.0 * scale) as f32, workers);
+    let mut canvas = Canvas::bare(w, h, workers);
     let mut drawn = Strokes::default();
     let mean = mean_colour(src, workers);
     for (spacing, rad) in POINTILLISM_LAYERS {
@@ -1659,10 +1742,12 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 0.045,
             );
             let rr = rad * eff * rng.uniform(0.8, 1.25);
-            drawn.disc(x, y, rr, quantize3(col));
+            drawn.disc(x, y, rr, pack(col));
         }
     }
     canvas.draw(drawn, workers);
+    let ground = Blur::new(src, w, h, gaussian_kernel((7.0 * scale) as f32));
+    canvas.ground(&ground, workers);
     canvas.px
 }
 
@@ -1675,7 +1760,7 @@ fn hays_essa_strokes(
     s: &Settings,
     vangogh: bool,
     workers: usize,
-) -> Vec<Rgb> {
+) -> Vec<u32> {
     let scale = image_scale(w, h);
     let eff = scale * s.stroke_scale as f64;
     let mut rng = Rng::new(stream_seed(SEED_HAYS_ESSA, s.seed));
@@ -1711,8 +1796,7 @@ fn hays_essa_strokes(
         let [x, y] = d.map(|v| v as f64);
         [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32]
     };
-    let ground_sigma = if vangogh { 13.0 } else { 11.0 };
-    let mut canvas = Canvas::blurred(w, h, src, (ground_sigma * scale) as f32, workers);
+    let mut canvas = Canvas::bare(w, h, workers);
     let mut drawn = Strokes::default();
     let ref_img = gauss_sampled(w, h, (4.0 * scale) as f32, workers, |i| src[i]);
     let mean = mean_colour(src, workers);
@@ -1743,7 +1827,7 @@ fn hays_essa_strokes(
                 ];
                 jitter_colour(eq, &mut rng, 0.055)
             };
-            let qcol = quantize3(col);
+            let qcol = pack(col);
             if vangogh {
                 starts.push((x, y, qcol));
             } else {
@@ -1770,6 +1854,9 @@ fn hays_essa_strokes(
         }
     }
     canvas.draw(drawn, workers);
+    let ground_sigma = if vangogh { 13.0 } else { 11.0 };
+    let ground = Blur::new(src, w, h, gaussian_kernel((ground_sigma * scale) as f32));
+    canvas.ground(&ground, workers);
     canvas.px
 }
 
@@ -1779,7 +1866,7 @@ fn hays_essa_strokes(
 /// Mode::Composition — hierarchical regions painted
 /// back-to-front with per-class brushes, strokes clipped to
 /// their region.
-fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<Rgb> {
+fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
     let scale = image_scale(w, h);
     let ss = s.stroke_scale as f64;
     let fine = segment::segment(
@@ -1882,7 +1969,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 if labels[y * w + x] != r as i32 {
                     continue;
                 }
-                let c = canvas.px[y * w + x];
+                let c = unpack(canvas.px[y * w + x]);
                 let rp = ref_img.at(y * w + x);
                 let err =
                     ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
@@ -1895,7 +1982,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 if pts.len() < 2 {
                     pts = vec![(x as f64, y as f64), (x as f64 + rs, y as f64)];
                 }
-                out.push((pts, quantize3(rp)));
+                out.push((pts, pack(rp)));
             }
             out
         });
@@ -1942,8 +2029,15 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
 pub struct Painting {
     src: Vec<Rgb>,
     alpha: Vec<f32>,
-    painted: Vec<Rgb>,
+    painted: Painted,
     mix: f32,
+}
+
+/// The painting of a mode.
+enum Painted {
+    /// [`pack`]ed.
+    Flat(Vec<u32>),
+    Shaded(Vec<Rgb>),
 }
 
 impl Painting {
@@ -1967,15 +2061,16 @@ impl Painting {
             ]
         });
         let painted = match s.mode {
-            _ if w == 0 || h == 0 => Vec::new(),
-            Mode::Painterly => painterly(&src, w, h, &s, workers),
-            Mode::PaintTexture => paint_texture(&src, w, h, &s, workers),
-            Mode::Moments => moments(&src, w, h, &s, workers),
-            Mode::ArtisticVision => artistic_vision(&src, w, h, &s, workers),
-            Mode::Impressionism => hays_essa_strokes(&src, w, h, &s, false, workers),
-            Mode::Pointillism => pointillism(&src, w, h, &s, workers),
-            Mode::VanGogh => hays_essa_strokes(&src, w, h, &s, true, workers),
-            Mode::Composition => composition(&src, w, h, &s, workers),
+            // Nothing of the painting is seen.
+            _ if w == 0 || h == 0 || s.mix == 0.0 => Painted::Flat(vec![0; w * h]),
+            Mode::Painterly => Painted::Flat(painterly(&src, w, h, &s, workers)),
+            Mode::PaintTexture => Painted::Shaded(paint_texture(&src, w, h, &s, workers)),
+            Mode::Moments => Painted::Flat(moments(&src, w, h, &s, workers)),
+            Mode::ArtisticVision => Painted::Flat(artistic_vision(&src, w, h, &s, workers)),
+            Mode::Impressionism => Painted::Flat(hays_essa_strokes(&src, w, h, &s, false, workers)),
+            Mode::Pointillism => Painted::Flat(pointillism(&src, w, h, &s, workers)),
+            Mode::VanGogh => Painted::Flat(hays_essa_strokes(&src, w, h, &s, true, workers)),
+            Mode::Composition => Painted::Flat(composition(&src, w, h, &s, workers)),
         };
         Self {
             src,
@@ -1987,7 +2082,11 @@ impl Painting {
 
     /// One straight pixel: the mix blends in premultiplied space.
     pub fn pixel(&self, i: usize) -> [f32; 4] {
-        let (src, painted) = (self.src[i], self.painted[i]);
+        let src = self.src[i];
+        let painted = match &self.painted {
+            Painted::Flat(px) => unpack(px[i]),
+            Painted::Shaded(px) => px[i],
+        };
         let mut p = [0.0f32; 4];
         for c in 0..3 {
             p[c] = src[c] + (painted[c] - src[c]) * self.mix;

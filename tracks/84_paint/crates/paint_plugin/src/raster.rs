@@ -1,4 +1,5 @@
-//! Opaque flat strokes drawn in order, on every core.
+//! Opaque flat strokes drawn in order, on every core. A colour is any
+//! number: the canvas is made of them.
 //!
 //! Later strokes cover earlier ones, so the canvas is cut into bands of
 //! rows: each band draws all of its strokes in their order and no two
@@ -6,7 +7,6 @@
 //! test of the original code; because every shape is convex, a row is
 //! filled between the first and the last pixel that pass it.
 
-use super::Rgb;
 use ae_plugin_kit::parallel::par_rows;
 use ae_plugin_kit::simd::with_avx2;
 
@@ -56,7 +56,7 @@ enum Form {
 #[derive(Clone, Copy)]
 struct Item {
     form: Form,
-    colour: Rgb,
+    colour: u32,
     /// Only pixels with this label are painted (no labels: ignored).
     keep: i32,
     y0: i32,
@@ -71,7 +71,7 @@ pub struct Strokes {
 }
 
 impl Strokes {
-    fn push(&mut self, form: Form, colour: Rgb, keep: i32, (lo, hi): (f64, f64)) {
+    fn push(&mut self, form: Form, colour: u32, keep: i32, (lo, hi): (f64, f64)) {
         self.items.push(Item {
             form,
             colour,
@@ -82,7 +82,7 @@ impl Strokes {
     }
 
     /// A thick polyline; a single point is a disc.
-    pub fn capsule(&mut self, pts: &[(f64, f64)], r: f64, colour: Rgb, keep: i32) {
+    pub fn capsule(&mut self, pts: &[(f64, f64)], r: f64, colour: u32, keep: i32) {
         if pts.is_empty() || !(r >= 0.0) {
             return;
         }
@@ -113,7 +113,7 @@ impl Strokes {
         }));
     }
 
-    pub fn disc(&mut self, x: f64, y: f64, r: f64, colour: Rgb) {
+    pub fn disc(&mut self, x: f64, y: f64, r: f64, colour: u32) {
         if r > 0.0 {
             self.push(
                 Form::One(Shape::Disc { c: (x, y), r }),
@@ -124,7 +124,7 @@ impl Strokes {
         }
     }
 
-    pub fn quad(&mut self, corners: [(f64, f64); 4], colour: Rgb) {
+    pub fn quad(&mut self, corners: [(f64, f64); 4], colour: u32) {
         let rows = corners
             .iter()
             .fold(EMPTY, |m, c| (m.0.min(c.1), m.1.max(c.1)));
@@ -132,7 +132,7 @@ impl Strokes {
     }
 
     /// Draws everything in order onto the `w`-wide canvas.
-    pub fn draw(self, px: &mut [Rgb], w: usize, labels: Option<&[i32]>, workers: usize) {
+    pub fn draw(self, px: &mut [u32], w: usize, labels: Option<&[i32]>, workers: usize) {
         if self.items.is_empty() || px.is_empty() {
             return;
         }
@@ -417,7 +417,7 @@ mod tests {
             let masked = round % 2 == 1;
             let mut s = Strokes::default();
             for k in 0..200 {
-                let colour = [k as f32, r(0.0, 1.0) as f32, 0.5];
+                let colour = k as u32 + 1;
                 // whole numbers now and then: ties and flat edges
                 let snap = |v: f64| if k % 3 == 0 { v.round() } else { v };
                 let mut p = || (snap(r(-20.0, 115.0)), snap(r(-20.0, 100.0)));
@@ -448,7 +448,7 @@ mod tests {
                     }
                 }
             }
-            let mut want = vec![[0.0f32; 3]; w * h];
+            let mut want = vec![0u32; w * h];
             for it in &s.items {
                 for i in 0..w * h {
                     let at = ((i % w) as f64, (i / w) as f64);
@@ -473,7 +473,7 @@ mod tests {
                     }
                 }
             }
-            let mut got = vec![[0.0f32; 3]; w * h];
+            let mut got = vec![0u32; w * h];
             s.draw(&mut got, w, masked.then_some(&labels[..]), 7);
             assert!(got == want, "masked {masked}");
         }
