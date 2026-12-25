@@ -1,0 +1,18 @@
+namespace toon
+
+@export("fx_sobel") pub fn sobel(a: [f32], b: [f32], c: [f32], mut dst: [f32]) -> i32 {
+    let two = std.simd.f32x8.splat(2.0)
+    let x: u64 = 1
+    while x + 8 < dst.len() {
+        let tl = std.simd.f32x8.load_slice(a, x - 1)
+        let tr = std.simd.f32x8.load_slice(a, x + 1)
+        let bl = std.simd.f32x8.load_slice(c, x - 1)
+        let br = std.simd.f32x8.load_slice(c, x + 1)
+        let gx = (tr + two * std.simd.f32x8.load_slice(b, x+1) + br) - (tl + two * std.simd.f32x8.load_slice(b, x-1) + bl)
+        let gy = (bl + two * std.simd.f32x8.load_slice(c, x) + br) - (tl + two * std.simd.f32x8.load_slice(a, x) + tr)
+        let mag = (gx * gx + gy * gy).sqrt()
+        mag.store_slice(mut dst, x)
+        x += 8
+    }
+    0
+}
