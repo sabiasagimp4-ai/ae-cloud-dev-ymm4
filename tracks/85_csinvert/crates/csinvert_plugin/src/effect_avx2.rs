@@ -10,6 +10,28 @@ pub type V3 = [__m256; 3];
 
 const FLOOR: i32 = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC;
 
+/// `e` for each of the three channels. (`map` may stay a call, whose code is
+/// not AVX2: that costs ten times as much.)
+macro_rules! each {
+    ($v:expr, |$c:ident| $e:expr) => {{
+        let [a, b, c] = $v;
+        [
+            {
+                let $c = a;
+                $e
+            },
+            {
+                let $c = b;
+                $e
+            },
+            {
+                let $c = c;
+                $e
+            },
+        ]
+    }};
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
 fn set(v: f32) -> __m256 {
@@ -144,7 +166,7 @@ fn dot(k: [f32; 3], v: V3) -> __m256 {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn mat3(m: &[[f64; 3]; 3], v: V3) -> V3 {
-    let k = m.map(|r| r.map(|c| c as f32));
+    let k = each!(*m, |r| each!(r, |c| c as f32));
     [dot(k[0], v), dot(k[1], v), dot(k[2], v)]
 }
 
@@ -240,7 +262,7 @@ fn forward<const SPACE: u8>(tables: &GammaTables, p: V3) -> V3 {
         }
         4 => mat3(&YIQ_FROM_RGB, p),
         5 => {
-            let lin = p.map(|c| to_linear(&tables.to_linear, c));
+            let lin = each!(p, |c| to_linear(&tables.to_linear, c));
             let xyz = mat3(&XYZ_FROM_LINEAR, lin);
             let f = |i: usize| lab_f(_mm256_mul_ps(xyz[i], set((1.0 / D65[i]) as f32)));
             let (fx, fy, fz) = (f(0), f(1), f(2));
@@ -254,7 +276,7 @@ fn forward<const SPACE: u8>(tables: &GammaTables, p: V3) -> V3 {
             ]
         }
         _ => {
-            let lin = p.map(|c| to_linear(&tables.to_linear, c));
+            let lin = each!(p, |c| to_linear(&tables.to_linear, c));
             let root = |k: [f32; 3]| cbrt(_mm256_max_ps(dot(k, lin), _mm256_setzero_ps()));
             let lms = [
                 root([0.4122214708, 0.5363325363, 0.0514459929]),
@@ -375,7 +397,7 @@ fn backward<const SPACE: u8>(tables: &GammaTables, c: V3) -> V3 {
             ]
         }
     };
-    lin.map(|c| to_srgb(&tables.to_srgb, c))
+    each!(lin, |c| to_srgb(&tables.to_srgb, c))
 }
 
 /// [`super::apply_fast`] of eight pixels with channels of at most
@@ -422,9 +444,9 @@ pub fn row_bgra8<const SPACE: u8>(
         let a = unit(_mm256_srli_epi32::<24>(px));
         if !all {
             let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, zero);
-            rgb = rgb.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+            rgb = each!(rgb, |c| _mm256_and_ps(_mm256_div_ps(c, a), some));
         }
-        let o = apply::<SPACE>(s, tables, rgb).map(|c| {
+        let o = each!(apply::<SPACE>(s, tables, rgb), |c| {
             // `max` gives its second operand for NaN: 0.
             let c = _mm256_max_ps(if all { c } else { _mm256_mul_ps(c, a) }, zero);
             let c = _mm256_mul_ps(_mm256_min_ps(c, set(1.0)), full);
