@@ -1,5 +1,5 @@
 diff --git a/tracks/19_petzval/crates/petzval_plugin/src/effect.rs b/tracks/19_petzval/crates/petzval_plugin/src/effect.rs
-index a7d8651..5f73ad1 100644
+index a7d8651..3e5b8df 100644
 --- a/tracks/19_petzval/crates/petzval_plugin/src/effect.rs
 +++ b/tracks/19_petzval/crates/petzval_plugin/src/effect.rs
 @@ -34,14 +34,11 @@
@@ -53,10 +53,30 @@ index a7d8651..5f73ad1 100644
  
  /// Separable Gaussian blur evaluated only at `need[y].0 .. need[y].1`
  /// of each row (an empty range skips the row); every other output pixel
-@@ -140,59 +116,34 @@ fn blur_xy_rows(
-             (a.saturating_sub(pad), (b + pad).min(w))
-         }
-     };
+@@ -120,7 +96,7 @@ fn blur_xy_rows(
+     w: usize,
+     h: usize,
+     sigma: f32,
+-    need: &[(usize, usize)],
++    need: &[[(usize, usize); 2]],
+     workers: usize,
+ ) -> Vec<[f32; 4]> {
+     let kernel = gaussian_kernel_ruled(sigma as f64, KernelRadius::Sigma4Rounded);
+@@ -130,69 +106,47 @@ fn blur_xy_rows(
+     let radius = (kernel.len() / 2) as isize;
+     let pad = radius as usize;
+     // Columns of the vertical pass that a row's horizontal pass reads:
+-    // the needed span widened by the radius. Reflection near an edge
++    // the needed spans widened by the radius. Reflection near an edge
+     // only reaches columns already inside this widened span.
+-    let span = |y: usize| -> (usize, usize) {
+-        let (a, b) = need[y];
+-        if a >= b {
+-            (0, 0)
+-        } else {
+-            (a.saturating_sub(pad), (b + pad).min(w))
+-        }
+-    };
 -    let mut vertical = vec![[0.0f32; 4]; src.len()];
 -    par_rows(&mut vertical, w, 8, workers, |y0, chunk| {
 -        with_avx2(|| {
@@ -74,13 +94,34 @@ index a7d8651..5f73ad1 100644
 -                        for c in 0..4 {
 -                            row[x][c] += weight * source_row[x][c];
 -                        }
--                    }
--                }
--            }
++    let span = |(a, b): (usize, usize)| (a.saturating_sub(pad), (b + pad).min(w));
++    let row_len = w + 2 * pad;
++    let mut out = vec![[0.0f32; 4]; src.len()];
++    par_rows(&mut out, w, 16, workers, |y0, chunk| {
++        // Column x is at x + pad. One strip of all the rows at a time: what
++        // neighbouring rows read stays in the cache.
++        let mut scratch = vec![[0.0f32; 4]; chunk.len() / w * row_len];
++        let mut starts = vec![0; kernel.len()];
++        for x in (0..w).step_by(STRIP) {
++            for (y, row) in (y0..).zip(scratch.chunks_exact_mut(row_len)) {
++                for runs in need[y].into_iter().filter(|(a, b)| a < b) {
++                    let (a, b) = span(runs);
++                    let (a, b) = (a.max(x), b.min(x + STRIP));
++                    if a >= b {
++                        continue;
+                     }
++                    for (k, start) in starts.iter_mut().enumerate() {
++                        let sy = reflect_index(y as isize + k as isize - radius, h);
++                        *start = (sy * w + a) * 4;
++                    }
++                    let to = row[pad + a..pad + b].as_flattened_mut();
++                    fx::blur(src.as_flattened(), &starts, &kernel, to);
+                 }
+             }
 -        })
 -    });
-     let mut out = vec![[0.0f32; 4]; src.len()];
-     par_rows(&mut out, w, 8, workers, |y0, chunk| {
+-    let mut out = vec![[0.0f32; 4]; src.len()];
+-    par_rows(&mut out, w, 8, workers, |y0, chunk| {
 -        with_avx2(|| {
 -            let mut scratch = vec![[0.0f32; 4]; w + 2 * pad];
 -            for (dy, row) in chunk.chunks_mut(w).enumerate() {
@@ -107,38 +148,26 @@ index a7d8651..5f73ad1 100644
 -                        }
 -                    }
 -                    row[x] = acc;
--                }
-+        let mut scratch = vec![[0.0f32; 4]; w + 2 * pad];
-+        let along: Vec<usize> = (0..kernel.len()).map(|k| k * 4).collect();
-+        let mut starts = vec![0; kernel.len()];
-+        for (y, row) in (y0..).zip(chunk.chunks_mut(w)) {
-+            let ((a, b), (na, nb)) = (span(y), need[y]);
-+            if a >= b {
-+                continue;
-+            }
-+            for (k, start) in starts.iter_mut().enumerate() {
-+                let sy = reflect_index(y as isize + k as isize - radius, h);
-+                *start = (sy * w + a) * 4;
-+            }
-+            let vertical = &mut scratch[pad + a..pad + b];
-+            fx::blur(
-+                src.as_flattened(),
-+                &starts,
-+                &kernel,
-+                vertical.as_flattened_mut(),
-+            );
-+            // Column x is at x + pad.
-+            for p in (na..pad + a).chain(pad + b..nb + 2 * pad) {
-+                scratch[p] = scratch[pad + reflect_index(p as isize - radius, w)];
++        }
++        for (k, start) in starts.iter_mut().enumerate() {
++            *start = k * 4;
++        }
++        let rows = chunk.chunks_mut(w).zip(scratch.chunks_exact_mut(row_len));
++        for (y, (row, scratch)) in (y0..).zip(rows) {
++            for run in need[y].into_iter().filter(|(a, b)| a < b) {
++                let ((a, b), (na, nb)) = (span(run), run);
++                for p in (na..pad + a).chain(pad + b..nb + 2 * pad) {
++                    scratch[p] = scratch[pad + reflect_index(p as isize - radius, w)];
+                 }
++                let padded = scratch[na..nb + 2 * pad].as_flattened();
++                fx::blur(padded, &starts, &kernel, row[na..nb].as_flattened_mut());
              }
 -        })
-+            let padded = scratch[na..nb + 2 * pad].as_flattened();
-+            fx::blur(padded, &along, &kernel, row[na..nb].as_flattened_mut());
 +        }
      });
      out
  }
-@@ -242,14 +193,13 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -242,14 +196,13 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
  
      let mut linear = vec![[0.0f32; 4]; input.pixels.len()];
      for_each_row_chunk(&mut linear, w, workers, |y0, chunk| {
@@ -160,7 +189,32 @@ index a7d8651..5f73ad1 100644
          }
      });
  
-@@ -307,27 +257,14 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -285,12 +238,20 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+                 let lo = pos.floor() as usize;
+                 lo == layer_idx || lo.saturating_add(1) == layer_idx
+             };
+-            let need: Vec<(usize, usize)> = (0..h)
++            let need: Vec<[(usize, usize); 2]> = (0..h)
+                 .map(|y| {
+                     let row = &rn2[y * w..(y + 1) * w];
+-                    match row.iter().position(|&p| uses(p)) {
+-                        None => (0, 0),
+-                        Some(a) => (a, w - row.iter().rev().position(|&p| uses(p)).unwrap()),
++                    let Some(a) = row.iter().position(|&p| uses(p)) else {
++                        return [(0, 0); 2];
++                    };
++                    let b = w - row.iter().rev().position(|&p| uses(p)).unwrap();
++                    // The hole of the annulus, if the row crosses it.
++                    match row[a..b].iter().position(|&p| !uses(p)) {
++                        None => [(a, b), (0, 0)],
++                        Some(hole) => {
++                            let end = row[a + hole..].iter().position(|&p| uses(p)).unwrap();
++                            [(a, a + hole), (a + hole + end, b)]
++                        }
+                     }
+                 })
+                 .collect();
+@@ -307,27 +268,13 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                  ))
              };
              let layer = blurred.as_deref().unwrap_or(&linear);
@@ -170,8 +224,7 @@ index a7d8651..5f73ad1 100644
              for_each_row_chunk(&mut base, w, workers, |y0, chunk| {
 -                for (dy, row) in chunk.chunks_mut(w).enumerate() {
 -                    let y = y0 + dy;
-+                for (y, row) in (y0..).zip(chunk.chunks_mut(w)) {
-                     let (a, b) = need[y];
+-                    let (a, b) = need[y];
 -                    for x in a..b {
 -                        let i = y * w + x;
 -                        let pos = rn2[i];
@@ -187,14 +240,15 @@ index a7d8651..5f73ad1 100644
 -                        for c in 0..4 {
 -                            row[x][c] += layer[i][c] * weight;
 -                        }
-+                    if a < b {
++                for (y, row) in (y0..).zip(chunk.chunks_mut(w)) {
++                    for (a, b) in need[y].into_iter().filter(|(a, b)| a < b) {
 +                        let layer = layer[y * w + a..y * w + b].as_flattened();
 +                        let places = &rn2[y * w + a..y * w + b];
 +                        fx::add_layer(layer, places, layer_idx, row[a..b].as_flattened_mut());
                      }
                  }
              });
-@@ -342,18 +279,14 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -342,18 +289,14 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
      // to preserve the same angular width in the image.
      if s.swirl > 0.0 {
          let nt = theta_samples(nr, N_THETA, POLAR_PIXEL_CAP);
@@ -219,7 +273,7 @@ index a7d8651..5f73ad1 100644
          let gain = s.swirl / 100.0;
          let radial_weights: Vec<f32> = (0..nr)
              .map(|r| {
-@@ -365,33 +298,24 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -365,33 +308,24 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                  (0.8 * smoothstep32(0.10, 0.95, rrow) * gain).clamp(0.0, 1.0)
              })
              .collect();
@@ -267,7 +321,7 @@ index a7d8651..5f73ad1 100644
              }
          });
          base = result;
-@@ -399,34 +323,230 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -399,34 +333,230 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
  
      let mut pixels = vec![[0.0f32; 4]; w * h];
      for_each_row_chunk(&mut pixels, w, workers, |y0, chunk| {
@@ -307,6 +361,9 @@ index a7d8651..5f73ad1 100644
 +/// Channels of the images in linear light.
 +const CH: usize = 4;
 +
++/// Columns blurred together across rows.
++const STRIP: usize = 96;
++
 +/// The frame around (`cx`, `cy`) in polar space, and one more row of zeros.
 +#[allow(clippy::too_many_arguments)]
 +fn unwrap(
@@ -340,20 +397,17 @@ index a7d8651..5f73ad1 100644
 +) -> Vec<[f32; CH]> {
 +    let r = kernel.len() / 2;
 +    let mut out = vec![[0.0f32; CH]; nr * (nt + 1)];
-+    for_each_row_chunk(&mut out[..nr * nt], nr, workers, |t0, rows| {
-+        let mut starts = Vec::new();
-+        for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
-+            starts.clear();
-+            starts.extend((0..kernel.len()).map(|i| {
-+                let t = (t as isize + i as isize - r as isize).rem_euclid(nt as isize);
-+                t as usize * nr * CH
-+            }));
-+            fx::blur(
-+                polar.as_flattened(),
-+                &starts,
-+                kernel,
-+                row.as_flattened_mut(),
-+            );
++    par_rows(&mut out[..nr * nt], nr, 32, workers, |t0, rows| {
++        let mut starts = vec![0; kernel.len()];
++        for from in (0..nr).step_by(STRIP) {
++            for (t, row) in (t0..).zip(rows.chunks_exact_mut(nr)) {
++                for (i, start) in starts.iter_mut().enumerate() {
++                    let t = (t as isize + i as isize - r as isize).rem_euclid(nt as isize);
++                    *start = (t as usize * nr + from) * CH;
++                }
++                let to = &mut row[from..nr.min(from + STRIP)];
++                fx::blur(polar.as_flattened(), &starts, kernel, to.as_flattened_mut());
++            }
 +        }
 +    });
 +    out
