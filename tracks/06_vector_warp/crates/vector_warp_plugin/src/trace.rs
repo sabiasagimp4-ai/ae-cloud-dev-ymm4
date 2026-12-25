@@ -489,15 +489,8 @@ fn importance(pts: &[Pt], forced: &[usize], ranges: &[(usize, usize)]) -> Vec<f6
         if hi - lo < 2 {
             continue;
         }
-        let mut best = lo + 1;
-        let mut best_d = -1.0;
-        for i in lo + 1..hi {
-            let d = seg_dist(pts[i], pts[lo], pts[hi]);
-            if d > best_d {
-                best_d = d;
-                best = i;
-            }
-        }
+        let (best_d, best) = kernels::farthest(&pts[lo + 1..hi], pts[lo], pts[hi], -1.0);
+        let best = lo + 1 + best.unwrap_or(0);
         imp[best] = best_d;
         stack.push((lo, best));
         stack.push((best, hi));
@@ -626,17 +619,20 @@ pub fn fit(chain: &Chain, p: &FitParams) -> Vec<Anchor> {
         for &i in &forced {
             fixed[i] = true;
         }
-        for i in corner_points(&ext, chain.closed) {
+        let mut track = Track::new(ext.iter().copied(), chain.closed);
+        for i in corner_points(&track) {
             fixed[i] = true;
         }
         for (i, q) in ext.iter().enumerate() {
             fixed[i] |= q[0] == 0.0 || q[0] == bw || q[1] == 0.0 || q[1] == bh;
         }
-        let mut ext = taubin(&ext, chain.closed, &fixed);
+        track.taubin(&fixed);
         if let Some(field) = p.edges.filter(|_| p.snap > 0.0) {
+            let mut ext: Vec<Pt> = (0..m).map(|i| track.at(i)).collect();
             snap_to_edges(&mut ext, chain.closed, &fixed, field, p.snap);
+            track = Track::new(ext.into_iter(), chain.closed);
         }
-        return fit_curves(chain, &ext, forced, p);
+        return fit_curves(chain, &track, forced, p);
     }
     let ranges: Vec<(usize, usize)> = forced.windows(2).map(|w| (w[0], w[1])).collect();
     let imp = importance(&ext, &forced, &ranges);
@@ -781,44 +777,116 @@ fn vunit(a: Pt) -> Pt {
     }
 }
 
-/// Point `i` of the chain (indices wrap on a closed loop, clamp on an open one).
-fn at(ext: &[Pt], i: isize, closed: bool) -> Pt {
-    let m = ext.len() as isize;
-    if closed {
-        let n = m - 1;
-        ext[i.rem_euclid(n) as usize]
-    } else {
-        ext[i.clamp(0, m - 1) as usize]
+/// The points of a chain, x and y apart, with `WIN` more on both sides: a
+/// closed loop (which repeats its first point at the end) goes round, an open
+/// chain repeats its ends.
+struct Track {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    m: usize,
+    closed: bool,
+}
+
+impl Track {
+    fn new(pts: impl ExactSizeIterator<Item = Pt>, closed: bool) -> Self {
+        let m = pts.len();
+        let mut t = Self {
+            x: vec![0.0; m + 2 * WIN],
+            y: vec![0.0; m + 2 * WIN],
+            m,
+            closed,
+        };
+        for ((x, y), p) in t.x[WIN..].iter_mut().zip(&mut t.y[WIN..]).zip(pts) {
+            (*x, *y) = (p[0], p[1]);
+        }
+        t.pad();
+        t
     }
+
+    fn pad(&mut self) {
+        let m = self.m as isize;
+        for i in (-(WIN as isize)..0).chain(m..m + WIN as isize) {
+            let from = if self.closed {
+                i.rem_euclid(m - 1)
+            } else {
+                i.clamp(0, m - 1)
+            };
+            let (to, from) = ((i + WIN as isize) as usize, from as usize + WIN);
+            self.x[to] = self.x[from];
+            self.y[to] = self.y[from];
+        }
+    }
+
+    fn at(&self, i: usize) -> Pt {
+        self.near(i, 0)
+    }
+
+    /// The point `d` (at most `WIN`) after point `i`.
+    fn near(&self, i: usize, d: isize) -> Pt {
+        let i = (i + WIN).wrapping_add_signed(d);
+        [self.x[i], self.y[i]]
+    }
+
+    fn slice(&self, lo: usize, hi: usize) -> (&[f64], &[f64]) {
+        (&self.x[lo + WIN..=hi + WIN], &self.y[lo + WIN..=hi + WIN])
+    }
+
+    /// Taubin's lambda|mu smoothing (1995): a Laplacian step that shrinks the
+    /// curve followed by a slightly stronger inverse step that inflates it
+    /// again, so stair steps flatten out without the path pulling inwards.
+    /// Points marked `fixed` do not move, nor do the ends of an open chain.
+    fn taubin(&mut self, fixed: &[bool]) {
+        const LAMBDA: f64 = 0.5;
+        const MU: f64 = -0.53;
+        const ROUNDS: usize = 3;
+        let n = if self.closed { self.m - 1 } else { self.m };
+        if n < 3 {
+            return;
+        }
+        // A closed loop's last point follows its first one.
+        let free = if self.closed { 0..n } else { 1..n - 1 };
+        let (from, to) = (free.start + WIN, free.end + WIN);
+        let mut next = vec![0.0; to];
+        for _ in 0..ROUNDS {
+            for k in [LAMBDA, MU] {
+                for v in [&mut self.x, &mut self.y] {
+                    kernels::relax(&v[from - 1..=to], &fixed[free.clone()], k, &mut next[from..]);
+                    v[from..to].copy_from_slice(&next[from..]);
+                    if self.closed {
+                        v[WIN - 1] = v[WIN + n - 1];
+                        v[WIN + n] = v[WIN];
+                    }
+                }
+            }
+        }
+        self.pad();
+    }
+}
+
+/// `Track::taubin` on a list of points.
+#[cfg(test)]
+fn taubin(ext: &[Pt], closed: bool, fixed: &[bool]) -> Vec<Pt> {
+    let mut t = Track::new(ext.iter().copied(), closed);
+    t.taubin(fixed);
+    (0..ext.len()).map(|i| t.at(i)).collect()
 }
 
 /// Indices where the path turns by more than 60 degrees over `WIN` points
 /// either side (the local sharpest ones).
-fn corner_points(ext: &[Pt], closed: bool) -> Vec<usize> {
-    let m = ext.len();
-    let n = if closed { m - 1 } else { m };
+fn corner_points(t: &Track) -> Vec<usize> {
+    let closed = t.closed;
+    let n = if closed { t.m - 1 } else { t.m };
     if n < 2 * WIN + 1 && !closed {
         return Vec::new();
     }
-    let w = WIN as isize;
-    let cos_at = |i: usize| -> f64 {
-        let i = i as isize;
-        let (p, c, q) = (
-            at(ext, i - w, closed),
-            at(ext, i, closed),
-            at(ext, i + w, closed),
-        );
-        let (a, b) = (vunit(vsub(c, p)), vunit(vsub(q, c)));
-        vdot(a, b)
-    };
-    let range: Vec<usize> = if closed {
-        (0..n).collect()
-    } else {
-        (WIN..n.saturating_sub(WIN)).collect()
-    };
-    let cos: Vec<f64> = range.iter().map(|&i| cos_at(i)).collect();
+    let range = if closed { 0..n } else { WIN..n - WIN };
+    let len = range.len();
+    let mut cos = vec![0.0; len];
+    // From `WIN` before to `WIN` after each of the points.
+    let around = range.start..range.end + 2 * WIN;
+    kernels::turns(&t.x[around.clone()], &t.y[around], WIN, &mut cos);
     let mut out = Vec::new();
-    for (k, &i) in range.iter().enumerate() {
+    for (k, i) in range.enumerate() {
         if cos[k] >= CORNER_COS {
             continue;
         }
@@ -827,14 +895,14 @@ fn corner_points(ext: &[Pt], closed: bool) -> Vec<usize> {
             let lo = if k >= d {
                 Some(cos[k - d])
             } else if closed {
-                Some(cos[(k + range.len() - d) % range.len()])
+                Some(cos[(k + len - d) % len])
             } else {
                 None
             };
-            let hi = if k + d < range.len() {
+            let hi = if k + d < len {
                 Some(cos[k + d])
             } else if closed {
-                Some(cos[(k + d) % range.len()])
+                Some(cos[(k + d) % len])
             } else {
                 None
             };
@@ -847,98 +915,14 @@ fn corner_points(ext: &[Pt], closed: bool) -> Vec<usize> {
     out
 }
 
-/// Taubin's lambda|mu smoothing (1995): a Laplacian step that shrinks the
-/// curve followed by a slightly stronger inverse step that inflates it again,
-/// so stair steps flatten out without the path pulling inwards. Points marked
-/// `fixed` do not move. A closed path repeats its first point at the end.
-fn taubin(ext: &[Pt], closed: bool, fixed: &[bool]) -> Vec<Pt> {
-    const LAMBDA: f64 = 0.5;
-    const MU: f64 = -0.53;
-    const ROUNDS: usize = 3;
-    let m = ext.len();
-    let n = if closed { m - 1 } else { m };
-    if n < 3 {
-        return ext.to_vec();
-    }
-    let mut cur: Vec<Pt> = ext[..n].to_vec();
-    let mut next = cur.clone();
-    for _ in 0..ROUNDS {
-        for k in [LAMBDA, MU] {
-            for i in 0..n {
-                if fixed[i] || (!closed && (i == 0 || i == n - 1)) {
-                    next[i] = cur[i];
-                    continue;
-                }
-                let (a, b) = (cur[(i + n - 1) % n], cur[(i + 1) % n]);
-                next[i] = [
-                    cur[i][0] + k * ((a[0] + b[0]) * 0.5 - cur[i][0]),
-                    cur[i][1] + k * ((a[1] + b[1]) * 0.5 - cur[i][1]),
-                ];
-            }
-            std::mem::swap(&mut cur, &mut next);
-        }
-    }
-    if closed {
-        cur.push(cur[0]);
-    }
-    cur
-}
-
-fn bez(q: &[Pt; 4], t: f64) -> Pt {
-    let u = 1.0 - t;
-    let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-    [
-        w0 * q[0][0] + w1 * q[1][0] + w2 * q[2][0] + w3 * q[3][0],
-        w0 * q[0][1] + w1 * q[1][1] + w2 * q[2][1] + w3 * q[3][1],
-    ]
-}
-
-fn bez_d1(q: &[Pt; 4], t: f64) -> Pt {
-    let u = 1.0 - t;
-    let d = [vsub(q[1], q[0]), vsub(q[2], q[1]), vsub(q[3], q[2])];
-    [
-        3.0 * (u * u * d[0][0] + 2.0 * u * t * d[1][0] + t * t * d[2][0]),
-        3.0 * (u * u * d[0][1] + 2.0 * u * t * d[1][1] + t * t * d[2][1]),
-    ]
-}
-
-fn bez_d2(q: &[Pt; 4], t: f64) -> Pt {
-    let u = 1.0 - t;
-    let a = [
-        q[2][0] - 2.0 * q[1][0] + q[0][0],
-        q[2][1] - 2.0 * q[1][1] + q[0][1],
-    ];
-    let b = [
-        q[3][0] - 2.0 * q[2][0] + q[1][0],
-        q[3][1] - 2.0 * q[2][1] + q[1][1],
-    ];
-    [6.0 * (u * a[0] + t * b[0]), 6.0 * (u * a[1] + t * b[1])]
-}
-
 /// The two handle lengths that make the cubic with end tangents `t1` (forward
-/// at the start) and `t2` (backward at the end) closest to `pts` at the
+/// at the start) and `t2` (backward at the end) closest to the points at the
 /// parameters `u`, in the least-squares sense.
-fn handle_lengths(pts: &[Pt], u: &[f64], t1: Pt, t2: Pt) -> (f64, f64) {
-    let n = pts.len();
-    let (p0, p3) = (pts[0], pts[n - 1]);
+fn handle_lengths((x, y): (&[f64], &[f64]), u: &[f64], t1: Pt, t2: Pt) -> (f64, f64) {
+    let n = x.len();
+    let (p0, p3) = ([x[0], y[0]], [x[n - 1], y[n - 1]]);
     let seg = vdot(vsub(p3, p0), vsub(p3, p0)).sqrt();
-    let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    for i in 0..n {
-        let t = u[i];
-        let s = 1.0 - t;
-        let (b0, b1, b2, b3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
-        let a1 = [t1[0] * b1, t1[1] * b1];
-        let a2 = [t2[0] * b2, t2[1] * b2];
-        c00 += vdot(a1, a1);
-        c01 += vdot(a1, a2);
-        c11 += vdot(a2, a2);
-        let tmp = [
-            pts[i][0] - (p0[0] * (b0 + b1) + p3[0] * (b2 + b3)),
-            pts[i][1] - (p0[1] * (b0 + b1) + p3[1] * (b2 + b3)),
-        ];
-        x0 += vdot(a1, tmp);
-        x1 += vdot(a2, tmp);
-    }
+    let [c00, c01, c11, x0, x1] = kernels::normal_sums(x, y, u, t1, t2);
     let det = c00 * c11 - c01 * c01;
     let fallback = (seg / 3.0, seg / 3.0);
     if det.abs() < 1e-9 * (1.0 + c00 * c11) {
@@ -952,24 +936,27 @@ fn handle_lengths(pts: &[Pt], u: &[f64], t1: Pt, t2: Pt) -> (f64, f64) {
     (a1, a2)
 }
 
-fn chord_params(pts: &[Pt]) -> Vec<f64> {
-    let mut u = vec![0.0; pts.len()];
-    for i in 1..pts.len() {
-        let d = vsub(pts[i], pts[i - 1]);
-        u[i] = u[i - 1] + vdot(d, d).sqrt();
+/// The points' places along the path, 0 to 1, into `u`.
+fn chord_params((x, y): (&[f64], &[f64]), u: &mut Vec<f64>) {
+    u.clear();
+    u.resize(x.len(), 0.0);
+    kernels::steps(x, y, &mut u[1..]);
+    let mut total = 0.0;
+    for v in &mut u[1..] {
+        total += *v;
+        *v = total;
     }
-    let total = u[pts.len() - 1];
     if total > 0.0 {
-        for v in &mut u {
+        for v in u {
             *v /= total;
         }
     }
-    u
 }
 
-fn cubic(pts: &[Pt], u: &[f64], t1: Pt, t2: Pt) -> [Pt; 4] {
+fn cubic(pts: (&[f64], &[f64]), u: &[f64], t1: Pt, t2: Pt) -> [Pt; 4] {
     let (a1, a2) = handle_lengths(pts, u, t1, t2);
-    let (p0, p3) = (pts[0], pts[pts.len() - 1]);
+    let last = u.len() - 1;
+    let (p0, p3) = ([pts.0[0], pts.1[0]], [pts.0[last], pts.1[last]]);
     [
         p0,
         [p0[0] + t1[0] * a1, p0[1] + t1[1] * a1],
@@ -980,48 +967,23 @@ fn cubic(pts: &[Pt], u: &[f64], t1: Pt, t2: Pt) -> [Pt; 4] {
 
 /// Largest squared distance from a point to the cubic at its parameter, and
 /// which point it is.
-fn max_error(pts: &[Pt], u: &[f64], q: &[Pt; 4]) -> (f64, usize) {
-    let mut worst = (0.0, pts.len() / 2);
-    for i in 1..pts.len() - 1 {
-        let d = vsub(bez(q, u[i]), pts[i]);
-        let e = vdot(d, d);
-        if e > worst.0 {
-            worst = (e, i);
-        }
-    }
-    worst
-}
-
-fn reparameterize(pts: &[Pt], u: &[f64], q: &[Pt; 4]) -> Vec<f64> {
-    u.iter()
-        .zip(pts)
-        .enumerate()
-        .map(|(i, (&t, &p))| {
-            if i == 0 || i == pts.len() - 1 {
-                return t;
-            }
-            let d = vsub(bez(q, t), p);
-            let (d1, d2) = (bez_d1(q, t), bez_d2(q, t));
-            let den = vdot(d1, d1) + vdot(d, d2);
-            if den.abs() < 1e-12 {
-                t
-            } else {
-                (t - vdot(d, d1) / den).clamp(0.0, 1.0)
-            }
-        })
-        .collect()
+fn max_error((x, y): (&[f64], &[f64]), u: &[f64], q: &[Pt; 4]) -> (f64, usize) {
+    let last = u.len() - 1;
+    let (e, i) = kernels::bezier_error(&x[1..last], &y[1..last], &u[1..last], q);
+    (e, i.map_or(u.len() / 2, |i| i + 1))
 }
 
 /// Split points (indices into `ext`, between `lo` and `hi`) that let cubics
 /// follow `ext[lo..=hi]` within `eps2` (squared). `t1` leaves `lo`, `t2`
 /// leaves `hi` backwards.
 struct Split<'a> {
-    ext: &'a [Pt],
+    ext: &'a Track,
     eps2: f64,
+    u: Vec<f64>,
 }
 
 fn split_points(
-    sp: &Split,
+    sp: &mut Split,
     (lo, hi): (usize, usize),
     (t1, t2): (Pt, Pt),
     out: &mut Vec<usize>,
@@ -1031,18 +993,20 @@ fn split_points(
     if hi - lo < 2 {
         return;
     }
-    let pts = &ext[lo..=hi];
-    let mut u = chord_params(pts);
-    let mut q = cubic(pts, &u, t1, t2);
-    let (mut err, mut at_i) = max_error(pts, &u, &q);
+    let pts = ext.slice(lo, hi);
+    let u = &mut sp.u;
+    chord_params(pts, u);
+    let mut q = cubic(pts, u, t1, t2);
+    let (mut err, mut at_i) = max_error(pts, u, &q);
     if err <= sp.eps2 {
         return;
     }
     if err <= sp.eps2 * 16.0 {
         for _ in 0..4 {
-            u = reparameterize(pts, &u, &q);
-            q = cubic(pts, &u, t1, t2);
-            (err, at_i) = max_error(pts, &u, &q);
+            let last = u.len() - 1;
+            kernels::reparameterize(&pts.0[1..last], &pts.1[1..last], &q, &mut u[1..last]);
+            q = cubic(pts, u, t1, t2);
+            (err, at_i) = max_error(pts, u, &q);
             if err <= sp.eps2 {
                 return;
             }
@@ -1053,7 +1017,7 @@ fn split_points(
     if depth >= 40 {
         return;
     }
-    let f = vunit(vsub(ext[k + 1], ext[k - 1]));
+    let f = vunit(vsub(ext.at(k + 1), ext.at(k - 1)));
     split_points(sp, (lo, k), (t1, [-f[0], -f[1]]), out, depth + 1);
     split_points(sp, (k, hi), (f, t2), out, depth + 1);
 }
@@ -1061,10 +1025,10 @@ fn split_points(
 /// Fit one chain with Bezier curves: corners are found first, each stretch
 /// between them is fitted within the tolerance, the least important anchors
 /// are dropped for Decimate, and the handles are recomputed for what is left.
-fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) -> Vec<Anchor> {
-    let m = ext.len();
+fn fit_curves(chain: &Chain, ext: &Track, mut forced: Vec<usize>, p: &FitParams) -> Vec<Anchor> {
+    let m = ext.m;
     let closed = chain.closed;
-    let corners = corner_points(ext, closed);
+    let corners = corner_points(ext);
     // Where the direction is one-sided: chain ends, image corners, corners.
     let mut sharp: Vec<usize> = vec![];
     if !closed {
@@ -1072,8 +1036,9 @@ fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) 
         sharp.push(m - 1);
     }
     let (bw, bh) = (p.size.0 as f64, p.size.1 as f64);
-    for (i, q) in ext.iter().enumerate() {
-        if (q[0] == 0.0 || q[0] == bw) && (q[1] == 0.0 || q[1] == bh) {
+    let (x, y) = ext.slice(0, m - 1);
+    for (i, (&x, &y)) in x.iter().zip(y).enumerate() {
+        if (x == 0.0 || x == bw) && (y == 0.0 || y == bh) {
             sharp.push(i);
         }
     }
@@ -1084,39 +1049,43 @@ fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) 
     forced.extend(sharp.iter().copied());
     forced.sort_unstable();
     forced.dedup();
-    let is_sharp = |i: usize| sharp.contains(&i);
+    let mut is_sharp = vec![false; m];
+    for i in sharp {
+        is_sharp[i] = true;
+    }
     let tangent = |i: usize, prev: usize, next: usize, forward: bool| -> Pt {
         let (back, fwd) = (
             (i - prev.min(i)).min(WIN),
             (next.saturating_sub(i)).min(WIN),
         );
-        let (ii, bi, fi) = (i as isize, back as isize, fwd as isize);
+        let (bi, fi) = (back as isize, fwd as isize);
         let wrap_in = closed && (i == 0 || i == m - 1);
         let (bi, fi) = if wrap_in {
             (WIN as isize, WIN as isize)
         } else {
             (bi, fi)
         };
-        if is_sharp(i) {
+        if is_sharp[i] {
             if forward {
-                vunit(vsub(at(ext, ii + fi, closed), ext[i]))
+                vunit(vsub(ext.near(i, fi), ext.at(i)))
             } else {
-                vunit(vsub(ext[i], at(ext, ii - bi, closed)))
+                vunit(vsub(ext.at(i), ext.near(i, -bi)))
             }
         } else {
-            vunit(vsub(at(ext, ii + fi, closed), at(ext, ii - bi, closed)))
+            vunit(vsub(ext.near(i, fi), ext.near(i, -bi)))
         }
     };
-    let sp = Split {
+    let mut sp = Split {
         ext,
         eps2: p.eps * p.eps,
+        u: Vec::new(),
     };
     let mut cand: Vec<usize> = forced.clone();
     for w in forced.windows(2) {
         let (lo, hi) = (w[0], w[1]);
         let t1 = tangent(lo, lo, hi, true);
         let f2 = tangent(hi, lo, hi, false);
-        split_points(&sp, (lo, hi), (t1, [-f2[0], -f2[1]]), &mut cand, 0);
+        split_points(&mut sp, (lo, hi), (t1, [-f2[0], -f2[1]]), &mut cand, 0);
     }
     cand.sort_unstable();
     cand.dedup();
@@ -1128,7 +1097,7 @@ fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) 
             if forced.binary_search(&cand[j]).is_ok() || j == 0 || j + 1 == k {
                 f64::INFINITY
             } else {
-                seg_dist(ext[cand[j]], ext[cand[j - 1]], ext[cand[j + 1]])
+                seg_dist(ext.at(cand[j]), ext.at(cand[j - 1]), ext.at(cand[j + 1]))
             }
         })
         .collect();
@@ -1149,11 +1118,12 @@ fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) 
     let mut anchors: Vec<Anchor> = kept
         .iter()
         .map(|&i| Anchor {
-            p: ext[i],
+            p: ext.at(i),
             hin: [0.0; 2],
             hout: [0.0; 2],
         })
         .collect();
+    let mut u = sp.u;
     for j in 0..n.saturating_sub(1) {
         let (lo, hi) = (kept[j], kept[j + 1]);
         let prev_lo = if j > 0 { kept[j - 1] } else { lo };
@@ -1161,8 +1131,8 @@ fn fit_curves(chain: &Chain, ext: &[Pt], mut forced: Vec<usize>, p: &FitParams) 
         let t1 = tangent(lo, prev_lo, hi, true);
         let f2 = tangent(hi, lo, next_hi, false);
         let t2 = [-f2[0], -f2[1]];
-        let pts = &ext[lo..=hi];
-        let u = chord_params(pts);
+        let pts = ext.slice(lo, hi);
+        chord_params(pts, &mut u);
         let (a1, a2) = handle_lengths(pts, &u, t1, t2);
         anchors[j].hout = [t1[0] * a1, t1[1] * a1];
         anchors[j + 1].hin = [t2[0] * a2, t2[1] * a2];
@@ -1297,41 +1267,46 @@ pub fn contours(chains: &[Chain]) -> Vec<Contour> {
 
 /// The closed path of a contour: its chains' anchors joined end to end.
 pub fn contour_path(chains: &[Chain], contour: &Contour) -> Vec<Anchor> {
-    let mut path: Vec<Anchor> = Vec::new();
+    let anchors = |ci: u32| &chains[ci as usize].anchors;
+    let total = contour.chains.iter().map(|&(ci, _)| anchors(ci).len()).sum();
+    let mut path: Vec<Anchor> = Vec::with_capacity(total);
     for &(ci, rev) in &contour.chains {
-        let mut a = chains[ci as usize].anchors.clone();
-        if rev {
-            a.reverse();
-            for x in &mut a {
-                std::mem::swap(&mut x.hin, &mut x.hout);
-            }
-        }
-        if a.is_empty() {
+        let a = anchors(ci);
+        let turned = |a: &Anchor| Anchor {
+            p: a.p,
+            hin: a.hout,
+            hout: a.hin,
+        };
+        let Some(first) = (if rev { a.last().map(turned) } else { a.first().copied() }) else {
             continue;
-        }
+        };
         match path.last_mut() {
-            None => path.push(a[0]),
-            Some(last) => last.hout = a[0].hout,
+            None => path.push(first),
+            Some(last) => last.hout = first.hout,
         }
-        path.extend_from_slice(&a[1..]);
+        if rev {
+            path.extend(a.iter().rev().skip(1).map(turned));
+        } else {
+            path.extend_from_slice(&a[1..]);
+        }
     }
     if path.len() > 1 {
         let last = path.pop().unwrap();
         path[0].hin = last.hin;
     }
     // Contracted chains leave anchors at the same place: keep one.
-    let mut out: Vec<Anchor> = Vec::with_capacity(path.len());
-    for a in path {
-        match out.last_mut() {
-            Some(prev) if prev.p == a.p => prev.hout = a.hout,
-            _ => out.push(a),
+    path.dedup_by(|a, prev| {
+        let same = prev.p == a.p;
+        if same {
+            prev.hout = a.hout;
         }
+        same
+    });
+    if path.len() > 1 && path[0].p == path[path.len() - 1].p {
+        let last = path.pop().unwrap();
+        path[0].hin = last.hin;
     }
-    if out.len() > 1 && out[0].p == out[out.len() - 1].p {
-        let last = out.pop().unwrap();
-        out[0].hin = last.hin;
-    }
-    out
+    path
 }
 
 #[cfg(test)]

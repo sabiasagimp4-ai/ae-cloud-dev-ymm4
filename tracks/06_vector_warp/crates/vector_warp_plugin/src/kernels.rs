@@ -148,25 +148,29 @@ pub fn equal_bits(a: &[u16], b: &[u16], out: &mut [u64]) {
     pick!(equal_bits(a, b, out, 0))
 }
 
-/// The border pixels (bits of `active`) of one row whose own label has more
-/// than half of all the votes in the window keep it; the others stay in
-/// `active`. `src` is the label image with pads of transparent pixels, `at`
-/// the row's first pixel, `stride` its row length; `weight` holds the window's
-/// whole-number weights, `side` squared of them; `need` the votes that are
-/// surely enough.
-pub fn majority_row(
-    src: &[u16],
-    at: usize,
-    stride: usize,
-    weight: &[u16],
-    side: usize,
-    need: u16,
-    active: &mut [u64],
-) {
-    let r = side / 2;
-    assert!(weight.len() == side * side && at >= r * stride + r);
-    assert!(at + r * stride + r + 64 * active.len() + 16 <= src.len());
-    pick!(majority_row(src, at, stride, weight, side, need, active))
+/// The label image that is voted on, with pads of `clear` around it.
+pub struct Votes<'a> {
+    pub src: &'a [u16],
+    pub stride: usize,
+    /// The window's whole-number weights, `side` squared of them.
+    pub weight: &'a [u16],
+    pub side: usize,
+    /// The votes that are surely more than half of all.
+    pub need: u16,
+    /// The label that has no vote.
+    pub clear: u16,
+}
+
+/// The pixels of one row (first pixel at `at`) with a bit in `active`: those
+/// where their own label, or the first other one next to them, surely has more
+/// than half of all votes get that label in `line`; the others stay in
+/// `active`. Pixels without a vote keep their label.
+pub fn majority_row(v: &Votes, at: usize, active: &mut [u64], line: &mut [u16]) {
+    let r = v.side / 2;
+    assert!(v.weight.len() == v.side * v.side && at >= r * v.stride + r && r >= 1);
+    assert!(at + r * v.stride + r + 64 * active.len() + 16 <= v.src.len());
+    assert!(line.len() <= 64 * active.len());
+    pick!(majority_row(v, at, active, line))
 }
 
 /// Label slots for [`vote`].
@@ -242,6 +246,39 @@ pub fn shade_run(
     pick!(shade_run(cx, cy, row, centre, plane, out))
 }
 
+/// The plane's colour, within 0..1, at the place `centre + (col + row)`.
+#[inline(always)]
+pub fn plane_at(col: [f64; 2], row: [f64; 2], centre: [f64; 2], g: &Plane) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: every x86-64 has SSE2; the arrays hold what is read.
+        unsafe {
+            let ld = |v: &[f64; 2]| _mm_loadu_pd(v.as_ptr());
+            let at = _mm_add_pd(ld(&centre), _mm_add_pd(ld(&col), ld(&row)));
+            let d = _mm_cvtpd_ps(_mm_sub_pd(at, ld(&g.at)));
+            let (dx, dy) = (_mm_shuffle_ps::<0>(d, d), _mm_shuffle_ps::<0x55>(d, d));
+            let slope = |v: &[f32; 3]| _mm_setr_ps(v[0], v[1], v[2], 0.0);
+            let c = _mm_loadu_ps(g.colour.as_ptr());
+            let v = _mm_add_ps(c, _mm_mul_ps(slope(&g.gx), dx));
+            let v = _mm_add_ps(v, _mm_mul_ps(slope(&g.gy), dy));
+            // The value second: NaN and -0 stay, as with `clamp`.
+            let v = _mm_min_ps(_mm_set1_ps(1.0), _mm_max_ps(_mm_setzero_ps(), v));
+            let mut out = [0.0f32; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), v);
+            out[3] = g.colour[3];
+            out
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let dx = (centre[0] + (col[0] + row[0]) - g.at[0]) as f32;
+        let dy = (centre[1] + (col[1] + row[1]) - g.at[1]) as f32;
+        let ch = |k: usize| (g.colour[k] + g.gx[k] * dx + g.gy[k] * dy).clamp(0.0, 1.0);
+        [ch(0), ch(1), ch(2), g.colour[3]]
+    }
+}
+
 /// Adds the pixels with `label` to `acc` in order: R, G, B and the column
 /// (`x` is that of the first pixel). Returns how many there are.
 pub fn sum_run(px: &[[f32; 4]], labels: &[u16], label: u16, x: f64, acc: &mut [f64; 4]) -> usize {
@@ -262,6 +299,233 @@ pub fn plane_run(
 ) {
     assert!(px.len() == labels.len());
     pick!(plane_run(px, labels, label, [x, cx, dy], acc))
+}
+
+/// Runs `body::$name`, compiled for AVX2 where the CPU has it: plain loops over
+/// independent values that the compiler turns into wide ones.
+macro_rules! wide {
+    ($(#[$doc:meta])* pub fn $name:ident ( $($arg:ident : $t:ty),* $(,)? ) $(-> $r:ty)?) => {
+        $(#[$doc])*
+        pub fn $name($($arg: $t),*) $(-> $r)? {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                #[target_feature(enable = "avx2")]
+                unsafe fn run($($arg: $t),*) $(-> $r)? {
+                    body::$name($($arg),*)
+                }
+                // SAFETY: the CPU has AVX2.
+                return unsafe { run($($arg),*) };
+            }
+            body::$name($($arg),*)
+        }
+    };
+}
+
+wide!(
+    /// The point farthest from the segment `a`-`b` if any is farther than
+    /// `start` (the first one on a tie), and how far that is.
+    pub fn farthest(pts: &[[f64; 2]], a: [f64; 2], b: [f64; 2], start: f64) -> (f64, Option<usize>)
+);
+wide!(
+    /// `out[i]`: the inner values of `v`, moved by `k` towards the middle of
+    /// their two neighbours; those that are `fixed` stay.
+    pub fn relax(v: &[f64], fixed: &[bool], k: f64, out: &mut [f64])
+);
+wide!(
+    /// `out[i]`: the cosine of the turn at point `i + win` between the
+    /// directions from `win` points before and to `win` points after.
+    pub fn turns(x: &[f64], y: &[f64], win: usize, out: &mut [f64])
+);
+wide!(
+    /// The distances between neighbouring points.
+    pub fn steps(x: &[f64], y: &[f64], out: &mut [f64])
+);
+wide!(
+    /// The sums of the normal equations for the two handle lengths of a cubic
+    /// (see `trace::handle_lengths`), each in point order.
+    pub fn normal_sums(x: &[f64], y: &[f64], u: &[f64], t1: [f64; 2], t2: [f64; 2]) -> [f64; 5]
+);
+wide!(
+    /// The largest squared distance of the points from the cubic at their
+    /// parameters, and the first point that has it (`None`: all are 0).
+    pub fn bezier_error(x: &[f64], y: &[f64], u: &[f64], q: &[[f64; 2]; 4]) -> (f64, Option<usize>)
+);
+wide!(
+    /// One Newton step of every parameter towards the nearest place on the
+    /// cubic.
+    pub fn reparameterize(x: &[f64], y: &[f64], q: &[[f64; 2]; 4], u: &mut [f64])
+);
+
+mod body {
+    /// Values computed at a time before something is done with them in order.
+    const N: usize = 32;
+
+    /// The first largest one of `d` above `best.0`.
+    #[inline(always)]
+    fn largest(d: &[f64], from: usize, best: &mut (f64, Option<usize>)) {
+        for (i, &d) in d.iter().enumerate() {
+            if d > best.0 {
+                *best = (d, Some(from + i));
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn farthest(
+        pts: &[[f64; 2]],
+        a: [f64; 2],
+        b: [f64; 2],
+        start: f64,
+    ) -> (f64, Option<usize>) {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        let mut best = (start, None);
+        let mut dist = [0.0; N];
+        for (k, pts) in pts.chunks(N).enumerate() {
+            for (d, p) in dist.iter_mut().zip(pts) {
+                let t = if len2 > 0.0 {
+                    (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (qx, qy) = (a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
+                *d = (qx * qx + qy * qy).sqrt();
+            }
+            largest(&dist[..pts.len()], k * N, &mut best);
+        }
+        best
+    }
+
+    #[inline(always)]
+    pub fn relax(v: &[f64], fixed: &[bool], k: f64, out: &mut [f64]) {
+        let n = fixed.len();
+        let (a, c, b, out) = (&v[..n], &v[1..][..n], &v[2..][..n], &mut out[..n]);
+        for i in 0..n {
+            let moved = c[i] + k * ((a[i] + b[i]) * 0.5 - c[i]);
+            out[i] = if fixed[i] { c[i] } else { moved };
+        }
+    }
+
+    #[inline(always)]
+    pub fn turns(x: &[f64], y: &[f64], win: usize, out: &mut [f64]) {
+        let n = out.len();
+        let (px, py) = (&x[..n], &y[..n]);
+        let (cx, cy) = (&x[win..][..n], &y[win..][..n]);
+        let (qx, qy) = (&x[2 * win..][..n], &y[2 * win..][..n]);
+        let unit = |x: f64, y: f64| {
+            let l = (x * x + y * y).sqrt();
+            let (ux, uy) = (x / l, y / l);
+            if l > 1e-12 {
+                (ux, uy)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        for i in 0..n {
+            let a = unit(cx[i] - px[i], cy[i] - py[i]);
+            let b = unit(qx[i] - cx[i], qy[i] - cy[i]);
+            out[i] = a.0 * b.0 + a.1 * b.1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn steps(x: &[f64], y: &[f64], out: &mut [f64]) {
+        let n = out.len();
+        let (ax, bx) = (&x[..n], &x[1..][..n]);
+        let (ay, by) = (&y[..n], &y[1..][..n]);
+        for i in 0..n {
+            let (dx, dy) = (bx[i] - ax[i], by[i] - ay[i]);
+            out[i] = (dx * dx + dy * dy).sqrt();
+        }
+    }
+
+    #[inline(always)]
+    pub fn normal_sums(x: &[f64], y: &[f64], u: &[f64], t1: [f64; 2], t2: [f64; 2]) -> [f64; 5] {
+        let n = x.len();
+        let (p0, p3) = ([x[0], y[0]], [x[n - 1], y[n - 1]]);
+        let mut sums = [0.0; 5];
+        let mut terms = [[0.0; 5]; N];
+        for ((x, y), u) in x.chunks(N).zip(y.chunks(N)).zip(u.chunks(N)) {
+            let m = x.len();
+            let (y, u) = (&y[..m], &u[..m]);
+            for (i, v) in terms[..m].iter_mut().enumerate() {
+                let t = u[i];
+                let s = 1.0 - t;
+                let (b0, b1, b2, b3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+                let a1 = [t1[0] * b1, t1[1] * b1];
+                let a2 = [t2[0] * b2, t2[1] * b2];
+                let d = [
+                    x[i] - (p0[0] * (b0 + b1) + p3[0] * (b2 + b3)),
+                    y[i] - (p0[1] * (b0 + b1) + p3[1] * (b2 + b3)),
+                ];
+                *v = [
+                    a1[0] * a1[0] + a1[1] * a1[1],
+                    a1[0] * a2[0] + a1[1] * a2[1],
+                    a2[0] * a2[0] + a2[1] * a2[1],
+                    a1[0] * d[0] + a1[1] * d[1],
+                    a2[0] * d[0] + a2[1] * d[1],
+                ];
+            }
+            for v in &terms[..m] {
+                for (s, v) in sums.iter_mut().zip(v) {
+                    *s += v;
+                }
+            }
+        }
+        sums
+    }
+
+    #[inline(always)]
+    fn bezier(q: &[[f64; 2]; 4], t: f64) -> (f64, f64) {
+        let u = 1.0 - t;
+        let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        let at = |k: usize| w0 * q[0][k] + w1 * q[1][k] + w2 * q[2][k] + w3 * q[3][k];
+        (at(0), at(1))
+    }
+
+    #[inline(always)]
+    pub fn bezier_error(
+        x: &[f64],
+        y: &[f64],
+        u: &[f64],
+        q: &[[f64; 2]; 4],
+    ) -> (f64, Option<usize>) {
+        let mut best = (0.0, None);
+        let mut dist = [0.0; N];
+        for (k, ((x, y), u)) in x.chunks(N).zip(y.chunks(N)).zip(u.chunks(N)).enumerate() {
+            let m = x.len();
+            let (y, u, dist) = (&y[..m], &u[..m], &mut dist[..m]);
+            for i in 0..m {
+                let b = bezier(q, u[i]);
+                let (dx, dy) = (b.0 - x[i], b.1 - y[i]);
+                dist[i] = dx * dx + dy * dy;
+            }
+            largest(dist, k * N, &mut best);
+        }
+        best
+    }
+
+    #[inline(always)]
+    pub fn reparameterize(x: &[f64], y: &[f64], q: &[[f64; 2]; 4], u: &mut [f64]) {
+        let n = u.len();
+        let (x, y) = (&x[..n], &y[..n]);
+        let d = |a: usize, k: usize| q[a + 1][k] - q[a][k];
+        let e = |a: usize, k: usize| q[a + 2][k] - 2.0 * q[a + 1][k] + q[a][k];
+        for i in 0..n {
+            let t = u[i];
+            let s = 1.0 - t;
+            let b = bezier(q, t);
+            let v = [b.0 - x[i], b.1 - y[i]];
+            let d1 = |k: usize| {
+                3.0 * (s * s * d(0, k) + 2.0 * s * t * d(1, k) + t * t * d(2, k))
+            };
+            let d2 = |k: usize| 6.0 * (s * e(0, k) + t * e(1, k));
+            let (d1, d2) = ([d1(0), d1(1)], [d2(0), d2(1)]);
+            let den = (d1[0] * d1[0] + d1[1] * d1[1]) + (v[0] * d2[0] + v[1] * d2[1]);
+            let step = (t - (v[0] * d1[0] + v[1] * d1[1]) / den).clamp(0.0, 1.0);
+            u[i] = if den.abs() < 1e-12 { t } else { step };
+        }
+    }
 }
 
 /// The nearest of some points in three dimensions, the first one on a tie:
@@ -567,31 +831,34 @@ pub mod plain {
         }
     }
 
-    pub fn majority_row(
-        src: &[u16],
-        at: usize,
-        stride: usize,
-        weight: &[u16],
-        side: usize,
-        need: u16,
-        active: &mut [u64],
-    ) {
-        let r = side / 2;
+    pub fn majority_row(v: &Votes, at: usize, active: &mut [u64], line: &mut [u16]) {
+        let (r, stride) = (v.side / 2, v.stride);
         for (w, bits) in active.iter_mut().enumerate() {
             let mut left = *bits;
             while left != 0 {
                 let i = left.trailing_zeros() as usize;
                 left &= left - 1;
                 let c = at + 64 * w + i;
-                let mut sum = 0u16;
-                for (dy, k) in weight.chunks_exact(side).enumerate() {
-                    let row = &src[c + dy * stride - r * stride - r..][..side];
-                    for (&l, &k) in row.iter().zip(k) {
-                        sum += if l == src[c] { k } else { 0 };
-                    }
-                }
-                if sum >= need {
+                let own = v.src[c];
+                if own == v.clear {
                     *bits &= !(1 << i);
+                    continue;
+                }
+                let next = [c - 1, c + 1, c - stride, c + stride];
+                let other = next.into_iter().map(|p| v.src[p]).find(|&l| l != own);
+                for label in [own, other.unwrap_or(own)] {
+                    let mut sum = 0u16;
+                    for (dy, k) in v.weight.chunks_exact(v.side).enumerate() {
+                        let row = &v.src[c + dy * stride - r * stride - r..][..v.side];
+                        for (&l, &k) in row.iter().zip(k) {
+                            sum += if l == label { k } else { 0 };
+                        }
+                    }
+                    if sum >= v.need && label != v.clear {
+                        *bits &= !(1 << i);
+                        line[64 * w + i] = label;
+                        break;
+                    }
                 }
             }
         }
@@ -1077,44 +1344,67 @@ mod avx2 {
         plain::equal_bits(a, b, out, w);
     }
 
+    /// Which of 16 pixels have at least `need` votes for their `label`. `first`
+    /// is the first pixel of the window of the first one.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn majority_row(
-        src: &[u16],
-        at: usize,
-        stride: usize,
-        weight: &[u16],
-        side: usize,
-        need: u16,
-        active: &mut [u64],
-    ) {
-        let r = side / 2;
-        let enough = _mm256_set1_epi16(need as i16);
-        let first = src.as_ptr().add(at - r * stride - r);
+    unsafe fn enough(v: &Votes, first: *const u16, label: __m256i) -> u64 {
+        let mut sum = _mm256_setzero_si256();
+        for (dy, k) in v.weight.chunks_exact(v.side).enumerate() {
+            let row = first.add(dy * v.stride);
+            for (dx, &k) in k.iter().enumerate() {
+                let hit = _mm256_cmpeq_epi16(_mm256_loadu_si256(row.add(dx).cast()), label);
+                sum = _mm256_add_epi16(sum, _mm256_and_si256(hit, _mm256_set1_epi16(k as i16)));
+            }
+        }
+        let need = _mm256_set1_epi16(v.need as i16);
+        bits16(_mm256_cmpeq_epi16(_mm256_max_epu16(sum, need), sum))
+    }
+
+    /// A bit per 16-bit lane of a mask.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn bits16(m: __m256i) -> u64 {
+        let (lo, hi) = (_mm256_castsi256_si128(m), _mm256_extracti128_si256::<1>(m));
+        _mm_movemask_epi8(_mm_packs_epi16(lo, hi)) as u32 as u64
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn majority_row(v: &Votes, at: usize, active: &mut [u64], line: &mut [u16]) {
+        let (r, stride) = (v.side / 2, v.stride);
+        let clear = _mm256_set1_epi16(v.clear as i16);
         for (w, bits) in active.iter_mut().enumerate() {
             for q in 0..4 {
-                if *bits >> (16 * q) & 0xffff == 0 {
+                let mut left = *bits >> (16 * q) & 0xffff;
+                if left == 0 {
                     continue;
                 }
-                let c = 64 * w + 16 * q;
-                let own = _mm256_loadu_si256(src.as_ptr().add(at + c).cast());
-                let mut sum = _mm256_setzero_si256();
-                for (dy, k) in weight.chunks_exact(side).enumerate() {
-                    let row = first.add(c + dy * stride);
-                    for (dx, &k) in k.iter().enumerate() {
-                        let l = _mm256_loadu_si256(row.add(dx).cast());
-                        let hit = _mm256_cmpeq_epi16(l, own);
-                        sum = _mm256_add_epi16(
-                            sum,
-                            _mm256_and_si256(hit, _mm256_set1_epi16(k as i16)),
-                        );
+                let c = v.src.as_ptr().add(at + 64 * w + 16 * q);
+                let first = c.sub(r * stride + r);
+                let ld = |p: *const u16| _mm256_loadu_si256(p.cast());
+                let own = ld(c);
+                left &= !bits16(_mm256_cmpeq_epi16(own, clear));
+                if left != 0 {
+                    left &= !enough(v, first, own);
+                }
+                if left != 0 {
+                    let mut other = own;
+                    for p in [c.add(stride), c.sub(stride), c.add(1), c.sub(1)] {
+                        let l = ld(p);
+                        other = _mm256_blendv_epi8(l, other, _mm256_cmpeq_epi16(l, own));
+                    }
+                    let voted = !bits16(_mm256_cmpeq_epi16(other, clear));
+                    let mut won = left & voted & enough(v, first, other);
+                    left &= !won;
+                    let mut label = [0u16; 16];
+                    _mm256_storeu_si256(label.as_mut_ptr().cast(), other);
+                    while won != 0 {
+                        let i = won.trailing_zeros() as usize;
+                        won &= won - 1;
+                        line[64 * w + 16 * q + i] = label[i];
                     }
                 }
-                let kept = _mm256_cmpeq_epi16(_mm256_max_epu16(sum, enough), sum);
-                let kept = _mm_movemask_epi8(_mm_packs_epi16(
-                    _mm256_castsi256_si128(kept),
-                    _mm256_extracti128_si256::<1>(kept),
-                )) as u32 as u64;
-                *bits &= !(kept << (16 * q));
+                *bits = *bits & !(0xffff << (16 * q)) | left << (16 * q);
             }
         }
     }

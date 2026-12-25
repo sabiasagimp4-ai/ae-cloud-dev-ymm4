@@ -30,6 +30,17 @@ pub struct Grad {
     pub gy: [f32; 3],
 }
 
+impl Grad {
+    fn plane(&self, colour: [f32; 4]) -> Plane {
+        Plane {
+            colour,
+            at: self.centre,
+            gx: self.gx,
+            gy: self.gy,
+        }
+    }
+}
+
 /// Gradient fills: `grads[rank]`, and the map from a position of the output
 /// back to the picture the regions were traced on (Repeater copies are moved,
 /// their gradients move with them).
@@ -546,12 +557,7 @@ impl Line<'_> {
         if c[3] <= 0.5 || c[3].is_nan() {
             out.fill([0.0; 4]);
         } else if let Some(g) = s.plane(rank) {
-            let plane = Plane {
-                colour: c,
-                at: g.centre,
-                gx: g.gx,
-                gy: g.gy,
-            };
+            let plane = g.plane(c);
             kernels::shade_run(&s.centres, x, self.centre, s.map.centre(), &plane, out);
         } else {
             out.fill(c);
@@ -574,23 +580,19 @@ impl Line<'_> {
         let centre = s.map.centre();
         for (j, row) in ranks.iter().enumerate() {
             for (i, &rank) in row.iter().enumerate() {
-                let mut c = s.colors[rank as usize];
+                let c = s.colors[rank as usize];
                 if c[3] <= 0.5 || c[3].is_nan() {
                     continue;
                 }
-                if let Some(g) = s.plane(rank) {
-                    let col = s.samples.at(x * SS + i);
-                    let at = self.samples[j];
-                    let dx = (centre[0] + (col[0] + at[0]) - g.centre[0]) as f32;
-                    let dy = (centre[1] + (col[1] + at[1]) - g.centre[1]) as f32;
-                    for k in 0..3 {
-                        c[k] = (c[k] + g.gx[k] * dx + g.gy[k] * dy).clamp(0.0, 1.0);
-                    }
-                }
-                for k in 0..4 {
-                    sum[k] += c[k];
-                }
                 opaque += 1;
+                let c = match s.plane(rank) {
+                    Some(g) => {
+                        let (col, at) = (s.samples.at(x * SS + i), self.samples[j]);
+                        kernels::plane_at(col, at, centre, &g.plane(c))
+                    }
+                    None => c,
+                };
+                sum = std::array::from_fn(|k| sum[k] + c[k]);
             }
         }
         if opaque == 0 {
@@ -618,6 +620,8 @@ fn sample_index(x: f64, limit: usize) -> usize {
 
 struct ScanPoly {
     bands: std::ops::Range<usize>,
+    /// Per point the first sub-row whose centre is at or below it.
+    rows: Vec<u32>,
     /// Which edges to look at in each band (no lists: all of them).
     short_edges: Lists,
     long_edges: Vec<u32>,
@@ -625,13 +629,13 @@ struct ScanPoly {
 
 impl ScanPoly {
     fn new(poly: &Poly, sub_height: usize) -> Self {
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in poly.pts.iter() {
-            min_y = min_y.min(p[1]);
-            max_y = max_y.max(p[1]);
-        }
-        let first = sample_index(min_y, sub_height);
-        let last = sample_index(max_y, sub_height);
+        let pts = &poly.pts;
+        let rows: Vec<u32> = pts
+            .iter()
+            .map(|p| sample_index(p[1], sub_height) as u32)
+            .collect();
+        let first = rows.iter().min().map_or(0, |&r| r as usize);
+        let last = rows.iter().max().map_or(0, |&r| r as usize);
         let start = first / SUB_ROWS;
         let end = if last > first {
             last.div_ceil(SUB_ROWS)
@@ -644,16 +648,16 @@ impl ScanPoly {
         // Long contours (in particular after turbulence) can have millions
         // of small edges. Each band walks only the edges that cross it.
         // Keep long edges in one list to bound the size of the index.
-        if poly.pts.len() >= 96 && bands.len() >= 3 {
-            let mut crossed = Vec::with_capacity(poly.pts.len());
-            for (i, (p, q)) in edges(&poly.pts).enumerate() {
-                let a = sample_index(p[1].min(q[1]), sub_height);
-                let b = sample_index(p[1].max(q[1]), sub_height);
-                if a >= b {
+        if pts.len() >= 96 && bands.len() >= 3 {
+            let mut crossed = Vec::with_capacity(pts.len());
+            for i in 0..pts.len() {
+                let next = if i + 1 == pts.len() { 0 } else { i + 1 };
+                let (a, b) = (rows[i].min(rows[next]), rows[i].max(rows[next]));
+                if a == b {
                     continue;
                 }
-                let lo = (a / SUB_ROWS - start) as u32;
-                let hi = (b.div_ceil(SUB_ROWS) - start) as u32;
+                let lo = a / SUB_ROWS as u32 - start as u32;
+                let hi = b.div_ceil(SUB_ROWS as u32) - start as u32;
                 if hi - lo <= 4 {
                     crossed.push((lo, hi, i as u32));
                 } else {
@@ -668,16 +672,11 @@ impl ScanPoly {
         }
         Self {
             bands,
+            rows,
             short_edges,
             long_edges,
         }
     }
-}
-
-fn edges(pts: &[Pt]) -> impl Iterator<Item = (Pt, Pt)> + '_ {
-    let steps = pts.windows(2).map(|w| (w[0], w[1]));
-    let last = pts.first().map(|&p| (pts[pts.len() - 1], p));
-    steps.chain(last)
 }
 
 /// Calls `sink(row, x0, x1)` for every run of sub-samples the polygon covers.
@@ -691,20 +690,23 @@ fn fill(
     mut sink: impl FnMut(usize, usize, usize),
 ) {
     let base_y = band * SUB_ROWS;
-    let mut edge = |mut p: Pt, mut q: Pt| {
-        if p[1] == q[1] {
+    let pts = &poly.pts;
+    let mut edge = |i: usize, next: usize| {
+        let (a, b) = (scan.rows[i] as usize, scan.rows[next] as usize);
+        // The rows are in the order of the points' y.
+        let (up, a, b) = (a > b, a.min(b), a.max(b));
+        let (first, last) = (a.max(base_y), b.min(base_y + sub_rows));
+        if first >= last {
             return;
         }
-        let up = p[1] > q[1];
-        if up {
-            std::mem::swap(&mut p, &mut q);
-        }
-        let end = base_y + sub_rows;
-        let first = sample_index(p[1], end).max(base_y);
-        let last = sample_index(q[1], end);
+        let (p, q) = if up {
+            (pts[next], pts[i])
+        } else {
+            (pts[i], pts[next])
+        };
         let dx = q[0] - p[0];
         let dy = q[1] - p[1];
-        for (r, row) in (first..last).zip(hits.iter_mut().skip(first - base_y)) {
+        for (r, row) in (first..last).zip(hits[first - base_y..].iter_mut()) {
             let yc = (r as f64 + 0.5) / SS as f64;
             let x = p[0] + (yc - p[1]) * dx / dy;
             // Crossings quantized to the same column can be ordered either
@@ -712,17 +714,18 @@ fn fill(
             row.push((sample_index(x, sw) as u32) << 1 | u32::from(!up));
         }
     };
-    let pts = &poly.pts;
     if scan.short_edges.starts.is_empty() {
-        for (p, q) in edges(pts) {
-            edge(p, q);
+        for i in 1..pts.len() {
+            edge(i - 1, i);
+        }
+        if !pts.is_empty() {
+            edge(pts.len() - 1, 0);
         }
     } else {
         let short = scan.short_edges.get(band - scan.bands.start);
         for &i in short.iter().chain(&scan.long_edges) {
             let i = i as usize;
-            let next = if i + 1 == pts.len() { 0 } else { i + 1 };
-            edge(pts[i], pts[next]);
+            edge(i, if i + 1 == pts.len() { 0 } else { i + 1 });
         }
     }
 

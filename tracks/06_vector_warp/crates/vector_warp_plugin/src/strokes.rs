@@ -206,6 +206,12 @@ fn branches(skel: &[u32], w: usize, cells: usize) -> Vec<Vec<(i32, i32)>> {
     out
 }
 
+/// `v.floor() as i64`, without the call that `floor` is on plain x86-64.
+fn floor(v: f64) -> i64 {
+    let i = v as i64;
+    i - i64::from(v < i as f64)
+}
+
 fn dist(a: Pt, b: Pt) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
@@ -221,15 +227,9 @@ fn simplify(pts: &[Pt], eps: f64) -> Vec<usize> {
     keep[n - 1] = true;
     let mut stack = vec![(0usize, n - 1)];
     while let Some((a, b)) = stack.pop() {
-        let (mut far, mut at) = (0.0, a);
-        for (i, q) in pts.iter().enumerate().take(b).skip(a + 1) {
-            let d = super::trace::seg_dist(*q, pts[a], pts[b]);
-            if d > far {
-                far = d;
-                at = i;
-            }
-        }
+        let (far, at) = super::kernels::farthest(&pts[a + 1..b], pts[a], pts[b], 0.0);
         if far > eps {
+            let at = a + 1 + at.expect("farther than 0");
             keep[at] = true;
             stack.push((a, at));
             stack.push((at, b));
@@ -276,7 +276,7 @@ pub fn stroke_outlines(
     // steps of a quarter pixel. That centres the point and gives the half
     // width, whether the line is an odd or an even number of pixels wide.
     let cell = |x: f64, y: f64| {
-        let (cx, cy) = (x.floor() as i64, y.floor() as i64);
+        let (cx, cy) = (floor(x), floor(y));
         cx >= 0
             && cy >= 0
             && (cx as usize) < bw
@@ -323,8 +323,10 @@ pub fn stroke_outlines(
             half.push(half[0]);
         }
         // Smooth the stair steps of the skeleton and its width.
+        let (mut p0, mut h0) = (pts.clone(), half.clone());
         for _ in 0..6 {
-            let (p0, h0) = (pts.clone(), half.clone());
+            p0.copy_from_slice(&pts);
+            h0.copy_from_slice(&half);
             for i in 1..p0.len().saturating_sub(1) {
                 pts[i] = [
                     (p0[i - 1][0] + 2.0 * p0[i][0] + p0[i + 1][0]) / 4.0,

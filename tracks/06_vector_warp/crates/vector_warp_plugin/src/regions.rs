@@ -696,6 +696,14 @@ pub fn smooth_labels(
             },
         )
     };
+    let majority = k::Votes {
+        src: &src,
+        stride,
+        weight: &whole,
+        side,
+        need,
+        clear,
+    };
     // Only pixels near borders vote, so rows cost very different amounts:
     // small blocks of rows are handed out as workers become free.
     par_rows(labels, w, 8, workers, |first_row, chunk| {
@@ -721,15 +729,12 @@ pub fn smooth_labels(
             for a in &mut active {
                 *a = !*a;
             }
-            k::majority_row(&src, at(y), stride, &whole, side, need, &mut active);
+            k::majority_row(&majority, at(y), &mut active, line);
             for (i, &bits) in active.iter().enumerate() {
                 let mut left = bits;
                 while left != 0 {
                     let x = i * 64 + left.trailing_zeros() as usize;
                     left &= left - 1;
-                    if line[x] == clear {
-                        continue;
-                    }
                     // The window's part inside the picture, row by row in
                     // order; every label adds its weights in that order.
                     let (x0, x1) = (x.saturating_sub(r), (x + r).min(w - 1));
