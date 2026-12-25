@@ -80,7 +80,7 @@ const DELTA: f64 = 6.0 / 29.0
 }
 
 /// Channel c of pixels i to i + 3 (the last one again behind the end).
-@inline(always) @overflow(wrap) fn channel(px: [f32], i: u64, n: u64, c: u64) -> simd<f64, 4> {
+@inline(always) @overflow(wrap) pub fn channel(px: [f32], i: u64, n: u64, c: u64) -> simd<f64, 4> {
     if i + 4 <= n {
         let r = px[4 * i..4 * i + 16]
         return std.simd.f64x4.from_array([r[c].to_f64(), r[4 + c].to_f64(), r[8 + c].to_f64(), r[12 + c].to_f64()])
@@ -90,7 +90,7 @@ const DELTA: f64 = 6.0 / 29.0
     std.simd.f64x4.from_array(a)
 }
 
-@inline(always) @overflow(wrap) fn put(v: simd<f64, 4>, mut out: [f64], at: u64, n: u64) {
+@inline(always) @overflow(wrap) pub fn put(v: simd<f64, 4>, mut out: [f64], at: u64, n: u64) {
     if n >= 4 { std.simd.f64x4.store_slice(v, mut out, at); return }
     let a = v.to_array()
     for k in 0..n { out[at + k] = a[k] }

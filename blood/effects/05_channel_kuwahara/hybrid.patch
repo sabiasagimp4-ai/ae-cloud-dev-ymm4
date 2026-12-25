@@ -25,10 +25,10 @@ index 4d6421c..e92c36a 100644
      const S: f64 = 0.098_017_140_329_560_6;
 diff --git a/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs b/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs
 new file mode 100644
-index 0000000..bf49e96
+index 0000000..e6e9cd9
 --- /dev/null
 +++ b/tracks/05_channel_kuwahara/crates/channel_kuwahara_plugin/src/blood.rs
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,933 @@
 +//! The kernels of `blood/effects/05_channel_kuwahara`, plugged into the
 +//! program as it was before the rewrite: only the work is shared out here.
 +#![allow(clippy::too_many_arguments)]
@@ -447,6 +447,10 @@ index 0000000..bf49e96
 +        shown(c) && s.size(c) > 0.0 && (s.window != Window::Circle || circle(c).is_some())
 +    };
 +    let active = (0..3).filter(|&c| on(c)).fold(0u32, |a, c| a | 1 << c);
++    if active == 0 && s.view == View::Result {
++        // The program copies the pixels.
++        return None;
++    }
 +    let space = s.space as u32;
 +    // SAFETY: every pixel is written.
 +    let pixels = unsafe {
@@ -516,7 +520,6 @@ index 0000000..bf49e96
 +}
 +
 +extern "C" {
-+    fn fx_squares_space(n: u64, reach: u64, down: u64, out: *mut u64, out_len: usize) -> i32;
 +    fn fx_before(
 +        w: u64,
 +        h: u64,
@@ -569,6 +572,7 @@ index 0000000..bf49e96
 +        out: *mut f64,
 +        out_len: usize,
 +    ) -> i32;
++    fn fx_squares_space(n: u64, reach: u64, down: u64, out: *mut u64, out_len: usize) -> i32;
 +    fn fx_tile(
 +        w: u64,
 +        h: u64,
@@ -666,12 +670,6 @@ index 0000000..bf49e96
 +        out: *mut f32,
 +        out_len: usize,
 +    ) -> i32;
-+}
-+
-+fn squares_space(n: u64, reach: u64, down: u64, out: &mut [u64]) {
-+    // SAFETY: slices, checked by Blood.
-+    let code = unsafe { fx_squares_space(n, reach, down, out.as_mut_ptr(), out.len()) };
-+    assert_eq!(code, 0);
 +}
 +
 +fn before(
@@ -774,6 +772,12 @@ index 0000000..bf49e96
 +            out.len(),
 +        )
 +    };
++    assert_eq!(code, 0);
++}
++
++fn squares_space(n: u64, reach: u64, down: u64, out: &mut [u64]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe { fx_squares_space(n, reach, down, out.as_mut_ptr(), out.len()) };
 +    assert_eq!(code, 0);
 +}
 +

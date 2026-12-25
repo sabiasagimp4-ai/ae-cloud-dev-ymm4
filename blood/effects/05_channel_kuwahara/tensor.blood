@@ -5,7 +5,7 @@ namespace channel_kuwahara
 
 /// Rows y0.. of e, f, g from a frame of `planes` planes whose first three
 /// are the colours.
-@export("fx_tensor") @overflow(wrap) pub fn fx_tensor(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) -> i32 {
+@overflow(wrap) pub fn tensor_rows(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) {
     for y in y0..y0 + rows {
         let up = (if y == 0 { 0 } else { y - 1 }) * planes * w
         let here = y * planes * w
@@ -53,6 +53,10 @@ namespace channel_kuwahara
             x += 4
         }
     }
+}
+
+@export("fx_tensor") pub fn fx_tensor(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) -> i32 {
+    tensor_rows(w, h, planes, frame, y0, rows, mut out)
     0
 }
 
@@ -63,9 +67,9 @@ namespace channel_kuwahara
     sel(t > x, t - s4(1.0), t)
 }
 
-/// The window's number for tensors: `OrientedKernels` has 8 levels of
-/// anisotropy for 32 directions of half a turn.
-@inline(always) @overflow(wrap) fn bins4(e: simd<f64, 4>, f: simd<f64, 4>, g: simd<f64, 4>) -> [u16; 4] {
+/// The direction along the edge of tensors, as cosine and sine, and their
+/// anisotropy.
+@inline(always) @overflow(wrap) pub fn orient4(e: simd<f64, 4>, f: simd<f64, 4>, g: simd<f64, 4>) -> [simd<f64, 4>; 3] {
     let zero = s4(0.0)
     let one = s4(1.0)
     let d = std.simd.f64x4.sqrt((e - g) * (e - g) + s4(4.0) * f * f)
@@ -81,6 +85,18 @@ namespace channel_kuwahara
     let sum = l1 + l2
     let a = max4(min4((l1 - l2) / sum, one), zero)
     a = sel(sum > zero, a, zero)
+    [c, s, a]
+}
+
+/// The window's number for tensors: `OrientedKernels` has 8 levels of
+/// anisotropy for 32 directions of half a turn.
+@inline(always) @overflow(wrap) fn bins4(e: simd<f64, 4>, f: simd<f64, 4>, g: simd<f64, 4>) -> [u16; 4] {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let o = orient4(e, f, g)
+    let c = o[0]
+    let s = o[1]
+    let a = o[2]
     // The angle in the upper half plane, a polynomial for atan.
     let flat = sel(s == zero, sel(c < zero, one, zero), zero)
     let turned = sel(s < zero, one, flat) > zero
@@ -109,7 +125,7 @@ namespace channel_kuwahara
 /// the box of `r` pixels around every pixel. If `bins` is not empty it
 /// receives the windows' numbers, else `out` the means (n rounded up to 4
 /// values a plane).
-@export("fx_smooth") @overflow(wrap) pub fn fx_smooth(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+@overflow(wrap) pub fn smooth_strip(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) {
     let p = Picture { w: w, h: h, values: 3, squared: 3, opaque: true }
     let s = strip_of(w, x0, n, r, 2 * r + 2)
     let lanes = (n + 3) & ~3
@@ -142,5 +158,9 @@ namespace channel_kuwahara
             i += 4
         }
     }
+}
+
+@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+    smooth_strip(w, h, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
     0
 }

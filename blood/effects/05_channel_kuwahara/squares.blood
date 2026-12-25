@@ -9,8 +9,8 @@ namespace channel_kuwahara
 // summed-area table it still needs, and every box of a size is averaged once
 // and used by the four pixels at its corners.
 
-const SLACK: u64 = 8
-const EPS: f64 = 1e-5
+pub const SLACK: u64 = 8
+pub const EPS: f64 = 1e-5
 
 @derive(Copy) pub struct Picture { w: u64, h: u64, values: u64, squared: u64, opaque: bool }
 
@@ -252,7 +252,7 @@ const EPS: f64 = 1e-5
 }
 
 /// Values of work space [`strip`] needs: table, values, boxes, across, mix.
-@export("fx_squares_space") pub fn squares_space(n: u64, reach: u64, down: u64, mut out: [u64]) -> i32 {
+pub fn squares_space(n: u64, reach: u64, down: u64, mut out: [u64]) {
     let stride = ((n + 2 * reach + 3) & ~3) + SLACK
     let boxes = ((n + reach + 1 + 3) & ~3) + SLACK
     out[0] = (down + 2) * 8 * stride
@@ -260,7 +260,6 @@ const EPS: f64 = 1e-5
     out[2] = 3 * 4 * (down + 1) * 5 * boxes + boxes
     out[3] = 3 * 4 * boxes
     out[4] = 2 * 4 * ((n + 3) & ~3)
-    0
 }
 
 /// One strip, columns x0..x0 + n of all rows. A job averages `count` planes;
@@ -386,5 +385,10 @@ const EPS: f64 = 1e-5
 
 @export("fx_squares") pub fn fx_squares(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], x0: u64, n: u64, jobs: u64, count: u64, value: u64, sizes: [f64], reach: u64, down: u64, sums: [f64], strips: u64, number: u64, sharpness: u32, mut table: [f64], mut row: [f64], mut store: [f64], mut across: [f64], mut mix: [f64], mut out: [f64]) -> i32 {
     strip(Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, x0, n, jobs, count, value, sizes, reach, down, sums, strips, number, sharpness, mut table, mut row, mut store, mut across, mut mix, mut out)
+    0
+}
+
+@export("fx_squares_space") pub fn fx_squares_space(n: u64, reach: u64, down: u64, mut out: [u64]) -> i32 {
+    squares_space(n, reach, down, mut out)
     0
 }

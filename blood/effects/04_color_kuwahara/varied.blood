@@ -1,0 +1,146 @@
+namespace color_kuwahara
+
+// Square windows with another size for every pixel: a strip of the
+// summed-area table with a pixel's sums side by side, and the four quadrants
+// of a pixel at once.
+
+/// Sums per pixel: R, G, B, luma, its square, alpha.
+const CELL: u64 = 6
+
+@derive(Copy) struct Place { x: u64, y: u64, w: u64, h: u64, column: u64, down: u64, line: u64, sharpness: u32, opaque: bool }
+
+/// Means of R, G, B and alpha with quadrants of nx by ny pixels beyond the
+/// centre (not both 0). `lines`: where the table's rows y - down.. begin.
+@inline(always) @overflow(wrap) fn quads(p: Place, table: [f64], lines: [u64], nx: u64, ny: u64) -> simd<f64, 4> {
+    let left = std.num.min(p.x, nx) + 1
+    let right = std.num.min(p.w - 1 - p.x, nx) + 1
+    let upper = std.num.min(p.y, ny) + 1
+    let lower = std.num.min(p.h - 1 - p.y, ny) + 1
+    // Quadrants in the order upper left, lower left, upper right, lower right.
+    let counts = if left + right + upper + lower == 2 * (nx + ny + 2) { s4(((nx + 1) * (ny + 1)).to_f64()) } else {
+        std.simd.f64x4.from_array([(upper * left).to_f64(), (lower * left).to_f64(), (upper * right).to_f64(), (lower * right).to_f64()])
+    }
+    // The table between the columns of the window's edges.
+    let from = CELL * (p.column - nx)
+    let len = CELL * (2 * nx + 2)
+    let top = table[lines[p.down - ny] + from..lines[p.down - ny] + from + len]
+    let here = table[lines[p.down] + from..lines[p.down] + from + len]
+    let next = table[lines[p.down + 1] + from..lines[p.down + 1] + from + len]
+    let bottom = table[lines[p.down + ny + 1] + from..lines[p.down + ny + 1] + from + len]
+    let c = CELL * nx
+    let c1 = c + CELL
+    let e = c1 + c
+    let q = channel_kuwahara.transpose(
+        (at4(next, c1) - at4(top, c1)) - (at4(next, 0) - at4(top, 0)),
+        (at4(bottom, c1) - at4(here, c1)) - (at4(bottom, 0) - at4(here, 0)),
+        (at4(next, e) - at4(top, e)) - (at4(next, c) - at4(top, c)),
+        (at4(bottom, e) - at4(here, e)) - (at4(bottom, c) - at4(here, c)))
+    let u = ((channel_kuwahara.pair4(next, c1 + 4, e + 4) - channel_kuwahara.pair4(top, c1 + 4, e + 4)) - (channel_kuwahara.pair4(next, 4, c + 4) - channel_kuwahara.pair4(top, 4, c + 4))).to_array()
+    let l = ((channel_kuwahara.pair4(bottom, c1 + 4, e + 4) - channel_kuwahara.pair4(here, c1 + 4, e + 4)) - (channel_kuwahara.pair4(bottom, 4, c + 4) - channel_kuwahara.pair4(here, 4, c + 4))).to_array()
+    let value = q[3] / counts
+    let square = std.simd.f64x4.from_array([u[0], l[0], u[2], l[2]]) / counts
+    let a = if p.opaque { s4(1.0) } else { std.simd.f64x4.from_array([u[1], l[1], u[3], l[3]]) / counts }
+    let v = channel_kuwahara.max4(square - value * value - a * a, s4(0.0))
+    let d = v.to_array()
+    let least = s4(std.num.min(std.num.min(d[0], d[1]), std.num.min(d[2], d[3])) + channel_kuwahara.EPS)
+    let w = channel_kuwahara.powi4(least / (v + s4(channel_kuwahara.EPS)), p.sharpness)
+    let ws = w.to_array()
+    let m = channel_kuwahara.transpose(q[0] / counts * w, q[1] / counts * w, q[2] / counts * w, if p.opaque { w } else { a * w })
+    (s4(0.0) + m[0] + m[2] + m[1] + m[3]) / s4(ws[0] + ws[2] + ws[1] + ws[3])
+}
+
+/// One size: the pixel itself for 0.
+@inline(always) @overflow(wrap) fn one_size(p: Place, table: [f64], lines: [u64], frame: [f64], nx: u64, ny: u64) -> simd<f64, 4> {
+    if nx + ny > 0 { return quads(p, table, lines, nx, ny) }
+    let planes: u64 = if p.opaque { 4 } else { 5 }
+    let at = p.y * planes * p.w + p.x
+    std.simd.f64x4.from_array([frame[at], frame[at + p.w], frame[at + 2 * p.w], if p.opaque { 1.0 } else { frame[at + 4 * p.w] }])
+}
+
+@inline(always) fn mix(a: simd<f64, 4>, b: simd<f64, 4>, t: f64) -> simd<f64, 4> { a + (b - a) * s4(t) }
+
+/// Adds row `y` of the picture as row y + 1 of the table.
+@overflow(wrap) fn grow(p: channel_kuwahara.Picture, frame: [f64], s: channel_kuwahara.Strip, y: u64, sums: [f64], mut values: [f64], mut table: [f64]) {
+    channel_kuwahara.planes_row(p, frame, y, s.from, s.count, mut values, s.left, s.stride)
+    let line = CELL * (s.columns + 2)
+    let above = (y % s.ring) * line
+    let cur = ((y + 1) % s.ring) * line
+    let first: [f64; 8] = [0.0; 8]
+    for q in 0..sums.len { first[q] = sums[q] }
+    let a = at4(first[0..8], 0)
+    let b = at4(first[0..8], 4)
+    // The last two values of `b` fall into the next pixel and are written
+    // again.
+    std.simd.f64x4.store_slice(at4(table, above) + a, mut table, cur)
+    std.simd.f64x4.store_slice(at4(table, above + 4) + b, mut table, cur + 4)
+    let i: u64 = 0
+    while i < s.columns {
+        let x = channel_kuwahara.transpose(at4(values, i), at4(values, s.stride + i), at4(values, 2 * s.stride + i), at4(values, 3 * s.stride + i))
+        let z = channel_kuwahara.transpose(at4(values, 4 * s.stride + i), at4(values, 5 * s.stride + i), s4(0.0), s4(0.0))
+        for k in 0..4 {
+            a = a + x[k]
+            b = b + z[k]
+            let at = CELL * (i + k + 1)
+            std.simd.f64x4.store_slice(at4(table, above + at) + a, mut table, cur + at)
+            std.simd.f64x4.store_slice(at4(table, above + at + 4) + b, mut table, cur + at + 4)
+        }
+        i += 4
+    }
+}
+
+/// Columns x0..x0 + n of all rows; `sizes`: of every pixel of the picture.
+/// `reach`, `down`: more than the largest size across and down. `out`: every
+/// row has R (not a number for size 0: the pixel is kept), G, B, alpha, n
+/// rounded up to 4 values each. Work space: `table` (2 * down + 2) * 6 *
+/// (n + 2 * reach + 8), `values` 6 * (n + 2 * reach + 16), `lines`
+/// 2 * down + 2.
+@export("fx_varied") @overflow(wrap) pub fn fx_varied(w: u64, h: u64, opaque: u32, frame: [f64], x0: u64, n: u64, sizes: [f32], dx: f64, dy: f64, reach: u64, down: u64, sums: [f64], strips: u64, number: u64, sharpness: u32, mut table: [f64], mut values: [f64], mut lines: [u64], mut out: [f64]) -> i32 {
+    let p = channel_kuwahara.Picture { w: w, h: h, values: 4, squared: 3, opaque: opaque != 0 }
+    let s = channel_kuwahara.strip_of(w, x0, n, reach, 2 * down + 2)
+    let line = CELL * (s.columns + 2)
+    let lanes = (n + 3) & ~3
+    std.slice.fill(mut table[0..line], 0.0)
+    std.slice.fill(mut values, 0.0)
+    let zero: [f64; 8] = [0.0; 8]
+    let built: u64 = 0
+    for y in 0..h {
+        while built < std.num.min(y + down + 1, h) {
+            let from = (built * strips + number) * p.sums()
+            if sums.len == 0 { grow(p, frame, s, built, zero[0..p.sums()], mut values, mut table) } else { grow(p, frame, s, built, sums[from..from + p.sums()], mut values, mut table) }
+            built += 1
+        }
+        for d in 0..2 * down + 2 {
+            let row = std.num.min(if y + d < down { 0 } else { y + d - down }, h)
+            lines[d] = (row % s.ring) * line
+        }
+        for i in 0..n {
+            let size = sizes[y * w + x0 + i].to_f64()
+            let to = y * 4 * lanes + i
+            if !(size > 0.0) {
+                out[to] = std.f64.NAN
+                continue
+            }
+            let at = Place { x: x0 + i, y: y, w: w, h: h, column: reach + i, down: down, line: line, sharpness: sharpness, opaque: p.opaque }
+            let sx = size * dx
+            let sy = size * dy
+            let nx = sx.to_u64()
+            let ny = sy.to_u64()
+            let tx = sx - nx.to_f64()
+            let ty = sy - ny.to_f64()
+            let v = one_size(at, table, lines, frame, nx, ny)
+            if sx == sy {
+                if tx > 0.0 { v = mix(v, quads(at, table, lines, nx + 1, ny + 1), tx) }
+            } else {
+                if tx > 0.0 { v = mix(v, quads(at, table, lines, nx + 1, ny), tx) }
+                if ty > 0.0 {
+                    let l = quads(at, table, lines, nx, ny + 1)
+                    if tx > 0.0 { l = mix(l, quads(at, table, lines, nx + 1, ny + 1), tx) }
+                    v = mix(v, l, ty)
+                }
+            }
+            let r = v.to_array()
+            for c in 0..4 { out[to + c * lanes] = r[c] }
+        }
+    }
+    0
+}

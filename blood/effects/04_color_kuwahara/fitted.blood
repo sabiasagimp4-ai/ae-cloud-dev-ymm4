@@ -1,0 +1,227 @@
+namespace color_kuwahara
+
+// Elliptical windows of a size and direction of their own for every pixel,
+// four neighbours at a time. Opposite taps have the same weights with
+// opposite sectors, so only half of the weights are computed. More than half
+// of a tap's eight sector weights are 0 and add nothing: the others are
+// listed sector by sector before anything is added.
+
+const ZETA: f64 = 0.15
+const ETA: f64 = 0.6240774604560367
+const SQRT_HALF: f64 = 0.7071067811865476
+/// Taps from the centre to a side, at most, and before the centre.
+const MOST: u64 = 16
+const HALF: u64 = 33 * 33 / 2 + 33
+
+@derive(Copy) struct Shapes { m0: simd<f64, 4>, m1: simd<f64, 4>, m2: simd<f64, 4>, m3: simd<f64, 4>, bx: simd<f64, 4>, by: simd<f64, 4> }
+
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let t = (v + s4(6755399441055744.0)) - s4(6755399441055744.0)
+    sel(t > v, t - s4(1.0), t)
+}
+
+/// Lists the weights of the taps before the centre, a multiple of `step` and
+/// at most kx, ky steps away, for the pixels in `on`: `offset` is how far
+/// before the centre they are. `other`: weights that differ for the opposite
+/// tap, whose place in `weight` is in `place`. Returns how many of them.
+@inline(always) @overflow(wrap) fn list(s: Shapes, on: simd<bool, 4>, step: f64, kx: u64, ky: u64, stride: u64, mut count: [u64; 8], mut offset: [u32], mut weight: [f64], mut place: [u32], mut other: [f64]) -> u64 {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let changed: u64 = 0
+    // Where a row of taps enters and leaves the ellipse: at
+    // middle dy +- sqrt(1 / a - thin dy^2), about.
+    let a = one / (s.m0 * s.m0 + s.m2 * s.m2)
+    let middle = zero - (s.m0 * s.m1 + s.m2 * s.m3) * a
+    let det = (s.m0 * s.m3 - s.m1 * s.m2) * a
+    let thin = det * det
+    let tap = step.to_u64()
+    let far = kx.to_f64()
+    for j in 0..ky + 1 {
+        // Rows from the top.
+        let up = (ky - j).to_f64() * step
+        let fy = s4(-up)
+        let row = on & (s.by > s4(up - 0.5))
+        let half = std.simd.f64x4.sqrt(channel_kuwahara.max4(a - thin * fy * fy, zero))
+        // A little more on both sides, for what rounding might do.
+        let l = sel(row, (middle * fy - half) / s4(step) - s4(0.001), s4(far + 1.0))
+        let r = sel(row, (middle * fy + half) / s4(step) + s4(0.001), s4(-far - 1.0))
+        let lo = std.num.max(std.simd.f64x4.reduce_min(l), -far)
+        let hi = std.num.min(std.simd.f64x4.reduce_max(r), far)
+        if lo > hi { continue }
+        let from = (lo + far).to_u64()
+        if from.to_f64() < lo + far { from += 1 }
+        let to = (hi + far).to_u64() + 1
+        if j == ky { to = std.num.min(to, kx) }
+        let xr = s.m1 * fy
+        let yr = s.m3 * fy
+        for i in from..to {
+            let across = (i.to_f64() - far) * step
+            let fx = s4(across)
+            let x = s.m0 * fx + xr
+            let y = s.m2 * fx + yr
+            let r2 = x * x + y * y
+            let inside = row & (one > r2) & (s.bx > s4(std.f64.abs(across) - 0.5))
+            let falloff = (one - r2) * (one - r2)
+            let u = (x - y) * s4(SQRT_HALF)
+            let v = (x + y) * s4(SQRT_HALF)
+            let along: [simd<f64, 4>; 4] = [y, x, v, u]
+            let bend: [simd<f64, 4>; 4] = [s4(ETA) * x * x, s4(ETA) * y * y, s4(ETA) * u * u, s4(ETA) * v * v]
+            let z: [simd<f64, 4>; 8] = [zero; 8]
+            for q in 0..4 {
+                let p = channel_kuwahara.max4(along[q] + s4(ZETA) - bend[q], zero)
+                let n = channel_kuwahara.max4(s4(ZETA) - along[q] - bend[q], zero)
+                z[2 * q] = p * p
+                z[2 * q + 1] = n * n
+            }
+            let total = z[0] + z[1] + z[2] + z[3] + z[4] + z[5] + z[6] + z[7]
+            // The opposite tap adds the sectors in another order.
+            let turned = z[0] + z[1] + z[3] + z[2] + z[5] + z[4] + z[7] + z[6]
+            let k = sel(inside & (total > zero), falloff / total, zero)
+            let differs = (total != turned).any()
+            let k2 = k
+            if differs { k2 = sel(inside & (turned > zero), falloff / turned, zero) }
+            let back = ((ky - j) * stride + kx - i) * tap
+            for q in 0..8 {
+                let n = count[q]
+                let at = q * HALF + n
+                let used = k * z[q]
+                offset[at] = back.to_u32()
+                std.simd.f64x4.store_slice(z[q] * k, mut weight, 4 * at)
+                if (used > zero).any() {
+                    count[q] = n + 1
+                    if differs {
+                        std.simd.f64x4.store_slice(z[q] * k2, mut other, 4 * changed)
+                        place[changed] = (4 * at).to_u32()
+                        changed += 1
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The sums of N planes and of the weights themselves over the eight sectors
+/// (sector * 8 + plane), taps in the order of their rows. With `border` the
+/// last plane, 1 inside the picture, gives the sum of weights.
+@inline(always) @overflow(wrap) fn add(N: u64, border: bool, data: [f64], area: u64, at: u64, far: u64, count: [u64; 8], changed: u64, offset: [u32], mut weight: [f64], place: [u32], mut other: [f64]) -> [simd<f64, 4>; 64] {
+    let z = ZETA * ZETA
+    // The centre is a little in every sector; the eight weights are equal.
+    let centre = s4(z * (1.0 / (z + z + z + z + z + z + z + z)))
+    let sums: [simd<f64, 4>; 64] = [s4(0.0); 64]
+    for q in 0..8 {
+        let n = count[q]
+        let o = offset[q * HALF..q * HALF + n]
+        let w = weight[4 * q * HALF..4 * (q * HALF + n)]
+        let acc: [simd<f64, 4>; 8] = [s4(0.0); 8]
+        for i in 0..n {
+            let ww = at4(w, 4 * i)
+            let d = at - o[i].to_u64()
+            for p in 0..N { acc[p] = acc[p] + ww * at4(data, p * area + d) }
+            acc[N] = if border { acc[N] + ww * at4(data, N * area + d) } else { acc[N] + ww }
+        }
+        for p in 0..N { acc[p] = acc[p] + centre * at4(data, p * area + at) }
+        acc[N] = if border { acc[N] + centre * at4(data, N * area + at) } else { acc[N] + centre }
+        for p in 0..N + 1 { sums[8 * q + p] = acc[p] }
+    }
+    for i in 0..changed { std.simd.f64x4.store_slice(at4(other, 4 * i), mut weight, place[i].to_u64()) }
+    for q in 0..8 {
+        let from = (q ^ 1)
+        let n = count[from]
+        let o = offset[from * HALF..from * HALF + n]
+        let w = weight[4 * from * HALF..4 * (from * HALF + n)]
+        let acc: [simd<f64, 4>; 8] = [s4(0.0); 8]
+        for p in 0..N + 1 { acc[p] = sums[8 * q + p] }
+        let i = n
+        while i > 0 {
+            i -= 1
+            let ww = at4(w, 4 * i)
+            let d = at + o[i].to_u64()
+            for p in 0..N { acc[p] = acc[p] + ww * at4(data, p * area + d) }
+            acc[N] = if border { acc[N] + ww * at4(data, N * area + d) } else { acc[N] + ww }
+        }
+        for p in 0..N + 1 { sums[8 * q + p] = acc[p] }
+    }
+    sums
+}
+
+/// A tile (`at`: x, y, w, h, reach across and down, stride) of the picture.
+/// `sizes`, `tensor` (three planes) of the whole picture, dx, dy: pixels per
+/// unit of size. Results like `fx_varied`'s, rows of `row` values. Work space:
+/// `data` 7 * (stride * (h + 2 * reach down) + 24), the others for 8 * HALF
+/// taps.
+@export("fx_fitted") @overflow(wrap) pub fn fx_fitted(w: u64, h: u64, opaque: u32, frame: [f64], at: [u64], sizes: [f32], tensor: [f64], dx: f64, dy: f64, sharpness: u32, row: u64, mut data: [f64], mut offset: [u32], mut weight: [f64], mut place: [u32], mut other: [f64], mut out: [f64]) -> i32 {
+    let p = channel_kuwahara.Picture { w: w, h: h, values: 4, squared: 3, opaque: opaque != 0 }
+    let t = channel_kuwahara.Tile { x: at[0], y: at[1], w: at[2], h: at[3], rx: at[4], ry: at[5], stride: at[6] }
+    let area = channel_kuwahara.read_tile(p, frame, t, mut data)
+    std.slice.fill(mut out, std.f64.NAN)
+    let one = s4(1.0)
+    let f = channel_kuwahara.Finish { means: 3, alpha: !p.opaque, border: true, sharpness: sharpness }
+    for y in 0..t.h {
+        let x: u64 = 0
+        while x < t.w {
+            let z: [f64; 4] = [0.0; 4]
+            let e: [[f64; 4]; 3] = [[0.0; 4]; 3]
+            for i in 0..std.num.min(t.w - x, 4) {
+                let px = t.x + x + i
+                z[i] = sizes[(t.y + y) * w + px].to_f64()
+                for c in 0..3 { e[c][i] = tensor[((t.y + y) * 3 + c) * w + px] }
+            }
+            let turn = channel_kuwahara.orient4(std.simd.f64x4.from_array(e[0]), std.simd.f64x4.from_array(e[1]), std.simd.f64x4.from_array(e[2]))
+            let size = std.simd.f64x4.from_array(z)
+            let c = turn[0]
+            let s = turn[1]
+            let long = one + turn[2]
+            let a = size * long
+            let b = size / long
+            let bx = floor4(s4(dx) * std.simd.f64x4.sqrt(a * a * c * c + b * b * s * s))
+            let by = floor4(s4(dy) * std.simd.f64x4.sqrt(a * a * s * s + b * b * c * c))
+            let reach = channel_kuwahara.max4(bx, by)
+            let step = channel_kuwahara.max4(floor4((reach + s4(15.0)) / s4(16.0)), one)
+            let exists = (reach > s4(0.5)) & (size > s4(0.0))
+            let shapes = Shapes { m0: c / (a * s4(dx)), m1: s / (a * s4(dy)), m2: -s / (b * s4(dx)), m3: c / (b * s4(dy)), bx: bx, by: by }
+            let steps = step.to_array()
+            let there = sel(exists, one, s4(0.0)).to_array()
+            let xs = bx.to_array()
+            let ys = by.to_array()
+            // Windows with other distances between their taps one after the
+            // other.
+            let done = 0.0
+            while true {
+                let now = 1000.0
+                for i in 0..4 { if there[i] > 0.0 && steps[i] > done && steps[i] < now { now = steps[i] } }
+                if now == 1000.0 { break }
+                done = now
+                let mx = 0.0
+                let my = 0.0
+                for i in 0..4 {
+                    if there[i] > 0.0 && steps[i] == now { mx = std.num.max(mx, xs[i]); my = std.num.max(my, ys[i]) }
+                }
+                let kx = (mx / now).to_u64()
+                let ky = (my / now).to_u64()
+                let on = exists & (step == s4(now))
+                let count: [u64; 8] = [0; 8]
+                let changed = list(shapes, on, now, kx, ky, t.stride, mut count, mut offset, mut weight, mut place, mut other)
+                let to = (y + t.ry) * t.stride + t.rx + x
+                let mm = mx.to_u64()
+                let nn = my.to_u64()
+                let border = t.x + x < mm || t.y + y < nn || t.x + x + 3 + mm >= w || t.y + y + nn >= h
+                let r: [simd<f64, 4>; 4] = [one; 4]
+                let none: [f64; 1] = [0.0]
+                if p.opaque {
+                    let sums = if border { add(5, true, data, area, to, 0, count, changed, offset, mut weight, place, mut other) } else { add(5, false, data, area, to, 0, count, changed, offset, mut weight, place, mut other) }
+                    r = channel_kuwahara.finish(6, f, none[0..1], sums)
+                } else {
+                    let sums = if border { add(6, true, data, area, to, 0, count, changed, offset, mut weight, place, mut other) } else { add(6, false, data, area, to, 0, count, changed, offset, mut weight, place, mut other) }
+                    r = channel_kuwahara.finish(7, f, none[0..1], sums)
+                }
+                for q in 0..4 {
+                    let v = r[q].to_array()
+                    for i in 0..4 { if there[i] > 0.0 && steps[i] == now { out[(y * 4 + q) * row + x + i] = v[i] } }
+                }
+            }
+            x += 4
+        }
+    }
+    0
+}

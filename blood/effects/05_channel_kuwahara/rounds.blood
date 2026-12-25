@@ -10,17 +10,17 @@ namespace channel_kuwahara
 // pixels sorted by window.
 
 /// Two values from `a` on and two from `b` on.
-@inline(always) @overflow(wrap) fn pair4(v: [f64], a: u64, b: u64) -> simd<f64, 4> {
+@inline(always) @overflow(wrap) pub fn pair4(v: [f64], a: u64, b: u64) -> simd<f64, 4> {
     let x = std.simd.f64x2.to_array(std.simd.f64x2.load_slice(v, a))
     let y = std.simd.f64x2.to_array(std.simd.f64x2.load_slice(v, b))
     std.simd.f64x4.from_array([x[0], x[1], y[0], y[1]])
 }
 
-@derive(Copy) struct Finish { means: u64, alpha: bool, border: bool, sharpness: u32 }
+@derive(Copy) pub struct Finish { means: u64, alpha: bool, border: bool, sharpness: u32 }
 
 /// Four pixels from the sums of `K` planes in 8 sectors (sector * 8 + plane):
 /// the wanted means, then alpha.
-@inline(always) @overflow(wrap) fn finish(K: u64, f: Finish, totals: [f64], sums: [simd<f64, 4>; 64]) -> [simd<f64, 4>; 4] {
+@inline(always) @overflow(wrap) pub fn finish(K: u64, f: Finish, totals: [f64], sums: [simd<f64, 4>; 64]) -> [simd<f64, 4>; 4] {
     let zero = s4(0.0)
     let used = if f.border { K - 1 } else { K }
     let alpha = used - 1
@@ -57,16 +57,16 @@ namespace channel_kuwahara
     for k in 0..8 {
         let o = offset[start[k]..start[k + 1]]
         let w = weight[start[k]..start[k + 1]]
-        let acc: [simd<f64, 4>; 16] = [zero; 16]
+        let acc: [simd<f64, 4>; 32] = [zero; 32]
         for i in 0..o.len {
             let ww = s4(w[i])
             let d = o[i].to_u64() + at
             for p in 0..K {
                 let r = data[planes[p] + d..planes[p] + d + 4 * M]
-                for m in 0..M { acc[4 * m + p] = acc[4 * m + p] + ww * at4(r, 4 * m) }
+                for m in 0..M { acc[8 * m + p] = acc[8 * m + p] + ww * at4(r, 4 * m) }
             }
         }
-        for m in 0..M { for p in 0..K { sums[m][8 * k + p] = acc[4 * m + p] } }
+        for m in 0..M { for p in 0..K { sums[m][8 * k + p] = acc[8 * m + p] } }
     }
     for m in 0..M {
         let r = finish(K, f, totals, sums[m])
@@ -194,6 +194,24 @@ namespace channel_kuwahara
     if reach + from >= size { first } else { std.num.max(std.num.min(size - reach - from, n), first) }
 }
 
+/// What a tile's taps read: the planes of [`planes_row`], then one that is 1
+/// inside the picture, in rows of `stride` values. Returns a plane's length.
+@overflow(wrap) pub fn read_tile(p: Picture, frame: [f64], t: Tile, mut data: [f64]) -> u64 {
+    let area = t.stride * (t.h + 2 * t.ry) + 24
+    let one = p.sums()
+    std.slice.fill(mut data[0..(one + 1) * area], 0.0)
+    let x0 = if t.x < t.rx { 0 } else { t.x - t.rx }
+    let x1 = std.num.min(t.x + t.w + t.rx, p.w)
+    let y0 = if t.y < t.ry { 0 } else { t.y - t.ry }
+    let y1 = std.num.min(t.y + t.h + t.ry, p.h)
+    for y in y0..y1 {
+        let at = (y + t.ry - t.y) * t.stride + x0 + t.rx - t.x
+        planes_row(p, frame, y, x0, x1 - x0, mut data, at, area)
+        std.slice.fill(mut data[one * area + at..one * area + at + x1 - x0], 1.0)
+    }
+    area
+}
+
 /// The windows of all jobs: window i's sector k has the taps
 /// `start[9 * i + k]..start[9 * i + k + 1]` with offsets from its first line
 /// on (in pixels of a tile of this stride) and weights, whose sums are
@@ -207,18 +225,8 @@ namespace channel_kuwahara
 ///
 /// `out`: see [`strip`], with rows of `row` values; NaN: the pixel is kept.
 @overflow(wrap) pub fn tile(p: Picture, frame: [f64], t: Tile, jobs: u64, active: u32, count: u64, value: u64, bins: u64, bin: [u16], start: [u64], offset: [u32], weight: [f64], totals: [f64], info: [u64], sharpness: u32, row: u64, mut data: [f64], mut cells: [f64], mut order: [u32], mut ends: [u32], mut out: [f64]) {
-    let area = t.stride * (t.h + 2 * t.ry) + 24
+    let area = read_tile(p, frame, t, mut data)
     let one = p.sums()
-    std.slice.fill(mut data[0..(one + 1) * area], 0.0)
-    let x0 = if t.x < t.rx { 0 } else { t.x - t.rx }
-    let x1 = std.num.min(t.x + t.w + t.rx, p.w)
-    let y0 = if t.y < t.ry { 0 } else { t.y - t.ry }
-    let y1 = std.num.min(t.y + t.h + t.ry, p.h)
-    for y in y0..y1 {
-        let at = (y + t.ry - t.y) * t.stride + x0 + t.rx - t.x
-        planes_row(p, frame, y, x0, x1 - x0, mut data, at, area)
-        std.slice.fill(mut data[one * area + at..one * area + at + x1 - x0], 1.0)
-    }
     let pixels = t.w * t.h
     let first: u64 = if bin.len == 0 { 0 } else { bin[t.y * p.w + t.x].to_u64() }
     let same = true

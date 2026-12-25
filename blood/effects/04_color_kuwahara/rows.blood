@@ -1,0 +1,157 @@
+namespace color_kuwahara
+
+// Rows of straight RGBA pixels to sizes and to a frame's planes, and means
+// back to pixels. Pictures, frames and the kernels for one size and for
+// circles are those of 05 (`channel_kuwahara`): `values` are premultiplied
+// R, G, B and the luma, whose square is the only one.
+
+@inline(always) fn s4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) fn at4(v: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, at) }
+@inline(always) fn sel(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn sel8(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn unit8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = sel8(v > s8(0.0), v, s8(0.0))
+    sel8(a > s8(1.0), s8(1.0), a)
+}
+
+/// The size of every pixel. `s`: sizes of red, yellow, green, cyan, blue and
+/// magenta, the size of gray, the chroma from which the hue counts fully, a
+/// factor and the largest size.
+@export("fx_sizes") @overflow(wrap) pub fn fx_sizes(px: [f32], s: [f32], mut out: [f64]) -> i32 {
+    let n = px.len / 4
+    let zero = s8(0.0)
+    let one = s8(1.0)
+    let i: u64 = 0
+    while i < n {
+        let c: [[f32; 8]; 4] = [[0.0; 8]; 4]
+        let count = std.num.min(n - i, 8)
+        if count == 8 {
+            let p = px[4 * i..4 * i + 32]
+            for k in 0..8 { for q in 0..4 { c[q][k] = p[4 * k + q] } }
+        } else {
+            for k in 0..count { for q in 0..4 { c[q][k] = px[4 * (i + k) + q] } }
+        }
+        let r = unit8(std.simd.f32x8.from_array(c[0]))
+        let g = unit8(std.simd.f32x8.from_array(c[1]))
+        let b = unit8(std.simd.f32x8.from_array(c[2]))
+        let a = std.simd.f32x8.from_array(c[3])
+        let high = sel8(r > g, r, g)
+        let low = sel8(r > g, g, r)
+        let max = sel8(high > b, high, b)
+        let chroma = max - sel8(low > b, b, low)
+        // The hue in sectors, 0 = red, 1 = yellow, ... 5 = magenta. Where
+        // chroma is 0 it is not used.
+        let red = (g - b) / chroma
+        let h = sel8(max > g, (r - g) / chroma + s8(4.0), (b - r) / chroma + s8(2.0))
+        h = sel8(max > r, h, sel8(zero > red, red + s8(6.0), red))
+        h = sel8(s8(6.0) > h, h, zero)
+        let floor = zero
+        let from = s8(s[0])
+        let to = s8(s[1])
+        for j in 1..6 {
+            let v = s8(j.to_f32())
+            let under = v > h
+            floor = sel8(under, floor, v)
+            from = sel8(under, from, s8(s[j]))
+            to = sel8(under, to, s8(s[(j + 1) % 6]))
+        }
+        let f = h - floor
+        let hue = from * (one - f) + to * f
+        let w = chroma / s8(s[7])
+        w = if s[7] > 0.0 { sel8(w > one, one, w) } else { one }
+        let gray = s8(s[6])
+        let size = gray + (hue - gray) * w
+        size = sel8(chroma > zero, size, gray)
+        size = sel8(a > s8(1.0f32 / 65536.0f32), size, gray) * s8(s[8])
+        size = sel8(zero > size, zero, size)
+        let v = sel8(size > s8(s[9]), s8(s[9]), size).to_array()
+        for k in 0..count { out[i + k] = v[k].to_f64() }
+        i += 8
+    }
+    0
+}
+
+/// Whole rows of finite pixels to a frame of premultiplied R, G, B, the luma
+/// (and alpha), rounded to f32 for round windows. `values`: 3 without the
+/// luma.
+@export("fx_frame") @overflow(wrap) pub fn fx_frame(values: u64, round: u32, opaque: u32, w: u64, px: [f32], mut out: [f64]) -> i32 {
+    let planes = values + (if opaque != 0 { 0 } else { 1 })
+    for y in 0..px.len / (4 * w) {
+        let row = px[4 * w * y..4 * w * (y + 1)]
+        let to = y * planes * w
+        let i: u64 = 0
+        while i < w {
+            let v: [simd<f64, 4>; 4] = [s4(0.0); 4]
+            for c in 0..3 { v[c] = channel_kuwahara.channel(row, i, w, c) }
+            if opaque == 0 {
+                let a = channel_kuwahara.max4(channel_kuwahara.channel(row, i, w, 3), s4(0.0))
+                for c in 0..3 { v[c] = v[c] * a }
+                channel_kuwahara.put(a, mut out, to + values * w + i, w - i)
+            }
+            v[3] = s4(0.2126) * v[0] + s4(0.7152) * v[1] + s4(0.0722) * v[2]
+            for c in 0..values {
+                let p = if round != 0 { channel_kuwahara.single(v[c]) } else { v[c] }
+                channel_kuwahara.put(p, mut out, to + c * w + i, w - i)
+            }
+            i += 4
+        }
+    }
+    0
+}
+
+/// A piece of a row from rows of premultiplied means, `stride` apart: R (not a
+/// number: the pixel is kept), G, B and, unless `opaque`, alpha.
+@export("fx_compose") @overflow(wrap) pub fn fx_compose(opaque: u32, px: [f32], means: [f64], stride: u64, mut out: [f32]) -> i32 {
+    let n = px.len / 4
+    let edge = s4((1.0f32 / 65536.0f32).to_f64())
+    let i: u64 = 0
+    while i < n {
+        let m = at4(means, i)
+        let v: [simd<f64, 4>; 4] = [m, at4(means, stride + i), at4(means, 2 * stride + i), s4(1.0)]
+        if opaque == 0 {
+            let a = channel_kuwahara.single(at4(means, 3 * stride + i))
+            // Rounding the quotient of two f32 twice is exact.
+            for c in 0..3 { v[c] = sel(a > edge, channel_kuwahara.single(v[c]) / a, s4(0.0)) }
+            v[3] = channel_kuwahara.max4(a, s4(0.0))
+        }
+        for c in 0..4 {
+            let r = sel(m == m, v[c], channel_kuwahara.channel(px, i, n, c)).to_array()
+            for k in 0..std.num.min(n - i, 4) { out[4 * (i + k) + c] = r[k].to_f32() }
+        }
+        i += 4
+    }
+    0
+}
+
+@export("fx_before") pub fn fx_before(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], y0: u64, rows: u64, starts: [u64], mut space: [f64], mut out: [f64]) -> i32 {
+    channel_kuwahara.before(channel_kuwahara.Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, y0, rows, starts, mut space, mut out)
+    0
+}
+
+@export("fx_squares_space") pub fn fx_squares_space(n: u64, reach: u64, down: u64, mut out: [u64]) -> i32 {
+    channel_kuwahara.squares_space(n, reach, down, mut out)
+    0
+}
+
+@export("fx_squares") pub fn fx_squares(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], x0: u64, n: u64, jobs: u64, count: u64, value: u64, sizes: [f64], reach: u64, down: u64, sums: [f64], strips: u64, number: u64, sharpness: u32, mut table: [f64], mut row: [f64], mut store: [f64], mut across: [f64], mut mix: [f64], mut out: [f64]) -> i32 {
+    channel_kuwahara.strip(channel_kuwahara.Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, x0, n, jobs, count, value, sizes, reach, down, sums, strips, number, sharpness, mut table, mut row, mut store, mut across, mut mix, mut out)
+    0
+}
+
+@export("fx_tile") pub fn fx_tile(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], at: [u64], jobs: u64, active: u32, count: u64, value: u64, bins: u64, bin: [u16], start: [u64], offset: [u32], weight: [f64], totals: [f64], info: [u64], sharpness: u32, row: u64, mut data: [f64], mut cells: [f64], mut order: [u32], mut ends: [u32], mut out: [f64]) -> i32 {
+    let t = channel_kuwahara.Tile { x: at[0], y: at[1], w: at[2], h: at[3], rx: at[4], ry: at[5], stride: at[6] }
+    channel_kuwahara.tile(channel_kuwahara.Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }, frame, t, jobs, active, count, value, bins, bin, start, offset, weight, totals, info, sharpness, row, mut data, mut cells, mut order, mut ends, mut out)
+    0
+}
+
+@export("fx_tensor") pub fn fx_tensor(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) -> i32 {
+    channel_kuwahara.tensor_rows(w, h, planes, frame, y0, rows, mut out)
+    0
+}
+
+@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+    channel_kuwahara.smooth_strip(w, h, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
+    0
+}
