@@ -131,8 +131,14 @@ impl Tile {
     ) {
         (self.x, self.y, self.w, self.h) = (at.0, at.1, w, h);
         for y in 0..h {
-            let to = &mut self.picture[y * ACROSS..][..w.div_ceil(8)];
-            for (g, px) in to.iter_mut().zip(row(y)[..w].chunks(8)) {
+            let (row, to) = (row(y), &mut self.picture[y * ACROSS..][..w.div_ceil(8)]);
+            let mut done = 0;
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is present.
+                done = unsafe { avx2::apart(&row[..w], to) };
+            }
+            for (g, px) in to.iter_mut().zip(row[..w].chunks(8)).skip(done) {
                 for (x, p) in px.iter().enumerate() {
                     for c in 0..4 {
                         g.0[c][x] = p[c];
@@ -254,6 +260,12 @@ impl Tile {
     pub fn keep_lines(&mut self, p: &Plan, canvas: &Canvas) {
         let rx = (LINE_RADIUS * p.sx).round().max(1.0) as i64;
         let ry = (LINE_RADIUS * p.sy).round().max(1.0) as i64;
+        #[cfg(target_arch = "x86_64")]
+        if rx <= 3 && ry <= 3 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            unsafe { avx2::keep_lines(self, canvas, rx as usize, ry as usize) };
+            return;
+        }
         // Buffer columns of the tile and the windows around it.
         let x0 = self.x - canvas.ox;
         let (c0, c1) = (
@@ -319,6 +331,12 @@ impl Tile {
     /// eights of pixels).
     pub fn finish(&self, y: usize, mix: f32, out: &mut [Rgba; TILE]) {
         let row = y * ACROSS..y * ACROSS + self.w.div_ceil(8);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            unsafe { avx2::finish(&self.picture[row.clone()], &self.canvas[row], mix, out) };
+            return;
+        }
         let rows = self.picture[row.clone()].iter().zip(&self.canvas[row]);
         for ((q, o), out) in rows.zip(out.chunks_exact_mut(8)) {
             for (x, out) in out.iter_mut().enumerate() {
@@ -433,6 +451,7 @@ impl Edge {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
+    use super::super::sums;
     use super::*;
     use ae_detmath::unit;
     use std::arch::x86_64::*;
@@ -446,6 +465,290 @@ mod avx2 {
     /// Bits of a pixel's column (and row) in the tile, and of both.
     const SIDE: u32 = TILE.trailing_zeros();
     const _: () = assert!(TILE == 1 << SIDE && 4 * SIDE < 31);
+
+    /// Eight pixels channel by channel, or back: transposes both halves.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose(v: [__m256; 4]) -> [__m256; 4] {
+        let (a, b) = (
+            _mm256_unpacklo_ps(v[0], v[1]),
+            _mm256_unpackhi_ps(v[0], v[1]),
+        );
+        let (c, d) = (
+            _mm256_unpacklo_ps(v[2], v[3]),
+            _mm256_unpackhi_ps(v[2], v[3]),
+        );
+        [
+            _mm256_shuffle_ps::<0b01_00_01_00>(a, c),
+            _mm256_shuffle_ps::<0b11_10_11_10>(a, c),
+            _mm256_shuffle_ps::<0b01_00_01_00>(b, d),
+            _mm256_shuffle_ps::<0b11_10_11_10>(b, d),
+        ]
+    }
+
+    /// Vectors of the pixels (0, 1), (2, 3), (4, 5), (6, 7) as (0, 4), (1, 5),
+    /// (2, 6), (3, 7), and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pairs(v: [__m256; 4]) -> [__m256; 4] {
+        [
+            _mm256_permute2f128_ps::<0x20>(v[0], v[2]),
+            _mm256_permute2f128_ps::<0x31>(v[0], v[2]),
+            _mm256_permute2f128_ps::<0x20>(v[1], v[3]),
+            _mm256_permute2f128_ps::<0x31>(v[1], v[3]),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn unpairs(v: [__m256; 4]) -> [__m256; 4] {
+        [
+            _mm256_permute2f128_ps::<0x20>(v[0], v[1]),
+            _mm256_permute2f128_ps::<0x20>(v[2], v[3]),
+            _mm256_permute2f128_ps::<0x31>(v[0], v[1]),
+            _mm256_permute2f128_ps::<0x31>(v[2], v[3]),
+        ]
+    }
+
+    /// The whole eights of a row; returns their number.
+    #[target_feature(enable = "avx2")]
+    pub fn apart(row: &[Rgba], to: &mut [Eight]) -> usize {
+        for (px, to) in row.chunks_exact(8).zip(&mut *to) {
+            // SAFETY: eight pixels, eight aligned floats per channel.
+            unsafe {
+                let at = |i: usize| _mm256_loadu_ps(px.as_ptr().add(2 * i).cast());
+                let v = transpose(pairs([at(0), at(1), at(2), at(3)]));
+                for (to, v) in to.0.iter_mut().zip(v) {
+                    _mm256_store_ps(to.as_mut_ptr(), v);
+                }
+            }
+        }
+        row.len() / 8
+    }
+
+    /// [`Tile::finish`].
+    #[target_feature(enable = "avx2")]
+    pub fn finish(picture: &[Eight], canvas: &[Eight], mix: f32, out: &mut [Rgba; TILE]) {
+        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        let infinite = _mm256_set1_ps(f32::INFINITY);
+        for ((q, o), out) in picture.iter().zip(canvas).zip(out.chunks_exact_mut(8)) {
+            // SAFETY: eight aligned floats per channel; eight pixels.
+            unsafe {
+                let mixed = |c: usize| {
+                    let q = _mm256_load_ps(q.0[c].as_ptr());
+                    let o = _mm256_load_ps(o.0[c].as_ptr());
+                    _mm256_add_ps(q, _mm256_mul_ps(_mm256_set1_ps(mix), _mm256_sub_ps(o, q)))
+                };
+                // Not a number stays that and then counts as transparent.
+                let a = _mm256_min_ps(one, _mm256_max_ps(zero, mixed(3)));
+                let seen = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_set1_ps(TRANSPARENT_EPSILON));
+                let straight = |c: usize| {
+                    let v = _mm256_div_ps(mixed(c), a);
+                    let finite = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v, abs), infinite);
+                    _mm256_and_ps(v, _mm256_and_ps(finite, seen))
+                };
+                let v = [
+                    straight(0),
+                    straight(1),
+                    straight(2),
+                    _mm256_and_ps(a, seen),
+                ];
+                for (i, v) in unpairs(transpose(v)).into_iter().enumerate() {
+                    _mm256_storeu_ps(out.as_mut_ptr().add(2 * i).cast(), v);
+                }
+            }
+        }
+    }
+
+    /// Room for the columns of the windows around a tile's rows.
+    const WIDE: usize = TILE + 16;
+
+    /// [`Tile::keep_lines`] for windows of up to 7 x 7 pixels.
+    #[target_feature(enable = "avx2")]
+    pub fn keep_lines(tile: &mut Tile, canvas: &Canvas, rx: usize, ry: usize) {
+        // Buffer position of the tile, and its columns in the windows' ones,
+        // which start `rx` further left. Columns outside the buffer stay 0.
+        let (x0, y0) = (tile.x - canvas.ox, tile.y - canvas.oy);
+        let (rx_, ry_) = (rx as i64, ry as i64);
+        let (c0, c1) = (
+            (x0 - rx_).max(0),
+            (x0 + tile.w as i64 + rx_).min(canvas.w as i64),
+        );
+        let skip = (c0 - (x0 - rx_)) as usize;
+        let len = (c1 - c0) as usize;
+        // Columns of the buffer in every pixel's window.
+        let mut across = [0.0f32; WIDE];
+        for (x, n) in across[..tile.w].iter_mut().enumerate() {
+            let x = x0 + x as i64;
+            *n = ((x + rx_ + 1).min(c1) - (x - rx_).max(c0)) as f32;
+        }
+        // The rows in the window in fixed point, and their sums.
+        let mut rows = [[[0i32; 4]; WIDE]; 8];
+        let mut columns = [[0i32; 4]; WIDE];
+        let (mut top, mut end) = ((y0 - ry_).max(0), (y0 - ry_).max(0));
+        for y in 0..tile.h {
+            let ly = y0 + y as i64;
+            let (a, b) = ((ly - ry_).max(0), (ly + ry_ + 1).min(canvas.h as i64));
+            while end < b {
+                let px = &canvas.pre[end as usize * canvas.w..][c0 as usize..c1 as usize];
+                let gone = end - top > 2 * ry_;
+                let row = &mut rows[end as usize % (2 * ry + 1)][skip..skip + len];
+                add_row(px, row, &mut columns[skip..skip + len], gone);
+                top += gone as i64;
+                end += 1;
+            }
+            while top < a {
+                let row = &rows[top as usize % (2 * ry + 1)];
+                for (s, v) in columns.iter_mut().zip(row) {
+                    *s = std::array::from_fn(|c| s[c] - v[c]);
+                }
+                top += 1;
+            }
+            for g in 0..tile.w.div_ceil(8) {
+                let at = y * ACROSS + g;
+                // SAFETY: x + 8 + 2 rx is inside `columns`; aligned floats.
+                unsafe {
+                    let sum = |x: usize| {
+                        let from = columns.as_ptr().add(8 * g + x);
+                        let mut s = _mm256_loadu_si256(from.cast());
+                        for i in 1..=2 * rx {
+                            s = _mm256_add_epi32(s, _mm256_loadu_si256(from.add(i).cast()));
+                        }
+                        _mm256_castsi256_ps(s)
+                    };
+                    let w = transpose(pairs([sum(0), sum(2), sum(4), sum(6)]));
+                    let w = [0, 1, 2, 3].map(|c| _mm256_castps_si256(w[c]));
+                    let n = _mm256_mul_ps(
+                        _mm256_loadu_ps(across.as_ptr().add(8 * g)),
+                        _mm256_set1_ps((b - a) as f32),
+                    );
+                    keep_group(&tile.picture[at], &mut tile.canvas[at], &w, n);
+                }
+            }
+        }
+    }
+
+    /// Adds a row of the picture to the sums of the columns; with `gone`, the
+    /// row it takes the place of in `row` leaves them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn add_row(px: &[Rgba], row: &mut [[i32; 4]], columns: &mut [[i32; 4]], gone: bool) {
+        let n = px.len() / 2 * 2;
+        let keep = _mm256_set1_epi32(if gone { -1 } else { 0 });
+        assert!(row.len() == px.len() && columns.len() == px.len());
+        for x in (0..n).step_by(2) {
+            // SAFETY: two pixels each.
+            unsafe {
+                let v = sums::avx2::fix8(_mm256_loadu_ps(px.as_ptr().add(x).cast()));
+                let row = row.as_mut_ptr().add(x).cast::<__m256i>();
+                let sum = columns.as_mut_ptr().add(x).cast::<__m256i>();
+                let old = _mm256_and_si256(_mm256_loadu_si256(row), keep);
+                let s = _mm256_sub_epi32(_mm256_loadu_si256(sum), old);
+                _mm256_storeu_si256(sum, _mm256_add_epi32(s, v));
+                _mm256_storeu_si256(row, v);
+            }
+        }
+        for x in n..px.len() {
+            let v = px[x].map(|v| fix(v) as i32);
+            for c in 0..4 {
+                columns[x][c] += v[c] - if gone { row[x][c] } else { 0 };
+            }
+            row[x] = v;
+        }
+    }
+
+    /// Eight pixels, from the sums `w` over the `n` pixels around each.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn keep_group(q: &Eight, o: &mut Eight, w: &[__m256i; 4], n: __m256) {
+        // SAFETY: eight aligned floats.
+        let q = [0, 1, 2, 3].map(|c| unsafe { _mm256_load_ps(q.0[c].as_ptr()) });
+        let luma = |r, g, b| {
+            _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(0.2126), r),
+                    _mm256_mul_ps(_mm256_set1_ps(0.7152), g),
+                ),
+                _mm256_mul_ps(_mm256_set1_ps(0.0722), b),
+            )
+        };
+        // Is anything darker than its surroundings by about `LINE_LO`? Both
+        // sides times both alphas, with room for the rounding.
+        let f = [0, 1, 2, 3].map(|c| _mm256_cvtepi32_ps(w[c]));
+        let around = _mm256_mul_ps(luma(f[0], f[1], f[2]), q[3]);
+        let here = _mm256_mul_ps(luma(q[0], q[1], q[2]), f[3]);
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        let slack = _mm256_mul_ps(
+            _mm256_set1_ps(1e-5),
+            _mm256_add_ps(_mm256_and_ps(around, abs), _mm256_and_ps(here, abs)),
+        );
+        let least = _mm256_mul_ps(
+            _mm256_set1_ps((LINE_LO - 1e-4) as f32),
+            _mm256_mul_ps(f[3], q[3]),
+        );
+        let above = _mm256_add_ps(_mm256_sub_ps(around, here), slack);
+        let maybe = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NLE_UQ>(above, least));
+        if maybe == 0 {
+            return;
+        }
+        let strength = |part: usize| {
+            if maybe >> (4 * part) & 15 == 0 {
+                return _mm_setzero_ps();
+            }
+            let set = |v: f64| _mm256_set1_pd(v);
+            let floats = |v: __m256| {
+                _mm256_cvtps_pd(if part == 0 {
+                    _mm256_castps256_ps128(v)
+                } else {
+                    _mm256_extractf128_ps::<1>(v)
+                })
+            };
+            let whole = |v: __m256i| {
+                _mm256_cvtepi32_pd(if part == 0 {
+                    _mm256_castsi256_si128(v)
+                } else {
+                    _mm256_extracti128_si256::<1>(v)
+                })
+            };
+            let luma = |r, g, b| {
+                _mm256_add_pd(
+                    _mm256_add_pd(_mm256_mul_pd(set(0.2126), r), _mm256_mul_pd(set(0.7152), g)),
+                    _mm256_mul_pd(set(0.0722), b),
+                )
+            };
+            // The steps of `line_strength`.
+            let unit = _mm256_mul_pd(set(ONE), floats(n));
+            let m = [0, 1, 2, 3].map(|c| _mm256_div_pd(whole(w[c]), unit));
+            let [r, g, b] = [0, 1, 2].map(|c| _mm256_div_pd(m[c], m[3]));
+            let a = floats(q[3]);
+            let here = luma(floats(q[0]), floats(q[1]), floats(q[2]));
+            let v = _mm256_sub_pd(luma(r, g, b), _mm256_div_pd(here, a));
+            let t = _mm256_div_pd(_mm256_sub_pd(v, set(LINE_LO)), set(LINE_HI - LINE_LO));
+            // Not a number gives 0, as in `smoothstep`.
+            let t = _mm256_min_pd(_mm256_max_pd(t, _mm256_setzero_pd()), set(1.0));
+            let s = _mm256_sub_pd(set(3.0), _mm256_mul_pd(set(2.0), t));
+            let s = _mm256_mul_pd(_mm256_mul_pd(t, t), s);
+            let seen = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(a, set(TRANSPARENT_EPSILON as f64)),
+                _mm256_cmp_pd::<_CMP_GT_OQ>(m[3], set(1e-4)),
+            );
+            _mm_mul_ps(
+                _mm256_cvtpd_ps(_mm256_and_pd(s, seen)),
+                _mm_set1_ps(LINE_KEEP),
+            )
+        };
+        let k = _mm256_set_m128(strength(1), strength(0));
+        let on = _mm256_cmp_ps::<_CMP_GT_OQ>(k, _mm256_setzero_ps());
+        for (o, q) in o.0.iter_mut().zip(q) {
+            // SAFETY: eight aligned floats.
+            unsafe {
+                let was = _mm256_load_ps(o.as_ptr());
+                let now = _mm256_add_ps(was, _mm256_mul_ps(k, _mm256_sub_ps(q, was)));
+                _mm256_store_ps(o.as_mut_ptr(), _mm256_blendv_ps(was, now, on));
+            }
+        }
+    }
 
     /// Points of a noise along one axis, as pairs (value, next - value).
     struct Lattice {

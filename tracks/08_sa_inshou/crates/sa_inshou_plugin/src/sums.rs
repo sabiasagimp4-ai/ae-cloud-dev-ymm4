@@ -299,14 +299,14 @@ fn pixel(q: &Rgba, l: f32, gx: f32, gy: f32) -> Sum {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+pub mod avx2 {
     use super::*;
     use std::arch::x86_64::*;
 
     /// Whole numbers of eight values in the fixed point of the colours.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn fix8(v: __m256) -> __m256i {
+    pub fn fix8(v: __m256) -> __m256i {
         // v * ONE is exact in single precision; then round as `round` does.
         let v = _mm256_mul_ps(clamped(v, CLAMP), _mm256_set1_ps(ONE as f32));
         let half = _mm256_or_ps(

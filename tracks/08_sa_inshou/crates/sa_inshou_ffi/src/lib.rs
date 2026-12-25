@@ -40,8 +40,10 @@ static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
-use effect::Settings;
+use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{decode_row_bgra8, encode_row_bgra8};
+use ae_plugin_kit::pixels::Rgba;
+use effect::{Settings, Shared};
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
 /// change to the exported signatures or the format/status constants.
@@ -310,34 +312,47 @@ unsafe fn process_inner(
         (Some(i), Some(o)) => (i, o),
         _ => return ONMK_ERR_BAD_STRIDE,
     };
-    let in_len = in_stride * (h - 1) + row_bytes;
-    let out_len = out_stride * (h - 1) + row_bytes;
-    // SAFETY: lengths and strides validated above; the caller guarantees
-    // the buffers are at least this large (see the ABI contract).
-    let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+    let (from, to) = (Shared(in_ptr.cast_mut()), Shared(out_ptr));
     let settings = settings_from(params, params_len);
-    let decoded = match format {
-        ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
-        _ => {
-            // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
-            // the float format (Direct2D map pitch is 4-byte aligned, and
-            // hosts must not pass unaligned buffers); length in f32 units
-            // is in_len / 4, exact because strides are multiples of 4.
-            let floats = unsafe { slice::from_raw_parts(in_ptr.cast::<f32>(), in_len / 4) };
-            decode_rgba32f(floats, in_stride / 4, w, h)
+    let bytes = format == ONMK_FORMAT_BGRA8_PREMULT;
+    // The rows are read before the first pixel is written, so both buffers may
+    // be the same.
+    let read = |y: usize, row: &mut [Rgba]| {
+        // SAFETY: strides validated above; the caller guarantees the buffers
+        // are large enough and, for the float format, aligned to 4 bytes (see
+        // the ABI contract).
+        let src = unsafe { slice::from_raw_parts(from.at(y * in_stride), w * bytes_per_pixel) };
+        if bytes {
+            return decode_row_bgra8(src, row);
+        }
+        // SAFETY: as above.
+        let src = unsafe { slice::from_raw_parts(src.as_ptr().cast::<Rgba>(), w) };
+        for (&[r, g, b, a], d) in src.iter().zip(row) {
+            let straight = |c: f32| if a > 0.0 { c / a } else { 0.0 };
+            *d = [straight(r), straight(g), straight(b), a];
         }
     };
-    let rendered = effect::render(settings, &decoded);
-    // SAFETY: same guarantee as the input buffer.
-    let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
-    match format {
-        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
-        _ => {
-            // SAFETY: same alignment contract as the input side.
-            let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-            encode_rgba32f(&rendered, floats, out_stride / 4);
+    let write = |x: usize, y: usize, row: &[Rgba]| {
+        let at = y * out_stride + x * bytes_per_pixel;
+        // SAFETY: as for `read`; no two calls get the same pixels.
+        let dst = unsafe { slice::from_raw_parts_mut(to.at(at), row.len() * bytes_per_pixel) };
+        if bytes {
+            return encode_row_bgra8(row, dst);
         }
-    }
+        // SAFETY: as above.
+        let dst = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Rgba>(), row.len()) };
+        for (&[r, g, b, a], d) in row.iter().zip(dst) {
+            *d = [r * a, g * a, b * a, a];
+        }
+    };
+    let all = Region {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let workers = effect::workers(w * h);
+    effect::render_rows(settings, (w, h), all, (0, 0), workers, read, write);
     ONMK_OK
 }
 

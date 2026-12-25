@@ -1100,9 +1100,7 @@ pub fn render_rows(
         thread_local! {
             static WORK: RefCell<Work> = RefCell::new(Work::default());
         }
-        let mut work = WORK.take();
-        job.tile((i % across * TILE, i / across * TILE), &mut work, &write);
-        WORK.set(work);
+        WORK.with_borrow_mut(|work| job.tile((i % across * TILE, i / across * TILE), work, &write));
     });
 }
 
