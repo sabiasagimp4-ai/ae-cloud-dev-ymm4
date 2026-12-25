@@ -9,7 +9,7 @@
 # an existing tree is kept as it is), WORK_DIR/lib receives the libraries for
 #   bench.py --old OLD --new WORK_DIR/lib --only 86 [--verify]
 set -eu
-BASE=0b223c4
+BASE=${BLOOD_BASE:-0b223c4}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mkdir -p "$2" && cd "$2" && pwd)
 src=$(echo "$root"/blood/effects/"$1"_*)
@@ -17,7 +17,8 @@ effect=$(sed -n 's/^ *name: "\(.*\)"/\1/p' "$src/package.blood")
 if [ ! -d "$work/tree" ]; then
     git -C "$root" worktree prune
     git -C "$root" worktree add --detach "$work/tree" "$BASE" >/dev/null 2>&1
-    [ ! -s "$src/hybrid.patch" ] || git -C "$work/tree" apply "$src/hybrid.patch"
+    patch="$src/${BLOOD_PATCH:-hybrid.patch}"
+    [ ! -s "$patch" ] || git -C "$work/tree" apply "$patch"
 fi
 mkdir -p "$work/lib"
 (cd "$root/blood" && blood build "$effect" --emit cdylib --opt 3 -o "$work/lib/libblood_$effect.so")

@@ -78,11 +78,23 @@ fn horizontal(src: &[f32], dst: &mut [f32], r: usize, inv: f32) {
     let (dg, db) = gb.split_at_mut(w);
     for first in (0..w).step_by(RESTART_H) {
         let mut sum = [0.; 3];
-        for k in 0..=2 * r {
-            let i = (first + k).saturating_sub(r).min(w - 1);
+        // Clamp only the two tails, preserving the ordered additions.
+        let left = r.saturating_sub(first);
+        let end = (first + r + 1).min(w);
+        for _ in 0..left {
+            sum[0] += red[0];
+            sum[1] += green[0];
+            sum[2] += blue[0];
+        }
+        for i in first.saturating_sub(r)..end {
             sum[0] += red[i];
             sum[1] += green[i];
             sum[2] += blue[i];
+        }
+        for _ in end..first + r + 1 {
+            sum[0] += red[w - 1];
+            sum[1] += green[w - 1];
+            sum[2] += blue[w - 1];
         }
         dr[first] = sum[0] * inv;
         dg[first] = sum[1] * inv;
@@ -165,18 +177,20 @@ fn advance(fuse: bool, stages: &mut [Stage], frame: &Frame, pending: &mut [f32],
         }
         last.loaded = bottom + 1;
         if j % RESTART == 0 {
-            last.sum.fill(0.);
-            for k in 0..=2 * r {
-                let sy = (j + k).saturating_sub(r).min(frame.h - 1);
-                for (s, v) in last.sum.iter_mut().zip(&last.ring[sy % n * len..][..len]) {
-                    *s += v;
+            ae_plugin_kit::simd::with_avx2(|| {
+                last.sum.fill(0.);
+                for k in 0..=2 * r {
+                    let sy = (j + k).saturating_sub(r).min(frame.h - 1);
+                    for (s, v) in last.sum.iter_mut().zip(&last.ring[sy % n * len..][..len]) {
+                        *s += v;
+                    }
                 }
-            }
-            if !fuse && j == y {
-                for (p, &v) in pending.iter_mut().zip(&last.sum) {
-                    *p = v * last.inv;
+                if !fuse && j == y {
+                    for (p, &v) in pending.iter_mut().zip(&last.sum) {
+                        *p = v * last.inv;
+                    }
                 }
-            }
+            });
         } else if !fuse {
             // One extra slot retains the departing row.
             let a = &last.ring[bottom % n * len..][..len];
@@ -334,19 +348,22 @@ mod avx {
                 _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_andnot_ps(f(-0.), d), f(s.threshold)),
             )
         };
+        // Validate complete planes once, including the two ring windows.
+        assert!(src.len() >= 4 * w && dst.len() >= 4 * w && last.sum.len() >= 3 * w);
+        assert!(!SLIDE || last.ring.len() >= aoff.max(boff) + 3 * w);
         for x in (0..end).step_by(8) {
-            let px = unsafe { _mm256_loadu_si256(src[4 * x..4 * x + 32].as_ptr().cast()) };
+            let px = unsafe { _mm256_loadu_si256(src.as_ptr().add(4 * x).cast()) };
             let [r, g, b, a] = unpack(px);
             let input = [r, g, b];
             let blur = std::array::from_fn(|c| {
                 let i = c * w + x;
-                let lane = &mut last.sum[i..][..8];
-                let mut v = unsafe { _mm256_loadu_ps(lane.as_ptr()) };
+                let lane = unsafe { last.sum.as_mut_ptr().add(i) };
+                let mut v = unsafe { _mm256_loadu_ps(lane) };
                 if SLIDE {
-                    let a = unsafe { _mm256_loadu_ps(last.ring[aoff + i..][..8].as_ptr()) };
-                    let b = unsafe { _mm256_loadu_ps(last.ring[boff + i..][..8].as_ptr()) };
+                    let a = unsafe { _mm256_loadu_ps(last.ring.as_ptr().add(aoff + i)) };
+                    let b = unsafe { _mm256_loadu_ps(last.ring.as_ptr().add(boff + i)) };
                     v = _mm256_add_ps(v, _mm256_sub_ps(a, b));
-                    unsafe { _mm256_storeu_ps(lane.as_mut_ptr(), v) };
+                    unsafe { _mm256_storeu_ps(lane, v) };
                 }
                 _mm256_mul_ps(v, f(last.inv))
             });
@@ -371,7 +388,7 @@ mod avx {
                 _mm256_or_si256(pack(2), _mm256_and_si256(px, _mm256_set1_epi32(-16777216))),
             );
             unsafe {
-                _mm256_storeu_si256(dst[4 * x..4 * x + 32].as_mut_ptr().cast(), result);
+                _mm256_storeu_si256(dst.as_mut_ptr().add(4 * x).cast(), result);
             }
         }
         end
