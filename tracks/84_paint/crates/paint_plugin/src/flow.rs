@@ -58,6 +58,13 @@ pub struct Swirl<'a> {
     pub amp: f64,
 }
 
+impl Swirl<'_> {
+    #[inline(always)]
+    fn angle(&self, i: usize) -> f64 {
+        (self.field[i] / self.most) as f64 * self.amp
+    }
+}
+
 /// A field of directions: the smoothed tensor (xx, xy, yy) at (x, y).
 pub struct Flow<'a, T> {
     pub w: usize,
@@ -78,11 +85,31 @@ fn tensor_direction([jxx, jxy, jyy]: [f32; 3]) -> [f32; 2] {
     [cos as f32, sin as f32]
 }
 
+/// [`tensor_direction`] of four tensors, turned by `phi`.
+#[inline(always)]
+fn directions(tensors: [[f32; 3]; 4], phi: Option<[f64; 4]>) -> [[f32; 2]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        return unsafe { avx2::directions(tensors, phi) };
+    }
+    let mut out = tensors.map(tensor_direction);
+    if let Some(phi) = phi {
+        for (d, phi) in out.iter_mut().zip(phi) {
+            let (sin, cos) = ae_detmath::sin_cos(phi);
+            let [x, y] = d.map(|v| v as f64);
+            *d = [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32];
+        }
+    }
+    out
+}
+
 impl<T: Fn(usize, usize) -> [f32; 3]> Flow<'_, T> {
     /// The direction at a pixel.
     #[inline(always)]
     pub fn at(&self, x: usize, y: usize) -> [f32; 2] {
-        self.four([x; 2], [y; 2])[0]
+        let phi = self.swirl.as_ref().map(|s| [s.angle(y * self.w + x); 4]);
+        directions([(self.tensor)(x, y); 4], phi)[0]
     }
 
     /// The directions at (x0, y0), (x1, y0), (x0, y1), (x1, y1).
@@ -91,23 +118,10 @@ impl<T: Fn(usize, usize) -> [f32; 3]> Flow<'_, T> {
         let t = &self.tensor;
         let tensors = [t(x0, y0), t(x1, y0), t(x0, y1), t(x1, y1)];
         let phi = self.swirl.as_ref().map(|s| {
-            let phi = |x: usize, y: usize| (s.field[y * self.w + x] / s.most) as f64 * s.amp;
+            let phi = |x: usize, y: usize| s.angle(y * self.w + x);
             [phi(x0, y0), phi(x1, y0), phi(x0, y1), phi(x1, y1)]
         });
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 is present.
-            return unsafe { avx2::directions(tensors, phi) };
-        }
-        let mut out = tensors.map(tensor_direction);
-        if let Some(phi) = phi {
-            for (d, phi) in out.iter_mut().zip(phi) {
-                let (sin, cos) = ae_detmath::sin_cos(phi);
-                let [x, y] = d.map(|v| v as f64);
-                *d = [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32];
-            }
-        }
-        out
+        directions(tensors, phi)
     }
 
     /// Bilinear sample at a continuous position, coordinates clamped to the

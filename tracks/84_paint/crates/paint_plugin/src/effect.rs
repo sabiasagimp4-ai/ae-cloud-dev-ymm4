@@ -713,21 +713,32 @@ impl Canvas {
         strokes.draw(&mut self.px, self.w, None, workers);
     }
 
+    /// For every strip of the ground's cells: whether something of them shows.
+    fn shows(&self, workers: usize) -> Vec<Vec<bool>> {
+        let h = self.px.len() / self.w;
+        par_map(self.w.div_ceil(SIDE), workers, |strip| {
+            let x = strip * SIDE;
+            let row = |y: usize| &self.px[y * self.w + x..][..SIDE.min(self.w - x)];
+            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
+            (0..h)
+                .step_by(SIDE)
+                .map(|y| (y..(y + SIDE).min(h)).any(bare))
+                .collect()
+        })
+    }
+
     /// Puts the ground, a blurred picture, where nothing has been painted.
     fn ground(&mut self, blurred: &Blur, workers: usize) {
-        let (w, h) = (self.w, self.px.len() / self.w);
+        let w = self.w;
+        let shows = self.shows(workers);
+        let wanted = |x: usize, y: usize| shows[x / SIDE][y / SIDE];
         let px = blur::Shared(self.px.as_mut_ptr());
-        // SAFETY (all three): every pixel belongs to one cell, and a cell to
-        // one thread.
+        // SAFETY: every row of a cell comes once.
         let row = |x: usize, y: usize| unsafe { px.part(y * w + x, SIDE.min(w - x)) };
-        let wanted = |x: usize, y: usize| {
-            (y..(y + SIDE).min(h))
-                .any(|y| row(x, y).iter().fold(false, |any, &p| any | (p == BARE)))
-        };
-        blurred.for_cells(workers, wanted, |x, y, colours| {
+        blurred.packed(workers, wanted, |x, y, colours| {
             for (p, c) in row(x, y).iter_mut().zip(colours) {
                 if *p == BARE {
-                    *p = pack(*c);
+                    *p = *c;
                 }
             }
         });
@@ -877,10 +888,9 @@ fn paint98(
     workers: usize,
 ) -> (Canvas, Vec<Stroke>) {
     let scale = image_scale(w, h);
-    let mut canvas = Canvas {
-        w,
-        px: Blur::new(src, w, h, gaussian_kernel((radii[0] * scale) as f32)).packed(workers),
-    };
+    let mut canvas = Canvas::bare(w, h, workers);
+    let ground = gaussian_kernel((radii[0] * scale) as f32);
+    canvas.ground(&Blur::new(src, w, h, ground), workers);
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
     let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
@@ -896,7 +906,8 @@ fn paint98(
         let seeds = par_map(rows.len(), workers, |k| {
             let y = rows[k];
             let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();
-            for (&x, &rp) in columns.iter().zip(&refs[k * columns.len()..]) {
+            let refs = &refs[k * columns.len()..];
+            for (&x, &rp) in columns.iter().zip(refs) {
                 let c = unpack(canvas.px[y * w + x]);
                 let err =
                     ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;

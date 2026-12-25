@@ -507,56 +507,69 @@ impl<'a> Blur<'a> {
         out
     }
 
-    /// The whole blur, [`super::pack`]ed.
-    pub fn packed(&self, workers: usize) -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::with_capacity(self.w * self.h);
-        let to = Shared(out.as_mut_ptr());
+    /// Calls `put(x, y, colours)` with the [`super::pack`]ed rows of all
+    /// cells (of up to [`SIDE`] pixels) for which `wanted(x, y)` (of the
+    /// cell's first pixel), and maybe of some between them.
+    pub fn packed(
+        &self,
+        workers: usize,
+        wanted: impl Fn(usize, usize) -> bool + Sync,
+        put: impl Fn(usize, usize, &[u32]) + Sync,
+    ) {
         #[cfg(target_arch = "x86_64")]
         if let Some(plan) = Some(std::arch::is_x86_feature_detected!("avx2"))
             .filter(|&v| v)
             .and_then(|_| Plan::new(&self.kernel))
         {
+            let (r, margin) = (self.radius(), plan.margin());
             each(self.w.div_ceil(SIDE), workers, |strip| {
-                self.halves(strip, 0, self.h);
                 let x = strip * SIDE;
                 let n = SIDE.min(self.w - x);
-                // SAFETY: AVX2 is present; the strip's rows are done, and its
-                // columns this thread's.
-                unsafe {
-                    let rows = std::slice::from_raw_parts(self.half.at(strip, 0), self.h * ROW);
-                    avx2::steps(rows, &self.kernel, &plan, |y, row| {
-                        to.part(y * self.w + x, n).copy_from_slice(&row[..n])
-                    });
+                let mut some = (0..self.h).step_by(SIDE).filter(|&y| wanted(x, y));
+                let mut next = some.next();
+                while let Some(first) = next {
+                    // Rows that share most of what they look at are one piece.
+                    let (mut last, mut cells) = (first, 1);
+                    next = some.next();
+                    while let Some(y) = next.filter(|&y| y < last + r) {
+                        last = y;
+                        cells += 1;
+                        next = some.next();
+                    }
+                    let end = (last + SIDE).min(self.h);
+                    // Few cells far apart are cheaper as the kernel says:
+                    // the sums look further and cost about `STEP` weights a
+                    // row.
+                    const STEP: usize = 24;
+                    let taps = self.kernel.len();
+                    let more = 2 * (margin - r) * taps;
+                    if more + (end - first + 2 * margin) * STEP > cells * SIDE * taps {
+                        for y in (first..end).step_by(SIDE).filter(|&y| wanted(x, y)) {
+                            self.exact(strip, y / SIDE, &put);
+                        }
+                        continue;
+                    }
+                    self.halves(
+                        strip,
+                        first.saturating_sub(margin - r),
+                        (end + margin - r).min(self.h),
+                    );
+                    // SAFETY: AVX2 is present; what is looked at around these
+                    // rows is done.
+                    unsafe {
+                        avx2::steps(
+                            self.half.at(strip, 0),
+                            self.h,
+                            first..end,
+                            &self.kernel,
+                            &plan,
+                            |y, row| put(x, y, &row[..n]),
+                        );
+                    }
                 }
             });
-            // SAFETY: every strip was written.
-            unsafe { out.set_len(self.w * self.h) };
-            return out;
+            return;
         }
-        self.for_cells(
-            workers,
-            |_, _| true,
-            |x, y, row| {
-                // SAFETY: every pixel comes once.
-                let to = unsafe { to.part(y * self.w + x, row.len()) };
-                for (o, c) in to.iter_mut().zip(row) {
-                    *o = super::pack(*c);
-                }
-            },
-        );
-        // SAFETY: every pixel was written.
-        unsafe { out.set_len(self.w * self.h) };
-        out
-    }
-
-    /// Calls `put(x, y, colours)` for the rows of all cells (of up to
-    /// [`SIDE`] pixels) for which `wanted(x, y)` (of the cell's first pixel).
-    pub fn for_cells(
-        &self,
-        workers: usize,
-        wanted: impl Fn(usize, usize) -> bool + Sync,
-        put: impl Fn(usize, usize, &[Rgb]) + Sync,
-    ) {
         // Strips of cells: what is made along x is used soon.
         const DOWN: usize = 16;
         let (across, down) = (self.half.state.len() / self.half.down, self.half.down);
@@ -564,19 +577,27 @@ impl<'a> Blur<'a> {
         each(across * blocks, workers, |i| {
             let (strip, block) = (i / blocks, i % blocks);
             for cell in block * DOWN..((block + 1) * DOWN).min(down) {
-                let (x, y) = (strip * SIDE, cell * SIDE);
-                if !wanted(x, y) {
-                    continue;
-                }
-                let mut out = [0.0f32; SIDE * ROW];
-                self.along_y(strip, cell, &mut out, ROW);
-                let n = SIDE.min(self.w - x);
-                for (k, row) in out.chunks_exact(ROW).enumerate().take(self.h - y) {
-                    let (row, _) = row.as_chunks::<3>();
-                    put(x, y + k, &row[..n]);
+                if wanted(strip * SIDE, cell * SIDE) {
+                    self.exact(strip, cell, &put);
                 }
             }
         });
+    }
+
+    /// [`Blur::packed`] of one cell, by the kernel alone.
+    fn exact(&self, strip: usize, cell: usize, put: &impl Fn(usize, usize, &[u32])) {
+        let (x, y) = (strip * SIDE, cell * SIDE);
+        let mut out = [0.0f32; SIDE * ROW];
+        self.along_y(strip, cell, &mut out, ROW);
+        let n = SIDE.min(self.w - x);
+        for (k, row) in out.chunks_exact(ROW).enumerate().take(self.h - y) {
+            let (row, _) = row.as_chunks::<3>();
+            let mut px = [0; SIDE];
+            for (o, c) in px.iter_mut().zip(row) {
+                *o = super::pack(*c);
+            }
+            put(x, y + k, &px[..n]);
+        }
     }
 }
 
@@ -651,18 +672,20 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     /// The steps of a strip after the pass along x, eight pixels at a time:
-    /// `put(y, pixels)`. See [`Plan`].
+    /// `put(y, pixels)` for the rows `ys` of `height`. See [`Plan`].
     ///
     /// # Safety
-    /// Needs AVX2.
+    /// Needs AVX2, and the rows up to [`Plan::margin`] around `ys`.
     #[target_feature(enable = "avx2")]
     pub unsafe fn steps(
-        rows: &[f32],
+        rows: *const f32,
+        height: usize,
+        ys: std::ops::Range<usize>,
         kernel: &[f32],
         plan: &Plan,
         mut put: impl FnMut(usize, &[u32; SIDE]),
     ) {
-        let h = rows.len() / ROW;
+        let h = ys.len();
         let (d, margin, r) = (plan.every, plan.margin(), kernel.len() / 2);
         let tall = h + 2 * margin;
         // Sums at the rows (s - reach - 1) d, and those of the sums at
@@ -678,10 +701,12 @@ mod avx2 {
             let mut most = _mm256_setzero_ps();
             let mut odd = _mm256_setzero_ps();
             for (k, line) in lines.chunks_exact_mut(ROW).enumerate() {
-                let y = k.saturating_sub(margin).min(h - 1);
-                line.copy_from_slice(&rows[y * ROW..][..ROW]);
-                for v in line.chunks_exact(8) {
-                    let v = _mm256_and_ps(_mm256_loadu_ps(v.as_ptr()), abs);
+                let y = (ys.start + k).saturating_sub(margin).min(height - 1);
+                let row = rows.add(y * ROW);
+                for (i, o) in line.chunks_exact_mut(8).enumerate() {
+                    let v = _mm256_loadu_ps(row.add(8 * i));
+                    _mm256_storeu_ps(o.as_mut_ptr(), v);
+                    let v = _mm256_and_ps(v, abs);
                     odd = _mm256_or_ps(odd, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
                     most = _mm256_max_ps(most, v);
                 }
@@ -787,7 +812,7 @@ mod avx2 {
                     _mm256_slli_epi32::<16>(b),
                 );
                 _mm256_storeu_si256(px.as_mut_ptr().cast(), v);
-                put(y, &px);
+                put(ys.start + y, &px);
             }
         });
     }
