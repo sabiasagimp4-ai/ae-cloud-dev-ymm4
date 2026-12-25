@@ -200,9 +200,13 @@ fn render_pixel(
     y: usize,
 ) -> [f32; 4] {
     let s = settings;
-    let amount = (s.amount / 100.0) as f32;
     let idx = y * input.width + x;
     let source = input.pixels[idx];
+    shade_pixel(s, source, luma_plane[idx], mag)
+}
+
+pub(crate) fn shade_pixel(s: Settings, source: [f32; 4], level: f32, mag: f32) -> [f32; 4] {
+    let amount = (s.amount / 100.) as f32;
     let alpha = finite_alpha(source[3]);
     let mut color = shade(
         [
@@ -210,7 +214,7 @@ fn render_pixel(
             finite_hdr(source[1]),
             finite_hdr(source[2]),
         ],
-        band(luma_plane[idx], s.levels, (s.band_softness / 100.0) as f32),
+        band(level, s.levels, (s.band_softness / 100.0) as f32),
         (s.saturation / 100.0) as f32,
     );
     let threshold = (s.edge_threshold / 100.0) as f32;
