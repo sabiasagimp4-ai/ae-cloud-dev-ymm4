@@ -607,6 +607,52 @@ mod tests {
         }
     }
 
+    /// Rows with padding, of which the last one has none, give the bytes of
+    /// rows without; the padding of the output is left alone.
+    #[test]
+    fn padded_rows_match_tight_rows() {
+        let run = |input: &[u8], (i, o): (usize, usize), w: usize, h: usize, p: &[f64]| {
+            let mut out = vec![0xAB; o * (h - 1) + w * 4];
+            // SAFETY: the buffers end with the last row's pixels.
+            let code = unsafe {
+                onmk_channel_kuwahara_process(
+                    input.as_ptr(),
+                    i as i32,
+                    out.as_mut_ptr(),
+                    o as i32,
+                    w as i32,
+                    h as i32,
+                    ONMK_FORMAT_BGRA8_PREMULT,
+                    p.as_ptr(),
+                    p.len(),
+                )
+            };
+            assert_eq!(code, ONMK_OK);
+            out
+        };
+        for (w, h) in [(1, 1), (1, 7), (41, 4), (7, 90), (700, 301)] {
+            let row = w * 4;
+            let input: Vec<u8> = (0..row * h).map(|i| (i * 31 + i / 251) as u8).collect();
+            for params in [[1.0, 3.0], [2.0, 0.0], [3.0, 2.0]] {
+                let tight = run(&input, (row, row), w, h, &params);
+                for (i, o) in [(row, row + 4), (row + 12, row), (row + 1, 3 * row + 7)] {
+                    let mut padded = vec![0x5C; i * (h - 1) + row];
+                    for (d, s) in padded.chunks_mut(i).zip(input.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    let mut want = vec![0xAB; o * (h - 1) + row];
+                    for (d, s) in want.chunks_mut(o).zip(tight.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    assert!(
+                        run(&padded, (i, o), w, h, &params) == want,
+                        "{w}x{h} {i} {o}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn parameter_defaults_and_errors() {
         assert_eq!(onmk_abi_version(), 1);
