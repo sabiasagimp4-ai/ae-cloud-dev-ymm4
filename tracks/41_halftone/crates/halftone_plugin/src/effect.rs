@@ -43,10 +43,11 @@
 //! scaling), i.e. in buffer pixels.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 
 /// Smallest Cell Size in pixels (the original's SA_CELL_MIN).
@@ -235,10 +236,10 @@ impl Screen {
         let a = ae_detmath::to_radians(angle_deg);
         let (sn, cs) = ae_detmath::sin_cos(a);
         let soft = if soft >= 0.0 { soft } else { 0.0 };
-        let mut rad = [0.0f64; LUT + 1];
-        for (i, r) in rad.iter_mut().enumerate() {
-            *r = disc_radius_for_area(i as f64 / LUT as f64);
-        }
+        // The bisections are the same for every screen.
+        static RAD: std::sync::OnceLock<[f64; LUT + 1]> = std::sync::OnceLock::new();
+        let rad = *RAD
+            .get_or_init(|| std::array::from_fn(|i| disc_radius_for_area(i as f64 / LUT as f64)));
         Self {
             shape,
             inv_cell,
@@ -414,7 +415,16 @@ impl Settings {
 /// the repo's alpha contract — its premultiplied value is 0
 /// anyway, so nothing is lost). (`lx`, `ly`) is the pixel's
 /// centre in layer coordinates.
+///
+/// Finite values first (NaN is 0); alpha clipped to 0..1, colour
+/// kept raw (the screen clamps the tone, as in the original).
 fn render_pixel(s: &Settings, scr: &[Screen; 3], p: [f32; 4], lx: f64, ly: f64) -> [f32; 4] {
+    let p = [
+        finite_or_zero(p[0]),
+        finite_or_zero(p[1]),
+        finite_or_zero(p[2]),
+        sanitize(p[3], 0.0, 1.0, 0.0),
+    ];
     let a = p[3];
     // The untouched original, premultiplied.
     let orig = [p[0] * a, p[1] * a, p[2] * a];
@@ -510,36 +520,561 @@ fn render_inner(
     origin: (i32, i32),
     workers: usize,
 ) -> Image {
-    let s = settings.sanitized();
     let (w, h) = (region.width, region.height);
     if w == 0 || h == 0 || input.width == 0 || input.height == 0 {
         return Image::new(w, h, vec![[0.0; 4]; w * h]);
     }
-    let scr = s.screens();
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = region.y + y0 + dy;
-            let ly = (origin.1 + y as i32) as f64 + 0.5;
-            let src = &input.pixels[y * input.width..(y + 1) * input.width];
-            for (dx, cell) in row.iter_mut().enumerate() {
-                let x = region.x + dx;
-                let p = src[x];
-                // Finite values first (NaN is 0); alpha clipped
-                // to 0..1, colour kept raw (the screen clamps
-                // the tone, as in the original).
-                let clean = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-                let lx = (origin.0 + x as i32) as f64 + 0.5;
-                *cell = render_pixel(&s, &scr, clean, lx, ly);
+    let press = Press::new(settings);
+    let lx = (origin.0 + region.x as i32) as f64 + 0.5;
+    // SAFETY: `row` writes every pixel of its row.
+    let out = unsafe {
+        new_rows(w * h, w, 16, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                let y = region.y + y0 + dy;
+                let ly = (origin.1 + y as i32) as f64 + 0.5;
+                press.row(
+                    lx,
+                    ly,
+                    &input.pixels[y * input.width + region.x..][..w],
+                    row,
+                );
             }
+        })
+    };
+    Image::new(w, h, out)
+}
+
+/// [`render`] of a premultiplied BGRA8 frame (`stride` bytes per row)
+/// straight into another one: the bytes of decoding, rendering and
+/// encoding it with `ae_plugin_kit::host_pixels`, without the images in
+/// between.
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    let press = Press::new(settings);
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    par_rows(out, out_stride, 16, workers, |y0, rows| {
+        for (y, row) in (y0..height).zip(rows.chunks_mut(out_stride)) {
+            let src = &input[y * in_stride..][..width * 4];
+            press.row_bgra8(y as f64 + 0.5, src, &mut row[..width * 4]);
         }
     });
-    Image::new(w, h, out)
+}
+
+/// The settings prepared for rows of pixels.
+struct Press {
+    settings: Settings,
+    screens: [Screen; 3],
+    /// Dot radius and the step to the next one, per ink level (the last
+    /// radius repeats, so that seven bits index it).
+    rad: [[f64; 2]; 128],
+    /// Start and width of the screen's edge for each byte of an opaque
+    /// pixel in RGB mode; the three screens differ in their angle only.
+    edges: [[f64; 2]; 256],
+}
+
+impl Press {
+    fn new(settings: Settings) -> Self {
+        let s = settings.sanitized();
+        let screens = s.screens();
+        let r = &screens[0].rad;
+        let soft = screens[0].soft;
+        let edge = |c: usize| {
+            let area = 1.0 - clamp01((c as f32 / 255.0) as f64);
+            // An edge at the end of the world: all paper or all ink.
+            if area <= 0.0 {
+                return [f64::NEG_INFINITY, 1.0];
+            }
+            if area >= 1.0 {
+                return [f64::INFINITY, 1.0];
+            }
+            let t = match s.shape {
+                Shape::Line => area * 0.5,
+                Shape::Cross => (1.0 - (1.0 - area).sqrt()) * 0.5,
+                Shape::Square => area.sqrt() * 0.5,
+                Shape::Dot => screens[0].radius(area),
+            };
+            [t - soft, (t + soft) - (t - soft)]
+        };
+        Self {
+            settings: s,
+            rad: std::array::from_fn(|i| {
+                let at = |i: usize| r[i.min(LUT)];
+                [at(i), at(i + 1) - at(i)]
+            }),
+            edges: std::array::from_fn(edge),
+            screens,
+        }
+    }
+
+    /// A row whose first pixel's centre is at layer position (`lx`, `ly`).
+    fn row(&self, lx: f64, ly: f64, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::row(self, lx, ly, src, dst) };
+        }
+        self.row_scalar(lx, ly, src, dst);
+    }
+
+    fn row_scalar(&self, lx: f64, ly: f64, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        for (x, (d, p)) in dst.iter_mut().zip(src).enumerate() {
+            *d = render_pixel(&self.settings, &self.screens, *p, lx + x as f64, ly);
+        }
+    }
+
+    /// The row at layer height `ly` of a frame at the layer origin.
+    fn row_bgra8(&self, ly: f64, src: &[u8], dst: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::row_bgra8(self, ly, src, dst) };
+        }
+        self.row_bgra8_scalar(ly, src, dst);
+    }
+
+    fn row_bgra8_scalar(&self, ly: f64, src: &[u8], dst: &mut [u8]) {
+        for (x, (d, p)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
+            let p = from_bgra8([p[0], p[1], p[2], p[3]]);
+            let out = render_pixel(&self.settings, &self.screens, p, x as f64 + 0.5, ly);
+            d.copy_from_slice(&to_bgra8(out));
+        }
+    }
+}
+
+/// Eight pixels per step, designed in
+/// `blood/effects/41_halftone/halftone.blood`; the arithmetic per value is
+/// that of [`render_pixel`], `from_bgra8` and `to_bgra8`.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Channel, Press, Screen, Shape, ALPHA_EPSILON, LUMA_WEIGHTS, LUT};
+    use std::arch::x86_64::*;
+
+    /// R, G, B and A of eight pixels.
+    type Px = [__m256; 4];
+
+    const DOT: i32 = Shape::Dot as i32;
+    const LINE: i32 = Shape::Line as i32;
+    const CROSS: i32 = Shape::Cross as i32;
+    const SQUARE: i32 = Shape::Square as i32;
+
+    /// `c / 255` of bytes: rounding `c / 256 + c * (1 / 255 - 1 / 256)`,
+    /// whose first term is exact, gives the quotient for every byte (tested).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn unit(c: __m256i) -> __m256 {
+        let c = _mm256_cvtepi32_ps(c);
+        _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(1.0 / 256.0)),
+            _mm256_mul_ps(c, _mm256_set1_ps((1.0f64 / 255.0 - 1.0 / 256.0) as f32)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn decode(px: __m256i, opaque: bool) -> Px {
+        let byte = _mm256_set1_epi32(255);
+        let rgb = [
+            unit(_mm256_and_si256(_mm256_srli_epi32::<16>(px), byte)),
+            unit(_mm256_and_si256(_mm256_srli_epi32::<8>(px), byte)),
+            unit(_mm256_and_si256(px, byte)),
+        ];
+        if opaque {
+            return [rgb[0], rgb[1], rgb[2], _mm256_set1_ps(1.0)];
+        }
+        let a = unit(_mm256_srli_epi32::<24>(px));
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let [r, g, b] = rgb.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+        [r, g, b, a]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn encode([r, g, b, a]: Px, opaque: bool) -> __m256i {
+        let one = _mm256_set1_ps(1.0);
+        let byte = |v: __m256| {
+            // `max` gives its second operand for NaN: 0.
+            let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), one);
+            let v = _mm256_mul_ps(v, _mm256_set1_ps(255.0));
+            _mm256_cvttps_epi32(_mm256_add_ps(v, _mm256_set1_ps(0.5)))
+        };
+        let [r, g, b] = [r, g, b].map(|c| byte(if opaque { c } else { _mm256_mul_ps(c, a) }));
+        let bg = _mm256_or_si256(b, _mm256_slli_epi32::<8>(g));
+        let ra = _mm256_or_si256(r, _mm256_slli_epi32::<8>(byte(a)));
+        _mm256_or_si256(bg, _mm256_slli_epi32::<16>(ra))
+    }
+
+    /// Eight pixels, R G B A R G B A .. to planes, and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn planes(p: [__m256; 4]) -> Px {
+        // Pixels 0 4 | 1 5 | 2 6 | 3 7 in registers of two.
+        let (lo01, hi01) = (
+            _mm256_unpacklo_ps(p[0], p[1]),
+            _mm256_unpackhi_ps(p[0], p[1]),
+        );
+        let (lo23, hi23) = (
+            _mm256_unpacklo_ps(p[2], p[3]),
+            _mm256_unpackhi_ps(p[2], p[3]),
+        );
+        [
+            _mm256_shuffle_ps::<0x44>(lo01, lo23),
+            _mm256_shuffle_ps::<0xee>(lo01, lo23),
+            _mm256_shuffle_ps::<0x44>(hi01, hi23),
+            _mm256_shuffle_ps::<0xee>(hi01, hi23),
+        ]
+    }
+
+    /// Finite values (NaN and infinities are 0) with alpha in 0..=1.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clean(p: Px) -> Px {
+        let [r, g, b, a] = p.map(|v| {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+            _mm256_and_ps(
+                v,
+                _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(f32::INFINITY)),
+            )
+        });
+        let a = _mm256_max_ps(_mm256_setzero_ps(), a);
+        [r, g, b, _mm256_min_ps(_mm256_set1_ps(1.0), a)]
+    }
+
+    /// Runs `f(x, pixels at x..x + 8)` over a row; a short tail goes through
+    /// a buffer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_bgra8(src: &[u8], dst: &mut [u8], f: impl Fn(usize, __m256i) -> __m256i) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [0u8; 32];
+        for i in (0..src.len()).step_by(32) {
+            let left = (src.len() - i).min(32);
+            // SAFETY: `left` bytes are inside both slices, 32 in `tail`.
+            unsafe {
+                let mut from = src.as_ptr().add(i);
+                if left < 32 {
+                    tail[..left].copy_from_slice(&src[i..]);
+                    from = tail.as_ptr();
+                }
+                let v = f(i / 4, _mm256_loadu_si256(from.cast()));
+                if left == 32 {
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
+                } else {
+                    _mm256_storeu_si256(tail.as_mut_ptr().cast(), v);
+                    dst[i..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    /// [`map_bgra8`] for float pixels.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_floats(src: &[[f32; 4]], dst: &mut [[f32; 4]], f: impl Fn(usize, Px) -> Px) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [[0.0f32; 4]; 8];
+        for x in (0..src.len()).step_by(8) {
+            let left = (src.len() - x).min(8);
+            // SAFETY: `left` pixels are inside both slices, eight in `tail`.
+            unsafe {
+                let (mut from, mut to) = (src.as_ptr().add(x), dst.as_mut_ptr().add(x));
+                if left < 8 {
+                    tail[..left].copy_from_slice(&src[x..]);
+                    (from, to) = (tail.as_ptr(), tail.as_mut_ptr());
+                }
+                let two = |i: usize| _mm256_loadu2_m128(from.add(i + 4).cast(), from.add(i).cast());
+                let [r, g, b, a] = f(x, planes([two(0), two(1), two(2), two(3)]));
+                let (lrg, hrg) = (_mm256_unpacklo_ps(r, g), _mm256_unpackhi_ps(r, g));
+                let (lba, hba) = (_mm256_unpacklo_ps(b, a), _mm256_unpackhi_ps(b, a));
+                let out = [
+                    _mm256_shuffle_ps::<0x44>(lrg, lba),
+                    _mm256_shuffle_ps::<0xee>(lrg, lba),
+                    _mm256_shuffle_ps::<0x44>(hrg, hba),
+                    _mm256_shuffle_ps::<0xee>(hrg, hba),
+                ];
+                for (i, v) in out.into_iter().enumerate() {
+                    _mm256_storeu2_m128(to.add(i + 4).cast(), to.add(i).cast(), v);
+                }
+                if left < 8 {
+                    dst[x..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    /// `clamp01`: `max(0, v)` and `min(1, v)` keep `v` when it is equal.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp01(v: __m256d) -> __m256d {
+        _mm256_min_pd(_mm256_set1_pd(1.0), _mm256_max_pd(_mm256_setzero_pd(), v))
+    }
+
+    /// One screen on one row of pixels.
+    struct Line {
+        cs: f64,
+        sn: f64,
+        py_sn: f64,
+        py_cs: f64,
+        inv_cell: f64,
+    }
+
+    impl Line {
+        fn new(s: &Screen, py: f64) -> Self {
+            Self {
+                cs: s.cs,
+                sn: s.sn,
+                py_sn: py * s.sn,
+                py_cs: py * s.cs,
+                inv_cell: s.inv_cell,
+            }
+        }
+    }
+
+    /// `Screen::screen` at four pixels, given the start and width of the
+    /// edge of each one's tone.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn screen<const SHAPE: i32>(l: &Line, px: __m256d, [e0, d]: [__m256d; 2]) -> __m256d {
+        let num = |v: f64| _mm256_set1_pd(v);
+        // |x - floor(x) - 0.5|: only distances from the cell centre count.
+        let local = |x: __m256d| {
+            let x = _mm256_mul_pd(x, num(l.inv_cell));
+            let x = _mm256_sub_pd(_mm256_sub_pd(x, _mm256_floor_pd(x)), num(0.5));
+            _mm256_andnot_pd(num(-0.0), x)
+        };
+        let smoothstep = |x: __m256d| {
+            let t = clamp01(_mm256_div_pd(_mm256_sub_pd(x, e0), d));
+            let curve = _mm256_sub_pd(num(3.0), _mm256_mul_pd(num(2.0), t));
+            let soft = _mm256_mul_pd(_mm256_mul_pd(t, t), curve);
+            let hard = _mm256_andnot_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(x, e0), num(1.0));
+            let zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(d, _mm256_setzero_pd());
+            _mm256_blendv_pd(soft, hard, zero)
+        };
+        let gy = local(_mm256_sub_pd(num(l.py_cs), _mm256_mul_pd(px, num(l.sn))));
+        if SHAPE == LINE {
+            return smoothstep(gy);
+        }
+        let gx = local(_mm256_add_pd(_mm256_mul_pd(px, num(l.cs)), num(l.py_sn)));
+        match SHAPE {
+            CROSS => _mm256_min_pd(smoothstep(gx), smoothstep(gy)),
+            SQUARE => smoothstep(_mm256_max_pd(gx, gy)),
+            _ => {
+                let sum = _mm256_add_pd(_mm256_mul_pd(gx, gx), _mm256_mul_pd(gy, gy));
+                smoothstep(_mm256_sqrt_pd(sum))
+            }
+        }
+    }
+
+    /// Four `[f64; 2]` as two registers.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pairs(p: [&[f64; 2]; 4]) -> [__m256d; 2] {
+        // SAFETY: two values each.
+        let [a, b, c, d] = p.map(|p| unsafe { _mm_loadu_pd(p.as_ptr()) });
+        let (ac, bd) = (_mm256_set_m128d(c, a), _mm256_set_m128d(d, b));
+        [_mm256_unpacklo_pd(ac, bd), _mm256_unpackhi_pd(ac, bd)]
+    }
+
+    /// Start and width of the edge for four tones; the shape's size as in
+    /// `Screen::screen`, with the special tones as in `Press::edges`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn edge<const SHAPE: i32>(p: &Press, value: __m256d) -> [__m256d; 2] {
+        let num = |v: f64| _mm256_set1_pd(v);
+        let area = _mm256_sub_pd(num(1.0), clamp01(value));
+        let t = match SHAPE {
+            LINE => _mm256_mul_pd(area, num(0.5)),
+            CROSS => {
+                let left = _mm256_sqrt_pd(_mm256_sub_pd(num(1.0), area));
+                _mm256_mul_pd(_mm256_sub_pd(num(1.0), left), num(0.5))
+            }
+            SQUARE => _mm256_mul_pd(_mm256_sqrt_pd(area), num(0.5)),
+            _ => {
+                let s = _mm256_mul_pd(area, num(LUT as f64));
+                let i = _mm256_cvttpd_epi32(s);
+                let f = _mm256_sub_pd(s, _mm256_cvtepi32_pd(i));
+                let (lo, hi) = (
+                    _mm_cvtsi128_si64(i) as u64,
+                    _mm_extract_epi64::<1>(i) as u64,
+                );
+                let at = |i: u64| &p.rad[i as usize & 127];
+                let [r, step] = pairs([at(lo), at(lo >> 32), at(hi), at(hi >> 32)]);
+                _mm256_add_pd(r, _mm256_mul_pd(step, f))
+            }
+        };
+        let soft = num(p.screens[0].soft);
+        let e0 = _mm256_sub_pd(t, soft);
+        let d = _mm256_sub_pd(_mm256_add_pd(t, soft), e0);
+        let paper = _mm256_cmp_pd::<_CMP_LE_OQ>(area, _mm256_setzero_pd());
+        let ink = _mm256_cmp_pd::<_CMP_GE_OQ>(area, num(1.0));
+        let e0 = _mm256_blendv_pd(e0, num(f64::NEG_INFINITY), paper);
+        let e0 = _mm256_blendv_pd(e0, num(f64::INFINITY), ink);
+        [e0, _mm256_blendv_pd(d, num(1.0), _mm256_or_pd(paper, ink))]
+    }
+
+    /// Eight pixels from centre `px` on, the edges in two halves.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn both<const SHAPE: i32>(l: &Line, px: f64, edges: [[__m256d; 2]; 2]) -> __m256 {
+        let px = _mm256_set1_pd(px);
+        let lo = _mm256_add_pd(px, _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
+        let hi = _mm256_add_pd(px, _mm256_setr_pd(4.0, 5.0, 6.0, 7.0));
+        _mm256_set_m128(
+            _mm256_cvtpd_ps(screen::<SHAPE>(l, hi, edges[1])),
+            _mm256_cvtpd_ps(screen::<SHAPE>(l, lo, edges[0])),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn tones<const SHAPE: i32>(p: &Press, l: &Line, px: f64, v: __m256) -> __m256 {
+        let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+        let hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v));
+        both::<SHAPE>(l, px, [edge::<SHAPE>(p, lo), edge::<SHAPE>(p, hi)])
+    }
+
+    /// The Ink and Paper colours mixed by the screen of the luminance.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn inked<const SHAPE: i32>(p: &Press, l: &Line, px: f64, c: [__m256; 3]) -> [__m256; 3] {
+        let [r, g, b]: [__m256; 3] =
+            std::array::from_fn(|k| _mm256_mul_ps(c[k], _mm256_set1_ps(LUMA_WEIGHTS[k])));
+        let luma = _mm256_add_ps(_mm256_add_ps(r, g), b);
+        let f = tones::<SHAPE>(p, l, px, luma);
+        std::array::from_fn(|k| {
+            let (ink, paper) = (p.settings.ink[k], p.settings.paper[k]);
+            let step = _mm256_mul_ps(_mm256_set1_ps(paper - ink), f);
+            _mm256_add_ps(_mm256_set1_ps(ink), step)
+        })
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fade(from: __m256, to: __m256, amount: f32) -> __m256 {
+        let step = _mm256_mul_ps(_mm256_sub_ps(to, from), _mm256_set1_ps(amount));
+        _mm256_add_ps(from, step)
+    }
+
+    /// [`super::render_pixel`] of clean pixels.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pixels<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        lines: &[Line; 3],
+        px: f64,
+        [r, g, b, a]: Px,
+    ) -> Px {
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_set1_ps(ALPHA_EPSILON));
+        let orig = [r, g, b].map(|c| _mm256_mul_ps(c, a));
+        let straight = orig.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+        let rgb = if RGB {
+            std::array::from_fn(|k| tones::<SHAPE>(p, &lines[k], px, straight[k]))
+        } else {
+            inked::<SHAPE>(p, &lines[0], px, straight)
+        };
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let [r, g, b] = std::array::from_fn(|k| {
+            let mut c = _mm256_mul_ps(rgb[k], a);
+            if p.settings.amount < 1.0 {
+                c = fade(orig[k], c, p.settings.amount);
+            }
+            _mm256_and_ps(_mm256_div_ps(c, a), some)
+        });
+        [r, g, b, a]
+    }
+
+    /// The same for opaque bytes: nothing to divide by, and in RGB mode
+    /// every channel's edge comes from the table.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn opaque<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        lines: &[Line; 3],
+        px: f64,
+        bytes: __m256i,
+    ) -> __m256i {
+        let [r, g, b, a] = decode(bytes, true);
+        let orig = [r, g, b];
+        let mut rgb = if RGB {
+            let mut at = [0u8; 32];
+            // SAFETY: 32 bytes.
+            unsafe { _mm256_storeu_si256(at.as_mut_ptr().cast(), bytes) };
+            std::array::from_fn(|k| {
+                let four = |i: usize| {
+                    pairs(std::array::from_fn(|j| {
+                        &p.edges[at[4 * (i + j) + 2 - k] as usize]
+                    }))
+                };
+                both::<SHAPE>(&lines[k], px, [four(0), four(4)])
+            })
+        } else {
+            inked::<SHAPE>(p, &lines[0], px, orig)
+        };
+        if p.settings.amount < 1.0 {
+            rgb = std::array::from_fn(|k| fade(orig[k], rgb[k], p.settings.amount));
+        }
+        encode([rgb[0], rgb[1], rgb[2], a], true)
+    }
+
+    /// Runs `$row::<SHAPE, RGB>` for the settings: one loop for each.
+    macro_rules! per_screen {
+        ($s:expr, $row:ident $args:tt) => {
+            match ($s.shape, $s.channel) {
+                (Shape::Dot, Channel::Luminance) => $row::<DOT, false> $args,
+                (Shape::Line, Channel::Luminance) => $row::<LINE, false> $args,
+                (Shape::Cross, Channel::Luminance) => $row::<CROSS, false> $args,
+                (Shape::Square, Channel::Luminance) => $row::<SQUARE, false> $args,
+                (Shape::Dot, Channel::Rgb) => $row::<DOT, true> $args,
+                (Shape::Line, Channel::Rgb) => $row::<LINE, true> $args,
+                (Shape::Cross, Channel::Rgb) => $row::<CROSS, true> $args,
+                (Shape::Square, Channel::Rgb) => $row::<SQUARE, true> $args,
+            }
+        };
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row_bgra8(p: &Press, ly: f64, src: &[u8], dst: &mut [u8]) {
+        per_screen!(p.settings, bytes(p, ly, src, dst));
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn bytes<const SHAPE: i32, const RGB: bool>(p: &Press, ly: f64, src: &[u8], dst: &mut [u8]) {
+        let lines = p.screens.each_ref().map(|s| Line::new(s, ly));
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        map_bgra8(src, dst, |x, v| {
+            let px = x as f64 + 0.5;
+            if _mm256_testc_si256(v, alpha) == 1 {
+                opaque::<SHAPE, RGB>(p, &lines, px, v)
+            } else if _mm256_testz_si256(v, alpha) == 1 {
+                _mm256_setzero_si256()
+            } else {
+                encode(pixels::<SHAPE, RGB>(p, &lines, px, decode(v, false)), false)
+            }
+        });
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row(p: &Press, lx: f64, ly: f64, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        per_screen!(p.settings, floats(p, lx, ly, src, dst));
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn floats<const SHAPE: i32, const RGB: bool>(
+        p: &Press,
+        lx: f64,
+        ly: f64,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+    ) {
+        let lines = p.screens.each_ref().map(|s| Line::new(s, ly));
+        map_floats(src, dst, |x, v| {
+            pixels::<SHAPE, RGB>(p, &lines, lx + x as f64, clean(v))
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1192,5 +1727,63 @@ mod tests {
             &image(4, 4, |_, _| [4.0, 4.0, 4.0, 1.0]),
         );
         assert!(out.pixels.iter().all(|p| *p == [1.0, 1.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn fast_rows_equal_the_pixel_formula_for_any_value() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            -0.0,
+            0.0,
+            1e-7,
+            3e30,
+            -2.0,
+            1.0,
+        ];
+        let src: Vec<[f32; 4]> = (0..1003usize)
+            .map(|i| {
+                std::array::from_fn(|c| match (i * 7 + c * 3) % 13 {
+                    k @ 0..=8 if i % 3 == 0 => odd[k],
+                    _ => (i * 13 + c * 101) as f32 % 1021.0 / 900.0,
+                })
+            })
+            .collect();
+        // Groups without, with some and with full alpha.
+        let bytes: Vec<u8> = (0..4012usize)
+            .map(|i| match (i / 32 % 4, i % 4) {
+                (0..=1, 3) => 255,
+                (2, 3) => 0,
+                _ => (i * 31 + i / 251) as u8,
+            })
+            .collect();
+        for shape in SHAPES {
+            for channel in [Channel::Luminance, Channel::Rgb] {
+                for (cell, soft, amount) in [(8.0, 1.0, 1.0), (2.5, 0.0, 0.3), (40.0, 4.0, 0.0)] {
+                    let ink = [0.1, 0.9, 0.0];
+                    let s = Settings {
+                        shape,
+                        channel,
+                        cell,
+                        soft,
+                        amount,
+                        ink,
+                        ..Default::default()
+                    };
+                    let press = Press::new(s);
+                    let (mut a, mut b) = (vec![[9.0; 4]; src.len()], vec![[0.0; 4]; src.len()]);
+                    press.row(-70.5, 33.5, &src, &mut a);
+                    press.row_scalar(-70.5, 33.5, &src, &mut b);
+                    let bits =
+                        |v: &[[f32; 4]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+                    assert_eq!(bits(&a), bits(&b), "{s:?}");
+                    let (mut a, mut b) = (vec![9; bytes.len()], vec![0; bytes.len()]);
+                    press.row_bgra8(7.5, &bytes, &mut a);
+                    press.row_bgra8_scalar(7.5, &bytes, &mut b);
+                    assert_eq!(a, b, "{s:?}");
+                }
+            }
+        }
     }
 }

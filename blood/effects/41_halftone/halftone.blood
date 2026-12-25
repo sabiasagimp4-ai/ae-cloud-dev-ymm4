@@ -1,0 +1,214 @@
+namespace halftone
+
+// Halftone screening straight from premultiplied BGRA8 to premultiplied BGRA8.
+// The arithmetic per value is that of the Rust core (decode, `render_pixel`,
+// encode): colours in f32, screen geometry in f64. `shape` is the 1-based
+// popup value.
+
+// c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
+const K0: f32 = 0.00390625
+const K1: f32 = 0.000015318627450980392
+const MAGIC: f32 = 8388608.0
+const MAGIC64: f64 = 6755399441055744.0
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn sel4(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
+    let f = c.to_f32()
+    f * f8(K0) + f * f8(K1)
+}
+
+/// The byte of a premultiplied value; NaN is 0.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let lo = sel(v > f8(0.0), v, f8(0.0))
+    let q = sel(lo < f8(1.0), lo, f8(1.0)) * f8(255.0) + f8(0.5)
+    let m = q + f8(MAGIC)
+    let tmp: [u8; 32] = [0; 32]
+    sel(m - f8(MAGIC) > q, m - f8(1.0), m).store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0) & u8s(255)
+}
+
+@inline(always) fn clamp01(v: simd<f64, 4>) -> simd<f64, 4> {
+    let lo = sel4(v < d4(0.0), d4(0.0), v)
+    sel4(lo > d4(1.0), d4(1.0), lo)
+}
+
+/// x - floor(x) - 0.5 for |x| < 2^51.
+@inline(always) fn local(x: simd<f64, 4>) -> simd<f64, 4> {
+    let r = (x + d4(MAGIC64)) - d4(MAGIC64)
+    x - sel4(r > x, r - d4(1.0), r) - d4(0.5)
+}
+
+@inline(always) fn smoothstep(e0: simd<f64, 4>, d: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let t = clamp01((x - e0) / d)
+    let hard = sel4(x < e0, d4(0.0), d4(1.0))
+    sel4(d == d4(0.0), hard, t * t * (d4(3.0) - d4(2.0) * t))
+}
+
+struct Grid { cs: f64, sn: f64, py_sn: f64, py_cs: f64, inv: f64 }
+
+/// The screen at four pixels whose edge starts at `e0` and is `d` wide.
+@inline(always) fn screen(shape: i32, g: Grid, px: simd<f64, 4>, e0: simd<f64, 4>, d: simd<f64, 4>) -> simd<f64, 4> {
+    let gy = local((d4(g.py_cs) - px * d4(g.sn)) * d4(g.inv))
+    if shape == 2 { return smoothstep(e0, d, gy.abs()) }
+    let gx = local((px * d4(g.cs) + d4(g.py_sn)) * d4(g.inv))
+    if shape == 3 {
+        let a = smoothstep(e0, d, gx.abs())
+        let b = smoothstep(e0, d, gy.abs())
+        return sel4(a < b, a, b)
+    }
+    if shape == 4 {
+        let a = gx.abs()
+        let b = gy.abs()
+        return smoothstep(e0, d, sel4(a > b, a, b))
+    }
+    smoothstep(e0, d, (gx * gx + gy * gy).sqrt())
+}
+
+/// Edge start and width for four tones. Full paper and full ink become an
+/// edge at -inf and +inf. `rad` holds (radius, step to the next) pairs.
+@inline(always) fn edge(shape: i32, value: simd<f64, 4>, soft: f64, rad: [f64]) -> (simd<f64, 4>, simd<f64, 4>) {
+    let area = d4(1.0) - clamp01(value)
+    let s = d4(soft)
+    let t = if shape == 2 { area * d4(0.5) }
+        else if shape == 3 { (d4(1.0) - (d4(1.0) - area).sqrt()) * d4(0.5) }
+        else if shape == 4 { area.sqrt() * d4(0.5) }
+        else {
+            let at = area * d4(64.0)
+            let a = at.to_array()
+            let r: [f64; 4] = [0.0; 4]
+            let up: [f64; 4] = [0.0; 4]
+            let fl: [f64; 4] = [0.0; 4]
+            for k in 0..4 {
+                let i = std.num.min(a[k].to_u64(), 64u64)
+                r[k] = rad[2 * i]
+                up[k] = rad[2 * i + 1]
+                fl[k] = i.to_f64()
+            }
+            std.simd.f64x4.from_array(r) + std.simd.f64x4.from_array(up) * (at - std.simd.f64x4.from_array(fl))
+        }
+    let e0 = t - s
+    let d = (t + s) - e0
+    let paper = area <= d4(0.0)
+    let ink = area >= d4(1.0)
+    let far = sel4(paper, d4(-1.0 / 0.0), d4(1.0 / 0.0))
+    (sel4(paper | ink, far, e0), sel4(paper | ink, d4(1.0), d))
+}
+
+@inline(always) fn halves(v: simd<f32, 8>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let a = v.to_array()
+    (std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+        std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]))
+}
+
+@inline(always) fn joined(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+struct Look { soft: f64, amount: f32, ink: [f32; 3], paper: [f32; 3] }
+
+@inline(always) fn screen8(shape: i32, g: Grid, px: f64, v: simd<f32, 8>, soft: f64, rad: [f64]) -> simd<f32, 8> {
+    let (v0, v1) = halves(v)
+    let (e0, d0) = edge(shape, v0, soft, rad)
+    let (e1, d1) = edge(shape, v1, soft, rad)
+    let x0 = d4(px) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let x1 = d4(px) + std.simd.f64x4.from_array([4.0, 5.0, 6.0, 7.0])
+    joined(screen(shape, g, x0, e0, d0), screen(shape, g, x1, e1, d1))
+}
+
+/// The same for eight bytes whose edges are in a table of (start, width).
+@inline(always) fn screen_bytes(shape: i32, g: Grid, px: f64, src: [u8], at: u64, edges: [f64]) -> simd<f32, 8> {
+    let e: [f64; 8] = [0.0; 8]
+    let d: [f64; 8] = [0.0; 8]
+    for k in 0..8 {
+        let c = src[at + 4 * k].to_u64()
+        e[k] = edges[2 * c]
+        d[k] = edges[2 * c + 1]
+    }
+    let x0 = d4(px) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let x1 = d4(px) + std.simd.f64x4.from_array([4.0, 5.0, 6.0, 7.0])
+    joined(
+        screen(shape, g, x0, std.simd.f64x4.load_slice(e, 0), std.simd.f64x4.load_slice(d, 0)),
+        screen(shape, g, x1, std.simd.f64x4.load_slice(e, 4), std.simd.f64x4.load_slice(d, 4)))
+}
+
+/// Eight pixels at `src[at..at + 32]`, the first centred at `px`.
+@inline(always) fn eight(shape: i32, rgb: bool, src: [u8], at: u64, px: f64, g: [Grid; 3], look: Look, rad: [f64], edges: [f64]) -> simd<u32, 8> {
+    let p = std.simd.u32x8.load(src, at)
+    let a8 = p >> u8s(24)
+    if (a8 == u8s(0)).all() { return u8s(0) }
+    let opaque = (a8 == u8s(255)).all()
+    let c = [unit((p >> u8s(16)) & u8s(255)), unit((p >> u8s(8)) & u8s(255)), unit(p & u8s(255))]
+    let a = f8(1.0)
+    let orig = c
+    if !opaque {
+        a = unit(a8)
+        for k in 0..3 {
+            orig[k] = sel(a > f8(0.0), c[k] / a, f8(0.0)) * a
+            c[k] = sel(a > f8(0.000001), orig[k] / a, f8(0.0))
+        }
+    }
+    let out = [f8(0.0), f8(0.0), f8(0.0)]
+    if rgb {
+        for k in 0..3 {
+            out[k] = if opaque { screen_bytes(shape, g[k], px, src, at + 2 - k, edges) } else { screen8(shape, g[k], px, c[k], look.soft, rad) }
+        }
+    } else {
+        let l = c[0] * f8(0.2126) + c[1] * f8(0.7152) + c[2] * f8(0.0722)
+        let f = screen8(shape, g[0], px, l, look.soft, rad)
+        for k in 0..3 { out[k] = f8(look.ink[k]) + (f8(look.paper[k]) - f8(look.ink[k])) * f }
+    }
+    if !opaque { for k in 0..3 { out[k] = out[k] * a } }
+    if look.amount < 1.0 { for k in 0..3 { out[k] = orig[k] + (out[k] - orig[k]) * f8(look.amount) } }
+    if !opaque { for k in 0..3 { out[k] = out[k] / a * a } }
+    (a8 << u8s(24)) | (byte(out[0]) << u8s(16)) | (byte(out[1]) << u8s(8)) | byte(out[2])
+}
+
+@inline(always) fn row(shape: i32, rgb: bool, src: [u8], mut dst: [u8], g: [Grid; 3], look: Look, rad: [f64], edges: [f64]) {
+    let n = src.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        eight(shape, rgb, src, i, (i / 4).to_f64() + 0.5, g, look, rad, edges).store(mut dst, i)
+        i += 32
+    }
+    if i < n {
+        let tmp: [u8; 32] = [0; 32]
+        for k in 0..n - i { tmp[k] = src[i + k] }
+        eight(shape, rgb, tmp, 0, (i / 4).to_f64() + 0.5, g, look, rad, edges).store(mut tmp, 0)
+        for k in 0..n - i { dst[i + k] = tmp[k] }
+    }
+}
+
+/// One row. `grid` has cos and sin of the three screens; `rad` 65 pairs
+/// (radius, step to the next); `edges` 256 pairs (edge start, width) for
+/// opaque bytes in RGB mode.
+@export("fx_halftone_row") pub fn halftone_row(
+    src: [u8], mut dst: [u8], shape: i32, rgb: bool, py: f64, inv: f64, grid: [f64],
+    soft: f64, amount: f32, colors: [f32], rad: [f64], edges: [f64]) -> i32 {
+    let g = [
+        Grid { cs: grid[0], sn: grid[1], py_sn: py * grid[1], py_cs: py * grid[0], inv: inv },
+        Grid { cs: grid[2], sn: grid[3], py_sn: py * grid[3], py_cs: py * grid[2], inv: inv },
+        Grid { cs: grid[4], sn: grid[5], py_sn: py * grid[5], py_cs: py * grid[4], inv: inv }]
+    let look = Look { soft: soft, amount: amount, ink: [colors[0], colors[1], colors[2]], paper: [colors[3], colors[4], colors[5]] }
+    let rad = rad[0..130]
+    let edges = edges[0..512]
+    match (shape, rgb) {
+        (2, false) => row(2, false, src, mut dst, g, look, rad, edges),
+        (3, false) => row(3, false, src, mut dst, g, look, rad, edges),
+        (4, false) => row(4, false, src, mut dst, g, look, rad, edges),
+        (_, false) => row(1, false, src, mut dst, g, look, rad, edges),
+        (2, true) => row(2, true, src, mut dst, g, look, rad, edges),
+        (3, true) => row(3, true, src, mut dst, g, look, rad, edges),
+        (4, true) => row(4, true, src, mut dst, g, look, rad, edges),
+        (_, true) => row(1, true, src, mut dst, g, look, rad, edges),
+    }
+    0
+}
