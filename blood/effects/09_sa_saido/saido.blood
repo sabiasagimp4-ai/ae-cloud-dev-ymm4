@@ -1,0 +1,146 @@
+namespace sa_saido
+
+// Rows of premultiplied BGRA8. A pixel's result depends on its 32 bits only,
+// so each thread remembers results in a direct-mapped table (`memo`: pixel in
+// the low half, result in the high half; all zero is a valid start). What is
+// missing is collected first and computed four colours at a time.
+
+const BLOCK: u64 = 256
+
+@inline(always) fn is_linear(space: u32) -> bool {
+    space == 2 || space == 5 || (space >= 15 && space <= 24)
+}
+
+@inline(always) fn slot(px: u32, shift: u32) -> u64 { px.wrapping_mul(0x9E3779B1u32).to_u64() >> shift.to_u64() }
+
+/// `was` is the input channel, kept where the result is not finite.
+@inline(always) fn to_byte(v: f64, a: f32, was: f64) -> u32 {
+    let f = v.to_f32()
+    let p = (if f - f == 0.0 { f } else { was.to_f32() }) * a
+    let c = if p > 0.0 { if p < 1.0 { p } else { 1.0 } } else { 0.0 }
+    (c * 255.0 + 0.5).to_i32().to_u32()
+}
+
+@inline(always) fn four(space: u32, tf: u32, k: f64, m: [f64], table: [f64], px: [u32; 4]) -> [u32; 4] {
+    let c: [f64; 12] = [0.0; 12]
+    let raw: [f64; 12] = [0.0; 12]
+    let al: [f32; 4] = [0.0; 4]
+    let opaque = (px[0] & px[1] & px[2] & px[3]) >> 24 == 255
+    for i in 0..4 {
+        let p = px[i]
+        al[i] = (p >> 24).to_f32() / 255.0
+        for j in 0..3 {
+            let b = (p >> (16u32 - 8u32 * j.to_u32())) & 255
+            raw[4 * j + i] = (b.to_f32() / 255.0).to_f64()
+            c[4 * j + i] = if opaque { table[b.to_u64()] } else if al[i] > 0.0 { (b.to_f32() / 255.0 / al[i]).to_f64() } else { 0.0 }
+            if !opaque { raw[4 * j + i] = c[4 * j + i] }
+        }
+    }
+    let p = V3 {
+        x: std.simd.f64x4.load_slice(c, 0),
+        y: std.simd.f64x4.load_slice(c, 4),
+        z: std.simd.f64x4.load_slice(c, 8),
+    }
+    let q = if is_linear(space) {
+        let lin = if opaque { p } else { each(p) { v => decode(tf, v) } }
+        each(saturated(space, m, lin, k)) { v => encode(tf, v) }
+    } else {
+        saturated(space, m, p, k)
+    }
+    let r = q.x.to_array()
+    let g = q.y.to_array()
+    let b = q.z.to_array()
+    let o: [u32; 4] = [0; 4]
+    for i in 0..4 {
+        o[i] = to_byte(b[i], al[i], raw[8 + i]) | (to_byte(g[i], al[i], raw[4 + i]) << 8) | (to_byte(r[i], al[i], raw[i]) << 16) | (px[i] & 0xff000000)
+    }
+    o
+}
+
+@inline(always) fn row(space: u32, tf: u32, k: f64, m: [f64], table: [f64], mut memo: [u64], src: [u32], mut dst: [u32]) {
+    let n = src.len()
+    let shift = 32u32 - memo.len().trailing_zeros().to_u32()
+    let miss: [u32; 260] = [0; 260]
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + BLOCK, n)
+        let count: u64 = 0
+        for i in at..end {
+            let px = src[i]
+            let e = memo[slot(px, shift)]
+            dst[i] = (e >> 32).to_u32()
+            miss[count & 255] = i.to_u32()
+            count += if (e & 0xffffffff).to_u32() == px { 0 } else { 1 }
+        }
+        let j: u64 = 0
+        while j < count {
+            let is: [u64; 4] = [0; 4]
+            let px: [u32; 4] = [0; 4]
+            for t in 0..4 {
+                is[t] = miss[std.num.min(j + t, count - 1)].to_u64()
+                px[t] = src[is[t]]
+            }
+            let o = four(space, tf, k, m, table, px)
+            for t in 0..4 {
+                dst[is[t]] = o[t]
+                memo[slot(px[t], shift)] = px[t].to_u64() | (o[t].to_u64() << 32)
+            }
+            j += 4
+        }
+        at = end
+    }
+}
+
+/// The same without the memory, for spaces that cost less than a lookup.
+@inline(always) fn row_direct(space: u32, tf: u32, k: f64, m: [f64], table: [f64], src: [u32], mut dst: [u32]) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let px: [u32; 4] = [0; 4]
+        let count = std.num.min(n - i, 4)
+        for t in 0..count { px[t] = src[i + t] }
+        let o = four(space, tf, k, m, table, px)
+        for t in 0..count { dst[i + t] = o[t] }
+        i += 4
+    }
+}
+
+/// `table`: every byte as the space wants it (linear light or not), for
+/// opaque pixels. `memo`: a power of two entries.
+@export("fx_saido_row") pub fn saido_row(space: u32, tf: u32, k: f64, m: [f64], table: [f64], mut memo: [u64], src: [u32], mut dst: [u32]) -> i32 {
+    match space {
+        1 => row_direct(1, tf, k, m, table, src, mut dst),
+        2 => row(2, tf, k, m, table, mut memo, src, mut dst),
+        3 => row_direct(3, tf, k, m, table, src, mut dst),
+        4 => row_direct(4, tf, k, m, table, src, mut dst),
+        5 => row(5, tf, k, m, table, mut memo, src, mut dst),
+        6 => row_direct(6, tf, k, m, table, src, mut dst),
+        7 => row(7, tf, k, m, table, mut memo, src, mut dst),
+        8 => row_direct(8, tf, k, m, table, src, mut dst),
+        9 => row_direct(9, tf, k, m, table, src, mut dst),
+        10 => row_direct(10, tf, k, m, table, src, mut dst),
+        11 => row_direct(11, tf, k, m, table, src, mut dst),
+        12 => row_direct(12, tf, k, m, table, src, mut dst),
+        13 => row_direct(13, tf, k, m, table, src, mut dst),
+        14 => row_direct(14, tf, k, m, table, src, mut dst),
+        15 => row(15, tf, k, m, table, mut memo, src, mut dst),
+        16 => row(16, tf, k, m, table, mut memo, src, mut dst),
+        17 => row(17, tf, k, m, table, mut memo, src, mut dst),
+        18 => row(18, tf, k, m, table, mut memo, src, mut dst),
+        19 => row(19, tf, k, m, table, mut memo, src, mut dst),
+        20 => row(20, tf, k, m, table, mut memo, src, mut dst),
+        21 => row(21, tf, k, m, table, mut memo, src, mut dst),
+        22 => row(22, tf, k, m, table, mut memo, src, mut dst),
+        23 => row(23, tf, k, m, table, mut memo, src, mut dst),
+        24 => row(24, tf, k, m, table, mut memo, src, mut dst),
+        _ => row_direct(25, tf, k, m, table, src, mut dst),
+    }
+    0
+}
+
+/// Factor 1: decoding and encoding keep every pixel, except that transparent
+/// ones become 0.
+@export("fx_saido_same") pub fn saido_same(src: [u32], mut dst: [u32]) -> i32 {
+    for i in 0..src.len() { dst[i] = if src[i] >> 24 == 0 { 0 } else { src[i] } }
+    0
+}

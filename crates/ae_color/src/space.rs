@@ -80,31 +80,31 @@ pub enum Space {
 
 // ---------------------------------------------------------------- matrices
 
-const YIQ: Mat3 = [
+pub(crate) const YIQ: Mat3 = [
     [0.299, 0.587, 0.114],
     [0.5959, -0.2746, -0.3213],
     [0.2115, -0.5227, 0.3112],
 ];
-const YUV: Mat3 = luma_chroma(0.299, 0.114, 0.436, 0.615);
-const YDBDR: Mat3 = luma_chroma(0.299, 0.114, 1.333, -1.333);
-const YCBCR601: Mat3 = luma_chroma(0.299, 0.114, 0.5, 0.5);
-const YCBCR709: Mat3 = luma_chroma(0.2126, 0.0722, 0.5, 0.5);
-const YCBCR2020: Mat3 = luma_chroma(0.2627, 0.0593, 0.5, 0.5);
-const YCOCG: Mat3 = [[0.25, 0.5, 0.25], [0.5, 0.0, -0.5], [-0.25, 0.5, -0.25]];
+pub(crate) const YUV: Mat3 = luma_chroma(0.299, 0.114, 0.436, 0.615);
+pub(crate) const YDBDR: Mat3 = luma_chroma(0.299, 0.114, 1.333, -1.333);
+pub(crate) const YCBCR601: Mat3 = luma_chroma(0.299, 0.114, 0.5, 0.5);
+pub(crate) const YCBCR709: Mat3 = luma_chroma(0.2126, 0.0722, 0.5, 0.5);
+pub(crate) const YCBCR2020: Mat3 = luma_chroma(0.2627, 0.0593, 0.5, 0.5);
+pub(crate) const YCOCG: Mat3 = [[0.25, 0.5, 0.25], [0.5, 0.0, -0.5], [-0.25, 0.5, -0.25]];
 
 /// Hunt-Pointer-Estevez, normalized to D65 (XYZ to LMS).
-const LMS_HPE: Mat3 = [
+pub(crate) const LMS_HPE: Mat3 = [
     [0.400_24, 0.707_6, -0.080_81],
     [-0.226_3, 1.165_32, 0.045_7],
     [0.0, 0.0, 0.918_22],
 ];
 /// Oklab: linear sRGB to LMS, and cube-rooted LMS to Lab.
-const OK_M1: Mat3 = [
+pub(crate) const OK_M1: Mat3 = [
     [0.412_221_470_8, 0.536_332_536_3, 0.051_445_992_9],
     [0.211_903_498_2, 0.680_699_545_1, 0.107_396_956_6],
     [0.088_302_461_9, 0.281_718_837_6, 0.629_978_700_5],
 ];
-const OK_M2: Mat3 = [
+pub(crate) const OK_M2: Mat3 = [
     [0.210_454_255_3, 0.793_617_785_0, -0.004_072_046_8],
     [1.977_998_495_1, -2.428_592_205_0, 0.450_593_709_9],
     [0.025_904_037_1, 0.782_771_766_2, -0.808_675_766_0],
@@ -127,7 +127,7 @@ const BT709_TO_2020: Mat3 = [
         0.895_595_253_247_624,
     ],
 ];
-const ICTCP_LMS: Mat3 = product(
+pub(crate) const ICTCP_LMS: Mat3 = product(
     &scaled(
         &[
             [1688.0, 2146.0, 262.0],
@@ -138,7 +138,7 @@ const ICTCP_LMS: Mat3 = product(
     ),
     &BT709_TO_2020,
 );
-const ICTCP: Mat3 = scaled(
+pub(crate) const ICTCP: Mat3 = scaled(
     &[
         [2048.0, 2048.0, 0.0],
         [6610.0, -13613.0, 7003.0],
@@ -146,12 +146,12 @@ const ICTCP: Mat3 = scaled(
     ],
     1.0 / 4096.0,
 );
-const JZ_M1: Mat3 = [
+pub(crate) const JZ_M1: Mat3 = [
     [0.414_789_72, 0.579_999, 0.014_648],
     [-0.201_51, 1.120_649, 0.053_100_8],
     [-0.016_600_8, 0.264_8, 0.668_479_9],
 ];
-const JZ_M2: Mat3 = [
+pub(crate) const JZ_M2: Mat3 = [
     [0.5, 0.5, 0.0],
     [3.524, -4.066_708, 0.542_708],
     [0.199_076, 1.096_799, -1.295_875],
@@ -159,41 +159,41 @@ const JZ_M2: Mat3 = [
 
 /// The exact inverse of RGB_TO_XYZ (the fixed `xyz_to_rgb` helper keeps its
 /// own, shorter constants).
-const XYZ_TO_RGB: Mat3 = inverse(&RGB_TO_XYZ);
-const YIQ_INV: Mat3 = inverse(&YIQ);
-const YUV_INV: Mat3 = inverse(&YUV);
-const YDBDR_INV: Mat3 = inverse(&YDBDR);
-const YCBCR601_INV: Mat3 = inverse(&YCBCR601);
-const YCBCR709_INV: Mat3 = inverse(&YCBCR709);
-const YCBCR2020_INV: Mat3 = inverse(&YCBCR2020);
-const YCOCG_INV: Mat3 = inverse(&YCOCG);
-const LMS_HPE_INV: Mat3 = inverse(&LMS_HPE);
-const OK_M1_INV: Mat3 = inverse(&OK_M1);
-const OK_M2_INV: Mat3 = inverse(&OK_M2);
-const ICTCP_LMS_INV: Mat3 = inverse(&ICTCP_LMS);
-const ICTCP_INV: Mat3 = inverse(&ICTCP);
-const JZ_M1_INV: Mat3 = inverse(&JZ_M1);
-const JZ_M2_INV: Mat3 = inverse(&JZ_M2);
+pub(crate) const XYZ_TO_RGB: Mat3 = inverse(&RGB_TO_XYZ);
+pub(crate) const YIQ_INV: Mat3 = inverse(&YIQ);
+pub(crate) const YUV_INV: Mat3 = inverse(&YUV);
+pub(crate) const YDBDR_INV: Mat3 = inverse(&YDBDR);
+pub(crate) const YCBCR601_INV: Mat3 = inverse(&YCBCR601);
+pub(crate) const YCBCR709_INV: Mat3 = inverse(&YCBCR709);
+pub(crate) const YCBCR2020_INV: Mat3 = inverse(&YCBCR2020);
+pub(crate) const YCOCG_INV: Mat3 = inverse(&YCOCG);
+pub(crate) const LMS_HPE_INV: Mat3 = inverse(&LMS_HPE);
+pub(crate) const OK_M1_INV: Mat3 = inverse(&OK_M1);
+pub(crate) const OK_M2_INV: Mat3 = inverse(&OK_M2);
+pub(crate) const ICTCP_LMS_INV: Mat3 = inverse(&ICTCP_LMS);
+pub(crate) const ICTCP_INV: Mat3 = inverse(&ICTCP);
+pub(crate) const JZ_M1_INV: Mat3 = inverse(&JZ_M1);
+pub(crate) const JZ_M2_INV: Mat3 = inverse(&JZ_M2);
 
 /// RGB 1.0 in cd/m² for the absolute spaces (BT.2408 HDR reference white).
 pub const REFERENCE_WHITE_NITS: f64 = 203.0;
-const JZ_B: f64 = 1.15;
-const JZ_G: f64 = 0.66;
-const JZ_D: f64 = -0.56;
-const JZ_D0: f64 = 1.629_549_953_282_156_6e-11;
-const JZ_P: f64 = 1.7 * 2523.0 / 32.0;
+pub(crate) const JZ_B: f64 = 1.15;
+pub(crate) const JZ_G: f64 = 0.66;
+pub(crate) const JZ_D: f64 = -0.56;
+pub(crate) const JZ_D0: f64 = 1.629_549_953_282_156_6e-11;
+pub(crate) const JZ_P: f64 = 1.7 * 2523.0 / 32.0;
 
 /// u', v' of the white point.
-const WHITE_UV: [f64; 2] = {
+pub(crate) const WHITE_UV: [f64; 2] = {
     let d = WHITE[0] + 15.0 * WHITE[1] + 3.0 * WHITE[2];
     [4.0 * WHITE[0] / d, 9.0 * WHITE[1] / d]
 };
 /// x, y of the white point.
-const WHITE_XY: [f64; 2] = {
+pub(crate) const WHITE_XY: [f64; 2] = {
     let s = WHITE[0] + WHITE[1] + WHITE[2];
     [WHITE[0] / s, WHITE[1] / s]
 };
-const WHITE_LMS: [f64; 3] = {
+pub(crate) const WHITE_LMS: [f64; 3] = {
     let m = LMS_HPE;
     [
         m[0][0] * WHITE[0] + m[0][1] * WHITE[1] + m[0][2] * WHITE[2],
@@ -214,9 +214,9 @@ fn xyz_to_rgb(xyz: [f64; 3]) -> [f64; 3] {
     mul(&XYZ_TO_RGB, xyz)
 }
 
-const DELTA: f64 = 6.0 / 29.0;
-const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
-const SQRT3_2: f64 = 0.866_025_403_784_438_6;
+pub(crate) const DELTA: f64 = 6.0 / 29.0;
+pub(crate) const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
+pub(crate) const SQRT3_2: f64 = 0.866_025_403_784_438_6;
 
 /// Cube root of `x > 0`: Halley's method (cubic convergence) from a
 /// bit-level first guess, three steps (one division each) to full
@@ -526,7 +526,7 @@ fn scale_saturation(s: f64, k: f64) -> f64 {
 /// Chromaticities of the spectral locus at 700, 520 and 380 nm (CIE 1931
 /// 2°). The locus is convex, so the triangle they span holds only real
 /// colours, and its y stays above 0.005 (xyY divides by y).
-const SPECTRAL_TRIANGLE: [[f64; 2]; 3] = [[0.7347, 0.2653], [0.0743, 0.8338], [0.1741, 0.0050]];
+pub(crate) const SPECTRAL_TRIANGLE: [[f64; 2]; 3] = [[0.7347, 0.2653], [0.0743, 0.8338], [0.1741, 0.0050]];
 
 /// The largest `t >= 0` for which `WHITE_XY + t d` is inside
 /// [`SPECTRAL_TRIANGLE`] (infinite for d = 0).

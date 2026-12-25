@@ -21,8 +21,8 @@ pub enum Transfer {
 }
 
 /// BT.2020 precise constants of the BT.709 curve.
-const REC_ALPHA: f64 = 1.099_296_826_809_44;
-const REC_BETA: f64 = 0.018_053_968_510_807;
+pub(crate) const REC_ALPHA: f64 = 1.099_296_826_809_44;
+pub(crate) const REC_BETA: f64 = 0.018_053_968_510_807;
 
 impl Transfer {
     pub const ALL: [Transfer; 5] = [
@@ -157,11 +157,11 @@ impl DecodeCache {
 }
 
 /// SMPTE ST 2084 (PQ) constants.
-const PQ_M1: f64 = 2610.0 / 16384.0;
-const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
-const PQ_C1: f64 = 3424.0 / 4096.0;
-const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
-const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+pub(crate) const PQ_M1: f64 = 2610.0 / 16384.0;
+pub(crate) const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+pub(crate) const PQ_C1: f64 = 3424.0 / 4096.0;
+pub(crate) const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+pub(crate) const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
 /// PQ inverse EOTF with exponent `m2`: linear `y` (1 = 10000 cd/m²) to the
 /// signal. Odd extension for negative `y`.

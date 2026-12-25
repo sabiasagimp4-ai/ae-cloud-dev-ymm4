@@ -266,7 +266,15 @@ unsafe fn process_inner(
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     let settings = settings_from(params, params_len);
-    let decoded = match format {
+    let apart = in_ptr as usize + in_len <= out_ptr as usize
+        || out_ptr as usize + out_len <= in_ptr as usize;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
+        // SAFETY: the caller guarantees the buffer, which is not `input`.
+        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        effect::render_bgra8(settings, (input, in_stride), (output, out_stride), w);
+        return ONMK_OK;
+    }
+    let mut image = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {
             // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
@@ -277,15 +285,15 @@ unsafe fn process_inner(
             decode_rgba32f(floats, in_stride / 4, w, h)
         }
     };
-    let rendered = effect::render(settings, &decoded);
+    effect::render_in_place(settings, &mut image, effect::workers(w, h));
     // SAFETY: same guarantee as the input buffer.
     let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
     match format {
-        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
+        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&image, output, out_stride),
         _ => {
             // SAFETY: same alignment contract as the input side.
             let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-            encode_rgba32f(&rendered, floats, out_stride / 4);
+            encode_rgba32f(&image, floats, out_stride / 4);
         }
     }
     ONMK_OK

@@ -1,0 +1,449 @@
+namespace sa_saido
+
+// Four colours at once: `ae_color::Space::{from_rgb_and_linear, saturate,
+// to_rgb}` in one step. Same operations in the same order as the scalar code;
+// branches become selections.
+
+@derive(Copy) struct V3 { x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4> }
+
+@inline(always) fn s4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) fn sel(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+@inline(always) fn max4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { sel(a > b, a, b) }
+@inline(always) fn min4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { sel(a < b, a, b) }
+@inline(always) fn abs4(v: simd<f64, 4>) -> simd<f64, 4> { sel(v < s4(0.0), s4(0.0) - v, v) }
+@inline(always) fn sign_of(v: simd<f64, 4>, r: simd<f64, 4>) -> simd<f64, 4> { sel(v < s4(0.0), -r, r) }
+@inline(always) fn sqrt4(v: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.sqrt(v) }
+@inline(always) fn whole(v: simd<f64, 4>) -> simd<f64, 4> { (v + s4(6755399441055744.0)) - s4(6755399441055744.0) }
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> { let t = whole(v); sel(t > v, t - s4(1.0), t) }
+
+/// The matrix at `at` times `v`.
+@inline(always) fn mul(m: [f64], at: u64, v: V3) -> V3 {
+    let k = m[at..at + 9]
+    V3 {
+        x: s4(k[0]) * v.x + s4(k[1]) * v.y + s4(k[2]) * v.z,
+        y: s4(k[3]) * v.x + s4(k[4]) * v.y + s4(k[5]) * v.z,
+        z: s4(k[6]) * v.x + s4(k[7]) * v.y + s4(k[8]) * v.z,
+    }
+}
+
+const WX: f64 = 0.95047
+const WY: f64 = 1.0000001
+const WZ: f64 = 1.08883
+const DELTA: f64 = 6.0 / 29.0
+const PI: f64 = 3.141592653589793
+const HALF_PI: f64 = 1.5707963267948966
+const DEG: f64 = 180.0 / PI
+const RAD: f64 = PI / 180.0
+
+/// Cube root of x > 0 by three of Halley's steps.
+@inline(always) @overflow(wrap) fn cbrt(x: simd<f64, 4>) -> simd<f64, 4> {
+    let a = x.to_array()
+    let g: [f64; 4] = [0.0; 4]
+    for i in 0..4 { g[i] = std.f64.from_bits(a[i].to_bits() / 3u64 + 0x2A9F78937_82DA1CEu64) }
+    let y = std.simd.f64x4.from_array(g)
+    for _i in 0..3 {
+        let y3 = y * y * y
+        y = y * ((y3 + s4(2.0) * x) / (s4(2.0) * y3 + x))
+    }
+    y
+}
+
+@inline(always) fn cbrt_signed(x: simd<f64, 4>) -> simd<f64, 4> {
+    let some = abs4(x) > s4(0.0)
+    sel(some, sign_of(x, cbrt(sel(some, abs4(x), s4(1.0)))), s4(0.0))
+}
+
+@inline(always) fn lab_f(t: simd<f64, 4>) -> simd<f64, 4> {
+    let curve = t > s4(DELTA * DELTA * DELTA)
+    sel(curve, cbrt(sel(curve, t, s4(1.0))), t / s4(3.0 * DELTA * DELTA) + s4(4.0 / 29.0))
+}
+
+@inline(always) fn lab_f_inv(f: simd<f64, 4>) -> simd<f64, 4> {
+    sel(f > s4(DELTA), f * f * f, s4(3.0 * DELTA * DELTA) * (f - s4(4.0 / 29.0)))
+}
+
+@inline(always) fn each(v: V3, f: simd<f64, 4> -> simd<f64, 4>) -> V3 {
+    let a: [simd<f64, 4>; 3] = [v.x, v.y, v.z]
+    for i in 0..3 { a[i] = f(a[i]) }
+    V3 { x: a[0], y: a[1], z: a[2] }
+}
+
+// ------------------------------------------------------------------- angles
+
+const ATAN: [f64; 13] = [1.0, -1.0 / 3.0, 1.0 / 5.0, -1.0 / 7.0, 1.0 / 9.0, -1.0 / 11.0, 1.0 / 13.0,
+    -1.0 / 15.0, 1.0 / 17.0, -1.0 / 19.0, 1.0 / 21.0, -1.0 / 23.0, 1.0 / 25.0]
+
+fn series(offset: u64) -> [f64; 10] {
+    let c: [f64; 10] = [0.0; 10]
+    for n in 0..10 {
+        let f: f64 = 1.0
+        let i: u64 = 2
+        while i <= 2 * n + offset {
+            f = f * i.to_f64()
+            i += 1
+        }
+        c[n] = if n % 2 == 0 { 1.0 / f } else { -1.0 / f }
+    }
+    c
+}
+
+const SIN: [f64; 10] = series(1)
+const COS: [f64; 10] = series(0)
+
+@inline(always) fn halve(x: simd<f64, 4>) -> simd<f64, 4> { x / (s4(1.0) + sqrt4(s4(1.0) + x * x)) }
+
+/// atan2, 0 where both are 0.
+@inline(always) fn atan2(y: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = s4(0.0)
+    let flat = abs4(y) <= abs4(x)
+    let den = sel(flat, x, y)
+    let none = den == zero
+    let q = halve(halve(sel(flat, y, x) / sel(none, s4(1.0), den)))
+    let q2 = q * q
+    let p = s4(ATAN[12])
+    let i: u64 = 12
+    while i > 0 {
+        i -= 1
+        p = s4(ATAN[i]) + q2 * p
+    }
+    let a = s4(4.0) * q * p
+    let a = sel(flat, a, -a)
+    let up = sel(flat, sel(y >= zero, s4(PI), s4(-PI)), sel(y > zero, s4(HALF_PI), s4(-HALF_PI)))
+    let v = sel(flat, sel(x > zero, a, a + up), a + up)
+    sel(none, zero, v)
+}
+
+@inline(always) fn sin_cos(x: simd<f64, 4>) -> V3 {
+    let k = whole(x * s4(0.6366197723675814))
+    let r = (x - k * s4(HALF_PI)) - k * s4(6.123233995736766e-17)
+    let r2 = r * r
+    let s = s4(SIN[9])
+    let c = s4(COS[9])
+    let i: u64 = 9
+    while i > 0 {
+        i -= 1
+        s = s4(SIN[i]) + r2 * s
+        c = s4(COS[i]) + r2 * c
+    }
+    s = r * s
+    // k = 4 floor(k / 4) + q
+    let q = k - s4(4.0) * floor4(k * s4(0.25))
+    let odd = (q == s4(1.0)) | (q == s4(3.0))
+    let a = sel(odd, c, s)
+    let b = sel(odd, s, c)
+    V3 { x: sel(q >= s4(2.0), -a, a), y: sel((q == s4(1.0)) | (q == s4(2.0)), -b, b), z: q }
+}
+
+/// An angle of (-360, 360] degrees into [0, 360).
+@inline(always) fn wrap(h: simd<f64, 4>) -> simd<f64, 4> {
+    let h = sel(h < s4(0.0), h + s4(360.0), h)
+    sel(h >= s4(360.0), s4(0.0), h)
+}
+
+/// Chroma times `k`, at the same angle (through degrees, like the LCh spaces).
+@inline(always) fn polar(v: V3, k: f64) -> V3 {
+    let c = max4(sqrt4(v.y * v.y + v.z * v.z) * s4(k), s4(0.0))
+    let h = wrap(atan2(v.z, v.y) * s4(DEG))
+    let t = sin_cos(h * s4(RAD))
+    V3 { x: v.x, y: c * t.y, z: c * t.x }
+}
+
+// --------------------------------------------------------------- hue spaces
+
+@inline(always) fn scale_saturation(s: simd<f64, 4>, k: f64) -> simd<f64, 4> {
+    let t = s * s4(k)
+    if k > 1.0 { min4(t, max4(s, s4(1.0))) } else { t }
+}
+
+/// Colours of hue `h` (degrees), chroma `c` above the minimum `m`.
+@inline(always) fn hex_rgb(h: simd<f64, 4>, c: simd<f64, 4>, m: simd<f64, 4>) -> V3 {
+    let hp = h / s4(60.0)
+    let x = c * (s4(1.0) - abs4((hp - s4(2.0) * floor4(hp * s4(0.5))) - s4(1.0)))
+    let k = floor4(hp)
+    let zero = s4(0.0)
+    let is0 = k == zero
+    let is1 = k == s4(1.0)
+    let is2 = k == s4(2.0)
+    let is3 = k == s4(3.0)
+    let is4 = k == s4(4.0)
+    let is5 = k >= s4(5.0)
+    V3 {
+        x: sel(is0 | is5, c, sel(is1 | is4, x, zero)) + m,
+        y: sel(is1 | is2, c, sel(is0 | is3, x, zero)) + m,
+        z: sel(is3 | is4, c, sel(is2 | is5, x, zero)) + m,
+    }
+}
+
+/// `kind`: 0 HSV, 1 HSL, 2 HWB.
+@inline(always) fn hexagonal(kind: u32, p: V3, k: f64) -> V3 {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let max = max4(max4(p.x, p.y), p.z)
+    let min = min4(min4(p.x, p.y), p.z)
+    let c = max - min
+    let some = c > zero
+    let d = sel(some, c, one)
+    let is_r = max == p.x
+    let is_g = max == p.y
+    // `t + 0` only turns -0 into 0, which gives the same colour.
+    let t = sel(is_r, p.y - p.z, sel(is_g, p.z - p.x, p.x - p.y)) / d + sel(is_r, zero, sel(is_g, s4(2.0), s4(4.0)))
+    let h = wrap(sel(some, s4(60.0) * t, zero))
+    if kind == 0 {
+        let lit = max > zero
+        let s = scale_saturation(sel(lit, c / sel(lit, max, one), zero), k)
+        let ch = max * s
+        return hex_rgb(h, ch, max - ch)
+    }
+    if kind == 1 {
+        let l = s4(0.5) * (max + min)
+        let room = one - abs4(s4(2.0) * l - one)
+        let wide = room > s4(1e-12)
+        let s = scale_saturation(sel(wide, c / sel(wide, room, one), zero), k)
+        let ch = room * s
+        return hex_rgb(h, ch, l - s4(0.5) * ch)
+    }
+    let b = one - max
+    let chroma = one - min - b
+    let t2 = chroma * s4(k)
+    let t3 = if k > 1.0 { min4(t2, max4(chroma, one - b)) } else { t2 }
+    let w = sel(chroma > zero, one - b - t3, min)
+    let sum = w + b
+    let positive = sum > zero
+    let gray = sel(positive, w / sel(positive, sum, one), zero)
+    let o = hex_rgb(h, one - w - b, w)
+    let full = sum >= one
+    V3 { x: sel(full, gray, o.x), y: sel(full, gray, o.y), z: sel(full, gray, o.z) }
+}
+
+@inline(always) fn hsi(p: V3, k: f64) -> V3 {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let i = (p.x + p.y + p.z) / s4(3.0)
+    let min = min4(min4(p.x, p.y), p.z)
+    let lit = i > zero
+    let s = sel(lit, one - min / sel(lit, i, one), zero)
+    let a = wrap(atan2(s4(0.8660254037844386) * (p.y - p.z), p.x - s4(0.5) * (p.y + p.z)) * s4(DEG))
+    let h = sel(s > zero, a, zero)
+    let s = scale_saturation(s, k)
+    let first = h < s4(120.0)
+    let second = h < s4(240.0)
+    let hr = sel(first, h, sel(second, h - s4(120.0), h - s4(240.0)))
+    let low = i * (one - s)
+    let high = i * (one + s * sin_cos(hr * s4(RAD)).y / sin_cos((s4(60.0) - hr) * s4(RAD)).y)
+    let third = s4(3.0) * i - low - high
+    V3 {
+        x: sel(first, high, sel(second, low, third)),
+        y: sel(first, third, sel(second, high, low)),
+        z: sel(first, low, sel(second, third, high)),
+    }
+}
+
+// --------------------------------------------------------- CIE and the like
+
+@inline(always) fn towards(v: V3, a: V3, k: f64) -> V3 {
+    V3 { x: a.x + s4(k) * (v.x - a.x), y: a.y + s4(k) * (v.y - a.y), z: a.z + s4(k) * (v.z - a.z) }
+}
+
+@inline(always) fn chroma(v: V3, k: f64, round: bool) -> V3 {
+    if round { polar(v, k) } else { V3 { x: v.x, y: v.y * s4(k), z: v.z * s4(k) } }
+}
+
+@inline(always) fn lab(p: V3, k: f64, round: bool) -> V3 {
+    let fx = lab_f(p.x / s4(WX))
+    let fy = lab_f(p.y / s4(WY))
+    let fz = lab_f(p.z / s4(WZ))
+    let c = chroma(V3 { x: s4(116.0) * fy - s4(16.0), y: s4(500.0) * (fx - fy), z: s4(200.0) * (fy - fz) }, k, round)
+    let gy = (c.x + s4(16.0)) / s4(116.0)
+    V3 {
+        x: lab_f_inv(gy + c.y / s4(500.0)) * s4(WX),
+        y: lab_f_inv(gy) * s4(WY),
+        z: lab_f_inv(gy - c.z / s4(200.0)) * s4(WZ),
+    }
+}
+
+const WD: f64 = WX + 15.0 * WY + 3.0 * WZ
+const WU: f64 = 4.0 * WX / WD
+const WV: f64 = 9.0 * WY / WD
+
+@inline(always) fn luv(p: V3, k: f64, round: bool) -> V3 {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let l = s4(116.0) * lab_f(p.y / s4(WY)) - s4(16.0)
+    let d = p.x + s4(15.0) * p.y + s4(3.0) * p.z
+    let none = d == zero
+    let e = sel(none, one, d)
+    let u = sel(none, s4(WU), s4(4.0) * p.x / e)
+    let v = sel(none, s4(WV), s4(9.0) * p.y / e)
+    let c = chroma(V3 { x: l, y: s4(13.0) * l * (u - s4(WU)), z: s4(13.0) * l * (v - s4(WV)) }, k, round)
+    let y = lab_f_inv((c.x + s4(16.0)) / s4(116.0)) * s4(WY)
+    let dark = c.x == zero
+    let l13 = sel(dark, one, s4(13.0) * c.x)
+    let up = c.y / l13 + s4(WU)
+    let vp = c.z / l13 + s4(WV)
+    let black = dark | (vp == zero)
+    let v4 = sel(black, one, s4(4.0) * vp)
+    V3 {
+        x: sel(black, zero, y * s4(9.0) * up / v4),
+        y: y,
+        z: sel(black, zero, y * (s4(12.0) - s4(3.0) * up - s4(20.0) * vp) / v4),
+    }
+}
+
+const WS: f64 = WX + WY + WZ
+const WCX: f64 = WX / WS
+const WCY: f64 = WY / WS
+
+/// How far along (dx, dy) from the white point the edge p -> q lies.
+@inline(always) fn edge(t: simd<f64, 4>, px: f64, py: f64, qx: f64, qy: f64, dx: simd<f64, 4>, dy: simd<f64, 4>) -> simd<f64, 4> {
+    let nx = -(qy - py)
+    let ny = qx - px
+    let nd = s4(nx) * dx + s4(ny) * dy
+    let out = nd < s4(0.0)
+    let inside = s4(nx * (WCX - px) + ny * (WCY - py))
+    sel(out, min4(t, inside / sel(out, -nd, s4(1.0))), t)
+}
+
+@inline(always) fn xyy(p: V3, k: f64) -> V3 {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let s = p.x + p.y + p.z
+    let none = s == zero
+    let e = sel(none, one, s)
+    let dx = sel(none, s4(WCX), p.x / e) - s4(WCX)
+    let dy = sel(none, s4(WCY), p.y / e) - s4(WCY)
+    let kk = s4(k)
+    if k > 1.0 {
+        let t = s4(1.0 / 0.0)
+        t = edge(t, 0.7347, 0.2653, 0.0743, 0.8338, dx, dy)
+        t = edge(t, 0.0743, 0.8338, 0.1741, 0.0050, dx, dy)
+        t = edge(t, 0.1741, 0.0050, 0.7347, 0.2653, dx, dy)
+        kk = min4(kk, max4(t, one))
+    }
+    let x = s4(WCX) + kk * dx
+    let y = s4(WCY) + kk * dy
+    let flat = y == zero
+    let f = sel(flat, one, y)
+    V3 { x: sel(flat, zero, x * p.y / f), y: p.y, z: sel(flat, zero, (one - x - y) * p.y / f) }
+}
+
+const PQ_M1: f64 = 2610.0 / 16384.0
+const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0
+const PQ_C1: f64 = 3424.0 / 4096.0
+const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0
+const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0
+const JZ_P: f64 = 1.7 * 2523.0 / 32.0
+const NITS: f64 = 203.0
+
+@inline(always) fn pq_encode(y: simd<f64, 4>, m2: f64) -> simd<f64, 4> {
+    let p = shared.pow4(abs4(y), PQ_M1)
+    sign_of(y, shared.pow4((s4(PQ_C1) + s4(PQ_C2) * p) / (s4(1.0) + s4(PQ_C3) * p), m2))
+}
+
+@inline(always) fn pq_decode(e: simd<f64, 4>, m2: f64) -> simd<f64, 4> {
+    let p = shared.pow4(abs4(e), 1.0 / m2)
+    let q = max4(max4(p - s4(PQ_C1), s4(0.0)) / (s4(PQ_C2) - s4(PQ_C3) * p), s4(0.0))
+    sign_of(e, shared.pow4(q, 1.0 / PQ_M1))
+}
+
+const JZ_B: f64 = 1.15
+const JZ_G: f64 = 0.66
+const JZ_D: f64 = -0.56
+const JZ_D0: f64 = 1.6295499532821566e-11
+
+@inline(always) fn jzazbz(m: [f64], p: V3, k: f64) -> V3 {
+    let x = p.x * s4(NITS)
+    let y = p.y * s4(NITS)
+    let z = p.z * s4(NITS)
+    let xp = s4(JZ_B) * x - s4(JZ_B - 1.0) * z
+    let yp = s4(JZ_G) * y - s4(JZ_G - 1.0) * x
+    let lms = each(mul(m, 18, V3 { x: xp, y: yp, z: z })) { c => pq_encode(c / s4(10000.0), JZ_P) }
+    let i = mul(m, 36, lms)
+    let jz = s4(1.0 + JZ_D) * i.x / (s4(1.0) + s4(JZ_D) * i.x) - s4(JZ_D0)
+    let j = jz + s4(JZ_D0)
+    let iz = j / (s4(1.0 + JZ_D) - s4(JZ_D) * j)
+    let l = each(mul(m, 45, V3 { x: iz, y: i.y * s4(k), z: i.z * s4(k) })) { c => pq_decode(c, JZ_P) * s4(10000.0) }
+    let q = mul(m, 27, l)
+    let ox = (q.x + s4(JZ_B - 1.0) * q.z) / s4(JZ_B)
+    let oy = (q.y + s4(JZ_G - 1.0) * ox) / s4(JZ_G)
+    V3 { x: ox / s4(NITS), y: oy / s4(NITS), z: q.z / s4(NITS) }
+}
+
+@inline(always) fn grey(v: V3, k: f64) -> V3 {
+    let m = (v.x + v.y + v.z) / s4(3.0)
+    towards(v, V3 { x: m, y: m, z: m }, k)
+}
+
+/// One step for the space with popup number `space`. `m` holds its matrices:
+/// into the space at 0 (18, 36), back at 9 (27, 45).
+@inline(always) fn saturated(space: u32, m: [f64], p: V3, k: f64) -> V3 {
+    if space == 3 { return hexagonal(0, p, k) }
+    if space == 6 { return hexagonal(1, p, k) }
+    if space == 8 { return hexagonal(2, p, k) }
+    if space == 7 { return hsi(p, k) }
+    if space == 4 || space == 24 { return grey(p, k) }
+    if space == 25 {
+        let one = s4(1.0)
+        let c = grey(V3 { x: one - p.x, y: one - p.y, z: one - p.z }, k)
+        return V3 { x: one - c.x, y: one - c.y, z: one - c.z }
+    }
+    let v = mul(m, 0, p)
+    let w = if space == 2 { lab(v, k, false) }
+    else if space == 16 { lab(v, k, true) }
+    else if space == 17 { luv(v, k, false) }
+    else if space == 18 { luv(v, k, true) }
+    else if space == 15 { xyy(v, k) }
+    else if space == 5 {
+        let t = v.y / s4(WY)
+        towards(v, V3 { x: s4(WX) * t, y: v.y, z: s4(WZ) * t }, k)
+    } else if space == 19 || space == 20 {
+        let c = chroma(mul(m, 18, each(v) { c => cbrt_signed(c) }), k, space == 20)
+        each(mul(m, 27, c)) { c => c * c * c }
+    } else if space == 21 {
+        let c = mul(m, 18, v)
+        let wh = V3 {
+            x: s4(m[18] * WX + m[19] * WY + m[20] * WZ),
+            y: s4(m[21] * WX + m[22] * WY + m[23] * WZ),
+            z: s4(m[24] * WX + m[25] * WY + m[26] * WZ),
+        }
+        let t = (c.x + c.y + c.z) / (wh.x + wh.y + wh.z)
+        mul(m, 27, towards(c, V3 { x: wh.x * t, y: wh.y * t, z: wh.z * t }, k))
+    } else if space == 22 {
+        let c = chroma(mul(m, 18, each(v) { c => pq_encode(c * s4(NITS / 10000.0), PQ_M2) }), k, false)
+        each(mul(m, 27, c)) { c => pq_decode(c, PQ_M2) * s4(10000.0 / NITS) }
+    } else if space == 23 { jzazbz(m, v, k) }
+    else { V3 { x: v.x, y: v.y * s4(k), z: v.z * s4(k) } }
+    mul(m, 9, w)
+}
+
+// ----------------------------------------------------------------- transfer
+
+const REC_ALPHA: f64 = 1.09929682680944
+const REC_BETA: f64 = 0.018053968510807
+
+/// `tf`: 1 sRGB, 2 linear, 3 Rec. 709, 4 gamma 2.2, 5 gamma 2.4.
+@inline(always) fn curve(low: simd<bool, 4>, line: simd<f64, 4>, a: simd<f64, 4>, y: f64, k: f64, d: f64) -> simd<f64, 4> {
+    sel(low, line, s4(k) * shared.pow4(sel(low, s4(1.0), a), y) - s4(d))
+}
+
+@inline(always) fn encode(tf: u32, l: simd<f64, 4>) -> simd<f64, 4> {
+    if tf == 2 { return l }
+    let a = abs4(l)
+    sign_of(l, if tf == 1 { curve(a <= s4(0.0031308), a * s4(12.92), a, 1.0 / 2.4, 1.055, 0.055) }
+    else if tf == 3 { curve(a < s4(REC_BETA), a * s4(4.5), a, 0.45, REC_ALPHA, REC_ALPHA - 1.0) }
+    else if tf == 4 { shared.pow4(a, 1.0 / 2.2) }
+    else { shared.pow4(a, 1.0 / 2.4) })
+}
+
+@inline(always) fn decode(tf: u32, v: simd<f64, 4>) -> simd<f64, 4> {
+    if tf == 2 { return v }
+    let a = abs4(v)
+    if tf == 1 {
+        let low = a <= s4(0.04045)
+        return sign_of(v, sel(low, a / s4(12.92), shared.pow4(sel(low, s4(1.0), (a + s4(0.055)) / s4(1.055)), 2.4)))
+    }
+    if tf == 3 {
+        let low = a < s4(4.5 * REC_BETA)
+        return sign_of(v, sel(low, a / s4(4.5), shared.pow4(sel(low, s4(1.0), (a + s4(REC_ALPHA - 1.0)) / s4(REC_ALPHA)), 1.0 / 0.45)))
+    }
+    sign_of(v, shared.pow4(a, if tf == 4 { 2.2 } else { 2.4 }))
+}

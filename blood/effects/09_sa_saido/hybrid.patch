@@ -1,0 +1,151 @@
+diff --git a/crates/ae_color/src/space.rs b/crates/ae_color/src/space.rs
+index ce680dc..bc73f99 100644
+--- a/crates/ae_color/src/space.rs
++++ b/crates/ae_color/src/space.rs
+@@ -831,6 +831,32 @@ impl Space {
+     }
+ }
+ 
++/// The space's matrices for the Blood kernel: into it at 0 (18, 36), back at
++/// 9 (27, 45).
++pub fn matrices(space: Space) -> [f64; 54] {
++    let xyz = (RGB_TO_XYZ, XYZ_TO_RGB);
++    let id = RGB_TO_XYZ;
++    let [a, b, c, d, e, f] = match space {
++        Space::Yiq => [YIQ, YIQ_INV, id, id, id, id],
++        Space::Yuv => [YUV, YUV_INV, id, id, id, id],
++        Space::YDbDr => [YDBDR, YDBDR_INV, id, id, id, id],
++        Space::YCbCr601 => [YCBCR601, YCBCR601_INV, id, id, id, id],
++        Space::YCbCr709 => [YCBCR709, YCBCR709_INV, id, id, id, id],
++        Space::YCbCr2020 => [YCBCR2020, YCBCR2020_INV, id, id, id, id],
++        Space::YCoCg => [YCOCG, YCOCG_INV, id, id, id, id],
++        Space::Oklab | Space::Oklch => [OK_M1, OK_M1_INV, OK_M2, OK_M2_INV, id, id],
++        Space::Lms => [xyz.0, xyz.1, LMS_HPE, LMS_HPE_INV, id, id],
++        Space::ICtCp => [ICTCP_LMS, ICTCP_LMS_INV, ICTCP, ICTCP_INV, id, id],
++        Space::Jzazbz => [xyz.0, xyz.1, JZ_M1, JZ_M1_INV, JZ_M2, JZ_M2_INV],
++        _ => [xyz.0, xyz.1, id, id, id, id],
++    };
++    let mut out = [0.0; 54];
++    for (i, v) in [a, b, c, d, e, f].iter().flatten().flatten().enumerate() {
++        out[i] = *v;
++    }
++    out
++}
++
+ /// Converts `v` from one space to another (through stored RGB encoded with
+ /// `tf`).
+ pub fn convert(v: [f64; 3], from: Space, to: Space, tf: Transfer) -> [f64; 3] {
+diff --git a/tracks/09_sa_saido/crates/sa_saido_ffi/src/lib.rs b/tracks/09_sa_saido/crates/sa_saido_ffi/src/lib.rs
+index 9ab6225..711af0b 100644
+--- a/tracks/09_sa_saido/crates/sa_saido_ffi/src/lib.rs
++++ b/tracks/09_sa_saido/crates/sa_saido_ffi/src/lib.rs
+@@ -266,6 +266,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: the caller guarantees the buffer, which is not `input`.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs b/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
+index 7866f00..5c67deb 100644
+--- a/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
++++ b/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
+@@ -286,6 +286,90 @@ pub fn render_with_workers(
+     Image::new(region.width, region.height, out)
+ }
+ 
++#[link(name = "blood_sa_saido")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_saido_row(
++        space: u32,
++        tf: u32,
++        k: f64,
++        m: *const f64,
++        m_len: usize,
++        table: *const f64,
++        table_len: usize,
++        memo: *mut u64,
++        memo_len: usize,
++        src: *const u32,
++        src_len: usize,
++        dst: *mut u32,
++        dst_len: usize,
++    ) -> i32;
++    fn fx_saido_same(src: *const u32, src_len: usize, dst: *mut u32, dst_len: usize) -> i32;
++}
++
++/// A whole premultiplied BGRA8 frame, row by row in Blood.
++pub fn render_bgra8(
++    settings: Settings,
++    input: &[u8],
++    in_stride: usize,
++    out: &mut [u8],
++    out_stride: usize,
++    w: usize,
++    h: usize,
++) {
++    let k = sanitize(
++        settings.saturation,
++        0.0,
++        MAX_SATURATION / 100.0,
++        DEFAULT_SATURATION / 100.0,
++    ) as f64;
++    let (space, tf) = (settings.space, settings.transfer);
++    let popup = SPACES.iter().position(|&s| s == space).unwrap() as u32 + 1;
++    let tf_popup = TRANSFERS.iter().position(|&s| s == tf).unwrap() as u32 + 1;
++    let m = ae_color::space::matrices(space);
++    let table: Vec<f64> = (0..256)
++        .map(|b| {
++            let v = (b as f32 / 255.0) as f64;
++            if space.is_linear_light() {
++                tf.decode(v)
++            } else {
++                v
++            }
++        })
++        .collect();
++    let workers = workers_for(w * h * 64, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    for_each_row_chunk(out, out_stride, workers, |y0, rows| {
++        let mut memo = vec![0u64; if expensive(space) && k != 1.0 { 1 << 15 } else { 1 }];
++        for (r, row) in rows.chunks_mut(out_stride).enumerate() {
++            let src = &input[(y0 + r) * in_stride..][..w * 4];
++            let dst = &mut row[..w * 4];
++            let (src, dst) = (src.as_ptr().cast::<u32>(), dst.as_mut_ptr().cast::<u32>());
++            // SAFETY: slices of the lengths given.
++            unsafe {
++                if k == 1.0 {
++                    fx_saido_same(src, w, dst, w);
++                    continue;
++                }
++                fx_saido_row(
++                    popup,
++                    tf_popup,
++                    k,
++                    m.as_ptr(),
++                    m.len(),
++                    table.as_ptr(),
++                    table.len(),
++                    memo.as_mut_ptr(),
++                    memo.len(),
++                    src,
++                    w,
++                    dst,
++                    w,
++                );
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

@@ -39,6 +39,8 @@
 pub mod matrix;
 pub mod space;
 pub mod transfer;
+#[cfg(target_arch = "x86_64")]
+pub mod x4;
 
 pub use space::{convert, saturate_rgb, Space, REFERENCE_WHITE_NITS};
 pub use transfer::{pq_decode, pq_encode, DecodeCache, Transfer};
