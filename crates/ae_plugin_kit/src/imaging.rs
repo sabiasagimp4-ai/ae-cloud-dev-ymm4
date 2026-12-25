@@ -181,6 +181,9 @@ pub fn smoothstep64(lo: f64, hi: f64, x: f64) -> f64 {
 /// `n -> n - 2`): track 25 uses that different function under the name
 /// `reflect`, and the two must never be merged.
 pub fn reflect_index(i: isize, n: usize) -> usize {
+    if (0..n as isize).contains(&i) {
+        return i as usize;
+    }
     if n <= 1 {
         return 0;
     }

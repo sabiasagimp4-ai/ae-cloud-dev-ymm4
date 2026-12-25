@@ -7,7 +7,7 @@
 
 use super::weigh::weigh_lines;
 use super::{blur_channels_h, sample_bilinear, Edge};
-use crate::parallel::for_each_row_chunk;
+use crate::parallel::{for_each_row_chunk, new_rows};
 
 /// Angle samples for a polar image of `nr` radius columns: the
 /// track's fixed count `n_theta`, thinned only when the polar
@@ -115,6 +115,66 @@ pub fn blur_theta_row<'a, const CH: usize>(
     weigh_lines(lines, kernel, out.as_flattened_mut());
 }
 
+/// Calls `f(row, a, b)` for every part of the ranges `a..b` of the rows,
+/// strip after strip of `width` columns: what neighbouring rows read stays
+/// in the cache.
+pub fn strips(ranges: &[(usize, usize)], width: usize, mut f: impl FnMut(usize, usize, usize)) {
+    let some = || ranges.iter().filter(|(a, b)| a < b);
+    let from = some().map(|r| r.0).min().unwrap_or(0) / width * width;
+    let to = some().map(|r| r.1).max().unwrap_or(0);
+    for x in (from..to).step_by(width) {
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            let (a, b) = (a.max(x), b.min(x + width));
+            if a < b {
+                f(i, a, b);
+            }
+        }
+    }
+}
+
+/// A polar image of `ranges.len()` rows and `width` columns, and one more row
+/// of zeros. `f(t0, rows)` writes the rows from `t0` on in their columns
+/// `a..b` of `ranges`; the others are 0.
+pub fn polar_image<const CH: usize>(
+    ranges: &[(usize, usize)],
+    width: usize,
+    workers: usize,
+    f: impl Fn(usize, &mut [[f32; CH]]) + Sync,
+) -> Vec<[f32; CH]> {
+    let nt = ranges.len();
+    // SAFETY: floats; every pixel is written, and `f` only writes.
+    unsafe {
+        new_rows((nt + 1) * width, width, 32, workers, |t0, rows| {
+            for (t, row) in (t0..).zip(rows.chunks_exact_mut(width)) {
+                let (a, b) = ranges.get(t).copied().unwrap_or((0, 0));
+                row[..a].fill([0.0; CH]);
+                row[b.max(a)..].fill([0.0; CH]);
+            }
+            let some = (nt - t0) * width;
+            let n = rows.len().min(some);
+            f(t0, &mut rows[..n]);
+        })
+    }
+}
+
+/// The rows of [`blur_theta`] from `t0` on, each in its columns `a..b` of
+/// `ranges`; the others are left alone.
+pub fn blur_theta_rows<const CH: usize>(
+    polar: &[[f32; CH]],
+    nr: usize,
+    nt: usize,
+    kernel: &[f32],
+    t0: usize,
+    ranges: &[(usize, usize)],
+    rows: &mut [[f32; CH]],
+) {
+    let mut lines = Vec::new();
+    strips(&ranges[..rows.len() / nr], 96, |i, a, b| {
+        let out = &mut rows[i * nr + a..i * nr + b];
+        blur_theta_row(polar, nr, nt, kernel, t0 + i, a, &mut lines, out);
+    });
+}
+
 /// Bilinear sample of a polar image at angle row `ft` (in
 /// samples, wrapping) and radius `r` (in samples, clamped to the
 /// sampled range) — the backward map.
@@ -174,6 +234,11 @@ pub fn widen(ranges: &[(usize, usize)], reach: usize) -> Vec<(usize, usize)> {
 
 /// Pixels located at once by [`Grid::locate`].
 pub const SPAN: usize = 64;
+
+/// [`Grid::unwrap_rows`] fetches the pixels of a row while this many rows
+/// before it are computed: neighbouring angles read distant pixels.
+#[cfg(target_arch = "x86_64")]
+const AHEAD: usize = 2;
 
 /// Where neighbouring pixels of a row lie in the polar image.
 pub struct Spots {
@@ -292,23 +357,75 @@ impl Grid {
             .collect()
     }
 
-    /// [`to_polar`] of `f`: angle row `t`, the columns from `from` on.
-    pub fn unwrap_row(&self, f: &[[f32; 4]], t: usize, from: usize, out: &mut [[f32; 4]]) {
-        assert!(f.len() == self.w * self.h);
+    /// [`to_polar`] of the first `CH` channels of `f`: angle row `t`, the
+    /// columns from `from` on.
+    pub fn unwrap_row<const CH: usize>(
+        &self,
+        f: &[[f32; 4]],
+        t: usize,
+        from: usize,
+        out: &mut [[f32; CH]],
+    ) {
+        assert!(f.len() == self.w * self.h && CH <= 4);
         let (cos, sin) = self.trig[t];
         #[cfg(target_arch = "x86_64")]
-        let done = if std::is_x86_feature_detected!("avx2") {
+        if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is present.
-            unsafe { avx2::unwrap_row(self, f, (cos, sin), from, out) }
-        } else {
-            0
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let done = 0;
-        for (i, px) in out.iter_mut().enumerate().skip(done) {
+            return unsafe { avx2::unwrap_row(self, f, (cos, sin), from, out) };
+        }
+        for (i, px) in out.iter_mut().enumerate() {
             let r = (from + i) as f32;
             let (x, y) = (self.cx + r * cos, self.cy + r * sin);
-            *px = sample_bilinear(f, self.w, self.h, x, y);
+            let v = sample_bilinear(f, self.w, self.h, x, y);
+            *px = std::array::from_fn(|c| v[c]);
+        }
+    }
+
+    /// [`Self::unwrap_row`] for the rows from `t0` on, each in its columns
+    /// `a..b` of `ranges`. Column `c` goes to `at(c)` of the row, which is
+    /// `stride` pixels long; the others are left alone.
+    pub fn unwrap_rows<const CH: usize>(
+        &self,
+        f: &[[f32; 4]],
+        t0: usize,
+        ranges: &[(usize, usize)],
+        rows: &mut [[f32; CH]],
+        stride: usize,
+        at: impl Fn(usize) -> usize,
+    ) {
+        strips(&ranges[..rows.len() / stride], 64, |i, a, b| {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                let t = (t0 + i + AHEAD) % self.nt;
+                // SAFETY: AVX2 is present.
+                unsafe { avx2::fetch(self, f, self.trig[t], a, b) }
+            }
+            let out = &mut rows[i * stride..][at(a)..][..b - a];
+            self.unwrap_row(f, t0 + i, a, out);
+        });
+    }
+
+    /// Calls `f(row, spots)` with the places of the pixels `x0..x0 + n` of
+    /// each of the rows. `ahead` gets the same some rows earlier, to
+    /// [`fetch`](Columns::fetch) what `f` will read.
+    pub fn walk(
+        &self,
+        x0: usize,
+        n: usize,
+        rows: std::ops::Range<usize>,
+        mut ahead: impl FnMut(usize, &Spots),
+        mut f: impl FnMut(usize, &Spots),
+    ) {
+        const N: usize = 4;
+        let mut spots: [Spots; N] = Default::default();
+        for y in rows.start..rows.end + N - 1 {
+            if y < rows.end {
+                self.locate(y, x0, n, &mut spots[y % N]);
+                ahead(y, &spots[y % N]);
+            }
+            if let Some(y) = (y + 1).checked_sub(N).filter(|&y| y >= rows.start) {
+                f(y, &spots[y % N]);
+            }
         }
     }
 
@@ -348,16 +465,29 @@ impl Grid {
     }
 }
 
-/// Columns `from..from + width` of a polar image.
+/// Brings neighbouring pixels into the cache.
+pub fn fetch_pixels(pixels: &[[f32; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in pixels.chunks(4) {
+        use std::arch::x86_64::*;
+        // SAFETY: only a hint.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = pixels;
+}
+
+/// Columns `from..from + width` of a polar image with three or four channels.
 #[derive(Clone, Copy)]
-pub struct Columns<'a> {
-    pub pixels: &'a [[f32; 4]],
+pub struct Columns<'a, const CH: usize> {
+    /// After the image there must be one more pixel if `CH` is 3.
+    pub pixels: &'a [[f32; CH]],
     pub from: usize,
     pub width: usize,
 }
 
-impl Columns<'_> {
-    /// [`sample_polar`] at spot `i`.
+impl<const CH: usize> Columns<'_, CH> {
+    /// [`sample_polar`] at spot `i`; 0 in the channels that there are not.
     #[inline]
     pub fn at(&self, s: &Spots, i: usize) -> [f32; 4] {
         let index = |t: i32, r: i32| t as usize * self.width + (r as usize - self.from);
@@ -366,10 +496,36 @@ impl Columns<'_> {
         let (p00, p01) = (p(s.t0[i], s.r0[i]), p(s.t0[i], s.r1[i]));
         let (p10, p11) = (p(s.t1[i], s.r0[i]), p(s.t1[i], s.r1[i]));
         std::array::from_fn(|c| {
+            if c >= CH {
+                return 0.0;
+            }
             let top = p00[c] * (1.0 - fr_r) + p01[c] * fr_r;
             let bot = p10[c] * (1.0 - fr_r) + p11[c] * fr_r;
             top * (1.0 - fr_t) + bot * fr_t
         })
+    }
+
+    /// Brings the pixels around the first `n` spots into the cache.
+    pub fn fetch(&self, s: &Spots, n: usize) {
+        #[cfg(target_arch = "x86_64")]
+        for i in 0..n {
+            use std::arch::x86_64::*;
+            let r = s.r0[i] as usize;
+            if r < self.from || r - self.from >= self.width {
+                continue;
+            }
+            let r = r - self.from;
+            for t in [s.t0[i], s.t1[i]] {
+                let p = self
+                    .pixels
+                    .as_ptr()
+                    .wrapping_add(t as usize * self.width + r);
+                // SAFETY: only a hint.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) };
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (s, n);
     }
 
     /// [`Self::at`] for the first `out.len()` spots.
@@ -405,13 +561,14 @@ pub mod avx2 {
         _mm256_permutevar_ps(both, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1))
     }
 
-    /// Two pixels side by side.
+    /// Two pixels side by side. With three channels the fourth value is that
+    /// of the next pixel.
     ///
     /// # Safety
-    /// Both must be inside `f`.
+    /// Both must be inside `f`, not at its end if `CH` is 3.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn load2(f: *const [f32; 4], a: i32, b: i32) -> __m256 {
+    unsafe fn load2<const CH: usize>(f: *const [f32; CH], a: i32, b: i32) -> __m256 {
         let a = _mm256_castps128_ps256(_mm_loadu_ps(f.offset(a as isize).cast()));
         _mm256_insertf128_ps::<1>(a, _mm_loadu_ps(f.offset(b as isize).cast()))
     }
@@ -429,8 +586,8 @@ pub mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn bilinear2(
-        f: *const [f32; 4],
+    unsafe fn bilinear2<const CH: usize>(
+        f: *const [f32; CH],
         at: &Corners,
         j: usize,
         fx: __m256,
@@ -457,20 +614,18 @@ pub mod avx2 {
         at
     }
 
-    /// Returns the number of pixels done.
     #[target_feature(enable = "avx2")]
-    pub(super) fn unwrap_row(
+    pub(super) fn unwrap_row<const CH: usize>(
         g: &Grid,
         f: &[[f32; 4]],
         (cos, sin): (f32, f32),
         from: usize,
-        out: &mut [[f32; 4]],
-    ) -> usize {
-        let n = out.len() / 8 * 8;
+        out: &mut [[f32; CH]],
+    ) {
         let set = |v: f32| _mm256_set1_ps(v);
         let (w1, h1) = ((g.w - 1) as i32, (g.h - 1) as i32);
         let steps = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        for (b, out) in out.chunks_exact_mut(8).enumerate() {
+        for (b, out) in out.chunks_mut(8).enumerate() {
             let i = _mm256_add_epi32(_mm256_set1_epi32((from + b * 8) as i32), steps);
             let r = _mm256_cvtepi32_ps(i);
             // The position, the pixel before it and whether there is one
@@ -491,6 +646,7 @@ pub mod avx2 {
                 _mm256_and_si256(down, width),
             );
             let (mut fxs, mut fys) = ([0.0f32; 8], [0.0f32; 8]);
+            let mut eight = [[0.0f32; 4]; 8];
             // SAFETY: the coordinates are limited to the frame, whose
             // pixels `f` holds; eight values each.
             unsafe {
@@ -499,11 +655,39 @@ pub mod avx2 {
                 for j in [0, 2, 4, 6] {
                     let (fx, fy) = (spread2(&fxs[j]), spread2(&fys[j]));
                     let v = bilinear2(f.as_ptr(), &at, j, fx, fy);
-                    _mm256_storeu_ps(out.as_mut_ptr().add(j).cast(), v);
+                    _mm256_storeu_ps(eight.as_mut_ptr().add(j).cast(), v);
                 }
             }
+            for (o, v) in out.iter_mut().zip(&eight) {
+                *o = *v.first_chunk().unwrap();
+            }
         }
-        n
+    }
+
+    /// Brings what [`unwrap_row`] reads for the columns `a..b` into the cache.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn fetch(g: &Grid, f: &[[f32; 4]], (cos, sin): (f32, f32), a: usize, b: usize) {
+        let set = |v: f32| _mm256_set1_ps(v);
+        let steps = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let width = _mm256_set1_epi32(g.w as i32);
+        for i in (a..b).step_by(8) {
+            let r = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(i as i32), steps));
+            let axis = |c: f32, d: f32, last: usize| {
+                let v = _mm256_add_ps(set(c), _mm256_mul_ps(r, set(d)));
+                let v = _mm256_min_ps(_mm256_max_ps(v, set(0.0)), set(last as f32));
+                _mm256_cvttps_epi32(v)
+            };
+            let (x, y) = (axis(g.cx, cos, g.w - 1), axis(g.cy, sin, g.h - 1));
+            let index = _mm256_add_epi32(_mm256_mullo_epi32(y, width), x);
+            let mut at = [0i32; 8];
+            // SAFETY: eight values.
+            unsafe { _mm256_storeu_si256(at.as_mut_ptr().cast(), index) };
+            for at in at {
+                let p = f.as_ptr().wrapping_add(at as usize);
+                _mm_prefetch::<_MM_HINT_T0>(p.cast());
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(g.w).cast());
+            }
+        }
     }
 
     /// May write up to the next multiple of eight spots.
@@ -559,7 +743,11 @@ pub mod avx2 {
 
     /// Returns the number of pixels done.
     #[target_feature(enable = "avx2")]
-    pub(super) fn all(columns: &Columns, s: &Spots, out: &mut [[f32; 4]]) -> usize {
+    pub(super) fn all<const CH: usize>(
+        columns: &Columns<CH>,
+        s: &Spots,
+        out: &mut [[f32; 4]],
+    ) -> usize {
         let n = out.len() / 8 * 8;
         for (i, out) in out.chunks_exact_mut(8).enumerate() {
             let eight = columns.eight(s, i * 8);
@@ -577,7 +765,7 @@ pub mod avx2 {
     /// The pixels that [`Columns::at`] reads for eight spots.
     pub struct Eight(Corners);
 
-    impl Columns<'_> {
+    impl<const CH: usize> Columns<'_, CH> {
         /// Looks up the spots `i..i + 8`.
         #[inline]
         #[target_feature(enable = "avx2")]
@@ -594,9 +782,10 @@ pub mod avx2 {
                 _mm256_sub_epi32(load(&s.r1), r0),
                 _mm256_sub_epi32(_mm256_mullo_epi32(load(&s.t1), width), row0),
             );
-            let last = _mm256_set1_epi32(self.pixels.len() as i32 - 1);
+            let last = self.pixels.len() as i32 - if CH == 4 { 1 } else { 2 };
+            let last = _mm256_set1_epi32(last);
             // Unsigned, so that a negative index fails too.
-            let ok = at.iter().fold(true, |ok, v| {
+            let ok = at.iter().fold(CH >= 3 && self.pixels.len() > 1, |ok, v| {
                 // SAFETY: eight values.
                 let v = unsafe { _mm256_loadu_si256(v.as_ptr().cast()) };
                 let in_range = _mm256_cmpeq_epi32(_mm256_min_epu32(v, last), v);
@@ -607,7 +796,7 @@ pub mod avx2 {
         }
 
         /// The samples at spots `i + j` and `i + j + 1` of [`Self::eight`],
-        /// `j` even.
+        /// `j` even. With three channels the fourth value is arbitrary.
         ///
         /// # Safety
         /// `eight` must come from the same image.
@@ -650,6 +839,26 @@ mod tests {
     }
 
     #[test]
+    fn angular_rows_equal_the_whole_image() {
+        let (nr, nt) = (211, 40);
+        let polar: Vec<[f32; 3]> = (0..nr * nt)
+            .map(|i| std::array::from_fn(|c| ((i * 7 + c * 13) % 31) as f32 * 0.37 - 2.0))
+            .collect();
+        let kernel: Vec<f32> = (0..23).map(|i| 0.01 + i as f32 * 0.003).collect();
+        let all = blur_theta(&polar, nr, nt, &kernel, 1);
+        let ranges: Vec<(usize, usize)> = (0..nt)
+            .map(|t| (t * 5 % 17, [211, 0, 100, 97][t % 4]))
+            .collect();
+        let mut out = vec![[0.0f32; 3]; nr * nt];
+        blur_theta_rows(&polar, nr, nt, &kernel, 0, &ranges, &mut out);
+        for (i, (o, all)) in out.iter().zip(&all).enumerate() {
+            let (a, b) = ranges[i / nr];
+            let inside = (a..b).contains(&(i % nr));
+            assert_eq!(*o, if inside { *all } else { [0.0; 3] });
+        }
+    }
+
+    #[test]
     fn grid_rows_and_spots_equal_the_whole_images() {
         for (w, h, cx, cy) in CASES {
             for nt in [1, 7, 90, 1440] {
@@ -672,6 +881,15 @@ mod tests {
                     from: 0,
                     width: g.nr,
                 };
+                // The same with three channels, all rows at once.
+                let mut three = vec![[f32::NAN; 3]; g.nr * nt + 1];
+                g.unwrap_rows(&f, 0, &used, &mut three[..g.nr * nt], g.nr, |c| c);
+                let columns3 = Columns {
+                    pixels: &three,
+                    from: 0,
+                    width: g.nr,
+                };
+                let mut all_spots3 = [[0.0f32; 4]; SPAN];
                 let mut s = Spots::default();
                 let mut all_spots = [[0.0f32; 4]; SPAN];
                 for y in 0..h {
@@ -679,8 +897,11 @@ mod tests {
                         let n = SPAN.min(w - x0);
                         g.locate(y, x0, n, &mut s);
                         columns.all(&s, &mut all_spots[..n]);
+                        columns3.all(&s, &mut all_spots3[..n]);
                         for i in 0..n {
                             assert_eq!(all_spots[i], columns.at(&s, i));
+                            assert_eq!(all_spots3[i][..3], all_spots[i][..3]);
+                            assert_eq!(columns3.at(&s, i)[..3], all_spots[i][..3]);
                             let (dx, dy) = ((x0 + i) as f32 - cx, y as f32 - cy);
                             let t = ae_detmath::atan2(dy as f64, dx as f64);
                             let t = if t < 0.0 {
