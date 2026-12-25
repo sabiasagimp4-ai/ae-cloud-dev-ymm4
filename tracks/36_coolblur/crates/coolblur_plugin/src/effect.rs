@@ -47,20 +47,26 @@
 //! the shared part; the layer engine stays with the track, as in
 //! the original's layout.
 
+#[path = "gather.rs"]
+mod gather;
 #[path = "layer_fft.rs"]
 mod layer_fft;
-use layer_fft::{par_for, par_rows, with_pool, Rfft2, Sample, SyncPtr};
+#[path = "pointwise.rs"]
+mod pointwise;
+use gather::{gather_row, Field, Shape, TapCache, ZeroSat};
+use layer_fft::{par_for, Job, Padded, Quadrant, Rfft2, Sample, SyncPtr, Wanted, ROWS};
+use pointwise::{Decoder, Encoder, Tap};
 
 use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::image::{finite_or_zero, sanitize, Image};
-use ae_plugin_kit::parallel::{workers_for, DEFAULT_MIN_ELEMENTS};
+use ae_plugin_kit::parallel::{new_rows, par_map, par_rows, workers_for, DEFAULT_MIN_ELEMENTS};
+use ae_plugin_kit::simd::with_avx2;
 
 /// Worker cap of a render. The kit's default (8) leaves two thirds of
 /// a 24-thread desktop CPU idle on this whole-frame effect, and YMM4
 /// renders one frame at a time; every parallel pass here claims items
-/// dynamically (balanced over hybrid P/E cores) and spawns scoped
-/// threads that end with the pass, so under AE Multi-Frame Rendering
-/// the extra threads only time-share the cores MFR already uses.
+/// dynamically (balanced over hybrid P/E cores), so under AE Multi-Frame
+/// Rendering the extra threads only time-share the cores MFR already uses.
 const MAX_WORKERS: usize = 32;
 
 // ---------------------------------------------------------------------
@@ -127,31 +133,6 @@ fn srgb_to_linear(v: f32) -> f32 {
     }
 }
 
-/// `srgb_to_linear` memoised on the value grids hosts deliver: AE
-/// 8 bpc (`k / 255`), AE 16 bpc (`k / 32768`) and 16-bit PNG
-/// (`k / 65535`). A value that is exactly on a grid reads the table
-/// entry computed by `srgb_to_linear` itself — the same bits — and
-/// anything else (32 bpc, un-premultiplied edges) is computed.
-fn srgb_to_linear_px(v: f32) -> f32 {
-    use std::sync::OnceLock;
-    static LUTS: [OnceLock<Vec<f32>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    const SCALES: [f32; 3] = [255.0, 32768.0, 65535.0];
-    if (0.0..=1.0).contains(&v) {
-        for (lut, &scale) in LUTS.iter().zip(SCALES.iter()) {
-            let k = (v * scale + 0.5) as usize;
-            if (k as f32 / scale).to_bits() == v.to_bits() {
-                let t = lut.get_or_init(|| {
-                    (0..=scale as usize)
-                        .map(|k| srgb_to_linear(k as f32 / scale))
-                        .collect()
-                });
-                return t[k];
-            }
-        }
-    }
-    srgb_to_linear(v)
-}
-
 fn linear_to_srgb(l: f32) -> f32 {
     if l <= 0.0031308 {
         12.92 * l
@@ -160,26 +141,41 @@ fn linear_to_srgb(l: f32) -> f32 {
     }
 }
 
-/// One premultiplied pixel (the original's `FPix`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct FPix {
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
+/// Planes of `w`-wide rows that `f(y, rows)` writes completely, in parallel.
+///
+/// # Safety
+/// `f` must write every element it is given and read none before that.
+unsafe fn new_planes<const N: usize>(
+    w: usize,
+    h: usize,
+    workers: usize,
+    f: impl Fn(usize, [&mut [f32]; N]) + Sync,
+) -> [Vec<f32>; N] {
+    let mut planes: [Vec<f32>; N] = std::array::from_fn(|_| Vec::with_capacity(w * h));
+    let p = planes.each_mut().map(|v| SyncPtr(v.as_mut_ptr()));
+    for_rows(h, workers, |y| {
+        // SAFETY: row y of every plane belongs to this call only.
+        f(y, p.map(|p| unsafe { p.slice(y * w, w) }))
+    });
+    planes.iter_mut().for_each(|v| v.set_len(w * h));
+    planes
 }
 
-impl FPix {
-    #[cfg(test)]
-    fn ch(&self, c: usize) -> f32 {
-        match c {
-            0 => self.r,
-            1 => self.g,
-            2 => self.b,
-            _ => self.a,
-        }
-    }
+/// `f(y)` for every row, in parallel.
+fn for_rows(h: usize, workers: usize, f: impl Fn(usize) + Sync) {
+    par_for(
+        h.div_ceil(ROWS_PER_ITEM),
+        workers,
+        || (),
+        |_, item| {
+            let y = item * ROWS_PER_ITEM;
+            (y..(y + ROWS_PER_ITEM).min(h)).for_each(&f);
+        },
+    );
 }
+
+/// Rows per parallel item of the per-pixel passes.
+const ROWS_PER_ITEM: usize = 8;
 
 // ---------------------------------------------------------------------
 // Parameters
@@ -391,9 +387,6 @@ struct Core {
     pivot: f32,
     boosted: bool,
     wnorm: [[f32; 3]; 3],
-    /// FFT engine only: leave opaque output pixels boosted, for the
-    /// fused un-boost + sRGB encode of the write-out (`FusedEncode`).
-    defer_unboost: bool,
 }
 
 impl Core {
@@ -410,8 +403,23 @@ impl Core {
             pivot: s.hi_thresh.max(0.05),
             boosted: gamma > 1.0001,
             wnorm: compute_wnorm(&s.disperse_colors),
-            defer_unboost: false,
         }
+    }
+
+    fn boost(&self) -> Option<Boost> {
+        self.boosted.then_some(Boost {
+            gamma: self.gamma,
+            pivot: self.pivot,
+        })
+    }
+
+    /// The inner, mid and outer tap.
+    fn taps(&self) -> [Tap; 3] {
+        let d = self.dispersion;
+        [Some(1.0 - d), None, Some(1.0 + d)].map(|scale| Tap {
+            max: self.max_radius,
+            scale,
+        })
     }
 
     /// The highlight layer's core: a plain disc blur of the
@@ -496,8 +504,8 @@ fn focus_depth(
     }
 }
 
-/// The per-pixel blur amount over the input buffer. `center` is
-/// the focus centre in buffer coordinates (layer value minus the
+/// The per-pixel blur amount over the input buffer, and its maximum. `center`
+/// is the focus centre in buffer coordinates (layer value minus the
 /// buffer's origin). Depth mode without a depth map is all-sharp,
 /// the original's unset-layer behaviour.
 fn build_focus_map(
@@ -505,60 +513,58 @@ fn build_focus_map(
     r: &Resolved,
     w: usize,
     h: usize,
-    center: (f32, f32),
+    (cx, cy): (f32, f32),
     depth: Option<&[f32]>,
     workers: usize,
-) -> Vec<f32> {
-    let mut amount = vec![0.0f32; w * h];
-    par_rows(
-        &mut amount,
-        w.max(1),
-        ROWS_PER_ITEM,
-        workers,
-        |first_row, chunk| {
-            for (ry, row) in chunk.chunks_exact_mut(w).enumerate() {
-                let y = first_row + ry;
-                for (x, out) in row.iter_mut().enumerate() {
-                    let i = y * w + x;
-                    let fx = x as f32 + 0.5;
-                    let fy = y as f32 + 0.5;
-                    *out = match s.focus_mode {
-                        FocusMode::Linear => focus_linear(
-                            fx,
-                            fy,
-                            center.0,
-                            center.1,
-                            r.zone_px,
-                            s.feather,
-                            r.angle_sin,
-                            r.angle_cos,
-                            s.invert,
-                        ),
-                        FocusMode::Radial => {
-                            focus_radial(fx, fy, center.0, center.1, r.zone_px, s.feather, s.invert)
-                        }
-                        FocusMode::Uniform => {
-                            if s.invert {
-                                0.0
-                            } else {
-                                1.0
-                            }
-                        }
-                        FocusMode::DepthMap => depth.map_or(0.0, |d| {
-                            focus_depth(
-                                d[i],
-                                s.focus_distance,
-                                s.focus_range,
-                                s.depth_feather,
-                                s.invert,
-                            )
-                        }),
-                    };
+) -> (Vec<f32>, f32) {
+    let row = |y: usize, row: &mut [f32]| {
+        // Below 2^15 pixels: the narrow counter converts eight at a time.
+        let xs = (0..w as i32).map(|x| x as f32 + 0.5);
+        let fy = y as f32 + 0.5;
+        let (zone, feather, invert) = (r.zone_px, s.feather, s.invert);
+        match s.focus_mode {
+            FocusMode::Linear => {
+                let (sin, cos) = (r.angle_sin, r.angle_cos);
+                for (o, x) in row.iter_mut().zip(xs) {
+                    *o = focus_linear(x, fy, cx, cy, zone, feather, sin, cos, invert);
                 }
             }
-        },
-    );
-    amount
+            FocusMode::Radial => {
+                for (o, x) in row.iter_mut().zip(xs) {
+                    *o = focus_radial(x, fy, cx, cy, zone, feather, invert);
+                }
+            }
+            FocusMode::Uniform => row.fill(if invert { 0.0 } else { 1.0 }),
+            FocusMode::DepthMap => match depth {
+                None => row.fill(0.0),
+                Some(d) => {
+                    for (o, &d) in row.iter_mut().zip(&d[y * w..]) {
+                        let (at, range) = (s.focus_distance, s.focus_range);
+                        *o = focus_depth(d, at, range, s.depth_feather, invert);
+                    }
+                }
+            },
+        }
+        // Eight running maxima, so that it vectorises.
+        let mut top = [0.0f32; 8];
+        for v in row.chunks(8) {
+            for (t, &v) in top.iter_mut().zip(v) {
+                *t = if v > *t { v } else { *t };
+            }
+        }
+        top.iter().fold(0.0f32, |m, &v| m.max(v))
+    };
+    let top = std::sync::Mutex::new(0.0f32);
+    // SAFETY: `row` writes the whole row.
+    let [amount] = unsafe {
+        new_planes(w, h, workers, |y, [out]| {
+            let v = with_avx2(|| row(y, out));
+            let mut top = top.lock().unwrap_or_else(|e| e.into_inner());
+            *top = top.max(v);
+        })
+    };
+    let top = top.into_inner().unwrap_or_else(|e| e.into_inner());
+    (amount, top)
 }
 
 // ---------------------------------------------------------------------
@@ -574,49 +580,16 @@ fn apply_boost(v: f32, gamma: f32, pivot: f32) -> f32 {
     pivot * pow_det(v.max(0.0) / pivot, gamma)
 }
 
-/// `apply_boost` memoised in a small direct-mapped table (one per
-/// parallel item): an 8-bit source has 256 distinct linear values per
-/// channel, so nearly every call is a table hit. A hit returns the
-/// value `apply_boost` computed for exactly those input bits — the
-/// same bits as calling it.
-struct BoostMemo {
+/// The highlight boost of a render.
+#[derive(Clone, Copy)]
+struct Boost {
     gamma: f32,
     pivot: f32,
-    keys: [u32; 1024],
-    vals: [f32; 1024],
 }
 
-impl BoostMemo {
-    fn new(gamma: f32, pivot: f32) -> Self {
-        // u32::MAX is a NaN pattern; inputs are finite.
-        Self {
-            gamma,
-            pivot,
-            keys: [u32::MAX; 1024],
-            vals: [0.0; 1024],
-        }
-    }
-
-    #[inline]
-    fn get(&mut self, v: f32) -> f32 {
-        let b = v.to_bits();
-        let i = ((b ^ (b >> 11) ^ (b >> 21)) & 1023) as usize;
-        if self.keys[i] == b {
-            return self.vals[i];
-        }
-        let r = apply_boost(v, self.gamma, self.pivot);
-        self.keys[i] = b;
-        self.vals[i] = r;
-        r
-    }
-
-    fn pix(&mut self, p: &FPix) -> FPix {
-        FPix {
-            r: self.get(p.r),
-            g: self.get(p.g),
-            b: self.get(p.b),
-            a: p.a,
-        }
+impl Boost {
+    fn apply(&self, v: f32) -> f32 {
+        apply_boost(v, self.gamma, self.pivot)
     }
 }
 
@@ -782,265 +755,6 @@ impl Patterns {
 }
 
 // ---------------------------------------------------------------------
-// The disc gather (CoolBlur_Core.h gather_channel + bilinear_channel),
-// fused over channels: the tap positions, weights and bilinear
-// fractions are shared, so they are computed once per tap for every
-// channel that needs the same radius. Each channel's arithmetic is
-// exactly the original's per-channel expression sequence, so the bits
-// are the same as gathering the channels one by one.
-// ---------------------------------------------------------------------
-
-/// floor() for |x| < 2^31 without the libm call (the baseline x86-64
-/// target has no rounding instruction); exact.
-#[inline(always)]
-fn floor_i32(x: f32) -> i32 {
-    let t = x as i32;
-    if (t as f32) > x {
-        t - 1
-    } else {
-        t
-    }
-}
-
-/// ceil() for small positive values, exact (see `floor_i32`).
-#[inline(always)]
-fn ceil_i32(x: f32) -> i32 {
-    let t = x as i32;
-    if (t as f32) < x {
-        t + 1
-    } else {
-        t
-    }
-}
-
-#[inline(always)]
-fn pix4(p: &FPix) -> [f32; 4] {
-    [p.r, p.g, p.b, p.a]
-}
-
-/// The exact path's tap list for one (rx, ry, edge), per worker.
-#[derive(Default)]
-struct TapCache {
-    key: (u32, u32, u32),
-    taps: Vec<(i32, i32, f32)>,
-    wsum: f32,
-}
-
-/// Elliptic disc gather with edge-shaped weights, normalized by
-/// their own sum (a constant image is exactly preserved), for every
-/// channel `c` with `mask[c]`. Small radii use the exact O(r^2) tap
-/// loop; larger radii use a fixed-count Vogel spiral with bilinear
-/// taps. `n_override` forces the Vogel count (the bokeh-emphasis
-/// highlight gather, whose HLSL original always uses the quality
-/// tier). Unmasked channels return 0.
-#[allow(clippy::too_many_arguments)]
-fn gather_multi(
-    img: &[FPix],
-    w: usize,
-    h: usize,
-    x: usize,
-    y: usize,
-    radius: f32,
-    srt: f32,
-    edge: f32,
-    mask: [bool; 4],
-    edge_repeat: bool,
-    patterns: &Patterns,
-    n_override: Option<usize>,
-    cache: &mut TapCache,
-) -> [f32; 4] {
-    let self_v = pix4(&img[y * w + x]);
-    if radius < 0.5 {
-        return self_v;
-    }
-    let mut rx = radius / srt;
-    let mut ry = radius * srt;
-    if rx < 0.5 {
-        rx = 0.5;
-    }
-    if ry < 0.5 {
-        ry = 0.5;
-    }
-    let irx = ceil_i32(rx);
-    let iry = ceil_i32(ry);
-    let (wi, hi) = (w as i32, h as i32);
-    let mut acc = [0.0f32; 4];
-
-    // Small-radius exact path. The tap list (offsets and weights in
-    // the original's raster order, non-positive weights dropped) and
-    // its weight sum depend only on (rx, ry, edge), so they are cached
-    // per worker and reused while the radius repeats (along a row of
-    // a Linear band at angle 0, over a whole Uniform frame) — the same
-    // values in the same order, hence the same bits.
-    if (2 * irx + 1) as usize * (2 * iry + 1) as usize <= 169 {
-        if cache.key != (rx.to_bits(), ry.to_bits(), edge.to_bits()) {
-            cache.key = (rx.to_bits(), ry.to_bits(), edge.to_bits());
-            cache.taps.clear();
-            cache.wsum = 0.0;
-            let aa_scale = rx.min(ry);
-            let nxs: Vec<f32> = (-irx..=irx).map(|dx| dx as f32 / rx).collect();
-            for dy in -iry..=iry {
-                let ny = dy as f32 / ry;
-                for dx in -irx..=irx {
-                    let nx = nxs[(dx + irx) as usize];
-                    let rn2 = nx * nx + ny * ny;
-                    if rn2 > 1.0 {
-                        continue;
-                    }
-                    let rn = rn2.sqrt();
-                    let aa = clampf((1.0 - rn) * aa_scale, 0.0, 1.0);
-                    let wgt = edge_weight(edge, rn, rn2) * aa;
-                    if wgt <= 0.0 {
-                        continue;
-                    }
-                    cache.taps.push((dx, dy, wgt));
-                    cache.wsum += wgt;
-                }
-            }
-        }
-        let interior =
-            x as i32 >= irx && y as i32 >= iry && (x as i32) + irx < wi && (y as i32) + iry < hi;
-        for &(dx, dy, wgt) in &cache.taps {
-            let xx = x as i32 + dx;
-            let yy = y as i32 + dy;
-            let val = if interior {
-                pix4(&img[yy as usize * w + xx as usize])
-            } else if edge_repeat {
-                let xxc = clampi(xx, 0, wi - 1);
-                let yyc = clampi(yy, 0, hi - 1);
-                pix4(&img[yyc as usize * w + xxc as usize])
-            } else if xx < 0 || xx >= wi || yy < 0 || yy >= hi {
-                [0.0; 4] // out of bounds = 0; the weight still counts (fade)
-            } else {
-                pix4(&img[yy as usize * w + xx as usize])
-            };
-            // All four lanes unconditionally; unmasked lanes are
-            // discarded below.
-            for c in 0..4 {
-                acc[c] += val[c] * wgt;
-            }
-        }
-        let wsum = cache.wsum;
-        return std::array::from_fn(|c| {
-            if !mask[c] {
-                0.0
-            } else if wsum > 0.0 {
-                acc[c] / wsum
-            } else {
-                self_v[c]
-            }
-        });
-    }
-
-    // Large-radius sampled path: Vogel spiral, density by radius.
-    let n = n_override.unwrap_or(if radius <= 16.0 {
-        64
-    } else if radius <= 40.0 {
-        128
-    } else {
-        256
-    });
-    let (pat, wsum) = patterns.get(n);
-    let cx = x as f32 + 0.5;
-    let cy = y as f32 + 0.5;
-    let fetch = |xi: i32, yi: i32| -> [f32; 4] {
-        if edge_repeat {
-            let xi = clampi(xi, 0, wi - 1);
-            let yi = clampi(yi, 0, hi - 1);
-            pix4(&img[yi as usize * w + xi as usize])
-        } else if xi < 0 || xi >= wi || yi < 0 || yi >= hi {
-            [0.0; 4]
-        } else {
-            pix4(&img[yi as usize * w + xi as usize])
-        }
-    };
-    // Interior: every bilinear corner is in the frame, no clamping.
-    let reach_x = ceil_i32(rx * 1.01) + 2;
-    let reach_y = ceil_i32(ry * 1.01) + 2;
-    let interior = x as i32 >= reach_x
-        && y as i32 >= reach_y
-        && (x as i32) + reach_x < wi
-        && (y as i32) + reach_y < hi;
-    for smp in pat {
-        let wgt = smp.wgt;
-        let gx = (cx + smp.u * rx) - 0.5;
-        let gy = (cy + smp.v * ry) - 0.5;
-        let x0 = floor_i32(gx);
-        let y0 = floor_i32(gy);
-        let tx = gx - x0 as f32;
-        let ty = gy - y0 as f32;
-        let (a, b, c, d) = if interior {
-            let i = y0 as usize * w + x0 as usize;
-            (
-                pix4(&img[i]),
-                pix4(&img[i + 1]),
-                pix4(&img[i + w]),
-                pix4(&img[i + w + 1]),
-            )
-        } else {
-            (
-                fetch(x0, y0),
-                fetch(x0 + 1, y0),
-                fetch(x0, y0 + 1),
-                fetch(x0 + 1, y0 + 1),
-            )
-        };
-        for ch in 0..4 {
-            if mask[ch] {
-                let top = a[ch] + (b[ch] - a[ch]) * tx;
-                let bot = c[ch] + (d[ch] - c[ch]) * tx;
-                acc[ch] += (top + (bot - top) * ty) * wgt;
-            }
-        }
-    }
-    std::array::from_fn(|c| {
-        if !mask[c] {
-            0.0
-        } else if wsum > 0.0 {
-            acc[c] / wsum
-        } else {
-            self_v[c]
-        }
-    })
-}
-
-/// Summed-area count of the pixels with a non-zero R, G or B — the
-/// highlight gather's early-out: a gather whose whole footprint box
-/// reads zeros is exactly zero.
-struct ZeroSat {
-    w1: usize,
-    s: Vec<u32>,
-}
-
-impl ZeroSat {
-    fn new(img: &[FPix], w: usize, h: usize) -> Self {
-        let w1 = w + 1;
-        let mut s = vec![0u32; (h + 1) * w1];
-        for y in 0..h {
-            let mut run = 0u32;
-            for x in 0..w {
-                let p = &img[y * w + x];
-                run += (p.r != 0.0 || p.g != 0.0 || p.b != 0.0) as u32;
-                s[(y + 1) * w1 + x + 1] = s[y * w1 + x + 1] + run;
-            }
-        }
-        Self { w1, s }
-    }
-
-    /// True when the box of half-sizes (bx, by) around (x, y),
-    /// clipped to the frame, holds no non-zero pixel.
-    fn empty(&self, x: usize, y: usize, bx: i32, by: i32, w: usize, h: usize) -> bool {
-        let x0 = (x as i32 - bx).max(0) as usize;
-        let y0 = (y as i32 - by).max(0) as usize;
-        let x1 = ((x as i32 + bx + 1) as usize).min(w);
-        let y1 = ((y as i32 + by + 1) as usize).min(h);
-        let s = &self.s;
-        let w1 = self.w1;
-        s[y1 * w1 + x1] + s[y0 * w1 + x0] == s[y0 * w1 + x1] + s[y1 * w1 + x0]
-    }
-}
-
-// ---------------------------------------------------------------------
 // The blur dispatch (CoolBlur_Core.h spectral_blur): the FFT layer
 // engine at effective radius >= 8, the gather below it.
 // ---------------------------------------------------------------------
@@ -1050,214 +764,99 @@ fn effective_radius(core: &Core) -> f32 {
     core.max_radius * (1.0 + core.dispersion.abs())
 }
 
+/// The gather engine: per-pixel three-tap gather of the planes `src` (boosted
+/// colour, plain alpha). Each tap gathers all the channels it feeds in one
+/// pass; the per-channel mix (taps ascending) is the original's. Pixels with
+/// no blur amount may get anything. Without `want_alpha` the alpha is left
+/// out; `zeros` enables the zero-footprint early-out.
 #[allow(clippy::too_many_arguments)]
-fn spectral_blur(
-    src: &[FPix],
-    amount: &[f32],
-    w: usize,
-    h: usize,
-    core: &Core,
-    patterns: &Patterns,
-    vogel_override: Option<usize>,
-    workers: usize,
-) -> Vec<FPix> {
-    if effective_radius(core) >= 8.0 {
-        fft_layered_blur(src, amount, w, h, core, workers)
-    } else {
-        gather_blur(
-            src,
-            amount,
-            w,
-            h,
-            core,
-            patterns,
-            vogel_override,
-            true,
-            None,
-            workers,
-        )
-    }
-}
-
-/// The gather engine: boost -> per-pixel three-tap gather ->
-/// un-boost. Pixels with no blur amount (or a sub-half-pixel max
-/// radius) copy the input exactly, as in the original. Each tap
-/// gathers all the colour channels it feeds in one fused pass; the
-/// per-channel mix (taps ascending) is the original's. With
-/// `want_alpha` false the alpha gather is skipped (alpha 0 is
-/// returned for blurred pixels); `zeros` enables the zero-footprint
-/// early-out.
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn gather_blur(
-    src: &[FPix],
+    src: [&[f32]; 4],
     amount: &[f32],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     core: &Core,
     patterns: &Patterns,
-    vogel_override: Option<usize>,
+    samples: Option<usize>,
     want_alpha: bool,
     zeros: Option<&ZeroSat>,
     workers: usize,
-) -> Vec<FPix> {
-    let mut bsrc_store = Vec::new();
-    if core.boosted {
-        bsrc_store = vec![FPix::default(); w * h];
-        par_rows(
-            &mut bsrc_store,
-            w.max(1),
-            ROWS_PER_ITEM,
-            workers,
-            |first_row, chunk| {
-                let o = first_row * w;
-                let len = chunk.len();
-                let mut memo = BoostMemo::new(core.gamma, core.pivot);
-                for (d, p) in chunk.iter_mut().zip(&src[o..o + len]) {
-                    *d = memo.pix(p);
-                }
-            },
-        );
+) -> [Vec<f32>; 4] {
+    let taps = core.taps();
+    let widest = (0..3).map(|k| taps[k].radius(1.0)).fold(0.0, f32::max);
+    let reach = (widest / core.srt, widest * core.srt);
+    let field = Field::new(src, (w, h), core.edge_repeat, reach, workers);
+    let shape = Shape {
+        srt: core.srt,
+        edge: core.bokeh_edge,
+        patterns,
+        samples,
+    };
+    // Without dispersion the three taps are one.
+    let groups: &[&[usize]] = if core.dispersion == 0.0 {
+        &[&[1, 0, 2]]
+    } else {
+        &[&[0], &[1], &[2]]
+    };
+    let feeds = |k: usize, c: usize| {
+        if c == 3 {
+            k == 1 && want_alpha
+        } else {
+            core.wnorm[k][c] != 0.0
+        }
+    };
+    let channels: Vec<Vec<usize>> = groups
+        .iter()
+        .map(|g| (0..4).filter(|&c| g.iter().any(|&k| feeds(k, c))).collect())
+        .collect();
+    struct Rows {
+        radius: Vec<f32>,
+        gathered: [[Vec<f32>; 4]; 3],
+        caches: [TapCache; 3],
     }
-    let bsrc: &[FPix] = if core.boosted { &bsrc_store } else { src };
-    // Channel masks per tap: tap k feeds channel c when wnorm[k][c] != 0.
-    let tap_mask: [[bool; 4]; 3] =
-        std::array::from_fn(|k| std::array::from_fn(|c| c < 3 && core.wnorm[k][c] != 0.0));
-    // Alpha (mid tap, un-boosted source) fuses into tap 1 when the
-    // source is not boosted (the same image).
-    let alpha_fused = want_alpha && !core.boosted;
-    let mut out = vec![FPix::default(); w * h];
-    let pout = SyncPtr::new(&mut out);
-    par_for(
-        h.div_ceil(ROWS_PER_ITEM),
-        workers,
-        || -> [TapCache; 4] { std::array::from_fn(|_| TapCache::default()) },
-        |caches, item| {
-            let y0 = item * ROWS_PER_ITEM;
-            let y1 = (y0 + ROWS_PER_ITEM).min(h);
-            // SAFETY: rows y0..y1 belong to this item.
-            let rows = unsafe { pout.slice(y0 * w, (y1 - y0) * w) };
-            for (r, row) in rows.chunks_exact_mut(w).enumerate() {
-                let y = y0 + r;
-                for (x, o) in row.iter_mut().enumerate() {
-                    let i = y * w + x;
-                    let amt = amount[i];
-                    if amt <= 0.0 || core.max_radius < 0.5 {
-                        *o = src[i];
+    let rows = || Rows {
+        radius: vec![0.0; w],
+        gathered: std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; w])),
+        caches: Default::default(),
+    };
+    let row = |s: &mut Rows, y: usize, out: [&mut [f32]; 4]| {
+        let amount = &amount[y * w..(y + 1) * w];
+        if amount.iter().all(|&a| a <= 0.0) {
+            out.into_iter().for_each(|o| o.fill(0.0));
+            return;
+        }
+        for (i, group) in groups.iter().enumerate() {
+            let tap = taps[group[0]];
+            for (r, &a) in s.radius.iter_mut().zip(amount) {
+                *r = if a > 0.0 { tap.radius(a) } else { -1.0 };
+            }
+            let (cache, to) = (&mut s.caches[i], &mut s.gathered[i]);
+            gather_row(&field, y, &s.radius, &shape, &channels[i], zeros, cache, to);
+        }
+        with_avx2(|| {
+            for (c, out) in out.into_iter().enumerate() {
+                out.fill(0.0);
+                for k in (0..3).filter(|&k| feeds(k, c)) {
+                    let g = &s.gathered[if groups.len() == 1 { 0 } else { k }][c];
+                    if c == 3 {
+                        out.copy_from_slice(g);
                         continue;
                     }
-                    let radius = amt * core.max_radius;
-                    let rtap = [
-                        (radius * (1.0 - core.dispersion)).max(0.0),
-                        radius,
-                        (radius * (1.0 + core.dispersion)).max(0.0),
-                    ];
-                    if let Some(z) = zeros {
-                        let rmax = rtap[0].max(rtap[1]).max(rtap[2]);
-                        let bx = ceil_i32((rmax / core.srt).max(0.5) * 1.01) + 2;
-                        let by = ceil_i32((rmax * core.srt).max(0.5) * 1.01) + 2;
-                        if !want_alpha && z.empty(x, y, bx, by, w, h) {
-                            *o = FPix::default();
-                            continue;
-                        }
-                    }
-                    // One gather per distinct tap radius: taps with the
-                    // same radius (all three without dispersion, as in
-                    // the emphasis highlight layer) share one fused pass.
-                    let tap_mask_of = |m: usize| {
-                        let mut mm = tap_mask[m];
-                        if m == 1 && alpha_fused {
-                            mm[3] = true;
-                        }
-                        mm
-                    };
-                    let mut g = [[0.0f32; 4]; 3];
-                    let mut done = [false; 3];
-                    for k in 0..3 {
-                        if done[k] {
-                            continue;
-                        }
-                        let mut mask = tap_mask_of(k);
-                        let mut members = [false; 3];
-                        members[k] = true;
-                        for k2 in k + 1..3 {
-                            if rtap[k2].to_bits() == rtap[k].to_bits() {
-                                let m2 = tap_mask_of(k2);
-                                for c in 0..4 {
-                                    mask[c] |= m2[c];
-                                }
-                                members[k2] = true;
-                                done[k2] = true;
-                            }
-                        }
-                        if mask != [false; 4] {
-                            let res = gather_multi(
-                                bsrc,
-                                w,
-                                h,
-                                x,
-                                y,
-                                rtap[k],
-                                core.srt,
-                                core.bokeh_edge,
-                                mask,
-                                core.edge_repeat,
-                                patterns,
-                                vogel_override,
-                                &mut caches[k],
-                            );
-                            for m in 0..3 {
-                                if members[m] {
-                                    g[m] = res;
-                                }
-                            }
-                        }
-                    }
-                    let mut rgb = [0.0f32; 3];
-                    for (c, v) in rgb.iter_mut().enumerate() {
-                        let mut val = 0.0f32;
-                        for k in 0..3 {
-                            let wgt = core.wnorm[k][c];
-                            if wgt == 0.0 {
-                                continue;
-                            }
-                            val += wgt * g[k][c];
-                        }
-                        *v = val;
-                    }
-                    // Alpha: mid tap, no colour decomposition, from
-                    // the un-boosted source.
-                    let a = if !want_alpha {
-                        0.0
-                    } else if alpha_fused {
-                        g[1][3]
-                    } else {
-                        gather_multi(
-                            src,
-                            w,
-                            h,
-                            x,
-                            y,
-                            rtap[1],
-                            core.srt,
-                            core.bokeh_edge,
-                            [false, false, false, true],
-                            core.edge_repeat,
-                            patterns,
-                            vogel_override,
-                            &mut caches[3],
-                        )[3]
-                    };
-                    let (mut r, mut g, mut b) = (rgb[0], rgb[1], rgb[2]);
-                    if core.boosted {
-                        r = unapply_boost(r, core.gamma, core.pivot);
-                        g = unapply_boost(g, core.gamma, core.pivot);
-                        b = unapply_boost(b, core.gamma, core.pivot);
-                    }
-                    *o = FPix { r, g, b, a };
+                    let wgt = core.wnorm[k][c];
+                    out.iter_mut().zip(g).for_each(|(o, &g)| *o += wgt * g);
                 }
             }
-        },
-    );
+        });
+    };
+    let mut out: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(w * h));
+    let p = out.each_mut().map(|v| SyncPtr(v.as_mut_ptr()));
+    par_for(h.div_ceil(ROWS_PER_ITEM), workers, rows, |s, item| {
+        for y in item * ROWS_PER_ITEM..((item + 1) * ROWS_PER_ITEM).min(h) {
+            // SAFETY: row y belongs to this item only.
+            row(s, y, p.map(|p| unsafe { p.slice(y * w, w) }));
+        }
+    });
+    // SAFETY: `row` writes every channel of the row.
+    out.iter_mut().for_each(|v| unsafe { v.set_len(w * h) });
     out
 }
 
@@ -1421,6 +1020,30 @@ impl DiscKernel {
         }
         s
     }
+
+    /// `a0` times the share of the kernel that lies inside the frame, for the
+    /// pixels of row `y`; `s` is [`Self::sat`].
+    fn inside(&self, s: &[f64], a0: f32, y: usize, h: usize, row: &mut [f32]) {
+        let sw = 2 * self.irx + 2;
+        let (irx, iry) = (self.irx as i64, self.iry as i64);
+        let (y, h, w) = (y as i64, h as i64, row.len() as i64);
+        let i0 = ((-iry).max(-y) + iry) as usize;
+        let i1 = (iry.min(h - 1 - y) + iry + 1) as usize;
+        let at = |x: i64| {
+            let j0 = ((-irx).max(-x) + irx) as usize;
+            let j1 = (irx.min(w - 1 - x) + irx + 1) as usize;
+            let cov = s[i1 * sw + j1] - s[i0 * sw + j1] - s[i1 * sw + j0] + s[i0 * sw + j0];
+            (a0 as f64 * cov) as f32
+        };
+        // All pixels a kernel's width away from both sides see the same.
+        let (left, right) = (irx.min(w), (w - irx).max(irx.min(w)));
+        for x in (0..left).chain(right..w) {
+            row[x as usize] = at(x);
+        }
+        if left < right {
+            row[left as usize..right as usize].fill(at(left));
+        }
+    }
 }
 
 /// One tap's bin bracket (the original's linear search): interpolate
@@ -1462,64 +1085,26 @@ fn bin_bit(k: usize) -> u64 {
     }
 }
 
-/// Rows per parallel item of the per-pixel passes.
-const ROWS_PER_ITEM: usize = 8;
-
-/// Accumulate one bin's layer row into an output row: for each
-/// (tap, colour weight) of the channel, the hat weight of this bin
-/// ((1 - t) at the lower bracket bin, t at the upper). Per-pixel
-/// order (bins ascending, taps ascending) matches the original.
-#[allow(clippy::too_many_arguments)]
-fn accumulate_row<V: Sample>(
-    dst: &mut [f32],
-    vals: &[V],
-    row_off: usize,
-    bin: usize,
-    taps: &[(usize, f32)],
-    tk: &[Vec<u8>; 3],
-    tt: &[Vec<f32>; 3],
-) {
-    let w = dst.len();
-    let vals = &vals[..w];
-    for &(j, wgt) in taps {
-        let ks = &tk[j][row_off..row_off + w];
-        let ts = &tt[j][row_off..row_off + w];
-        for x in 0..w {
-            let k = ks[x] as usize;
-            let f = if k == bin {
-                1.0 - ts[x]
-            } else if k + 1 == bin {
-                ts[x]
-            } else {
-                continue;
-            };
-            dst[x] += f * wgt * vals[x].to_f32();
-        }
-    }
+/// What the FFT engine wants to know about its input.
+#[derive(Clone, Copy)]
+struct Facts {
+    /// The largest blur amount.
+    top: f32,
+    /// The alpha of every pixel, if it is one value.
+    alpha: Option<f32>,
+    /// No infinity (the boost can overflow) and no NaN.
+    finite: bool,
+    /// All colours within +-16.
+    small: bool,
 }
 
-/// The layered FFT engine (the original's `fft_layered_blur`,
-/// restructured for speed — see PERF_REPORT.md): f32 batched real
-/// 2-D transforms; kernel spectra built directly from the disc's
-/// taps; each bin's inverse fused with the multiply, the crop and
-/// the accumulation; only the rows (and bins) some pixel actually
-/// weights are transformed back; a constant input alpha is blurred
-/// analytically.
-fn fft_layered_blur(
-    src: &[FPix],
-    amount: &[f32],
-    w: usize,
-    h: usize,
-    core: &Core,
-    workers: usize,
-) -> Vec<FPix> {
-    if fft_f32_is_safe(src, core) {
-        fft_layered_impl::<f32>(src, amount, w, h, core, workers)
-    } else {
-        fft_layered_impl::<f64>(src, amount, w, h, core, workers)
-    }
-}
-
+/// The layered FFT engine (the original's `fft_layered_blur`): batched real
+/// 2-D transforms; kernel spectra built directly from the disc's taps; each
+/// bin's inverse fused with the multiply, the crop and the accumulation;
+/// only the rows (and bins) some pixel actually weights are transformed
+/// back; a constant input alpha is blurred analytically. Replaces `planes`
+/// (boosted colour, plain alpha) by their blur.
+///
 /// Precision policy of the layer transforms. An FFT convolution's
 /// rounding noise is spread over the whole frame at about
 /// `eps * max|value|` (f32: ~1e-7 of the brightest pixel). The
@@ -1530,439 +1115,249 @@ fn fft_layered_blur(
 /// those frames transform in f64, the original's precision. Without
 /// the boost the output map's steepest slope is the sRGB toe (12.92),
 /// so f32 stays below 1e-4 for colour values up to 16 and is used.
-fn fft_f32_is_safe(src: &[FPix], core: &Core) -> bool {
-    if core.boosted {
-        return false;
-    }
-    src.iter()
-        .all(|p| p.r.abs() <= 16.0 && p.g.abs() <= 16.0 && p.b.abs() <= 16.0)
-}
-
-#[allow(clippy::needless_range_loop)]
-fn fft_layered_impl<T: Sample>(
-    src: &[FPix],
+fn fft_layered_blur(
+    planes: &mut [Vec<f32>; 4],
+    facts: Facts,
     amount: &[f32],
-    w: usize,
-    h: usize,
+    size: (usize, usize),
     core: &Core,
     workers: usize,
-) -> Vec<FPix> {
-    let n = w * h;
+) {
+    if !core.boosted && facts.small {
+        fft_layered_impl::<f32>(planes, facts, amount, size, core, workers)
+    } else {
+        fft_layered_impl::<f64>(planes, facts, amount, size, core, workers)
+    }
+}
+
+fn fft_layered_impl<T: Sample>(
+    planes: &mut [Vec<f32>; 4],
+    facts: Facts,
+    amount: &[f32],
+    (w, h): (usize, usize),
+    core: &Core,
+    workers: usize,
+) {
     let bin_ratio = if core.bin_ratio > 1.01 {
         core.bin_ratio
     } else {
         1.4
     };
-    let d = core.dispersion;
-    let tap_radii = |i: usize| -> [f32; 3] {
-        let rg = amount[i].max(0.0) * core.max_radius;
-        [(rg * (1.0 - d)).max(0.0), rg, (rg * (1.0 + d)).max(0.0)]
-    };
-
-    // Channel planes: boosted RGB, un-boosted alpha.
-    let mut planes: [Vec<f32>; 4] = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
-    {
-        let ptrs = planes.each_mut().map(|p| SyncPtr::new(p));
-        par_for(
-            h.div_ceil(ROWS_PER_ITEM),
-            workers,
-            || (),
-            |_, item| {
-                let y0 = item * ROWS_PER_ITEM;
-                let y1 = (y0 + ROWS_PER_ITEM).min(h);
-                let (o, len) = (y0 * w, (y1 - y0) * w);
-                // SAFETY: rows y0..y1 belong to this item.
-                let dst = ptrs.map(|p| unsafe { p.slice(o, len) });
-                let mut memo = BoostMemo::new(core.gamma, core.pivot);
-                for (i, p) in src[o..o + len].iter().enumerate() {
-                    let (r, g, b) = if core.boosted {
-                        (memo.get(p.r), memo.get(p.g), memo.get(p.b))
-                    } else {
-                        (p.r, p.g, p.b)
-                    };
-                    dst[0][i] = r;
-                    dst[1][i] = g;
-                    dst[2][i] = b;
-                    dst[3][i] = p.a;
-                }
-            },
-        );
-    }
-
-    // Per-tap top radii and the overall top radius (max is exact
-    // in any order, so a parallel reduction gives the same value),
-    // and whether the input alpha is one constant.
-    let a0 = planes[3][0];
-    let blocks = h.div_ceil(ROWS_PER_ITEM);
-    let mut block_stats = vec![([0.0f32; 3], true); blocks];
-    {
-        let pb = SyncPtr::new(&mut block_stats);
-        par_for(
-            blocks,
-            workers,
-            || (),
-            |_, item| {
-                let o0 = item * ROWS_PER_ITEM * w;
-                let o1 = ((item + 1) * ROWS_PER_ITEM).min(h) * w;
-                let mut top = [0.0f32; 3];
-                for i in o0..o1 {
-                    let r = tap_radii(i);
-                    for j in 0..3 {
-                        top[j] = top[j].max(r[j]);
-                    }
-                }
-                let same = planes[3][o0..o1]
-                    .iter()
-                    .all(|&a| a.to_bits() == a0.to_bits());
-                // SAFETY: entry `item` belongs to this item.
-                unsafe { pb.slice(item, 1)[0] = (top, same) };
-            },
-        );
-    }
-    let mut r_top_tap = [0.0f32; 3];
-    for (top, _) in &block_stats {
-        for j in 0..3 {
-            r_top_tap[j] = r_top_tap[j].max(top[j]);
-        }
-    }
-    let alpha_const = block_stats.iter().all(|&(_, same)| same);
-    let r_top = r_top_tap[0].max(r_top_tap[1]).max(r_top_tap[2]);
+    // Every tap's radius grows with the amount.
+    let taps = core.taps();
+    let r_top = taps.iter().map(|t| t.radius(facts.top)).fold(0.0, f32::max);
     let bins = compute_bins(r_top, bin_ratio);
     let kb = bins.len();
-
-    // Brackets per pixel and tap (taps 0 inner, 1 mid, 2 outer; the
-    // alpha tap is the mid tap's radius, so it shares its bracket),
-    // and per-row masks of the bins carrying a non-zero hat weight.
-    let mut tk: [Vec<u8>; 3] = [vec![0; n], vec![0; n], vec![0; n]];
-    let mut tt: [Vec<f32>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
-    let mut row_mask: [Vec<u64>; 3] = [vec![0; h], vec![0; h], vec![0; h]];
-    {
-        let pk = tk.each_mut().map(|v| SyncPtr::new(v));
-        let pt = tt.each_mut().map(|v| SyncPtr::new(v));
-        let pm = row_mask.each_mut().map(|v| SyncPtr::new(v));
-        let bins = &bins;
-        par_for(
-            h.div_ceil(ROWS_PER_ITEM),
-            workers,
-            || (),
-            |_, item| {
-                let y0 = item * ROWS_PER_ITEM;
-                let y1 = (y0 + ROWS_PER_ITEM).min(h);
-                for y in y0..y1 {
-                    // SAFETY: row y belongs to this item.
-                    let ks = pk.map(|p| unsafe { p.slice(y * w, w) });
-                    let ts = pt.map(|p| unsafe { p.slice(y * w, w) });
-                    let mut masks = [0u64; 3];
-                    for x in 0..w {
-                        let r = tap_radii(y * w + x);
-                        for j in 0..3 {
-                            let (k, t) = bracket(r[j], bins);
-                            ks[j][x] = k.min(255) as u8;
-                            ts[j][x] = t;
-                            if 1.0 - t != 0.0 {
-                                masks[j] |= bin_bit(k);
-                            }
-                            if t != 0.0 {
-                                masks[j] |= bin_bit(k + 1);
-                            }
-                        }
-                    }
-                    for j in 0..3 {
-                        unsafe { pm[j].slice(y, 1)[0] = masks[j] };
-                    }
-                }
-            },
-        );
-    }
+    let amount_row = |y: usize| &amount[y * w..(y + 1) * w];
 
     // (tap, weight) pairs per output channel; alpha is the mid tap
     // at weight 1, no colour decomposition.
-    let chan_taps: [Vec<(usize, f32)>; 4] = std::array::from_fn(|c| {
+    let tap_ids: [Vec<usize>; 4] = std::array::from_fn(|c| {
         if c == 3 {
-            vec![(1, 1.0)]
+            vec![1]
         } else {
-            (0..3)
-                .filter(|&j| core.wnorm[j][c] != 0.0)
-                .map(|j| (j, core.wnorm[j][c]))
-                .collect()
+            (0..3).filter(|&j| core.wnorm[j][c] != 0.0).collect()
         }
     });
+    let chan_taps: [Vec<(Tap, f32)>; 4] = std::array::from_fn(|c| {
+        let weight = |j: usize| if c == 3 { 1.0 } else { core.wnorm[j][c] };
+        tap_ids[c].iter().map(|&j| (taps[j], weight(j))).collect()
+    });
+
+    // The bins carrying a non-zero hat weight in each row, per tap and per
+    // channel.
+    let tap_rows: Vec<[u64; 3]> = {
+        let used: [bool; 3] = std::array::from_fn(|j| tap_ids.iter().any(|t| t.contains(&j)));
+        let mut rows = vec![[0; 3]; h];
+        par_rows(&mut rows, 1, ROWS_PER_ITEM, workers, |first, rows| {
+            for (i, row) in rows.iter_mut().enumerate() {
+                for j in (0..3).filter(|&j| used[j]) {
+                    row[j] = pointwise::used_bins(amount_row(first + i), taps[j], &bins);
+                }
+            }
+        });
+        rows
+    };
     let chan_rows: [Vec<u64>; 4] = std::array::from_fn(|c| {
-        (0..h)
-            .map(|y| {
-                chan_taps[c]
-                    .iter()
-                    .fold(0u64, |m, &(j, _)| m | row_mask[j][y])
-            })
-            .collect()
+        let used = |row: &[u64; 3]| tap_ids[c].iter().fold(0, |m, &j| m | row[j]);
+        tap_rows.iter().map(used).collect()
     });
     let chan_bins: [u64; 4] = std::array::from_fn(|c| chan_rows[c].iter().fold(0, |m, &v| m | v));
-    let chan_needs = |c: usize, k: usize| -> bool {
-        !chan_taps[c].is_empty() && (k >= 64 || has_bin(chan_bins[c], k))
-    };
+    let chan_needs = |c: usize, k: usize| !tap_ids[c].is_empty() && has_bin(chan_bins[c], k);
 
     // Alpha: a constant input alpha a0 needs no transform — with
     // Edge Repeat the blurred plane is a0 everywhere (the kernel is
     // normalised); with zero padding it is a0 times the kernel mass
     // inside the frame, a summed-area lookup.
+    let flat_alpha = facts.alpha.filter(|_| core.edge_repeat);
+    let fft_chan = |c: usize| c < 3 || facts.alpha.is_none();
 
     // Padded FFT size (worst-case elliptic padding), as the original.
-    let pad_x = if r_top > 0.0 {
-        (r_top / core.srt).ceil() as usize + 1
-    } else {
-        0
+    let pad = |r: f32| {
+        if r_top > 0.0 {
+            r.ceil() as usize + 1
+        } else {
+            0
+        }
     };
-    let pad_y = if r_top > 0.0 {
-        (r_top * core.srt).ceil() as usize + 1
-    } else {
-        0
-    };
+    let (pad_x, pad_y) = (pad(r_top / core.srt), pad(r_top * core.srt));
     let px = fft_good_size(w + 2 * pad_x);
     let py = fft_good_size(h + 2 * pad_y);
 
     // Which bins are real kernels (a degenerate kernel is the
     // identity, as is bin 0).
-    let kernels: Vec<Option<DiscKernel>> = (0..kb)
-        .map(|k| {
-            if k == 0 || !(0..4).any(|c| chan_needs(c, k)) {
-                None
-            } else {
-                let rk = bins[k];
-                disc_kernel(rk / core.srt, rk * core.srt, core.bokeh_edge)
-            }
-        })
-        .collect();
-    let fft_chan = |c: usize| c < 3 || !alpha_const;
-    let any_fft =
-        (0..kb).any(|k| kernels[k].is_some() && (0..4).any(|c| fft_chan(c) && chan_needs(c, k)));
-    let fft = if any_fft {
-        Some(Rfft2::<T>::new(px, py))
-    } else {
-        None
-    };
+    let kernels: Vec<Option<DiscKernel>> = par_map(kb, workers, |k| {
+        if k == 0 || !(0..4).any(|c| chan_needs(c, k)) {
+            return None;
+        }
+        let rk = bins[k];
+        disc_kernel(rk / core.srt, rk * core.srt, core.bokeh_edge)
+    });
+    let transformed: [bool; 4] = std::array::from_fn(|c| {
+        fft_chan(c) && (1..kb).any(|k| kernels[k].is_some() && chan_needs(c, k))
+    });
+    let fft = transformed
+        .contains(&true)
+        .then(|| Rfft2::<T>::new(px, py, facts.finite));
 
     // Forward-transform each channel once.
-    let mut spectra: [Option<layer_fft::Spectrum<T>>; 4] = [None, None, None, None];
-    if let Some(fft) = &fft {
-        let xmap: Vec<Option<usize>> = (0..px)
-            .map(|x| {
-                let sx = x as i32 - pad_x as i32;
-                if core.edge_repeat {
-                    Some(clampi(sx, 0, w as i32 - 1) as usize)
-                } else if (0..w as i32).contains(&sx) {
-                    Some(sx as usize)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for c in 0..4 {
-            if !fft_chan(c) || !(1..kb).any(|k| kernels[k].is_some() && chan_needs(c, k)) {
-                continue;
-            }
-            let plane = &planes[c];
-            spectra[c] = Some(fft.forward(
-                |y, buf| {
-                    let sy = y as i32 - pad_y as i32;
-                    let sy = if core.edge_repeat {
-                        clampi(sy, 0, h as i32 - 1)
-                    } else {
-                        sy
-                    };
-                    if !(0..h as i32).contains(&sy) {
-                        buf.fill(T::ZERO);
-                        return;
-                    }
-                    let srow = &plane[sy as usize * w..(sy as usize + 1) * w];
-                    for (b, m) in buf.iter_mut().zip(xmap.iter()) {
-                        *b = T::from_f32(m.map_or(0.0, |sx| srow[sx]));
-                    }
-                },
-                workers,
-            ));
-        }
-    }
-
-    // Accumulate the output channels bin by bin.
-    let mut out_ch: [Vec<f32>; 4] = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
-    let out_ptr = out_ch.each_mut().map(|v| SyncPtr::new(v));
-    let mut t_store: [(Vec<T>, Vec<T>); 4] = std::array::from_fn(|_| (Vec::new(), Vec::new()));
-    for k in 0..kb {
-        let need: Vec<usize> = (0..4).filter(|&c| chan_needs(c, k)).collect();
-        if need.is_empty() {
-            continue;
-        }
-        let kern = kernels[k].as_ref();
-        // Channels whose layer is a direct pass over rows: identity
-        // bins (the source plane), and the constant alpha.
-        let direct: Vec<usize> = need
-            .iter()
-            .copied()
-            .filter(|&c| kern.is_none() || !fft_chan(c))
-            .collect();
-        if !direct.is_empty() {
-            let sat = match (kern, alpha_const && !core.edge_repeat) {
-                (Some(kd), true) => Some(kd.sat()),
-                _ => None,
+    let spectra: [_; 4] = std::array::from_fn(|c| {
+        fft.as_ref().filter(|_| transformed[c]).map(|fft| {
+            let src = Padded {
+                plane: &planes[c],
+                w,
+                h,
+                pad_x,
+                pad_y,
+                repeat: core.edge_repeat,
             };
-            let (tk, tt) = (&tk, &tt);
+            fft.forward(src, workers)
+        })
+    });
+
+    // Accumulate the output channels bin by bin. Bin 0 is the picture itself:
+    // its planes become the sums. A copy is only needed if a later bin's
+    // kernel is degenerate.
+    let identity_again = (1..kb).any(|k| kernels[k].is_none() && (0..4).any(|c| chan_needs(c, k)));
+    let originals = identity_again.then(|| planes.clone());
+    let sums = planes.each_mut().map(|p| SyncPtr::new(p));
+    par_for(
+        h.div_ceil(ROWS_PER_ITEM),
+        workers,
+        || vec![0.0f32; w],
+        |sum, item| {
+            for y in item * ROWS_PER_ITEM..((item + 1) * ROWS_PER_ITEM).min(h) {
+                for c in 0..4 {
+                    // SAFETY: row y of channel c belongs to this item.
+                    let row = unsafe { sums[c].slice(y * w, w) };
+                    if let (3, Some(a0)) = (c, flat_alpha) {
+                        pointwise::accumulate_constant(row, a0, amount_row(y), &bins, taps[1]);
+                        continue;
+                    }
+                    sum.fill(0.0);
+                    if chan_needs(c, 0) && has_bin(chan_rows[c][y], 0) {
+                        pointwise::accumulate(sum, row, amount_row(y), 0, &bins, &chan_taps[c]);
+                    }
+                    row.copy_from_slice(sum);
+                }
+            }
+        },
+    );
+    let mut stores: [Vec<T>; 4] = Default::default();
+    for k in 1..kb {
+        let need: Vec<usize> = (0..4)
+            .filter(|&c| chan_needs(c, k) && !(c == 3 && flat_alpha.is_some()))
+            .collect();
+        let kernel = kernels[k].as_ref();
+        let add = |c: usize, y: usize, x: usize, layer: &[f32]| {
+            let n = layer.len().min(w - x);
+            // SAFETY: a row of a channel is only touched by one item at a
+            // time.
+            let sum = unsafe { sums[c].slice(y * w + x, n) };
+            let amount = &amount_row(y)[x..x + n];
+            pointwise::accumulate(sum, &layer[..n], amount, k, &bins, &chan_taps[c]);
+        };
+        // Channels whose layer needs no transform: identity bins (the source
+        // plane), and the constant alpha.
+        let direct = |c: usize| kernel.is_none() || !fft_chan(c);
+        if need.iter().any(|&c| direct(c)) {
+            let mass = kernel.map(|kd| (kd, kd.sat()));
             par_for(
                 h.div_ceil(ROWS_PER_ITEM),
                 workers,
                 || vec![0.0f32; w],
-                |vals, item| {
-                    let y0 = item * ROWS_PER_ITEM;
-                    let y1 = (y0 + ROWS_PER_ITEM).min(h);
-                    for y in y0..y1 {
-                        for &c in &direct {
+                |row, item| {
+                    for y in item * ROWS_PER_ITEM..((item + 1) * ROWS_PER_ITEM).min(h) {
+                        for &c in need.iter().filter(|&&c| direct(c)) {
                             if !has_bin(chan_rows[c][y], k) {
                                 continue;
                             }
-                            let row: &[f32] = match kern {
-                                None => &planes[c][y * w..(y + 1) * w],
-                                Some(kd) => {
-                                    // Constant alpha, not transformed.
-                                    match &sat {
-                                        None => vals.fill(a0),
-                                        Some(s) => {
-                                            let sw = 2 * kd.irx + 2;
-                                            let (irx, iry) = (kd.irx as i64, kd.iry as i64);
-                                            let i0 = ((-iry).max(-(y as i64)) + iry) as usize;
-                                            let i1 = (iry.min(h as i64 - 1 - y as i64) + iry + 1)
-                                                as usize;
-                                            for (x, v) in vals.iter_mut().enumerate() {
-                                                let j0 = ((-irx).max(-(x as i64)) + irx) as usize;
-                                                let j1 =
-                                                    (irx.min(w as i64 - 1 - x as i64) + irx + 1)
-                                                        as usize;
-                                                let cov = s[i1 * sw + j1]
-                                                    - s[i0 * sw + j1]
-                                                    - s[i1 * sw + j0]
-                                                    + s[i0 * sw + j0];
-                                                *v = (a0 as f64 * cov) as f32;
-                                            }
-                                        }
-                                    }
-                                    vals
+                            match (&mass, &originals) {
+                                (Some((kd, sat)), _) => {
+                                    let a0 = facts.alpha.expect("else it is transformed");
+                                    kd.inside(sat, a0, y, h, row);
+                                    add(c, y, 0, row);
                                 }
-                            };
-                            // SAFETY: row y of channel c belongs to this item.
-                            let dst = unsafe { out_ptr[c].slice(y * w, w) };
-                            accumulate_row(dst, row, y * w, k, &chan_taps[c], tk, tt);
+                                (None, Some(o)) => add(c, y, 0, &o[c][y * w..(y + 1) * w]),
+                                (None, None) => unreachable!("copied above"),
+                            }
                         }
                     }
                 },
             );
         }
         // Transformed channels.
-        let (Some(fft), Some(kd)) = (&fft, kern) else {
+        let (Some(fft), Some(kd)) = (&fft, kernel) else {
             continue;
         };
-        let fch: Vec<usize> = need.iter().copied().filter(|&c| fft_chan(c)).collect();
-        if fch.is_empty() {
-            continue;
-        }
-        let kspec = fft.kernel_spectrum(&kd.quad, workers);
-        let hw = fft.hw;
-        let rows: Vec<Vec<usize>> = fch
+        let channels: Vec<usize> = need.into_iter().filter(|&c| fft_chan(c)).collect();
+        let wanted: Vec<Wanted> = channels
             .iter()
             .map(|&c| {
-                (0..h)
-                    .filter(|&y| has_bin(chan_rows[c][y], k))
-                    .map(|y| y + pad_y)
-                    .collect()
+                let used = (0..h).filter(|&y| has_bin(chan_rows[c][y], k));
+                fft.wanted(used.map(|y| y + pad_y).collect())
             })
             .collect();
-        // Compact column-pass output per channel, reused across bins
-        // (every row read back is written first).
-        for (ci, &c) in fch.iter().enumerate() {
-            let need = rows[ci].len() * hw;
-            if t_store[c].0.len() < need {
-                t_store[c].0.resize(need, T::ZERO);
-                t_store[c].1.resize(need, T::ZERO);
-            }
-        }
-        let t_ptrs: Vec<(SyncPtr<T>, SyncPtr<T>)> = fch
+        // The column pass writes every sample that the row pass reads.
+        let jobs: Vec<Job<T>> = channels
             .iter()
-            .map(|&c| {
-                (
-                    SyncPtr::new(&mut t_store[c].0),
-                    SyncPtr::new(&mut t_store[c].1),
-                )
+            .zip(&wanted)
+            .map(|(&c, wanted)| {
+                let store = &mut stores[c];
+                store.clear();
+                store.reserve(fft.columns_len(wanted.rows.len()));
+                Job {
+                    spectrum: spectra[c].as_ref().expect("transformed above"),
+                    wanted,
+                    out: SyncPtr(store.as_mut_ptr()),
+                }
             })
             .collect();
-        let nstrips = fft.strips(hw);
+        let quad = Quadrant::new(&kd.quad);
         par_for(
-            fch.len() * nstrips,
+            fft.col_items(),
+            workers,
+            || fft.scratch(),
+            |s, item| fft.filter_cols(&quad, item, &jobs, s),
+        );
+        let items: Vec<(usize, usize)> = (0..jobs.len())
+            .flat_map(|j| (0..wanted[j].rows.len().div_ceil(ROWS)).map(move |i| (j, i)))
+            .collect();
+        par_for(
+            items.len(),
             workers,
             || fft.scratch(),
             |s, item| {
-                let (ci, strip) = (item / nstrips, item % nstrips);
-                let spec = spectra[fch[ci]].as_ref().expect("channel spectrum");
-                fft.inverse_cols_strip(
-                    spec,
-                    &kspec,
-                    strip,
-                    &rows[ci],
-                    t_ptrs[ci].0,
-                    t_ptrs[ci].1,
-                    s,
-                );
-            },
-        );
-        let items: Vec<usize> = rows.iter().map(|r| fft.row_items(r.len())).collect();
-        let total: usize = items.iter().sum();
-        let (tk, tt) = (&tk, &tt);
-        let t_planes: Vec<(&[T], &[T])> = fch
-            .iter()
-            .map(|&c| (&t_store[c].0[..], &t_store[c].1[..]))
-            .collect();
-        let t_planes = &t_planes;
-        par_for(
-            total,
-            workers,
-            || fft.scratch(),
-            |s, mut item| {
-                let mut ci = 0;
-                while item >= items[ci] {
-                    item -= items[ci];
-                    ci += 1;
-                }
-                let c = fch[ci];
-                let (tr, ti) = &t_planes[ci];
-                let rows_c = &rows[ci];
-                fft.inverse_rows_item(tr, ti, rows_c.len(), item, s, |p, row| {
-                    let y = rows_c[p] - pad_y;
-                    // SAFETY: each compact row (an image row) is handed to
-                    // exactly one item.
-                    let dst = unsafe { out_ptr[c].slice(y * w, w) };
-                    accumulate_row(dst, &row[pad_x..pad_x + w], y * w, k, &chan_taps[c], tk, tt);
+                let (j, item) = items[item];
+                let rows = &wanted[j].rows;
+                // SAFETY: written by the column pass.
+                let cols = unsafe { jobs[j].out.slice(0, fft.columns_len(rows.len())) };
+                fft.inverse_rows(cols, rows.len(), item, (pad_x, w), s, |p, x, layer| {
+                    add(channels[j], rows[p] - pad_y, x, layer);
                 });
             },
         );
     }
-
-    // Un-boost and write out.
-    let mut out = vec![FPix::default(); n];
-    par_rows(&mut out, w, ROWS_PER_ITEM, workers, |first_row, chunk| {
-        let o = first_row * w;
-        for (i, p) in chunk.iter_mut().enumerate() {
-            let j = o + i;
-            let (mut r, mut g, mut b) = (out_ch[0][j], out_ch[1][j], out_ch[2][j]);
-            if core.boosted && !(core.defer_unboost && out_ch[3][j] == 1.0) {
-                r = unapply_boost(r, core.gamma, core.pivot);
-                g = unapply_boost(g, core.gamma, core.pivot);
-                b = unapply_boost(b, core.gamma, core.pivot);
-            }
-            *p = FPix {
-                r,
-                g,
-                b,
-                a: out_ch[3][j],
-            };
-        }
-    });
-    out
 }
 
 // ---------------------------------------------------------------------
@@ -2014,24 +1409,14 @@ fn build_depth_luma(depth: &Image, rel: (i32, i32), w: usize, h: usize) -> Vec<f
 // Bokeh emphasis (YMM4 `Sa_coolblur` only): the highlight layer.
 // ---------------------------------------------------------------------
 
-/// isolateHighlight (Gather.hlsl): the premultiplied colour,
-/// masked to the highlights above the boost pivot by a smoothstep
-/// of the straight luminance. Input is the boosted linear image,
-/// exactly as on the YMM4 path (its boost runs before the gather).
-fn isolate_highlight(p: &FPix, pivot: f32) -> FPix {
-    if p.a <= 1e-6 {
-        return FPix::default();
-    }
-    let lum = luma709(p.r / p.a, p.g / p.a, p.b / p.a);
+/// The share of a boosted linear pixel that counts as highlight; the colour
+/// of a pixel without alpha does not (see `pointwise::isolate`).
+#[inline(always)]
+fn isolate_mask(r: f32, g: f32, b: f32, a: f32, pivot: f32) -> f32 {
+    let lum = luma709(r / a, g / a, b / a);
     let start = pivot.max(0.05);
-    let mut mask = clamp01((lum - start) / (1.0 - start).max(0.05));
-    mask = mask * mask * (3.0 - 2.0 * mask);
-    FPix {
-        r: p.r * mask,
-        g: p.g * mask,
-        b: p.b * mask,
-        a: p.a,
-    }
+    let mask = clamp01((lum - start) / (1.0 - start).max(0.05));
+    mask * mask * (3.0 - 2.0 * mask)
 }
 
 // ---------------------------------------------------------------------
@@ -2043,6 +1428,7 @@ fn isolate_highlight(p: &FPix, pivot: f32) -> FPix {
 /// 1.055 p^(1/2.4) (v/p)^(1/(2.4 g)) - 0.055`. Same function, f32
 /// rounding apart (~1e-7). Used on opaque pixels of the FFT path
 /// without emphasis, where the un-boosted value is not needed.
+#[derive(Clone, Copy)]
 struct FusedEncode {
     gamma: f32,
     pivot: f32,
@@ -2073,38 +1459,20 @@ impl FusedEncode {
     }
 }
 
-/// Straight input pixel -> sanitised premultiplied FPix.
-fn to_premul(p: &[f32; 4]) -> FPix {
-    let a = sanitize(p[3], 0.0, 1.0, 0.0);
-    FPix {
-        r: finite_or_zero(p[0]) * a,
-        g: finite_or_zero(p[1]) * a,
-        b: finite_or_zero(p[2]) * a,
-        a,
-    }
-}
-
-/// Premultiplied FPix -> straight output pixel (the original's
+/// Premultiplied pixel -> straight output pixel (the original's
 /// un-premultiply: alpha 1 exact, alpha <= 1e-6 has no colour).
-fn to_straight(p: &FPix) -> [f32; 4] {
-    let a = clamp01(finite_or_zero(p.a));
-    if a == 1.0 {
-        return [
-            finite_or_zero(p.r),
-            finite_or_zero(p.g),
-            finite_or_zero(p.b),
-            1.0,
-        ];
-    }
-    if a <= 1e-6 {
-        return [0.0, 0.0, 0.0, a];
-    }
-    [
-        finite_or_zero(p.r) / a,
-        finite_or_zero(p.g) / a,
-        finite_or_zero(p.b) / a,
-        a,
-    ]
+fn to_straight(rgb: [f32; 3], a: f32) -> [f32; 4] {
+    let a = clamp01(finite_or_zero(a));
+    let [r, g, b] = rgb.map(|v| {
+        if a <= 1e-6 {
+            0.0
+        } else if a == 1.0 {
+            finite_or_zero(v)
+        } else {
+            finite_or_zero(v) / a
+        }
+    });
+    [r, g, b, a]
 }
 
 /// Render the whole input buffer. `depth` is the depth layer's
@@ -2137,193 +1505,197 @@ pub fn render_with_workers(
     origin: (i32, i32),
     workers: usize,
 ) -> Image {
-    // One worker pool for the whole render (see layer_fft::with_pool).
-    with_pool(workers, || render_pooled(s, input, depth, origin, workers))
-}
-
-fn render_pooled(
-    s: &Settings,
-    input: &Image,
-    depth: Option<(&Image, (i32, i32))>,
-    origin: (i32, i32),
-    workers: usize,
-) -> Image {
     let (w, h) = (input.width, input.height);
-    let n = w * h;
+    if w == 0 || h == 0 {
+        return Image::new(w, h, Vec::new());
+    }
     let resolved = Resolved::from(s);
 
-    // 1. Straight -> premultiplied, then Linear Light conversion
-    // (row-parallel: every pixel is independent).
-    let mut src: Vec<FPix> = vec![FPix::default(); n];
-    par_rows(
-        &mut src,
-        w.max(1),
-        ROWS_PER_ITEM,
-        workers,
-        |first_row, chunk| {
-            let o = first_row * w;
-            let len = chunk.len();
-            for (p, ip) in chunk.iter_mut().zip(&input.pixels[o..o + len]) {
-                *p = to_premul(ip);
-                if s.linear_light {
-                    if p.a > 1e-6 {
-                        let inv = 1.0 / p.a;
-                        p.r = srgb_to_linear_px(p.r * inv) * p.a;
-                        p.g = srgb_to_linear_px(p.g * inv) * p.a;
-                        p.b = srgb_to_linear_px(p.b * inv) * p.a;
-                    } else {
-                        p.r = 0.0;
-                        p.g = 0.0;
-                        p.b = 0.0;
-                    }
-                }
-            }
-        },
-    );
-
-    // 2. Focus map.
+    // 1. Focus map.
     let depth_luma = depth.map(|(img, rel)| build_depth_luma(img, rel, w, h));
     let center = (
         s.focus_center.0 - origin.0 as f32,
         s.focus_center.1 - origin.1 as f32,
     );
-    let amount = build_focus_map(s, &resolved, w, h, center, depth_luma.as_deref(), workers);
+    let (amount, top) = build_focus_map(s, &resolved, w, h, center, depth_luma.as_deref(), workers);
 
     if s.show_map {
-        let pixels = input
-            .pixels
-            .iter()
-            .zip(amount.iter())
-            .map(|(p, &a)| [a, a, a, sanitize(p[3], 0.0, 1.0, 0.0)])
-            .collect();
+        // SAFETY: every pixel is written.
+        let pixels = unsafe {
+            new_rows(w * h, w, ROWS_PER_ITEM, workers, |first, out| {
+                let src = input.pixels[first * w..].iter().zip(&amount[first * w..]);
+                with_avx2(|| {
+                    for (o, (p, &a)) in out.iter_mut().zip(src) {
+                        *o = [a, a, a, sanitize(p[3], 0.0, 1.0, 0.0)];
+                    }
+                })
+            })
+        };
         return Image::new(w, h, pixels);
     }
 
-    // 3-4. The blur.
-    let mut core = Core::from_settings(s, &resolved);
+    let core = Core::from_settings(s, &resolved);
     let strength = clampf(s.bokeh_emphasis, 0.0, 2.0);
     let emphasis_on = strength > 0.0 && s.max_radius >= 0.5;
-    let fused = (s.linear_light && core.boosted && !emphasis_on && effective_radius(&core) >= 8.0)
-        .then(|| FusedEncode::new(core.gamma, core.pivot));
-    core.defer_unboost = fused.is_some();
-    let patterns = Patterns::new(core.bokeh_edge);
-    let mut out = spectral_blur(&src, &amount, w, h, &core, &patterns, None, workers);
+    let by_fft = effective_radius(&core) >= 8.0;
+    // Where nothing is out of focus there is nothing to gather.
+    let by_gather = !by_fft && core.max_radius >= 0.5 && top > 0.0;
+    let light_on = emphasis_on && top > 0.0;
 
-    // 5. Bokeh emphasis: isolate the highlights of the boosted
-    // image, blur them at the mid radius, un-boost, and screen
-    // the straight colours over the result (Gather.hlsl's
-    // enhanced composite). Skipped entirely at 0, where the
-    // render is the AE original's.
-    if emphasis_on {
-        // Highlight isolation of the boosted image (row-parallel).
-        let mut highlight_img = vec![FPix::default(); n];
-        par_rows(
-            &mut highlight_img,
-            w.max(1),
-            ROWS_PER_ITEM,
-            workers,
-            |first_row, chunk| {
-                let o = first_row * w;
-                let len = chunk.len();
-                let mut memo = BoostMemo::new(core.gamma, core.pivot);
-                for (d, p) in chunk.iter_mut().zip(&src[o..o + len]) {
-                    let bp = if core.boosted { memo.pix(p) } else { *p };
-                    *d = isolate_highlight(&bp, core.pivot);
+    // 2. Straight -> premultiplied, then Linear Light conversion, then the
+    // highlight boost. The FFT engine works on the boosted colours alone; the
+    // gather also needs the plain ones, for the pixels in focus.
+    let decoder = Decoder::new(s.linear_light, core.boost());
+    let a0 = sanitize(input.pixels[0][3], 0.0, 1.0, 0.0);
+    let facts = std::sync::Mutex::new(Facts {
+        top,
+        alpha: Some(a0),
+        finite: true,
+        small: true,
+    });
+    let pixels = |y: usize| &input.pixels[y * w..(y + 1) * w];
+    // `base` is boosted for the FFT engine, else plain.
+    let (base, boosted, alpha);
+    if core.boosted && by_gather {
+        // SAFETY: the decoder writes every value.
+        let [r, g, b, r2, g2, b2, a] = unsafe {
+            new_planes(w, h, workers, |y, [r, g, b, r2, g2, b2, a]| {
+                decoder.row(pixels(y), Some([r, g, b]), Some([r2, g2, b2]), a);
+            })
+        };
+        (base, boosted, alpha) = ([r, g, b], Some([r2, g2, b2]), a);
+    } else {
+        // SAFETY: as above.
+        let [r, g, b, a] = unsafe {
+            new_planes(w, h, workers, |y, [r, g, b, a]| {
+                if !by_fft {
+                    decoder.row(pixels(y), Some([r, g, b]), None, a);
+                    return;
                 }
-            },
-        );
-        let hcore = core.highlight();
-        // The layer's alpha is never read, so its gather is skipped;
-        // footprints that see no highlight are exactly zero.
-        let zeros = ZeroSat::new(&highlight_img, w, h);
-        let layer = gather_blur(
-            &highlight_img,
+                decoder.row(pixels(y), None, Some([&mut *r, &mut *g, &mut *b]), a);
+                let row = pointwise::facts([r, g, b], a, a0);
+                let mut all = facts.lock().unwrap_or_else(|e| e.into_inner());
+                all.finite &= row.finite;
+                all.small &= row.small;
+                all.alpha = all.alpha.and(row.alpha);
+            })
+        };
+        (base, boosted, alpha) = ([r, g, b], None, a);
+    }
+    // What both blurs read.
+    let [r, g, b] = boosted.as_ref().unwrap_or(&base).each_ref().map(|p| &p[..]);
+    let patterns = Patterns::new(core.bokeh_edge);
+
+    // 3. Bokeh emphasis: isolate the highlights of the boosted image and
+    // blur them at the mid radius. Skipped entirely at 0, where the
+    // render is the AE original's.
+    let light = light_on.then(|| {
+        // SAFETY: the whole row is written.
+        let [r, g, b] = unsafe {
+            new_planes(w, h, workers, |y, out| {
+                let row = y * w..(y + 1) * w;
+                let src = [r, g, b].map(|p| &p[row.clone()]);
+                pointwise::isolate(src, &alpha[row], core.pivot, out);
+            })
+        };
+        // Footprints that see no highlight are exactly zero.
+        let zeros = ZeroSat::new([&r, &g, &b], w, h);
+        gather_blur(
+            [&r, &g, &b, &[]],
             &amount,
-            w,
-            h,
-            &hcore,
+            (w, h),
+            &core.highlight(),
             &patterns,
             Some(s.quality.vogel_count()),
             false,
             Some(&zeros),
             workers,
-        );
-        par_rows(
-            &mut out,
-            w.max(1),
-            ROWS_PER_ITEM,
+        )
+    });
+
+    // 4. The blur.
+    let gathered = by_gather.then(|| {
+        gather_blur(
+            [r, g, b, &alpha],
+            &amount,
+            (w, h),
+            &core,
+            &patterns,
+            None,
+            true,
+            None,
             workers,
-            |first_row, chunk| {
-                let o0 = first_row * w;
-                for (j, op) in chunk.iter_mut().enumerate() {
-                    let i = o0 + j;
-                    if amount[i] <= 0.0 {
-                        continue;
-                    }
-                    let a = op.a;
-                    if a <= 1e-6 {
-                        *op = FPix {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        };
-                        continue;
-                    }
-                    let mut lp = layer[i];
-                    if core.boosted {
-                        lp.r = unapply_boost(lp.r, core.gamma, core.pivot);
-                        lp.g = unapply_boost(lp.g, core.gamma, core.pivot);
-                        lp.b = unapply_boost(lp.b, core.gamma, core.pivot);
-                    }
-                    let inv = 1.0 / a;
-                    let base = [op.r * inv, op.g * inv, op.b * inv];
-                    let bok = [
-                        clamp01(lp.r * strength * inv),
-                        clamp01(lp.g * strength * inv),
-                        clamp01(lp.b * strength * inv),
-                    ];
-                    op.r = (1.0 - (1.0 - base[0]) * (1.0 - bok[0])) * a;
-                    op.g = (1.0 - (1.0 - base[1]) * (1.0 - bok[1])) * a;
-                    op.b = (1.0 - (1.0 - base[2]) * (1.0 - bok[2])) * a;
-                }
-            },
-        );
+        )
+    });
+    let [r, g, b] = base;
+    let mut planes = [r, g, b, alpha];
+    if by_fft {
+        let facts = facts.into_inner().unwrap_or_else(|e| e.into_inner());
+        fft_layered_blur(&mut planes, facts, &amount, (w, h), &core, workers);
     }
 
-    // 6. Inverse Linear Light, then un-premultiply (row-parallel).
-    let mut pixels = vec![[0.0f32; 4]; n];
-    par_rows(
-        &mut pixels,
-        w.max(1),
-        ROWS_PER_ITEM,
-        workers,
-        |first_row, chunk| {
-            let o = first_row * w;
-            let len = chunk.len();
-            for (op, p) in chunk.iter_mut().zip(&out[o..o + len]) {
-                let mut p = *p;
-                if let (Some(f), true) = (&fused, p.a == 1.0) {
-                    // Still boosted (deferred by the FFT engine).
-                    *op = [f.encode(p.r), f.encode(p.g), f.encode(p.b), 1.0];
-                    continue;
-                }
-                if s.linear_light {
-                    if p.a > 1e-6 {
-                        let inv = 1.0 / p.a;
-                        p.r = linear_to_srgb(p.r * inv) * p.a;
-                        p.g = linear_to_srgb(p.g * inv) * p.a;
-                        p.b = linear_to_srgb(p.b * inv) * p.a;
-                    } else {
-                        p.r = 0.0;
-                        p.g = 0.0;
-                        p.b = 0.0;
-                    }
-                }
-                *op = to_straight(&p);
+    // 5. Undo the boost, screen the highlights over the straight colours
+    // (Gather.hlsl's enhanced composite), inverse Linear Light,
+    // un-premultiply.
+    let left = core.boost().filter(|_| by_fft);
+    let encoder = Encoder {
+        linear: s.linear_light,
+        boost: left.filter(|_| !emphasis_on),
+        fused: (s.linear_light && left.is_some() && !emphasis_on)
+            .then(|| FusedEncode::new(core.gamma, core.pivot)),
+    };
+    let finish = |y: usize, tmp: &mut [Vec<f32>; 7], out: &mut [[f32; 4]]| {
+        let row = y * w..(y + 1) * w;
+        if gathered.is_none() && light.is_none() && encoder.boost.is_some() == left.is_some() {
+            let [r, g, b, a] = planes.each_ref().map(|p| &p[row.clone()]);
+            encoder.row([r, g, b], a, out);
+            return;
+        }
+        let amount = &amount[row.clone()];
+        let (rgb, rest) = tmp.split_at_mut(3);
+        let (alpha, other) = rest.split_at_mut(1);
+        let alpha = &mut alpha[0];
+        for c in 0..3 {
+            rgb[c].copy_from_slice(&planes[c][row.clone()]);
+            if let Some(b) = left {
+                pointwise::unboost(&mut rgb[c], b);
             }
-        },
-    );
+        }
+        alpha.copy_from_slice(&planes[3][row.clone()]);
+        // A blurred row without the boost.
+        let load = |src: &[Vec<f32>; 4], c: usize, to: &mut Vec<f32>| {
+            to.copy_from_slice(&src[c][row.clone()]);
+            if let (Some(b), true) = (core.boost(), c < 3) {
+                pointwise::unboost(to, b);
+            }
+        };
+        if amount.iter().any(|&a| a > 0.0) {
+            if let Some(blur) = &gathered {
+                for (c, to) in rgb.iter_mut().chain([&mut *alpha]).enumerate() {
+                    load(blur, c, &mut other[0]);
+                    pointwise::replace_blurred(to, &other[0], amount);
+                }
+            }
+            if let Some(light) = &light {
+                for (c, to) in other.iter_mut().enumerate() {
+                    load(light, c, to);
+                }
+                let light = [&other[0][..], &other[1][..], &other[2][..]];
+                let [r, g, b] = rgb else { unreachable!() };
+                pointwise::screen([r, g, b], alpha, light, amount, strength);
+            }
+        }
+        encoder.row([&rgb[0], &rgb[1], &rgb[2]], alpha, out);
+    };
+    // SAFETY: every row is written.
+    let pixels = unsafe {
+        new_rows(w * h, w, ROWS_PER_ITEM, workers, |first, out| {
+            let mut tmp: [Vec<f32>; 7] = std::array::from_fn(|_| vec![0.0; w]);
+            for (i, out) in out.chunks_exact_mut(w).enumerate() {
+                finish(first + i, &mut tmp, out);
+            }
+        })
+    };
     Image::new(w, h, pixels)
 }
 
@@ -2684,9 +2056,22 @@ mod tests {
     /// used without the highlight boost).
     #[test]
     fn f32_and_f64_layer_engines_agree() {
-        let img = busy(96, 72);
-        let src: Vec<FPix> = img.pixels.iter().map(to_premul).collect();
-        let amount: Vec<f32> = (0..96 * 72).map(|i| (i % 96) as f32 / 95.0).collect();
+        let (w, h) = (96, 72);
+        let img = busy(w, h);
+        let decoder = Decoder::new(false, None);
+        // SAFETY: the decoder writes every value.
+        let planes = unsafe {
+            new_planes(w, h, 1, |y, [r, g, b, a]| {
+                decoder.row(&img.pixels[y * w..(y + 1) * w], Some([r, g, b]), None, a);
+            })
+        };
+        let amount: Vec<f32> = (0..w * h).map(|i| (i % w) as f32 / 95.0).collect();
+        let facts = Facts {
+            top: 1.0,
+            alpha: None,
+            finite: true,
+            small: true,
+        };
         for edge_repeat in [true, false] {
             let s = Settings {
                 hi_boost: 0.0,
@@ -2696,13 +2081,11 @@ mod tests {
                 ..Settings::default()
             };
             let core = Core::from_settings(&s, &Resolved::from(&s));
-            assert!(fft_f32_is_safe(&src, &core));
-            let a = fft_layered_impl::<f32>(&src, &amount, 96, 72, &core, 2);
-            let b = fft_layered_impl::<f64>(&src, &amount, 96, 72, &core, 3);
-            for (p, q) in a.iter().zip(&b) {
-                for c in 0..4 {
-                    assert!((p.ch(c) - q.ch(c)).abs() < 2e-5, "{p:?} vs {q:?}");
-                }
+            let (mut a, mut b) = (planes.clone(), planes.clone());
+            fft_layered_impl::<f32>(&mut a, facts, &amount, (w, h), &core, 2);
+            fft_layered_impl::<f64>(&mut b, facts, &amount, (w, h), &core, 3);
+            for (p, q) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((p - q).abs() < 2e-5, "{p} vs {q}");
             }
         }
     }
