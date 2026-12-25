@@ -72,6 +72,8 @@
 #![allow(clippy::needless_range_loop)]
 
 pub use ae_plugin_kit::geometry::Region;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ae_plugin_kit::host_pixels::{is_opaque, to_u8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
@@ -224,6 +226,9 @@ fn pins(w: usize, h: usize, ramp: f32) -> Vec<f32> {
 /// Rows handed to a worker at once.
 const BLOCK: usize = 8;
 
+/// The same for the field's rows, which share the rows they are summed from.
+const DOWN_BLOCK: usize = 32;
+
 /// Output columns convolved at a time.
 const COLUMNS: usize = 128;
 
@@ -270,14 +275,113 @@ fn convolve<'a>(kernel: &[f32], row: impl Fn(usize) -> &'a [f32], out: &mut [f32
     body(kernel, row, out)
 }
 
+/// Rows and columns [`convolve_down`] sums at a time.
+const DOWN_ROWS: usize = 4;
+const DOWN_COLUMNS: usize = 16;
+
+/// `sums[r][c] += kernel[i] * rows[i + r][c]` for all `i`, in order.
+#[inline(always)]
+fn down_step(
+    kernel: &[f32],
+    rows: &[[f32; DOWN_COLUMNS]],
+    sums: &mut [[f32; DOWN_COLUMNS]; DOWN_ROWS],
+) {
+    for (i, k) in kernel.iter().enumerate() {
+        for (r, sums) in sums.iter_mut().enumerate() {
+            for (sum, v) in sums.iter_mut().zip(&rows[i + r]) {
+                *sum += k * v;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn down_step_avx2(
+    kernel: &[f32],
+    rows: &[[f32; DOWN_COLUMNS]],
+    sums: &mut [[f32; DOWN_COLUMNS]; DOWN_ROWS],
+) {
+    use std::arch::x86_64::*;
+    assert!(rows.len() >= kernel.len() + DOWN_ROWS - 1);
+    let mut acc = [[_mm256_setzero_ps(); 2]; DOWN_ROWS];
+    let from: *const f32 = rows.as_ptr().cast();
+    // SAFETY: row i + r is inside (checked above); 16 values each.
+    unsafe {
+        for (i, k) in kernel.iter().enumerate() {
+            let k = _mm256_set1_ps(*k);
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let from = from.add((i + r) * DOWN_COLUMNS);
+                for (v, acc) in acc.iter_mut().enumerate() {
+                    let v = _mm256_loadu_ps(from.add(8 * v));
+                    *acc = _mm256_add_ps(*acc, _mm256_mul_ps(k, v));
+                }
+            }
+        }
+        for (sums, acc) in sums.iter_mut().zip(acc) {
+            _mm256_storeu_ps(sums.as_mut_ptr(), acc[0]);
+            _mm256_storeu_ps(sums.as_mut_ptr().add(8), acc[1]);
+        }
+    }
+}
+
+/// Row `y` of `out` (`w` values each) is the sum of `kernel[i] * row(y + i)`,
+/// added in order. A few columns at a time: their values of all the rows are
+/// first copied side by side, where the output rows find them in the cache.
+fn convolve_down<'a>(kernel: &[f32], row: impl Fn(usize) -> &'a [f32], w: usize, out: &mut [f32]) {
+    let h = out.len() / w;
+    let mut packed = vec![[0.0f32; DOWN_COLUMNS]; h + kernel.len() + DOWN_ROWS];
+    let rows: Vec<&[f32]> = (0..h + kernel.len() - 1).map(row).collect();
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    for x in (0..w).step_by(DOWN_COLUMNS) {
+        let n = DOWN_COLUMNS.min(w - x);
+        for (row, packed) in rows.iter().zip(&mut packed) {
+            let row = &row[x..x + n];
+            match row.try_into() {
+                Ok(whole) => *packed = whole,
+                Err(_) => packed[..n].copy_from_slice(row),
+            }
+        }
+        for y in (0..h).step_by(DOWN_ROWS) {
+            let from = &packed[y..y + kernel.len() + DOWN_ROWS - 1];
+            let mut sums = [[0.0f32; DOWN_COLUMNS]; DOWN_ROWS];
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: AVX2 is present.
+                unsafe { down_step_avx2(kernel, from, &mut sums) };
+            } else {
+                down_step(kernel, from, &mut sums);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            down_step(kernel, from, &mut sums);
+            for (out, sums) in out[y * w..].chunks_mut(w).zip(&sums) {
+                out[x..x + n].copy_from_slice(&sums[..n]);
+            }
+        }
+    }
+}
+
 /// The centroid field at half resolution, its last column and row repeated
 /// once: the cell right of and below a position always exists.
 struct Field {
     /// Cells of the field proper.
     w: usize,
     h: usize,
-    /// `(w + 1) * (h + 1)` cells.
-    cells: Vec<[f32; 2]>,
+    /// `h + 1` rows of the x coordinates and then the y coordinates, `stride`
+    /// each: `w + 1` cells (the last column and row repeated) and room to
+    /// read eight from any cell and its neighbour.
+    cells: Vec<f32>,
+    stride: usize,
+    finite: bool,
+}
+
+impl Field {
+    /// Whether the vector code may index it: finite, and at most 2^15 rows
+    /// and values per row.
+    fn small(&self) -> bool {
+        self.finite && 2 * self.stride < 1 << 15 && self.h < 1 << 15
+    }
 }
 
 /// The centroid field of the `w * h` image whose centroid weights
@@ -329,35 +433,55 @@ fn centroid_field(
     // SAFETY: `convolve` writes every value.
     let rows = unsafe { new_rows(3 * hw * hh, 3 * hw, BLOCK, workers, blur_h) };
 
-    let stride = hw + 1;
-    let blur_v = |by0: usize, chunk: &mut [[f32; 2]]| {
-        let mut m = vec![0.0f32; 3 * hw];
-        for (dy, cells) in chunk.chunks_exact_mut(stride).enumerate() {
+    let stride = hw + 8;
+    let finite = AtomicBool::new(true);
+    let blur_v = |by0: usize, chunk: &mut [f32]| {
+        // The row below the last one repeats it.
+        let first = by0.min(hh - 1);
+        let row = |i: usize| {
+            let sy = (first + i).saturating_sub(r).min(hh - 1);
+            &rows[3 * hw * sy..][..3 * hw]
+        };
+        let mut sums = vec![0.0f32; chunk.len() / (2 * stride) * 3 * hw];
+        convolve_down(&kernel, row, 3 * hw, &mut sums);
+        for (dy, cells) in chunk.chunks_exact_mut(2 * stride).enumerate() {
             let by = (by0 + dy).min(hh - 1);
-            let row = |i: usize| {
-                let sy = (by + i).saturating_sub(r).min(hh - 1);
-                &rows[3 * hw * sy..][..3 * hw]
-            };
-            convolve(&kernel, row, &mut m);
+            let m = &sums[(by - first) * 3 * hw..][..3 * hw];
             let (m0, rest) = m.split_at(hw);
             let (mx, my) = rest.split_at(hw);
-            for (bx, cell) in cells[..hw].iter_mut().enumerate() {
-                *cell = if m0[bx] > MIN_MASS {
-                    [mx[bx] / m0[bx], my[bx] / m0[bx]]
-                } else {
-                    // No mass anywhere near: the cell's own centre.
-                    [(2 * bx) as f32 + 0.5, (2 * by) as f32 + 0.5]
-                };
+            let (xs, ys) = cells.split_at_mut(stride);
+            for bx in 0..hw {
+                // No mass anywhere near: the cell's own centre.
+                let own = ((2 * bx) as f32 + 0.5, (2 * by) as f32 + 0.5);
+                let some = m0[bx] > MIN_MASS;
+                xs[bx] = if some { mx[bx] / m0[bx] } else { own.0 };
+                ys[bx] = if some { my[bx] / m0[bx] } else { own.1 };
             }
-            cells[hw] = cells[hw - 1];
+            for v in [xs, ys] {
+                if !v[..hw].iter().fold(true, |ok, v| ok & v.is_finite()) {
+                    finite.store(false, Ordering::Relaxed);
+                }
+                let last = v[hw - 1];
+                v[hw..].fill(last);
+            }
         }
     };
     // SAFETY: every cell is written.
-    let cells = unsafe { new_rows(stride * (hh + 1), stride, BLOCK, workers, blur_v) };
+    let cells = unsafe {
+        new_rows(
+            2 * stride * (hh + 1),
+            2 * stride,
+            DOWN_BLOCK,
+            workers,
+            blur_v,
+        )
+    };
     Field {
         w: hw,
         h: hh,
         cells,
+        stride,
+        finite: finite.into_inner(),
     }
 }
 
@@ -447,19 +571,33 @@ impl Walk {
     fn row(&self, y: usize, px: &mut [f32], py: &mut [f32], pin: &mut [f32]) {
         let w = self.w;
         let from_y = y.min(self.h - 1 - y);
-        for x in 0..w {
-            px[x] = x as f32;
-            pin[x] = self.pins[x.min(w - 1 - x).min(from_y)];
+        for (x, px) in px.iter_mut().enumerate() {
+            *px = x as f32;
+        }
+        // The pin of x.min(w - 1 - x).min(from_y).
+        let side = from_y.min(w / 2);
+        pin.fill(self.pins[from_y.min((w - 1) / 2)]);
+        pin[..side].copy_from_slice(&self.pins[..side]);
+        for (pin, v) in pin.iter_mut().rev().zip(&self.pins[..side]) {
+            *pin = *v;
         }
         py.fill(y as f32);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut done = 0;
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
+        if std::is_x86_feature_detected!("avx2") && self.field.small() {
             done = w / 8 * 8;
             for x in (0..done).step_by(GROUP) {
                 let g = x..(x + GROUP).min(done);
+                let (px, py, pin) = (&mut px[g.clone()], &mut py[g.clone()], &pin[g]);
                 // SAFETY: AVX2 is present.
-                unsafe { self.steps_avx2(&mut px[g.clone()], &mut py[g.clone()], &pin[g]) };
+                unsafe {
+                    if pin.iter().all(|p| *p == 1.0) {
+                        self.steps_avx2::<false>(px, py, pin);
+                    } else {
+                        self.steps_avx2::<true>(px, py, pin);
+                    }
+                }
             }
         }
         for x in done..w {
@@ -480,11 +618,11 @@ impl Walk {
             let v = v.clamp(0.0, (f.h - 1) as f32);
             let (x0, y0) = (u as usize, v as usize);
             let (fx, fy) = (u - x0 as f32, v - y0 as f32);
-            let at = y0 * (f.w + 1) + x0;
-            let (top, bottom) = (&f.cells[at..at + 2], &f.cells[at + f.w + 1..][..2]);
             let sample = |c: usize| {
-                let t = top[0][c] * (1.0 - fx) + top[1][c] * fx;
-                let b = bottom[0][c] * (1.0 - fx) + bottom[1][c] * fx;
+                let at = (2 * y0 + c) * f.stride + x0;
+                let (top, bottom) = (&f.cells[at..at + 2], &f.cells[at + 2 * f.stride..][..2]);
+                let t = top[0] * (1.0 - fx) + top[1] * fx;
+                let b = bottom[0] * (1.0 - fx) + bottom[1] * fx;
                 t * (1.0 - fy) + b * fy
             };
             let (dx, dy) = (sample(0) - px, sample(1) - py);
@@ -508,26 +646,31 @@ impl Walk {
     }
 
     /// [`Walk::steps`] of up to [`GROUP`] pixels, a multiple of eight, eight
-    /// per vector (designed in blood/effects/31_centroidblur).
+    /// at a time and step by step: a step waits for the one before it, the
+    /// other pixels' steps fill the gap. Without `PINNED` every pin is 1.
+    ///
+    /// Neighbours stay close to each other. As long as eight of them read
+    /// from eight neighbouring cells, those are loaded once and permuted.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn steps_avx2(&self, px: &mut [f32], py: &mut [f32], pin: &[f32]) {
+    fn steps_avx2<const PINNED: bool>(&self, px: &mut [f32], py: &mut [f32], pin: &[f32]) {
         use std::arch::x86_64::*;
         let n = px.len();
         assert!(n <= GROUP && n % 8 == 0 && py.len() == n && pin.len() == n);
         let f = &self.field;
-        assert_eq!(f.cells.len(), (f.w + 1) * (f.h + 1));
+        assert!(f.small() && f.stride >= f.w + 8);
+        assert_eq!(f.cells.len(), 2 * f.stride * (f.h + 1));
         let set = |v: f32| _mm256_set1_ps(v);
         let (zero, one, half) = (set(0.0), set(1.0), set(0.5));
         let (u_max, v_max) = (set((f.w - 1) as f32), set((f.h - 1) as f32));
         let (x_max, y_max) = (set((self.w - 1) as f32), set((self.h - 1) as f32));
         let (cap, cap2) = (set(self.cap), set(self.cap * self.cap));
-        let stride = _mm256_set1_epi32(f.w as i32 + 1);
-        // The bounds first, so that NaN stays NaN like in `clamp`.
+        let below = 2 * f.stride;
+        let row = _mm256_set1_epi32(below as i32);
         let clamp = |v: __m256, hi: __m256| _mm256_min_ps(hi, _mm256_max_ps(zero, v));
         // Groups of eight that still move.
         let mut moving = (1u32 << (n / 8)) - 1;
-        for _ in 0..self.iterations {
+        for step in 1..=self.iterations {
             if moving == 0 {
                 break;
             }
@@ -545,52 +688,77 @@ impl Walk {
                 };
                 let u = clamp(_mm256_mul_ps(_mm256_sub_ps(x, half), half), u_max);
                 let v = clamp(_mm256_mul_ps(_mm256_sub_ps(y, half), half), v_max);
-                // Cell 0 for NaN.
-                let x0 = _mm256_cvttps_epi32(_mm256_max_ps(u, zero));
-                let y0 = _mm256_cvttps_epi32(_mm256_max_ps(v, zero));
+                let (x0, y0) = (_mm256_cvttps_epi32(u), _mm256_cvttps_epi32(v));
                 let fx = _mm256_sub_ps(u, _mm256_cvtepi32_ps(x0));
                 let fy = _mm256_sub_ps(v, _mm256_cvtepi32_ps(y0));
                 let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
-                let mut at = [0i32; 8];
-                let cell = _mm256_add_epi32(_mm256_mullo_epi32(y0, stride), x0);
-                // SAFETY: x0 < f.w and y0 < f.h, so each cell and the ones
-                // right of and below it are inside `cells`.
-                let (top, bottom) = unsafe {
-                    _mm256_storeu_si256(at.as_mut_ptr().cast(), cell);
-                    let top = f.cells.as_ptr();
-                    (
-                        pairs(at.map(|i| top.add(i as usize).cast())),
-                        pairs(at.map(|i| top.add(i as usize + f.w + 1).cast())),
-                    )
+                // Both factors are below 2^15 (`Field::small`).
+                let cell = _mm256_add_epi32(_mm256_madd_epi16(y0, row), x0);
+                let first = _mm256_castsi256_si128(cell);
+                let apart = _mm256_sub_epi32(cell, _mm256_broadcastd_epi32(first));
+                let near = _mm256_testz_si256(apart, _mm256_set1_epi32(!7)) != 0;
+                let cells = f.cells.as_ptr();
+                // The cell, the one to its right, and the two below them.
+                let corners = |c: usize| {
+                    let c = c * f.stride;
+                    // SAFETY: positions are finite, so that x0 < f.w and
+                    // y0 < f.h; the field has a row more and room for eight
+                    // values from the next cell on.
+                    unsafe {
+                        if near {
+                            let at = cells.add(c + _mm_cvtsi128_si32(first) as usize);
+                            let get = |i: usize| {
+                                _mm256_permutevar8x32_ps(_mm256_loadu_ps(at.add(i)), apart)
+                            };
+                            [get(0), get(1), get(below), get(below + 1)]
+                        } else {
+                            let mut number = [0i32; 8];
+                            _mm256_storeu_si256(number.as_mut_ptr().cast(), cell);
+                            let mut at = [cells; 8];
+                            for (at, i) in at.iter_mut().zip(number) {
+                                *at = cells.add(c + i as usize);
+                            }
+                            let (a, b) = pairs(at, 0);
+                            let (d, e) = pairs(at, below);
+                            [a, b, d, e]
+                        }
+                    }
                 };
-                let sample = |c: usize| {
-                    let lerp = |p: &[[__m256; 2]; 2]| {
-                        _mm256_add_ps(_mm256_mul_ps(p[0][c], gx), _mm256_mul_ps(p[1][c], fx))
-                    };
-                    let (t, b) = (lerp(&top), lerp(&bottom));
-                    _mm256_add_ps(_mm256_mul_ps(t, gy), _mm256_mul_ps(b, fy))
+                let lerp = |a: __m256, b: __m256, f: __m256, g: __m256| {
+                    _mm256_add_ps(_mm256_mul_ps(a, g), _mm256_mul_ps(b, f))
                 };
-                let dx = _mm256_sub_ps(sample(0), x);
-                let dy = _mm256_sub_ps(sample(1), y);
+                let (a, b) = (corners(0), corners(1));
+                let cx = lerp(lerp(a[0], a[1], fx, gx), lerp(a[2], a[3], fx, gx), fy, gy);
+                let cy = lerp(lerp(b[0], b[1], fx, gx), lerp(b[2], b[3], fx, gx), fy, gy);
+                let (mut dx, mut dy) = (_mm256_sub_ps(cx, x), _mm256_sub_ps(cy, y));
                 let len2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+                if PINNED {
+                    (dx, dy) = (_mm256_mul_ps(pin, dx), _mm256_mul_ps(pin, dy));
+                }
                 let far = _mm256_cmp_ps::<_CMP_GT_OQ>(len2, cap2);
-                let scale = _mm256_blendv_ps(one, _mm256_div_ps(cap, _mm256_sqrt_ps(len2)), far);
-                let step = |p: __m256, d: __m256, hi: __m256| {
-                    let d = _mm256_mul_ps(_mm256_mul_ps(pin, d), scale);
-                    clamp(_mm256_add_ps(p, d), hi)
-                };
-                // A pinned pixel stays, whatever the field is there.
-                let pinned = _mm256_cmp_ps::<_CMP_EQ_OQ>(pin, zero);
-                let nx = _mm256_blendv_ps(step(x, dx, x_max), x, pinned);
-                let ny = _mm256_blendv_ps(step(y, dy, y_max), y, pinned);
+                // Few steps are capped.
+                if _mm256_movemask_ps(far) != 0 {
+                    let scale = _mm256_div_ps(cap, _mm256_sqrt_ps(len2));
+                    let scale = _mm256_blendv_ps(one, scale, far);
+                    (dx, dy) = (_mm256_mul_ps(dx, scale), _mm256_mul_ps(dy, scale));
+                }
+                let mut nx = clamp(_mm256_add_ps(x, dx), x_max);
+                let mut ny = clamp(_mm256_add_ps(y, dy), y_max);
+                if PINNED {
+                    // A pinned pixel stays, whatever the field is there.
+                    let pinned = _mm256_cmp_ps::<_CMP_EQ_OQ>(pin, zero);
+                    nx = _mm256_blendv_ps(nx, x, pinned);
+                    ny = _mm256_blendv_ps(ny, y, pinned);
+                }
                 // A position that stayed will stay.
-                let same = _mm256_and_ps(
-                    _mm256_cmp_ps::<_CMP_EQ_OQ>(nx, x),
-                    _mm256_cmp_ps::<_CMP_EQ_OQ>(ny, y),
-                );
-                if _mm256_movemask_ps(same) == 0xff {
-                    moving &= !(1 << i);
-                    continue;
+                if step % 4 == 0 {
+                    let same = _mm256_and_ps(
+                        _mm256_cmp_ps::<_CMP_EQ_OQ>(nx, x),
+                        _mm256_cmp_ps::<_CMP_EQ_OQ>(ny, y),
+                    );
+                    if _mm256_movemask_ps(same) == 0xff {
+                        moving &= !(1 << i);
+                    }
                 }
                 // SAFETY: as above.
                 unsafe {
@@ -602,34 +770,28 @@ impl Walk {
     }
 }
 
-/// Four consecutive values a, b, c, d at each of eight places, by lane:
-/// `[[a, b], [c, d]]`.
-///
-/// # Safety
-/// Four readable values at every pointer.
+/// The two 32-bit values at `next` from each pointer: the first ones and the second ones.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn pairs(p: [*const f32; 8]) -> [[std::arch::x86_64::__m256; 2]; 2] {
+unsafe fn pairs<T>(
+    p: [*const T; 8],
+    next: usize,
+) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
     use std::arch::x86_64::*;
     // SAFETY: the caller's promise.
-    let two = |i: usize| unsafe {
-        let low = _mm256_castps128_ps256(_mm_loadu_ps(p[i]));
-        _mm256_insertf128_ps::<1>(low, _mm_loadu_ps(p[i + 4]))
-    };
-    let (v0, v1, v2, v3) = (two(0), two(1), two(2), two(3));
-    let (a, b) = (_mm256_unpacklo_ps(v0, v1), _mm256_unpacklo_ps(v2, v3));
-    let (c, d) = (_mm256_unpackhi_ps(v0, v1), _mm256_unpackhi_ps(v2, v3));
-    [
-        [
-            _mm256_shuffle_ps::<0x44>(a, b),
-            _mm256_shuffle_ps::<0xee>(a, b),
-        ],
-        [
-            _mm256_shuffle_ps::<0x44>(c, d),
-            _mm256_shuffle_ps::<0xee>(c, d),
-        ],
-    ]
+    unsafe {
+        let four = |a: usize, b: usize| {
+            let a = _mm_loadl_epi64(p[a].add(next).cast());
+            _mm_unpacklo_epi64(a, _mm_loadl_epi64(p[b].add(next).cast()))
+        };
+        let v0 = _mm256_castsi256_ps(_mm256_set_m128i(four(4, 5), four(0, 1)));
+        let v1 = _mm256_castsi256_ps(_mm256_set_m128i(four(6, 7), four(2, 3)));
+        (
+            _mm256_shuffle_ps::<0x88>(v0, v1),
+            _mm256_shuffle_ps::<0xdd>(v0, v1),
+        )
+    }
 }
 
 /// The Rec. 709 luminance factors (`luma709`, in its order of operations).
@@ -742,10 +904,20 @@ pub fn render_opaque_bgra8(
     (w, h): (usize, usize),
 ) -> bool {
     let s = settings.sanitized();
-    if w < 2 || h < 2 || is_identity(&s) || !is_opaque(input, in_stride, w, h) {
+    if w < 2 || h < 2 || !is_opaque(input, in_stride, w, h) {
         return false;
     }
     let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    if is_identity(&s) {
+        // Bytes survive decoding and encoding.
+        par_rows(output, out_stride, BLOCK, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_mut(out_stride).enumerate() {
+                let src = &input[(y0 + dy) * in_stride..];
+                row[..4 * w].copy_from_slice(&src[..4 * w]);
+            }
+        });
+        return true;
+    }
     // The luminance's products by byte.
     let mut linear: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
     srgb_to_linear_slice(&mut linear);
@@ -795,6 +967,7 @@ impl Bytes<'_> {
         let w = self.w;
         assert!(px.len() == w && py.len() == w && out.len() == 4 * w);
         assert!(self.data.len() >= (self.h - 1) * self.stride + 4 * w && self.stride >= 4 * w);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut done = 0;
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -802,29 +975,33 @@ impl Bytes<'_> {
             done = unsafe { self.resample_avx2(y, px, py, mix, out) };
         }
         for x in done..w {
-            let (x0, y0) = (
-                (px[x] as usize).min(w - 2),
-                (py[x] as usize).min(self.h - 2),
-            );
-            let (fx, fy) = (px[x] - x0 as f32, py[x] - y0 as f32);
-            let at = y0 * self.stride + 4 * x0;
-            for c in 0..3 {
-                let v = |i: usize| from_u8(self.data[at + i + c]);
-                let top = v(0) * (1.0 - fx) + v(4) * fx;
-                let bottom = v(self.stride) * (1.0 - fx) + v(self.stride + 4) * fx;
-                let warped = top * (1.0 - fy) + bottom * fy;
-                let own = from_u8(self.data[y * self.stride + 4 * x + c]);
-                out[4 * x + c] = to_u8(own * (1.0 - mix) + warped * mix);
-            }
-            out[4 * x + 3] = 255;
+            let px = self.pixel(&self.data[y * self.stride + 4 * x..], px[x], py[x], mix);
+            out[4 * x..4 * x + 4].copy_from_slice(&px);
         }
+    }
+
+    /// The source at (px, py), blended with the pixel `own`.
+    fn pixel(&self, own: &[u8], px: f32, py: f32, mix: f32) -> [u8; 4] {
+        let (x0, y0) = ((px as usize).min(self.w - 2), (py as usize).min(self.h - 2));
+        let (fx, fy) = (px - x0 as f32, py - y0 as f32);
+        let at = y0 * self.stride + 4 * x0;
+        let mut out = [255; 4];
+        for c in 0..3 {
+            let v = |i: usize| from_u8(self.data[at + i + c]);
+            let top = v(0) * (1.0 - fx) + v(4) * fx;
+            let bottom = v(self.stride) * (1.0 - fx) + v(self.stride + 4) * fx;
+            let warped = top * (1.0 - fy) + bottom * fy;
+            out[c] = to_u8(from_u8(own[c]) * (1.0 - mix) + warped * mix);
+        }
+        out
     }
 
     /// Eight pixels per step; returns the number of pixels done.
     ///
-    /// # Safety
-    /// The positions are finite (an opaque 8-bit frame has mass everywhere)
-    /// and the sizes as `resample` checks them.
+    /// The samples are taken of the bytes themselves, a few roundings away
+    /// from those of the values [`from_u8`]: `GUARD` levels is more than that
+    /// can add up to, and pixels that close to the next byte are computed by
+    /// [`Bytes::pixel`].
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn resample_avx2(
@@ -836,20 +1013,20 @@ impl Bytes<'_> {
         out: &mut [u8],
     ) -> usize {
         use std::arch::x86_64::*;
+        const GUARD: f32 = 1.0 / 2048.0;
         let n = self.w / 8 * 8;
         let set = |v: f32| _mm256_set1_ps(v);
-        let (zero, one) = (set(0.0), set(1.0));
+        let (zero, one, half, guard) = (set(0.0), set(1.0), set(0.5), set(GUARD));
         let x_last = _mm256_set1_epi32(self.w as i32 - 2);
         let y_last = _mm256_set1_epi32(self.h as i32 - 2);
         let (m, rest) = (set(mix), set(1.0 - mix));
-        // Channel c of eight pixels, as `from_u8`.
+        // Pixel numbers, if rows are whole pixels apart and few enough.
+        let row = self.stride / 4;
+        let numbered = self.stride % 4 == 0 && row < 1 << 15 && self.h < 1 << 15;
+        let pixels = self.data.len() / 4;
         let channel = |v: __m256i, c: i32| {
             let v = _mm256_srl_epi32(v, _mm_cvtsi32_si128(8 * c));
-            let v = _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
-            _mm256_add_ps(
-                _mm256_mul_ps(v, set(1.0 / 256.0)),
-                _mm256_mul_ps(v, set(REST_OF_255)),
-            )
+            _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)))
         };
         for x in (0..n).step_by(8) {
             // SAFETY: eight positions at x, and eight pixels of row y.
@@ -868,50 +1045,71 @@ impl Bytes<'_> {
             let fx = _mm256_sub_ps(sx, _mm256_cvtepi32_ps(x0));
             let fy = _mm256_sub_ps(sy, _mm256_cvtepi32_ps(y0));
             let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
-            let (mut cx, mut cy) = ([0i32; 8], [0i32; 8]);
+            let number = _mm256_madd_epi16(y0, _mm256_set1_epi32(row as i32 & 0x7fff));
+            let number = _mm256_add_epi32(number, x0);
+            let first = _mm256_castsi256_si128(number);
+            let apart = _mm256_sub_epi32(number, _mm256_broadcastd_epi32(first));
+            let at = _mm_cvtsi128_si32(first) as usize;
+            let near = numbered
+                && _mm256_testz_si256(apart, _mm256_set1_epi32(!7)) != 0
+                && at + row + 9 <= pixels;
+            let first = self.data.as_ptr();
             // SAFETY: the pixel at (x0, y0) and those right of and below it
-            // are inside the frame.
-            let (top, bottom) = unsafe {
-                _mm256_storeu_si256(cx.as_mut_ptr().cast(), x0);
-                _mm256_storeu_si256(cy.as_mut_ptr().cast(), y0);
-                let first = self.data.as_ptr();
-                let row = |below: usize| {
-                    let two = |i: usize| {
-                        first.add((cy[i] as usize + below) * self.stride + 4 * cx[i] as usize)
+            // are inside the frame; so are the eight from `at + row + 1` on
+            // and, before them, the others.
+            let corners = unsafe {
+                if near {
+                    let get = |i: usize| {
+                        let v = _mm256_loadu_si256(first.add(4 * (at + i)).cast());
+                        _mm256_permutevar8x32_epi32(v, apart)
                     };
-                    let four = |a: usize, b: usize| {
-                        let a = _mm_loadl_epi64(two(a).cast());
-                        _mm_unpacklo_epi64(a, _mm_loadl_epi64(two(b).cast()))
-                    };
-                    let v0 = _mm256_set_m128i(four(4, 5), four(0, 1));
-                    let v1 = _mm256_set_m128i(four(6, 7), four(2, 3));
-                    let (v0, v1) = (_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1));
-                    (
-                        _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(v0, v1)),
-                        _mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(v0, v1)),
-                    )
-                };
-                (row(0), row(1))
+                    [get(0), get(1), get(row), get(row + 1)]
+                } else {
+                    let (mut cx, mut cy) = ([0i32; 8], [0i32; 8]);
+                    _mm256_storeu_si256(cx.as_mut_ptr().cast(), x0);
+                    _mm256_storeu_si256(cy.as_mut_ptr().cast(), y0);
+                    let mut at = [first; 8];
+                    for (i, at) in at.iter_mut().enumerate() {
+                        *at = first.add(cy[i] as usize * self.stride + 4 * cx[i] as usize);
+                    }
+                    let (a, b) = pairs(at, 0);
+                    let (c, d) = pairs(at, self.stride);
+                    [
+                        _mm256_castps_si256(a),
+                        _mm256_castps_si256(b),
+                        _mm256_castps_si256(c),
+                        _mm256_castps_si256(d),
+                    ]
+                }
             };
             let mut packed = _mm256_set1_epi32(0xff00_0000u32 as i32);
+            let mut same = _mm256_set1_epi32(-1);
             for c in 0..3 {
-                let lerp = |(a, b): (__m256i, __m256i)| {
-                    let a = _mm256_mul_ps(channel(a, c), gx);
-                    _mm256_add_ps(a, _mm256_mul_ps(channel(b, c), fx))
+                let lerp = |a: __m256, b: __m256, f: __m256, g: __m256| {
+                    _mm256_add_ps(_mm256_mul_ps(a, g), _mm256_mul_ps(b, f))
                 };
-                let (t, b) = (lerp(top), lerp(bottom));
-                let mut v = _mm256_add_ps(_mm256_mul_ps(t, gy), _mm256_mul_ps(b, fy));
+                let [v0, v1, v2, v3] = corners;
+                let (v0, v1) = (channel(v0, c), channel(v1, c));
+                let (v2, v3) = (channel(v2, c), channel(v3, c));
+                let mut v = lerp(lerp(v0, v1, fx, gx), lerp(v2, v3, fx, gx), fy, gy);
                 if mix != 1.0 {
-                    let own = _mm256_mul_ps(channel(own, c), rest);
-                    v = _mm256_add_ps(own, _mm256_mul_ps(v, m));
+                    v = lerp(channel(own, c), v, m, rest);
                 }
-                let v = _mm256_min_ps(_mm256_max_ps(v, zero), one);
-                let v = _mm256_add_ps(_mm256_mul_ps(v, set(255.0)), set(0.5));
-                let v = _mm256_sll_epi32(_mm256_cvttps_epi32(v), _mm_cvtsi32_si128(8 * c));
-                packed = _mm256_or_si256(packed, v);
+                let level = _mm256_min_ps(_mm256_add_ps(v, half), set(255.5));
+                let low = _mm256_cvttps_epi32(_mm256_sub_ps(level, guard));
+                let high = _mm256_cvttps_epi32(_mm256_add_ps(level, guard));
+                same = _mm256_and_si256(same, _mm256_cmpeq_epi32(low, high));
+                packed = _mm256_or_si256(packed, _mm256_sll_epi32(low, _mm_cvtsi32_si128(8 * c)));
             }
             // SAFETY: eight pixels of the output row at x.
             unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(4 * x).cast(), packed) };
+            let mut todo = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) & 0xff;
+            while todo != 0 {
+                let x = x + todo.trailing_zeros() as usize;
+                let px = self.pixel(&self.data[y * self.stride + 4 * x..], px[x], py[x], mix);
+                out[4 * x..4 * x + 4].copy_from_slice(&px);
+                todo &= todo - 1;
+            }
         }
         n
     }
