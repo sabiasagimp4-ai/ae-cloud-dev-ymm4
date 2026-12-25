@@ -1807,143 +1807,160 @@ fn written(row: &mut [MaybeUninit<[f32; 4]>]) -> &mut [[f32; 4]] {
 // ---------------------------------------------------------------------------
 // 8-bit frames without an image in between
 
-/// The final byte of a mean, by the leading bits of the mean.
+/// The encoded means: a table of straight lines, for the bytes that do not
+/// need more.
 ///
-/// The curve (power, sRGB encoding, rounding to 8 bits) is monotone and its
-/// computed values are within 1e-5 of the exact ones: only means within
-/// [`Bytes::MARGIN`] levels of a step between two bytes have to be computed.
-/// The table holds, for each interval of 2^`shift` consecutive floats, where
-/// that zone begins and how wide it is, and the bytes on both sides of it.
-struct Bytes {
+/// The lines are within [`Curve::margin`] of the curve (power and sRGB
+/// encoding), so they settle every byte except next to the step between two
+/// bytes: there the curve itself is computed.
+struct Curve {
     inv_p: f32,
     /// Bits of the first interval's first float.
     first: u32,
+    last: u32,
+    /// Means with smaller bits have no line.
+    below: u32,
+    /// An interval has 2^`shift` consecutive floats.
     shift: u32,
-    /// Bits of the zone's first float, or `NONE`.
-    zones: Vec<i32>,
-    /// Byte before the zone, after it << 8, and the zone's width << 16 in
-    /// units of 2^`unit` floats.
-    sides: Vec<i32>,
-    unit: u32,
+    /// Value at the start of each interval and rise per float.
+    lines: Vec<[f32; 2]>,
+    margin: f32,
 }
 
-impl Bytes {
-    const MARGIN: f64 = 1.0 / 256.0;
-    const NONE: i32 = i32::MAX;
-    /// Most intervals (small enough for the L1 cache).
-    const LEN: u32 = 4096;
+impl Curve {
+    /// Most intervals; an image uses a few hundred of them.
+    const LEN: u32 = 8192;
 
     fn new(inv_p: f32) -> Self {
-        // The mean that is encoded as `level` / 255.
-        let mean = |level: f64| {
-            let v = level / 255.0;
-            let linear = if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ae_detmath::pow((v + 0.055) / 1.055, 2.4)
-            };
-            ae_detmath::pow(linear, 1.0 / inv_p as f64) as f32
+        // The means of a value that rounds to nothing and of one a little
+        // above 1, which no mean of bytes reaches.
+        let mean = |linear: f64| {
+            let mean = ae_detmath::pow(linear, 1.0 / inv_p as f64);
+            (mean as f32).clamp(0.0, f32::MAX).to_bits()
         };
-        // The zones and the bytes on both sides, by rising mean.
-        let mut steps: Vec<(u32, u32, i32)> = (1..=255)
-            .map(|k| {
-                let at = |d: f64| mean(k as f64 - 0.5 + d).to_bits();
-                let (a, b) = (at(-Self::MARGIN), at(Self::MARGIN));
-                let sides = if inv_p > 0.0 {
-                    k - 1 | k << 8
-                } else {
-                    k | (k - 1) << 8
-                };
-                (a.min(b).saturating_sub(1), a.max(b) + 1, sides)
+        let (dark, white) = (mean(3.0e-7), mean(1.02));
+        // Subnormal means are too coarse for lines.
+        let below = if dark < f32::MIN_POSITIVE.to_bits() {
+            f32::MIN_POSITIVE.to_bits()
+        } else {
+            0
+        };
+        let (first, last) = (dark.max(below).min(white), dark.max(white));
+        let shift = (0..32u32)
+            .find(|s| (last - first) >> s < Self::LEN)
+            .unwrap_or(0);
+        // Whole intervals, so that none lies across a power of two.
+        let first = first >> shift << shift;
+        let range = last - first;
+        const PARTS: usize = 4;
+        let n = (range >> shift) as usize + 1;
+        let mut points: Vec<f32> = (0..=(n * PARTS) as u32)
+            .map(|i| first + (((i as u64) << shift) / PARTS as u64) as u32)
+            .map(|bits| f32::from_bits(bits.min(f32::MAX.to_bits())))
+            .collect();
+        encode_means(&mut points, inv_p);
+        let mut margin = 0.0f32;
+        let lines = points[..n * PARTS + 1]
+            .windows(PARTS + 1)
+            .step_by(PARTS)
+            .map(|v| {
+                let rise = v[PARTS] - v[0];
+                for (i, v1) in v.iter().enumerate() {
+                    margin = margin.max((v[0] + rise * (i as f32 / PARTS as f32) - v1).abs());
+                }
+                [v[0], rise / (1u64 << shift) as f32]
             })
             .collect();
-        if inv_p < 0.0 {
-            steps.reverse();
-        }
-        let first = steps[0].0;
-        let range = steps[254].1 - first;
-        let shift = (0..32u32).find(|s| range >> s < Self::LEN).unwrap_or(0);
-        let unit = shift.saturating_sub(12);
-        let (mut zones, mut sides) = (Vec::new(), Vec::new());
-        let mut next = 0;
-        for i in 0..=range >> shift {
-            let start = first + (i << shift);
-            let end = start.saturating_add(1 << shift);
-            while next < 255 && steps[next].1 <= start {
-                next += 1;
-            }
-            let here = &steps[next..];
-            let here = &here[..here.partition_point(|z| z.0 < end)];
-            let (zone, side) = match (here.first(), here.last()) {
-                // Several steps in one interval become one wide zone.
-                (Some(a), Some(b)) => {
-                    let (from, to) = (a.0.max(start), b.1.min(end));
-                    let units = (to - from).div_ceil(1 << unit) as i32;
-                    (from as i32, a.2 & 0xff | b.2 & 0xff00 | units << 16)
-                }
-                _ if next < 255 => (Self::NONE, steps[next].2 & 0xff),
-                _ => (Self::NONE, steps[254].2 >> 8),
-            };
-            zones.push(zone);
-            sides.push(side);
-        }
-        Bytes {
+        Curve {
             inv_p,
             first,
+            last,
+            below,
             shift,
-            zones,
-            sides,
-            unit,
+            lines,
+            // Between the points checked the distance is hardly larger; the
+            // rest covers the roundings and the values below `dark`.
+            margin: 2.0 * margin + 8.0e-6,
         }
     }
 
     /// The table for `inv_p`, kept for the next frame.
     fn get(inv_p: f32) -> Arc<Self> {
-        static LAST: Mutex<Option<Arc<Bytes>>> = Mutex::new(None);
+        static LAST: Mutex<Option<Arc<Curve>>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         match &*last {
-            Some(b) if b.inv_p == inv_p => b.clone(),
+            Some(c) if c.inv_p == inv_p => c.clone(),
             _ => last.insert(Arc::new(Self::new(inv_p))).clone(),
         }
     }
+}
 
-    fn encode(means: &mut [f32], inv_p: f32) {
-        pow_slice(means, inv_p, &mut Vec::new());
-        linear_to_srgb_slice(means);
-    }
+/// `means` through the curve.
+fn encode_means(means: &mut [f32], inv_p: f32) {
+    pow_slice(means, inv_p, &mut Vec::new());
+    linear_to_srgb_slice(means);
+}
 
-    /// The byte of `mean`, or `None` inside a zone.
-    #[inline(always)]
-    fn byte(&self, mean: f32) -> Option<u8> {
-        let bits = mean.to_bits();
-        let i = (bits.saturating_sub(self.first) >> self.shift) as usize;
-        let i = i.min(self.zones.len() - 1);
-        let (into, sides) = (bits as i32 - self.zones[i], self.sides[i]);
-        if into < 0 {
-            Some(sides as u8)
-        } else if into >> self.unit < sides >> 16 {
-            None
-        } else {
-            Some((sides >> 8) as u8)
+/// Finishes opaque BGRA8 rows from the colour sums.
+struct Bytes {
+    curve: Arc<Curve>,
+    /// Number of taps.
+    count: f32,
+    mix: f32,
+    /// What the blend keeps of every source byte.
+    kept: [f32; 256],
+}
+
+impl Bytes {
+    fn new(s: Settings, count: f32) -> Self {
+        Bytes {
+            curve: Curve::get(1.0 / effective_exponent(s.exponent)),
+            count,
+            mix: s.mix,
+            kept: std::array::from_fn(|i| i as f32 / 255.0 * (1.0 - s.mix)),
         }
     }
 
-    /// An opaque BGRA8 row from the colour sums.
-    fn write_row(&self, sums: &Sums, count: f32, out: &mut [u8]) {
+    /// How far a level from the lines may be off the exact one: by the
+    /// curve's margin and the roundings.
+    fn guard(&self) -> f32 {
+        self.curve.margin * 255.0 * self.mix + 3.0e-4
+    }
+
+    /// The byte of `mean` over the source byte `src`, unless it is too close
+    /// to a step.
+    #[inline(always)]
+    fn byte(&self, mean: f32, src: u8) -> Option<u8> {
+        let c = &self.curve;
+        let bits = mean.to_bits();
+        if bits < c.below {
+            return None;
+        }
+        let into = bits.clamp(c.first, c.last) - c.first;
+        let [start, rise] = c.lines[(into >> c.shift) as usize];
+        let v = start + rise * (into & ((1 << c.shift) - 1)) as f32;
+        let level = (self.kept[src as usize] + v * self.mix) * 255.0 + 0.5;
+        let level = level.min(255.5);
+        let (a, b) = ((level - self.guard()) as u8, (level + self.guard()) as u8);
+        (a == b).then_some(a)
+    }
+
+    fn write_row(&self, src: &[u8], planes: [&[f32]; 3], out: &mut [u8]) {
         let w = out.len() / 4;
-        let planes = [2, 1, 0].map(|c| &sums.planes[c][..w]);
+        let planes = [planes[2], planes[1], planes[0]].map(|p| &p[..w]);
+        let src = &src[..4 * w];
         // Byte positions and means still to compute.
         let mut exact: (Vec<u32>, Vec<f32>) = Default::default();
         let mut start = 0;
         #[cfg(target_arch = "x86_64")]
         if ae_detmath::x4::available() {
             // SAFETY: AVX2 is present.
-            start = unsafe { self.write_row_avx2(planes, count, out, &mut exact) };
+            start = unsafe { self.write_row_avx2(src, planes, out, &mut exact) };
         }
         for x in start..w {
             for (c, plane) in planes.iter().enumerate() {
-                let mean = plane[x] / count;
-                let byte = self.byte(mean);
+                let mean = plane[x] / self.count;
+                let byte = self.byte(mean, src[4 * x + c]);
                 if byte.is_none() {
                     exact.0.push((4 * x + c) as u32);
                     exact.1.push(mean);
@@ -1952,9 +1969,11 @@ impl Bytes {
             }
             out[4 * x + 3] = 255;
         }
-        Self::encode(&mut exact.1, self.inv_p);
+        encode_means(&mut exact.1, self.curve.inv_p);
         for (&at, &v) in exact.0.iter().zip(&exact.1) {
-            out[at as usize] = ae_plugin_kit::host_pixels::to_u8(v);
+            let at = at as usize;
+            let v = self.kept[src[at] as usize] + v * self.mix;
+            out[at] = ae_plugin_kit::host_pixels::to_u8(v);
         }
     }
 
@@ -1963,58 +1982,72 @@ impl Bytes {
     #[target_feature(enable = "avx2")]
     fn write_row_avx2(
         &self,
+        src: &[u8],
         planes: [&[f32]; 3],
-        count: f32,
         out: &mut [u8],
         exact: &mut (Vec<u32>, Vec<f32>),
     ) -> usize {
         use std::arch::x86_64::*;
-        assert!(!self.zones.is_empty() && self.zones.len() == self.sides.len());
         let n = out.len() / 32 * 8;
         let planes = planes.map(|p| &p[..n]);
-        let zero = _mm256_setzero_si256();
-        let first = _mm256_set1_epi32(self.first as i32);
-        let end = _mm256_set1_epi32(self.zones.len() as i32 - 1);
-        let shift = _mm_cvtsi32_si128(self.shift as i32);
-        let unit = _mm_cvtsi32_si128(self.unit as i32);
+        let src = &src[..4 * n];
+        let c = &self.curve;
+        assert!(((c.last - c.first) >> c.shift) < c.lines.len() as u32);
+        let lines: *const f32 = c.lines.as_ptr().cast();
+        let first = _mm256_set1_epi32(c.first as i32);
+        let last = _mm256_set1_epi32(c.last as i32);
+        let below = _mm256_set1_epi32(c.below as i32);
+        let shift = _mm_cvtsi32_si128(c.shift as i32);
+        let low = _mm256_set1_epi32((1i32 << c.shift) - 1);
+        let count = _mm256_set1_ps(self.count);
+        let mixed = _mm256_set1_ps(self.mix * 255.0);
+        let kept = _mm256_set1_ps(1.0 - self.mix);
+        let guard = _mm256_set1_ps(self.guard());
         for x in (0..n).step_by(8) {
             let mut px = _mm256_set1_epi32(0xff00_0000u32 as i32);
-            for (c, plane) in planes.iter().enumerate() {
+            // SAFETY: eight pixels at x.
+            let from = unsafe { _mm256_loadu_si256(src.as_ptr().add(4 * x).cast()) };
+            for (k, plane) in planes.iter().enumerate() {
+                let up = _mm_cvtsi32_si128(8 * k as i32);
                 // SAFETY: eight values at x.
                 let sum = unsafe { _mm256_loadu_ps(plane.as_ptr().add(x)) };
-                let mean = _mm256_div_ps(sum, _mm256_set1_ps(count));
+                let mean = _mm256_div_ps(sum, count);
                 let bits = _mm256_castps_si256(mean);
-                let i = _mm256_max_epi32(_mm256_sub_epi32(bits, first), zero);
-                let i = _mm256_min_epi32(_mm256_srl_epi32(i, shift), end);
-                // SAFETY: the index is within the tables.
-                let (zone, sides) = unsafe {
+                let bare = _mm256_castsi256_ps(_mm256_cmpgt_epi32(below, bits));
+                let bits = _mm256_min_epi32(_mm256_max_epi32(bits, first), last);
+                let into = _mm256_sub_epi32(bits, first);
+                let i = _mm256_srl_epi32(into, shift);
+                // SAFETY: the index is within the table.
+                let (start, rise) = unsafe {
                     (
-                        _mm256_i32gather_epi32::<4>(self.zones.as_ptr(), i),
-                        _mm256_i32gather_epi32::<4>(self.sides.as_ptr(), i),
+                        _mm256_i32gather_ps::<8>(lines, i),
+                        _mm256_i32gather_ps::<8>(lines.add(1), i),
                     )
                 };
-                let into = _mm256_sub_epi32(bits, zone);
-                let before = _mm256_srai_epi32::<31>(into);
-                let inside = _mm256_cmpgt_epi32(
-                    _mm256_srli_epi32::<16>(sides),
-                    _mm256_srl_epi32(into, unit),
-                );
-                let inside = _mm256_castsi256_ps(_mm256_andnot_si256(before, inside));
-                let byte = _mm256_blendv_epi8(_mm256_srli_epi32::<8>(sides), sides, before);
-                let mut todo = _mm256_movemask_ps(inside) as u32;
+                let into = _mm256_cvtepi32_ps(_mm256_and_si256(into, low));
+                let v = _mm256_add_ps(start, _mm256_mul_ps(rise, into));
+                let old = _mm256_and_si256(_mm256_srl_epi32(from, up), _mm256_set1_epi32(255));
+                let old = _mm256_mul_ps(_mm256_cvtepi32_ps(old), kept);
+                let half = _mm256_set1_ps(0.5);
+                let level = _mm256_add_ps(_mm256_add_ps(old, _mm256_mul_ps(v, mixed)), half);
+                let level = _mm256_min_ps(level, _mm256_set1_ps(255.5));
+                let a = _mm256_cvttps_epi32(_mm256_sub_ps(level, guard));
+                let b = _mm256_cvttps_epi32(_mm256_add_ps(level, guard));
+                let same = _mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b));
+                let same = _mm256_andnot_ps(bare, same);
+                let mut todo = !_mm256_movemask_ps(same) as u32 & 0xff;
                 if todo != 0 {
                     let mut means = [0.0f32; 8];
                     // SAFETY: eight values.
                     unsafe { _mm256_storeu_ps(means.as_mut_ptr(), mean) };
                     while todo != 0 {
                         let lane = todo.trailing_zeros() as usize;
-                        exact.0.push((4 * (x + lane) + c) as u32);
+                        exact.0.push((4 * (x + lane) + k) as u32);
                         exact.1.push(means[lane]);
                         todo &= todo - 1;
                     }
                 }
-                let byte = _mm256_and_si256(byte, _mm256_set1_epi32(0xff));
-                px = _mm256_or_si256(px, _mm256_sll_epi32(byte, _mm_cvtsi32_si128(8 * c as i32)));
+                px = _mm256_or_si256(px, _mm256_sll_epi32(a, up));
             }
             // SAFETY: eight pixels at x.
             unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(4 * x).cast(), px) };
@@ -2048,11 +2081,13 @@ pub fn render_bgra8(
         });
         return;
     }
-    let bytes = (s.mix == 1.0).then(|| Bytes::get(1.0 / effective_exponent(s.exponent)));
+    let taps: i32 = disc_spans(s.radius).iter().map(|s| 2 * s.1 + 1).sum();
+    let bytes = Bytes::new(s, taps as f32);
     let finish = |y: usize, sums: &Sums, row: &mut [u8]| {
         let row = &mut row[..w * 4];
-        if let (Some(bytes), Some(count)) = (&bytes, sums.count) {
-            return bytes.write_row(sums, count, row);
+        if sums.count.is_some() {
+            let [r, g, b, _] = sums.planes;
+            return bytes.write_row(&input[y * in_stride..][..w * 4], [r, g, b], row);
         }
         let mut src = vec![[0.0f32; 4]; w];
         let mut line = src.clone();
@@ -2870,28 +2905,41 @@ mod tests {
     }
 
     #[test]
-    fn byte_table_equals_the_curve() {
-        for inv_p in [1.0f32 / 3.0, 1.0, -0.5, 20.0, 1.0e3, -1.0e3, 0.05, -0.05] {
-            let bytes = Bytes::new(inv_p);
+    fn bytes_equal_the_curve() {
+        for exponent in [3.0f32, 1.0, -2.0, 0.05, -0.05, 20.0, -20.0, 0.7] {
+            let p = effective_exponent(exponent);
+            // Means of values up to 1, and a few beyond.
             let w = 200_000;
-            let means: Vec<f32> = (0..w as u32)
-                .map(|i| f32::from_bits(i.wrapping_mul(10_007) % 0x7f00_0000))
-                .collect();
-            let sums = Sums {
-                planes: [&means; 4],
-                count: Some(1.0),
-            };
-            let mut got = vec![0u8; 4 * w];
-            bytes.write_row(&sums, 1.0, &mut got);
-            let mut want = means.clone();
-            Bytes::encode(&mut want, inv_p);
-            for (x, v) in want.iter().enumerate() {
-                let v = ae_plugin_kit::host_pixels::to_u8(*v);
-                assert_eq!(
-                    got[4 * x..4 * x + 4],
-                    [v, v, v, 255],
-                    "{inv_p} {:e}",
-                    means[x]
+            let mut means: Vec<f32> = (0..w).map(|i| i as f32 / (w - 200) as f32).collect();
+            prepare_slice(&mut means, p < 0.0);
+            pow_slice(&mut means, p, &mut Vec::new());
+            let src: Vec<u8> = (0..4 * w).map(|i| (i * 31 >> 3) as u8).collect();
+            let mut encoded = means.clone();
+            encode_means(&mut encoded, 1.0 / p);
+            for mix in [1.0f32, 0.5, 0.013] {
+                let s = Settings {
+                    exponent,
+                    mix,
+                    ..Settings::default()
+                };
+                let bytes = Bytes::new(s, 1.0);
+                let mut got = vec![0u8; 4 * w];
+                bytes.write_row(&src, [&means; 3], &mut got);
+                let mut exact = 0;
+                for (x, v) in encoded.iter().enumerate() {
+                    for c in 0..3 {
+                        let o = src[4 * x + c] as f32 / 255.0 * (1.0 - mix) + v * mix;
+                        let want = ae_plugin_kit::host_pixels::to_u8(o);
+                        assert_eq!(got[4 * x + c], want, "{exponent} {mix} {:e}", means[x]);
+                        let fast = bytes.byte(means[x], src[4 * x + c]);
+                        assert!(fast.is_none_or(|v| v == want));
+                        exact += fast.is_none() as usize;
+                    }
+                }
+                // Dark means of large exponents are 0 or subnormal.
+                assert!(
+                    exact < w / 10 || exponent == 20.0,
+                    "{exponent} {mix}: {exact}"
                 );
             }
         }
