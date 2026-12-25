@@ -72,13 +72,14 @@
 #![allow(clippy::needless_range_loop)]
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{is_opaque, to_u8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::{
-    blur_channels, gaussian_kernel, luma709, sample_bilinear, smoothstep32, srgb_to_linear, Edge,
+    gaussian_kernel, sample_bilinear, smoothstep32, srgb_to_linear_slice,
 };
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 
 /// Smallest Radius (the centroid window, in pixels).
@@ -205,16 +206,434 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
     }
 }
 
-/// The pin factor of a pixel: 0 on the frame border, ramping to 1
-/// over `ramp` pixels of distance from the nearest edge. A
-/// non-positive ramp disables pinning (1 everywhere).
-fn pin_at(x: usize, y: usize, w: usize, h: usize, ramp: f32) -> f32 {
-    if ramp <= 0.0 {
-        return 1.0;
-    }
-    let dist = x.min(w - 1 - x).min(y.min(h - 1 - y)) as f32;
-    smoothstep32(0.0, ramp, dist)
+/// Pin factors by the distance to the nearest frame edge: 0 on the frame
+/// border, ramping to 1 over `ramp` pixels. A non-positive ramp disables
+/// pinning (1 everywhere).
+fn pins(w: usize, h: usize, ramp: f32) -> Vec<f32> {
+    (0..w.min(h).div_ceil(2))
+        .map(|dist| {
+            if ramp <= 0.0 {
+                1.0
+            } else {
+                smoothstep32(0.0, ramp, dist as f32)
+            }
+        })
+        .collect()
 }
+
+/// Rows handed to a worker at once.
+const BLOCK: usize = 8;
+
+/// Output columns convolved at a time.
+const COLUMNS: usize = 128;
+
+/// `out[x] = sum of kernel[i] * row(i)[x]`, the taps added in order for each
+/// x; every row has `out.len()` values. The columns go in groups so that
+/// their sums stay in the L1 cache.
+fn convolve<'a>(kernel: &[f32], row: impl Fn(usize) -> &'a [f32], out: &mut [f32]) {
+    #[inline(always)]
+    fn body<'a>(kernel: &[f32], row: impl Fn(usize) -> &'a [f32], out: &mut [f32]) {
+        for (g, out) in out.chunks_mut(COLUMNS).enumerate() {
+            let from = g * COLUMNS;
+            if let Ok(out) = <&mut [f32; COLUMNS]>::try_from(&mut *out) {
+                let mut acc = [0.0f32; COLUMNS];
+                for (i, &k) in kernel.iter().enumerate() {
+                    let src: &[f32; COLUMNS] = row(i)[from..from + COLUMNS]
+                        .try_into()
+                        .expect("whole group");
+                    for c in 0..COLUMNS {
+                        acc[c] += k * src[c];
+                    }
+                }
+                *out = acc;
+            } else {
+                out.fill(0.0);
+                for (i, &k) in kernel.iter().enumerate() {
+                    for (acc, v) in out.iter_mut().zip(&row(i)[from..]) {
+                        *acc += k * v;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn body_avx2<'a>(kernel: &[f32], row: impl Fn(usize) -> &'a [f32], out: &mut [f32]) {
+            body(kernel, row, out)
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { body_avx2(kernel, row, out) };
+        }
+    }
+    body(kernel, row, out)
+}
+
+/// The centroid field at half resolution, its last column and row repeated
+/// once: the cell right of and below a position always exists.
+struct Field {
+    /// Cells of the field proper.
+    w: usize,
+    h: usize,
+    /// `(w + 1) * (h + 1)` cells.
+    cells: Vec<[f32; 2]>,
+}
+
+/// The centroid field of the `w * h` image whose centroid weights
+/// (`WEIGHT_FLOOR` + luminance) `weights` writes row by row.
+///
+/// It is computed at half resolution: the field is smooth by construction
+/// (its Gaussian sigma is Radius / 2, at least 2 full-res pixels), so a
+/// half-res grid sampled bilinearly carries the same field, and the moment
+/// blur shrinks eightfold (a quarter of the pixels, half the kernel).
+/// Moments are box averages of the per-pixel [w, x * w, y * w] over each 2x2
+/// block (less at the right/bottom edges), with x and y in *full-res*
+/// coordinates, so the ratio mx / m0 is the centroid in full-res coordinates
+/// directly. Half-res cell (bx, by) holds the field value at the full-res
+/// position (2 * bx + 0.5, 2 * by + 0.5).
+fn centroid_field(
+    radius: f32,
+    (w, h): (usize, usize),
+    weights: impl Fn(usize, &mut [f32]) + Sync,
+    workers: usize,
+) -> Field {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let kernel = gaussian_kernel(radius as f64 * SIGMA_PER_RADIUS * 0.5);
+    let r = kernel.len() / 2;
+    // The moments of a row (three planes one after the other), convolved
+    // along x, clamped to the edge.
+    let blur_h = |by0: usize, chunk: &mut [f32]| {
+        // An odd width gets a last column of weight 0 (its count is 1).
+        let mut lines = vec![[0.0f32; 2]; 2 * hw];
+        let mut line = vec![0.0f32; 2 * hw];
+        let mut padded = vec![0.0f32; hw + 2 * r];
+        for (dy, planes) in chunk.chunks_exact_mut(3 * hw).enumerate() {
+            let y = 2 * (by0 + dy);
+            let rows = if y + 1 < h { 2 } else { 1 };
+            for k in 0..rows {
+                weights(y + k, &mut line[..w]);
+                for (o, v) in lines.iter_mut().zip(&line) {
+                    o[k] = *v;
+                }
+            }
+            for (c, plane) in planes.chunks_exact_mut(hw).enumerate() {
+                moment(c, y, w, rows, &lines, &mut padded[r..r + hw]);
+                let (first, last) = (padded[r], padded[r + hw - 1]);
+                padded[..r].fill(first);
+                padded[r + hw..].fill(last);
+                convolve(&kernel, |i| &padded[i..i + hw], plane);
+            }
+        }
+    };
+    // SAFETY: `convolve` writes every value.
+    let rows = unsafe { new_rows(3 * hw * hh, 3 * hw, BLOCK, workers, blur_h) };
+
+    let stride = hw + 1;
+    let blur_v = |by0: usize, chunk: &mut [[f32; 2]]| {
+        let mut m = vec![0.0f32; 3 * hw];
+        for (dy, cells) in chunk.chunks_exact_mut(stride).enumerate() {
+            let by = (by0 + dy).min(hh - 1);
+            let row = |i: usize| {
+                let sy = (by + i).saturating_sub(r).min(hh - 1);
+                &rows[3 * hw * sy..][..3 * hw]
+            };
+            convolve(&kernel, row, &mut m);
+            let (m0, rest) = m.split_at(hw);
+            let (mx, my) = rest.split_at(hw);
+            for (bx, cell) in cells[..hw].iter_mut().enumerate() {
+                *cell = if m0[bx] > MIN_MASS {
+                    [mx[bx] / m0[bx], my[bx] / m0[bx]]
+                } else {
+                    // No mass anywhere near: the cell's own centre.
+                    [(2 * bx) as f32 + 0.5, (2 * by) as f32 + 0.5]
+                };
+            }
+            cells[hw] = cells[hw - 1];
+        }
+    };
+    // SAFETY: every cell is written.
+    let cells = unsafe { new_rows(stride * (hh + 1), stride, BLOCK, workers, blur_v) };
+    Field {
+        w: hw,
+        h: hh,
+        cells,
+    }
+}
+
+/// Moment `c` (weight, x, y) of the cells whose pixels are in `lines`: the
+/// weights of rows `y` and `y + 1` (`rows` of them exist) by column.
+fn moment(c: usize, y: usize, w: usize, rows: usize, lines: &[[f32; 2]], out: &mut [f32]) {
+    #[inline(always)]
+    fn body(c: usize, y: usize, w: usize, rows: usize, lines: &[[f32; 2]], out: &mut [f32]) {
+        for (bx, (cell, pair)) in out.iter_mut().zip(lines.chunks_exact(2)).enumerate() {
+            let columns = if 2 * bx + 1 < w { 2 } else { 1 };
+            let mut acc = 0.0f32;
+            if columns == 2 && rows == 2 {
+                let x = (2 * bx) as f32;
+                let f = match c {
+                    0 => [[1.0; 2]; 2],
+                    1 => [[x, x + 1.0]; 2],
+                    _ => [[y as f32; 2], [y as f32 + 1.0; 2]],
+                };
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        acc += f[dy][dx] * pair[dx][dy];
+                    }
+                }
+                *cell = acc / 4.0;
+                continue;
+            }
+            for dy in 0..rows {
+                for dx in 0..columns {
+                    let f = [1.0, (2 * bx + dx) as f32, (y + dy) as f32][c];
+                    acc += f * pair[dx][dy];
+                }
+            }
+            *cell = acc / (rows * columns) as f32;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn body_avx2(
+            c: usize,
+            y: usize,
+            w: usize,
+            rows: usize,
+            lines: &[[f32; 2]],
+            out: &mut [f32],
+        ) {
+            body(c, y, w, rows, lines, out)
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { body_avx2(c, y, w, rows, lines, out) };
+        }
+    }
+    body(c, y, w, rows, lines, out)
+}
+
+/// The walk of the sampling positions.
+struct Walk {
+    field: Field,
+    /// Pin factors by distance to the nearest edge.
+    pins: Vec<f32>,
+    w: usize,
+    h: usize,
+    iterations: u32,
+    cap: f32,
+}
+
+/// Columns whose positions advance together: one pixel's steps depend on
+/// each other, those of its neighbours do not.
+const GROUP: usize = 64;
+
+impl Walk {
+    fn new(s: &Settings, field: Field, (w, h): (usize, usize)) -> Self {
+        Walk {
+            field,
+            pins: pins(w, h, s.radius * s.edge_pin),
+            w,
+            h,
+            iterations: s.iterations,
+            cap: STEP_CAP * s.strength,
+        }
+    }
+
+    /// The final sampling positions of row `y`: capped steps toward the
+    /// centroid sampled at the current position, scaled by the pin. The
+    /// field is fixed, so each pixel's trajectory is independent.
+    fn row(&self, y: usize, px: &mut [f32], py: &mut [f32], pin: &mut [f32]) {
+        let w = self.w;
+        let from_y = y.min(self.h - 1 - y);
+        for x in 0..w {
+            px[x] = x as f32;
+            pin[x] = self.pins[x.min(w - 1 - x).min(from_y)];
+        }
+        py.fill(y as f32);
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            done = w / 8 * 8;
+            for x in (0..done).step_by(GROUP) {
+                let g = x..(x + GROUP).min(done);
+                // SAFETY: AVX2 is present.
+                unsafe { self.steps_avx2(&mut px[g.clone()], &mut py[g.clone()], &pin[g]) };
+            }
+        }
+        for x in done..w {
+            if pin[x] != 0.0 {
+                (px[x], py[x]) = self.steps(px[x], py[x], pin[x]);
+            }
+        }
+    }
+
+    fn steps(&self, mut px: f32, mut py: f32, pin: f32) -> (f32, f32) {
+        let f = &self.field;
+        let cap2 = self.cap * self.cap;
+        for _ in 0..self.iterations {
+            // The half-res field's value at cell (bx, by) lives at
+            // full-res (2 bx + 0.5, 2 by + 0.5).
+            let (u, v) = ((px - 0.5) * 0.5, (py - 0.5) * 0.5);
+            let u = u.clamp(0.0, (f.w - 1) as f32);
+            let v = v.clamp(0.0, (f.h - 1) as f32);
+            let (x0, y0) = (u as usize, v as usize);
+            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+            let at = y0 * (f.w + 1) + x0;
+            let (top, bottom) = (&f.cells[at..at + 2], &f.cells[at + f.w + 1..][..2]);
+            let sample = |c: usize| {
+                let t = top[0][c] * (1.0 - fx) + top[1][c] * fx;
+                let b = bottom[0][c] * (1.0 - fx) + bottom[1][c] * fx;
+                t * (1.0 - fy) + b * fy
+            };
+            let (dx, dy) = (sample(0) - px, sample(1) - py);
+            let len2 = dx * dx + dy * dy;
+            let scale = if len2 > cap2 {
+                self.cap / len2.sqrt()
+            } else {
+                1.0
+            };
+            let to = (
+                (px + pin * dx * scale).clamp(0.0, (self.w - 1) as f32),
+                (py + pin * dy * scale).clamp(0.0, (self.h - 1) as f32),
+            );
+            // A position that stayed will stay.
+            if to == (px, py) {
+                break;
+            }
+            (px, py) = to;
+        }
+        (px, py)
+    }
+
+    /// [`Walk::steps`] of up to [`GROUP`] pixels, a multiple of eight, eight
+    /// per vector (designed in blood/effects/31_centroidblur).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn steps_avx2(&self, px: &mut [f32], py: &mut [f32], pin: &[f32]) {
+        use std::arch::x86_64::*;
+        let n = px.len();
+        assert!(n <= GROUP && n % 8 == 0 && py.len() == n && pin.len() == n);
+        let f = &self.field;
+        assert_eq!(f.cells.len(), (f.w + 1) * (f.h + 1));
+        let set = |v: f32| _mm256_set1_ps(v);
+        let (zero, one, half) = (set(0.0), set(1.0), set(0.5));
+        let (u_max, v_max) = (set((f.w - 1) as f32), set((f.h - 1) as f32));
+        let (x_max, y_max) = (set((self.w - 1) as f32), set((self.h - 1) as f32));
+        let (cap, cap2) = (set(self.cap), set(self.cap * self.cap));
+        let stride = _mm256_set1_epi32(f.w as i32 + 1);
+        // The bounds first, so that NaN stays NaN like in `clamp`.
+        let clamp = |v: __m256, hi: __m256| _mm256_min_ps(hi, _mm256_max_ps(zero, v));
+        // Groups of eight that still move.
+        let mut moving = (1u32 << (n / 8)) - 1;
+        for _ in 0..self.iterations {
+            if moving == 0 {
+                break;
+            }
+            for i in 0..n / 8 {
+                if moving >> i & 1 == 0 {
+                    continue;
+                }
+                // SAFETY: eight values at 8 * i in all three slices.
+                let (x, y, pin) = unsafe {
+                    (
+                        _mm256_loadu_ps(px.as_ptr().add(8 * i)),
+                        _mm256_loadu_ps(py.as_ptr().add(8 * i)),
+                        _mm256_loadu_ps(pin.as_ptr().add(8 * i)),
+                    )
+                };
+                let u = clamp(_mm256_mul_ps(_mm256_sub_ps(x, half), half), u_max);
+                let v = clamp(_mm256_mul_ps(_mm256_sub_ps(y, half), half), v_max);
+                // Cell 0 for NaN.
+                let x0 = _mm256_cvttps_epi32(_mm256_max_ps(u, zero));
+                let y0 = _mm256_cvttps_epi32(_mm256_max_ps(v, zero));
+                let fx = _mm256_sub_ps(u, _mm256_cvtepi32_ps(x0));
+                let fy = _mm256_sub_ps(v, _mm256_cvtepi32_ps(y0));
+                let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
+                let mut at = [0i32; 8];
+                let cell = _mm256_add_epi32(_mm256_mullo_epi32(y0, stride), x0);
+                // SAFETY: x0 < f.w and y0 < f.h, so each cell and the ones
+                // right of and below it are inside `cells`.
+                let (top, bottom) = unsafe {
+                    _mm256_storeu_si256(at.as_mut_ptr().cast(), cell);
+                    let top = f.cells.as_ptr();
+                    (
+                        pairs(at.map(|i| top.add(i as usize).cast())),
+                        pairs(at.map(|i| top.add(i as usize + f.w + 1).cast())),
+                    )
+                };
+                let sample = |c: usize| {
+                    let lerp = |p: &[[__m256; 2]; 2]| {
+                        _mm256_add_ps(_mm256_mul_ps(p[0][c], gx), _mm256_mul_ps(p[1][c], fx))
+                    };
+                    let (t, b) = (lerp(&top), lerp(&bottom));
+                    _mm256_add_ps(_mm256_mul_ps(t, gy), _mm256_mul_ps(b, fy))
+                };
+                let dx = _mm256_sub_ps(sample(0), x);
+                let dy = _mm256_sub_ps(sample(1), y);
+                let len2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+                let far = _mm256_cmp_ps::<_CMP_GT_OQ>(len2, cap2);
+                let scale = _mm256_blendv_ps(one, _mm256_div_ps(cap, _mm256_sqrt_ps(len2)), far);
+                let step = |p: __m256, d: __m256, hi: __m256| {
+                    let d = _mm256_mul_ps(_mm256_mul_ps(pin, d), scale);
+                    clamp(_mm256_add_ps(p, d), hi)
+                };
+                // A pinned pixel stays, whatever the field is there.
+                let pinned = _mm256_cmp_ps::<_CMP_EQ_OQ>(pin, zero);
+                let nx = _mm256_blendv_ps(step(x, dx, x_max), x, pinned);
+                let ny = _mm256_blendv_ps(step(y, dy, y_max), y, pinned);
+                // A position that stayed will stay.
+                let same = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(nx, x),
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(ny, y),
+                );
+                if _mm256_movemask_ps(same) == 0xff {
+                    moving &= !(1 << i);
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe {
+                    _mm256_storeu_ps(px.as_mut_ptr().add(8 * i), nx);
+                    _mm256_storeu_ps(py.as_mut_ptr().add(8 * i), ny);
+                }
+            }
+        }
+    }
+}
+
+/// Four consecutive values a, b, c, d at each of eight places, by lane:
+/// `[[a, b], [c, d]]`.
+///
+/// # Safety
+/// Four readable values at every pointer.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn pairs(p: [*const f32; 8]) -> [[std::arch::x86_64::__m256; 2]; 2] {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller's promise.
+    let two = |i: usize| unsafe {
+        let low = _mm256_castps128_ps256(_mm_loadu_ps(p[i]));
+        _mm256_insertf128_ps::<1>(low, _mm_loadu_ps(p[i + 4]))
+    };
+    let (v0, v1, v2, v3) = (two(0), two(1), two(2), two(3));
+    let (a, b) = (_mm256_unpacklo_ps(v0, v1), _mm256_unpacklo_ps(v2, v3));
+    let (c, d) = (_mm256_unpackhi_ps(v0, v1), _mm256_unpackhi_ps(v2, v3));
+    [
+        [
+            _mm256_shuffle_ps::<0x44>(a, b),
+            _mm256_shuffle_ps::<0xee>(a, b),
+        ],
+        [
+            _mm256_shuffle_ps::<0x44>(c, d),
+            _mm256_shuffle_ps::<0xee>(c, d),
+        ],
+    ]
+}
+
+/// The Rec. 709 luminance factors (`luma709`, in its order of operations).
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
     let s = settings.sanitized();
@@ -223,148 +642,59 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
         return input.clone();
     }
     // Finite values first (NaN is 0); alpha clipped to 0..1, colour kept.
-    let mut clean_pixels = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut clean_pixels, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                *cell = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-            }
+    let sanitized = |y0: usize, chunk: &mut [[f32; 4]]| {
+        for (cell, p) in chunk.iter_mut().zip(&input.pixels[y0 * w..]) {
+            *cell = [
+                finite_or_zero(p[0]),
+                finite_or_zero(p[1]),
+                finite_or_zero(p[2]),
+                sanitize(p[3], 0.0, 1.0, 0.0),
+            ];
         }
+    };
+    // SAFETY: every pixel is written.
+    let clean = Image::new(w, h, unsafe {
+        new_rows(w * h, w, BLOCK, workers, sanitized)
     });
-    let clean = Image::new(w, h, clean_pixels);
-    // Mix at zero is the identity, exactly; so is a zero Radius,
-    // Strength or Iterations (no window, no step, no walk).
-    if s.mix == 0.0 || s.radius == 0.0 || s.strength == 0.0 || s.iterations == 0 {
+    if is_identity(&s) {
         return clean;
     }
-
-    // Centroid field of the original image, computed at half
-    // resolution: the field is smooth by construction (its Gaussian
-    // sigma is Radius / 2, at least 2 full-res pixels), so a
-    // half-res grid sampled bilinearly carries the same field, and
-    // the moment blur — the render's dominant cost at full
-    // resolution — shrinks eightfold (a quarter of the pixels, half
-    // the kernel). The three moment planes travel packed as one
-    // 3-channel field so a single separable blur (the kit's,
-    // clamp to edge) computes all of them. Moments are box averages
-    // of the per-pixel [w, x * w, y * w] over each 2x2 block (less
-    // at the right/bottom edges), with x and y in *full-res*
-    // coordinates, so the ratio mx / m0 is the centroid in full-res
-    // coordinates directly. Half-res cell (bx, by) holds the field
-    // value at the full-res position (2 * bx + 0.5, 2 * by + 0.5).
-    let (hw, hh) = ((w + 1) / 2, (h + 1) / 2);
-    let mut moments = vec![[0.0f32; 3]; hw * hh];
-    for_each_row_chunk(&mut moments, hw, workers, |by0, chunk| {
-        for (dy, row) in chunk.chunks_mut(hw).enumerate() {
-            let by = by0 + dy;
-            for (bx, cell) in row.iter_mut().enumerate() {
-                let mut acc = [0.0f32; 3];
-                let mut n = 0.0f32;
-                for ddy in 0..2 {
-                    for ddx in 0..2 {
-                        let (x, y) = (2 * bx + ddx, 2 * by + ddy);
-                        if x < w && y < h {
-                            let p = clean.pixels[y * w + x];
-                            let lum = luma709([
-                                srgb_to_linear(p[0]),
-                                srgb_to_linear(p[1]),
-                                srgb_to_linear(p[2]),
-                            ]);
-                            let wt = (lum + WEIGHT_FLOOR).max(0.0);
-                            acc[0] += wt;
-                            acc[1] += x as f32 * wt;
-                            acc[2] += y as f32 * wt;
-                            n += 1.0;
-                        }
-                    }
-                }
-                *cell = [acc[0] / n, acc[1] / n, acc[2] / n];
+    let weights = |y: usize, out: &mut [f32]| {
+        let mut lin = [0.0f32; 3 * COLUMNS];
+        let row = &clean.pixels[y * w..(y + 1) * w];
+        for (out, px) in out.chunks_mut(COLUMNS).zip(row.chunks(COLUMNS)) {
+            for (l, p) in lin.chunks_exact_mut(3).zip(px) {
+                l.copy_from_slice(&p[..3]);
+            }
+            srgb_to_linear_slice(&mut lin[..3 * px.len()]);
+            for (o, l) in out.iter_mut().zip(lin.chunks_exact(3)) {
+                let lum = LUMA[0] * l[0] + LUMA[1] * l[1] + LUMA[2] * l[2];
+                *o = (lum + WEIGHT_FLOOR).max(0.0);
             }
         }
-    });
-    let kernel = gaussian_kernel(s.radius as f64 * SIGMA_PER_RADIUS * 0.5);
-    let blurred = blur_channels::<3>(&moments, hw, hh, &kernel, &kernel, Edge::Clamp, workers);
-    let mut centroid: Vec<[f32; 2]> = Vec::with_capacity(hw * hh);
-    for by in 0..hh {
-        for bx in 0..hw {
-            let m = blurred[by * hw + bx];
-            centroid.push(if m[0] > MIN_MASS {
-                [m[1] / m[0], m[2] / m[0]]
-            } else {
-                // No mass anywhere near: the cell's own centre.
-                [(2 * bx) as f32 + 0.5, (2 * by) as f32 + 0.5]
-            });
-        }
-    }
+    };
+    let walk = Walk::new(
+        &s,
+        centroid_field(s.radius, (w, h), weights, workers),
+        (w, h),
+    );
 
-    // Advect the sampling positions. The centroid field is fixed,
-    // so each pixel's trajectory is independent: capped steps
-    // toward the centroid sampled at the current position, scaled
-    // by the pin. Only the 2-float position field moves — the image
-    // itself is resampled exactly once, at the end.
-    let ramp = s.radius * s.edge_pin;
-    let cap = STEP_CAP * s.strength;
-    let cap2 = cap * cap;
-    let pin: Vec<f32> = (0..w * h)
-        .map(|i| pin_at(i % w, i / w, w, h, ramp))
-        .collect();
-    let mut pos: Vec<[f32; 2]> = (0..w * h)
-        .map(|i| [(i % w) as f32, (i / w) as f32])
-        .collect();
-    for _ in 0..s.iterations {
-        for_each_row_chunk(&mut pos, w, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(w).enumerate() {
-                let y = y0 + dy;
-                for (x, cell) in row.iter_mut().enumerate() {
-                    let pin = pin[y * w + x];
-                    if pin == 0.0 {
-                        continue;
-                    }
-                    // The half-res field's value at cell (bx, by)
-                    // lives at full-res (2 bx + 0.5, 2 by + 0.5).
-                    let c = sample_bilinear::<2>(
-                        &centroid,
-                        hw,
-                        hh,
-                        (cell[0] - 0.5) * 0.5,
-                        (cell[1] - 0.5) * 0.5,
-                    );
-                    let dx = c[0] - cell[0];
-                    let dyv = c[1] - cell[1];
-                    let len2 = dx * dx + dyv * dyv;
-                    let scale = if len2 > cap2 { cap / len2.sqrt() } else { 1.0 };
-                    cell[0] = (cell[0] + pin * dx * scale).clamp(0.0, (w - 1) as f32);
-                    cell[1] = (cell[1] + pin * dyv * scale).clamp(0.0, (h - 1) as f32);
-                }
-            }
-        });
-    }
-
-    // The single resample: the source (packed RGB) at the final
-    // positions, blended with the input by Mix. A position that
-    // never moved copies its own pixel — mathematically the same
-    // bilinear sample, but bit-exact (this is what makes pinned
-    // border pixels exact copies of the source).
-    let src3: Vec<[f32; 3]> = clean.pixels.iter().map(|p| [p[0], p[1], p[2]]).collect();
+    // The single resample: the source at the final positions, blended with
+    // the input by Mix. A position that never moved copies its own pixel —
+    // mathematically the same bilinear sample, but bit-exact (this is what
+    // makes pinned border pixels exact copies of the source).
     let m = s.mix;
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
+    let warp = |y0: usize, chunk: &mut [[f32; 4]]| {
+        let (mut px, mut py, mut pin) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
+        for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
             let y = y0 + dy;
+            walk.row(y, &mut px, &mut py, &mut pin);
             for (x, cell) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let sp = pos[i];
-                let src = clean.pixels[i];
-                let warped = if sp[0] == x as f32 && sp[1] == y as f32 {
-                    [src[0], src[1], src[2]]
+                let src = clean.pixels[y * w + x];
+                let warped = if px[x] == x as f32 && py[x] == y as f32 {
+                    src
                 } else {
-                    sample_bilinear::<3>(&src3, w, h, sp[0], sp[1])
+                    sample_bilinear::<4>(&clean.pixels, w, h, px[x], py[x])
                 };
                 *cell = [
                     src[0] * (1.0 - m) + warped[0] * m,
@@ -374,8 +704,217 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                 ];
             }
         }
+    };
+    // SAFETY: every pixel is written.
+    Image::new(w, h, unsafe { new_rows(w * h, w, BLOCK, workers, warp) })
+}
+
+/// Mix at zero is the identity, exactly; so is a zero Radius, Strength or
+/// Iterations (no window, no step, no walk).
+fn is_identity(s: &Settings) -> bool {
+    s.mix == 0.0 || s.radius == 0.0 || s.strength == 0.0 || s.iterations == 0
+}
+
+// ---------------------------------------------------------------------------
+// 8-bit frames without a float image in between
+
+/// `c / 255` for a byte `c`, exactly: `c / 256` has no rounding, and neither
+/// matters the second product's (checked for all 256 values by a test).
+#[inline(always)]
+fn from_u8(c: u8) -> f32 {
+    c as f32 * (1.0 / 256.0) + c as f32 * REST_OF_255
+}
+
+/// 1 / 255 - 1 / 256.
+const REST_OF_255: f32 = (1.0 / 255.0 - 1.0 / 256.0) as f32;
+
+/// [`render`] of an opaque BGRA8 frame into another (strides in bytes; the
+/// last output row may end after its pixels): the bytes of decoding,
+/// rendering and encoding it. `false`, and nothing is written, for frames
+/// that need the general path.
+#[allow(dead_code)] // the FFI's entry
+pub fn render_opaque_bgra8(
+    settings: Settings,
+    input: &[u8],
+    in_stride: usize,
+    output: &mut [u8],
+    out_stride: usize,
+    (w, h): (usize, usize),
+) -> bool {
+    let s = settings.sanitized();
+    if w < 2 || h < 2 || is_identity(&s) || !is_opaque(input, in_stride, w, h) {
+        return false;
+    }
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    // The luminance's products by byte.
+    let mut linear: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
+    srgb_to_linear_slice(&mut linear);
+    let [red, green, blue] = LUMA.map(|k| linear.map(|v| k * v));
+    let weights = |y: usize, out: &mut [f32]| {
+        for (o, px) in out.iter_mut().zip(input[y * in_stride..].chunks_exact(4)) {
+            let lum = red[px[2] as usize] + green[px[1] as usize] + blue[px[0] as usize];
+            *o = (lum + WEIGHT_FLOOR).max(0.0);
+        }
+    };
+    let walk = Walk::new(
+        &s,
+        centroid_field(s.radius, (w, h), weights, workers),
+        (w, h),
+    );
+    let source = Bytes {
+        data: input,
+        stride: in_stride,
+        w,
+        h,
+    };
+    par_rows(output, out_stride, BLOCK, workers, |y0, rows| {
+        let (mut px, mut py, mut pin) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
+        for (dy, row) in rows.chunks_mut(out_stride).enumerate() {
+            walk.row(y0 + dy, &mut px, &mut py, &mut pin);
+            source.resample(y0 + dy, &px, &py, s.mix, &mut row[..4 * w]);
+        }
     });
-    Image::new(w, h, out)
+    true
+}
+
+/// An opaque BGRA8 frame of at least 2x2 pixels.
+struct Bytes<'a> {
+    data: &'a [u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Bytes<'_> {
+    /// Output row `y`: the frame at the positions `px`, `py`, blended with
+    /// the row itself by `mix`.
+    ///
+    /// The four samples of a position in the last column (row) are those of
+    /// the column before it at the fraction 1, which gives the same value.
+    fn resample(&self, y: usize, px: &[f32], py: &[f32], mix: f32, out: &mut [u8]) {
+        let w = self.w;
+        assert!(px.len() == w && py.len() == w && out.len() == 4 * w);
+        assert!(self.data.len() >= (self.h - 1) * self.stride + 4 * w && self.stride >= 4 * w);
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present, the sizes are checked.
+            done = unsafe { self.resample_avx2(y, px, py, mix, out) };
+        }
+        for x in done..w {
+            let (x0, y0) = (
+                (px[x] as usize).min(w - 2),
+                (py[x] as usize).min(self.h - 2),
+            );
+            let (fx, fy) = (px[x] - x0 as f32, py[x] - y0 as f32);
+            let at = y0 * self.stride + 4 * x0;
+            for c in 0..3 {
+                let v = |i: usize| from_u8(self.data[at + i + c]);
+                let top = v(0) * (1.0 - fx) + v(4) * fx;
+                let bottom = v(self.stride) * (1.0 - fx) + v(self.stride + 4) * fx;
+                let warped = top * (1.0 - fy) + bottom * fy;
+                let own = from_u8(self.data[y * self.stride + 4 * x + c]);
+                out[4 * x + c] = to_u8(own * (1.0 - mix) + warped * mix);
+            }
+            out[4 * x + 3] = 255;
+        }
+    }
+
+    /// Eight pixels per step; returns the number of pixels done.
+    ///
+    /// # Safety
+    /// The positions are finite (an opaque 8-bit frame has mass everywhere)
+    /// and the sizes as `resample` checks them.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn resample_avx2(
+        &self,
+        y: usize,
+        px: &[f32],
+        py: &[f32],
+        mix: f32,
+        out: &mut [u8],
+    ) -> usize {
+        use std::arch::x86_64::*;
+        let n = self.w / 8 * 8;
+        let set = |v: f32| _mm256_set1_ps(v);
+        let (zero, one) = (set(0.0), set(1.0));
+        let x_last = _mm256_set1_epi32(self.w as i32 - 2);
+        let y_last = _mm256_set1_epi32(self.h as i32 - 2);
+        let (m, rest) = (set(mix), set(1.0 - mix));
+        // Channel c of eight pixels, as `from_u8`.
+        let channel = |v: __m256i, c: i32| {
+            let v = _mm256_srl_epi32(v, _mm_cvtsi32_si128(8 * c));
+            let v = _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
+            _mm256_add_ps(
+                _mm256_mul_ps(v, set(1.0 / 256.0)),
+                _mm256_mul_ps(v, set(REST_OF_255)),
+            )
+        };
+        for x in (0..n).step_by(8) {
+            // SAFETY: eight positions at x, and eight pixels of row y.
+            let (sx, sy, own) = unsafe {
+                (
+                    _mm256_loadu_ps(px.as_ptr().add(x)),
+                    _mm256_loadu_ps(py.as_ptr().add(x)),
+                    _mm256_loadu_si256(self.data.as_ptr().add(y * self.stride + 4 * x).cast()),
+                )
+            };
+            let index = |p: __m256, last: __m256i| {
+                let i = _mm256_cvttps_epi32(_mm256_max_ps(p, zero));
+                _mm256_min_epi32(i, last)
+            };
+            let (x0, y0) = (index(sx, x_last), index(sy, y_last));
+            let fx = _mm256_sub_ps(sx, _mm256_cvtepi32_ps(x0));
+            let fy = _mm256_sub_ps(sy, _mm256_cvtepi32_ps(y0));
+            let (gx, gy) = (_mm256_sub_ps(one, fx), _mm256_sub_ps(one, fy));
+            let (mut cx, mut cy) = ([0i32; 8], [0i32; 8]);
+            // SAFETY: the pixel at (x0, y0) and those right of and below it
+            // are inside the frame.
+            let (top, bottom) = unsafe {
+                _mm256_storeu_si256(cx.as_mut_ptr().cast(), x0);
+                _mm256_storeu_si256(cy.as_mut_ptr().cast(), y0);
+                let first = self.data.as_ptr();
+                let row = |below: usize| {
+                    let two = |i: usize| {
+                        first.add((cy[i] as usize + below) * self.stride + 4 * cx[i] as usize)
+                    };
+                    let four = |a: usize, b: usize| {
+                        let a = _mm_loadl_epi64(two(a).cast());
+                        _mm_unpacklo_epi64(a, _mm_loadl_epi64(two(b).cast()))
+                    };
+                    let v0 = _mm256_set_m128i(four(4, 5), four(0, 1));
+                    let v1 = _mm256_set_m128i(four(6, 7), four(2, 3));
+                    let (v0, v1) = (_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1));
+                    (
+                        _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(v0, v1)),
+                        _mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(v0, v1)),
+                    )
+                };
+                (row(0), row(1))
+            };
+            let mut packed = _mm256_set1_epi32(0xff00_0000u32 as i32);
+            for c in 0..3 {
+                let lerp = |(a, b): (__m256i, __m256i)| {
+                    let a = _mm256_mul_ps(channel(a, c), gx);
+                    _mm256_add_ps(a, _mm256_mul_ps(channel(b, c), fx))
+                };
+                let (t, b) = (lerp(top), lerp(bottom));
+                let mut v = _mm256_add_ps(_mm256_mul_ps(t, gy), _mm256_mul_ps(b, fy));
+                if mix != 1.0 {
+                    let own = _mm256_mul_ps(channel(own, c), rest);
+                    v = _mm256_add_ps(own, _mm256_mul_ps(v, m));
+                }
+                let v = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+                let v = _mm256_add_ps(_mm256_mul_ps(v, set(255.0)), set(0.5));
+                let v = _mm256_sll_epi32(_mm256_cvttps_epi32(v), _mm_cvtsi32_si128(8 * c));
+                packed = _mm256_or_si256(packed, v);
+            }
+            // SAFETY: eight pixels of the output row at x.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(4 * x).cast(), packed) };
+        }
+        n
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +929,54 @@ mod tests {
             }
         }
         Image::new(w, h, px)
+    }
+
+    #[test]
+    fn bytes_decode_exactly() {
+        for c in 0..=255u8 {
+            assert_eq!(from_u8(c).to_bits(), (c as f32 / 255.0).to_bits(), "{c}");
+        }
+    }
+
+    #[test]
+    fn opaque_bytes_equal_the_float_path() {
+        use ae_plugin_kit::host_pixels::{decode_bgra8, encode_bgra8};
+        for (w, h) in [(2usize, 2usize), (7, 5), (9, 31), (83, 41)] {
+            let stride = 4 * w + 12;
+            let mut src = vec![0u8; stride * h];
+            for (i, v) in src.iter_mut().enumerate() {
+                *v = if i % stride % 4 == 3 {
+                    255
+                } else {
+                    ((i / 40) * 67 % 251 + i % 5) as u8
+                };
+            }
+            for (iterations, mix, edge_pin) in [(8, 1.0, 1.0), (40, 0.4, 0.0)] {
+                let s = Settings {
+                    iterations,
+                    mix,
+                    edge_pin,
+                    radius: 9.0,
+                    ..Settings::default()
+                };
+                let mut want = vec![0u8; stride * h - 12];
+                let mut got = want.clone();
+                encode_bgra8(
+                    &render(s, &decode_bgra8(&src, stride, w, h)),
+                    &mut want,
+                    stride,
+                );
+                assert!(render_opaque_bgra8(
+                    s,
+                    &src,
+                    stride,
+                    &mut got,
+                    stride,
+                    (w, h)
+                ));
+                assert_eq!(got, want, "{w}x{h} {s:?}");
+            }
+        }
     }
 
     #[test]
