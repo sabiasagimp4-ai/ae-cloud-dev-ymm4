@@ -98,14 +98,14 @@ pub use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::host_pixels::is_opaque;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, new_rows, par_map, par_rows, workers_for, DEFAULT_MIN_ELEMENTS,
-};
+use ae_plugin_kit::parallel::{new_rows, par_map, par_rows, workers_for, DEFAULT_MIN_ELEMENTS};
 use ae_plugin_kit::separable::convolve_map;
 use ae_plugin_kit::simd::with_avx2;
 use std::sync::{Arc, Mutex};
 
 // This file is also compiled by path into the preview and the FFI.
+#[path = "axes.rs"]
+mod axes;
 #[path = "blur.rs"]
 mod blur;
 #[path = "flow.rs"]
@@ -119,11 +119,12 @@ mod segment;
 #[path = "steps.rs"]
 mod steps;
 
-use blur::{Blur, SIDE};
+use axes::Framed;
+use blur::{blurred, Blur, SIDE};
 use flow::{Flow, Swirl};
 use raster::{dist2_to_segment, Strokes};
 #[cfg(test)]
-use segment::{edt_squared, segment, thin};
+use segment::segment;
 
 type Rgb = [f32; 3];
 
@@ -672,16 +673,6 @@ impl Canvas {
         // SAFETY: numbers, all written.
         let px = unsafe { new_rows(w * h, w, 64, workers, |_, rows| rows.fill(BARE)) };
         Self { w, px }
-    }
-
-    /// A ground from a float field, quantised to u8 steps
-    /// (the prototypes build their PIL canvas from a uint8
-    /// conversion of the blurred source).
-    fn from_field(w: usize, h: usize, field: &[Rgb], workers: usize) -> Self {
-        Self {
-            w,
-            px: per_pixel(w * h, w, workers, |i| pack(field[i])),
-        }
     }
 
     fn draw(&mut self, strokes: Strokes, workers: usize) {
@@ -1376,21 +1367,6 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
 // ---------------------------------------------------------------------------
 // Artistic Vision (Gooch, Coombe & Shirley 2002)
 
-/// First and last column and row of a region.
-fn bounds(runs: &[segment::Run], w: usize) -> (usize, usize, usize, usize) {
-    let (mut x0, mut x1) = (usize::MAX, 0);
-    for r in runs {
-        x0 = x0.min(r.start as usize % w);
-        x1 = x1.max((r.end - 1) as usize % w);
-    }
-    (
-        x0,
-        x1,
-        runs[0].start as usize / w,
-        runs[runs.len() - 1].start as usize / w,
-    )
-}
-
 /// Mode::ArtisticVision — a pale region wash with sparse
 /// strokes along each region's medial axis.
 fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec<u32> {
@@ -1402,69 +1378,47 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
     let mut canvas = Canvas {
         w,
         // SAFETY: numbers, all written.
-        px: gauss_map(w, h, 1.0, workers, |i| pale[i], pack),
+        px: unsafe {
+            blurred::<3, u32>(
+                (w, h),
+                &gaussian_kernel(1.0),
+                workers,
+                |y, x, out| {
+                    out.copy_from_slice(pale[y * w + x..][..out.len() / 3].as_flattened());
+                },
+                |_, _, sums, out| frame::packs(sums, out),
+            )
+        },
     };
     let ss = s.stroke_scale as f64;
-    let members = seg.members();
+    let areas = seg.areas(w);
+    let labels = seg.labels(workers);
+    let dt = axes::depths(&labels, &areas, seg.runs(), w, workers);
+    // Ridge: local DT maxima (3x3).
+    let (first, ridge) = axes::ridges(&labels, &dt, seg.n, w, workers);
+    let ridge = |r: usize| &ridge[first[r] as usize..first[r + 1] as usize];
     // Every region's strokes are independent of the canvas: make them in
     // parallel, draw them in order.
     let prep = |r: usize, workers: usize| -> Option<Strokes> {
         if seg.sizes[r] < 12.0 {
             return None;
         }
-        let (x0, x1, y0, y1) = bounds(&members[r], w);
-        let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
-        let mut sub = vec![false; bw * bh];
-        for run in &members[r] {
-            let (x, y) = (run.start as usize % w, run.start as usize / w);
-            sub[(y - y0) * bw + (x - x0)..][..(run.end - run.start) as usize].fill(true);
-        }
-        let dt2 = segment::edt_squared(&sub, bw, bh, workers);
-        let dt = per_pixel(bw * bh, bw, workers, |i| (dt2[i] as f32).sqrt());
-        // Ridge: local DT maxima (3x3, edge-clamped — scipy
-        // maximum_filter's reflect at ±1), at least 1 px deep.
-        let mut ridge = vec![false; bw * bh];
-        for_each_row_chunk(&mut ridge, bw, workers, |first, chunk| {
-            let mut high = vec![0.0f32; bw + 2];
-            for (dy, out) in chunk.chunks_mut(bw).enumerate() {
-                let y = first + dy;
-                let row = |y: usize| &dt[y * bw..(y + 1) * bw];
-                let (a, b, c) = (row(y.saturating_sub(1)), row(y), row((y + 1).min(bh - 1)));
-                with_avx2(|| {
-                    for x in 0..bw {
-                        high[x + 1] = a[x].max(b[x]).max(c[x]);
-                    }
-                    for x in 0..bw {
-                        let m = high[x].max(high[x + 1]).max(high[x + 2]);
-                        out[x] = b[x] >= 1.0 && b[x] == m;
-                    }
-                });
-            }
+        let paths = Framed::with(w, h, |img| {
+            let set = img.set(ridge(r));
+            let skel = axes::thin(img, set, workers);
+            axes::skeleton_paths(img, &skel)
         });
-        let skel = segment::thin(&ridge, bw, bh, workers);
         let mut drawn = Strokes::default();
         let colour = pack(seg.means[r]);
-        if !skel.contains(&true) {
+        if paths.is_empty() {
             // Skeleton-less region: a dot at its centroid.
-            let (mut mx, mut my) = (0.0f64, 0.0f64);
-            for p in members[r]
-                .iter()
-                .flat_map(|run| run.start as usize..run.end as usize)
-            {
-                mx += (p % w) as f64;
-                my += (p / w) as f64;
-            }
+            let (mx, my) = (areas[r].x, areas[r].y);
             let n = seg.sizes[r];
             let rr = ((seg.sizes[r] / std::f64::consts::PI).sqrt() * 0.5).max(1.5);
             drawn.disc(mx / n, my / n, rr * ss, colour);
             return Some(drawn);
         }
-        for path in segment::skeleton_paths(&skel, bw, bh) {
-            // Local -> image coordinates.
-            let path: Vec<(f64, f64)> = path
-                .iter()
-                .map(|&(px, py)| (px + x0 as f64, py + y0 as f64))
-                .collect();
+        for path in paths {
             for i in (0..path.len()).step_by(AV_CHUNK) {
                 let tok = &path[i..(i + AV_CHUNK + 1).min(path.len())];
                 if tok.len() < 2 {
@@ -1472,9 +1426,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
                 }
                 let mean_dt: f64 = tok
                     .iter()
-                    .map(|&(px, py)| {
-                        dt[(py.round() as usize - y0) * bw + (px.round() as usize - x0)] as f64
-                    })
+                    .map(|&(px, py)| dt[py as usize * w + px as usize] as f64)
                     .sum::<f64>()
                     / tok.len() as f64;
                 let width = (2.0 * mean_dt * AV_WIDTH_FACTOR * ss).clamp(2.5, 14.0);
@@ -1492,7 +1444,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
     };
     // Large regions one after the other on every core, then the many
     // small ones side by side.
-    let large = |r: usize| seg.sizes[r] > (w * h / 16) as f64;
+    let large = |r: usize| ridge(r).len() > 10_000;
     let mut preps = par_map(seg.n, workers, |r| if large(r) { None } else { prep(r, 1) });
     for r in (0..seg.n).filter(|&r| large(r)) {
         preps[r] = prep(r, workers);
@@ -1747,12 +1699,26 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
         workers,
     );
     let seg = segment::agglomerative(fine, src, COMP_MERGE_DIST, COMP_MAX_REGIONS, workers);
-    let members = seg.members();
-    // Internal variance per region.
-    let var = par_map(seg.n, workers, |r| {
+    let areas = seg.areas(w);
+    let border = |r: usize| {
+        let a = &areas[r];
+        a.x0 == 0 || a.x1 == w - 1 || a.y0 == 0 || a.y1 == h - 1
+    };
+    // Region classes: 0 background, 1 mid, 2 detail.
+    let total = (w * h) as f64;
+    let cls = par_map(seg.n, workers, |r| {
+        let frac = seg.sizes[r] / total;
+        if frac > 0.06 {
+            return 0;
+        } else if frac < 0.0035 {
+            return 2;
+        }
+        // Internal variance, looked at in regions of medium size only.
         let m = seg.means[r];
         let mut acc = 0.0f64;
-        for run in &members[r] {
+        let (runs, rows) = seg.runs();
+        let runs = &runs[rows[areas[r].y0] as usize..rows[areas[r].y1 + 1] as usize];
+        for run in runs.iter().filter(|run| run.label as usize == r) {
             for px in &src[run.start as usize..run.end as usize] {
                 for c in 0..3 {
                     let d = px[c] as f64 - m[c] as f64;
@@ -1760,26 +1726,15 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 }
             }
         }
-        acc / seg.sizes[r].max(1.0)
-    });
-    let boxes: Vec<_> = members.iter().map(|m| bounds(m, w)).collect();
-    let border: Vec<bool> = boxes
-        .iter()
-        .map(|b| b.0 == 0 || b.1 == w - 1 || b.2 == 0 || b.3 == h - 1)
-        .collect();
-    // Region classes: 0 background, 1 mid, 2 detail.
-    let total = (w * h) as f64;
-    let mut cls = vec![1i32; seg.n];
-    for r in 0..seg.n {
-        let frac = seg.sizes[r] / total;
-        cls[r] = if frac > 0.06 || (border[r] && frac > 0.025 && var[r] < 0.010) {
+        let var = acc / seg.sizes[r].max(1.0);
+        if border(r) && frac > 0.025 && var < 0.010 {
             0
-        } else if var[r] > 0.016 || frac < 0.0035 {
+        } else if var > 0.016 {
             2
         } else {
             1
-        };
-    }
+        }
+    });
     // Paint order: class, then largest first (stable).
     let mut order: Vec<usize> = (0..seg.n).collect();
     order.sort_by(|&a, &b| {
@@ -1801,8 +1756,10 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
         swirl: None,
     };
     // Ground: the coarse region mosaic itself.
-    let ground = seg.per_pixel(workers, |l| seg.means[l]);
-    let mut canvas = Canvas::from_field(w, h, &ground, workers);
+    let mut canvas = Canvas {
+        w,
+        px: seg.per_pixel(workers, |l| pack(seg.means[l])),
+    };
     let labels = seg.labels(workers);
     let thresh = COMP_ERR_THRESH / s.detail as f64;
     // Strokes only overwrite, so drawing through the region mask equals
@@ -1828,7 +1785,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
             .iter()
             .filter(|&&r| seg.sizes[r] >= 8.0)
             .flat_map(|&r| {
-                let (_, _, y0, y1) = boxes[r];
+                let (y0, y1) = (areas[r].y0, areas[r].y1);
                 (y0 + grid(r) / 2..=y1)
                     .step_by(grid(r))
                     .map(move |y| (r, y))
@@ -1836,7 +1793,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
             .collect();
         let strokes = par_map(rows.len(), workers, |k| {
             let (r, y) = rows[k];
-            let (x0, x1, ..) = boxes[r];
+            let (x0, x1) = (areas[r].x0, areas[r].x1);
             let rs = brush(r);
             let ref_img = &refs[sizes.partition_point(|&v| v < rs)];
             let mut out = Vec::new();
@@ -2192,76 +2149,6 @@ mod tests {
             assert_eq!(reflect_index(i, 3), want[k], "index {i}");
         }
         assert_eq!(reflect_index(-5, 1), 0);
-    }
-
-    #[test]
-    fn edt_matches_brute_force() {
-        let (w, h) = (13, 11);
-        let mut rng = Rng::new(42);
-        let mut mask = vec![false; w * h];
-        for m in mask.iter_mut() {
-            *m = rng.next_f64() < 0.7;
-        }
-        mask[0] = false; // guarantee a background pixel
-        let dt = edt_squared(&mask, w, h, 1);
-        for y in 0..h {
-            for x in 0..w {
-                let mut best = i32::MAX;
-                for by in 0..h {
-                    for bx in 0..w {
-                        if !mask[by * w + bx] {
-                            let d = (x as i32 - bx as i32).pow(2) + (y as i32 - by as i32).pow(2);
-                            best = best.min(d);
-                        }
-                    }
-                }
-                if mask[y * w + x] {
-                    assert_eq!(dt[y * w + x], best, "at ({x},{y})");
-                } else {
-                    assert_eq!(dt[y * w + x], 0, "background at ({x},{y})");
-                }
-            }
-        }
-        // A solid block: centre distance is to its border.
-        let solid = vec![true; 25];
-        let mut ring = solid.clone();
-        for i in 0..25 {
-            let (x, y) = (i % 5, i / 5);
-            if x == 0 || y == 0 || x == 4 || y == 4 {
-                ring[i] = false;
-            }
-        }
-        let dt = edt_squared(&ring, 5, 5, 1);
-        assert_eq!(dt[2 * 5 + 2], 4); // centre is 2 px from the ring of zeros
-    }
-
-    #[test]
-    fn thinning_keeps_a_line_and_shrinks_a_block() {
-        // A 1-px horizontal line is already a skeleton.
-        let (w, h) = (16, 16);
-        let mut line = vec![false; w * h];
-        for x in 2..14 {
-            line[8 * w + x] = true;
-        }
-        assert_eq!(thin(&line, w, h, 1), line);
-        // A solid 9x9 block thins to something strictly inside
-        // with far fewer pixels.
-        let mut block = vec![false; w * h];
-        for y in 3..12 {
-            for x in 3..12 {
-                block[y * w + x] = true;
-            }
-        }
-        let skel = thin(&block, w, h, 1);
-        let n: usize = skel.iter().filter(|&&b| b).count();
-        assert!(n > 0 && n < 20, "skeleton pixels: {n}");
-        for y in 0..h {
-            for x in 0..w {
-                if skel[y * w + x] {
-                    assert!((4..11).contains(&x) && (4..11).contains(&y));
-                }
-            }
-        }
     }
 
     #[test]

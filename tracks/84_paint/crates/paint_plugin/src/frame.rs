@@ -2,7 +2,7 @@
 //! the pixel formulas in [`one_in`] and [`one_out`]; designed in
 //! `blood/effects/84_paint/frame.blood`.
 
-use super::{luma3, unpack, unpremul, Rgb};
+use super::{luma3, pack, unpack, unpremul, Rgb};
 use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 
 /// Colours (premultiplied) and alpha of a pixel of a frame.
@@ -55,6 +55,21 @@ pub fn lumas(row: &[Rgb], out: &mut [f32]) {
     }
     for (o, p) in out.iter_mut().zip(row).skip(done) {
         *o = luma3(*p);
+    }
+}
+
+/// [`pack`] of a row of colours.
+pub fn packs(colours: &[f32], out: &mut [u32]) {
+    assert!(colours.len() == 3 * out.len());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        done = out.len() / 8 * 8;
+        // SAFETY: AVX2 is present, `done` pixels are in both slices.
+        unsafe { avx2::packs(colours.as_ptr(), out.as_mut_ptr(), done) };
+    }
+    for (o, c) in out.iter_mut().zip(colours.chunks_exact(3)).skip(done) {
+        *o = pack([c[0], c[1], c[2]]);
     }
 }
 
@@ -213,6 +228,30 @@ pub mod avx2 {
             let v = _mm256_add_ps(_mm256_mul_ps(r, k[0]), _mm256_mul_ps(g, k[1]));
             _mm256_storeu_ps(out.add(i), _mm256_add_ps(v, _mm256_mul_ps(b, k[2])));
         }
+    }
+
+    /// # Safety
+    /// Needs AVX2 and `n` (a multiple of 8) pixels in both.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn packs(colours: *const f32, out: *mut u32, n: usize) {
+        for i in (0..n).step_by(8) {
+            let [r, g, b] = self::colours(colours.add(3 * i)).map(|v| whole(v));
+            let v = _mm256_or_si256(
+                _mm256_or_si256(r, _mm256_slli_epi32::<8>(g)),
+                _mm256_slli_epi32::<16>(b),
+            );
+            _mm256_storeu_si256(out.add(i).cast(), v);
+        }
+    }
+
+    /// The steps of [`super::pack`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn whole(v: __m256) -> __m256i {
+        // Not a number becomes 0.
+        let v = _mm256_max_ps(v, _mm256_setzero_ps());
+        let v = _mm256_min_ps(v, _mm256_set1_ps(1.0));
+        _mm256_cvttps_epi32(_mm256_mul_ps(v, _mm256_set1_ps(255.0)))
     }
 
     /// # Safety

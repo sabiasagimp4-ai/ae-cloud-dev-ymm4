@@ -646,7 +646,7 @@ pub unsafe fn blurred<const C: usize, T: Copy + Send>(
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::super::frame::avx2::apart;
+    use super::super::frame::avx2::{apart, whole};
     use super::{with_scratch, Plan, Shape, ROW, SIDE};
     use std::arch::x86_64::*;
 
@@ -790,16 +790,6 @@ mod avx2 {
                 put(y, &px);
             }
         });
-    }
-
-    /// The steps of [`super::super::pack`].
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn whole(v: __m256) -> __m256i {
-        // Not a number becomes 0.
-        let v = _mm256_max_ps(v, _mm256_setzero_ps());
-        let v = _mm256_min_ps(v, _mm256_set1_ps(1.0));
-        _mm256_cvttps_epi32(_mm256_mul_ps(v, _mm256_set1_ps(255.0)))
     }
 
     /// The kernel over three numbers in the rows of a strip.

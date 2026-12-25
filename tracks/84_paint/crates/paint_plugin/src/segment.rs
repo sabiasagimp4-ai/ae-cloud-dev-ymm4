@@ -1,5 +1,4 @@
-//! Flat-colour segmentation, distance transform and skeletons for
-//! Artistic Vision and Composition.
+//! Flat-colour segmentation for Artistic Vision and Composition.
 //!
 //! Regions are kept as horizontal runs of pixels, of which there are far
 //! fewer than pixels. Region numbers, merge order and every sum follow
@@ -8,7 +7,7 @@
 use super::blur::blurred;
 use super::frame::sums;
 use super::{gauss_rgb, gaussian_kernel, Rgb};
-use ae_plugin_kit::parallel::{for_each_row_chunk, par_map, par_rows};
+use ae_plugin_kit::parallel::{for_each_row_chunk, par_map};
 use ae_plugin_kit::simd::with_avx2;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -20,6 +19,45 @@ pub struct Run {
     pub start: u32,
     pub end: u32,
     pub label: u32,
+}
+
+/// The rectangle around a region, and the sums over its pixels.
+#[derive(Clone, Copy)]
+pub struct Area {
+    /// First and last column and row.
+    pub x0: usize,
+    pub x1: usize,
+    pub y0: usize,
+    pub y1: usize,
+    pub size: f64,
+    /// Sums of the columns and of the rows.
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Area {
+    pub const EMPTY: Self = Self {
+        x0: usize::MAX,
+        x1: 0,
+        y0: usize::MAX,
+        y1: 0,
+        size: 0.0,
+        x: 0.0,
+        y: 0.0,
+    };
+
+    /// Adds a run of a `w`-wide picture. All sums are exact.
+    pub fn add(&mut self, r: &Run, w: usize) {
+        let (a, y) = (r.start as usize % w, r.start as usize / w);
+        let n = (r.end - r.start) as usize;
+        self.x0 = self.x0.min(a);
+        self.x1 = self.x1.max(a + n - 1);
+        self.y0 = self.y0.min(y);
+        self.y1 = self.y1.max(y);
+        self.size += n as f64;
+        self.x += (n * (2 * a + n - 1) / 2) as f64;
+        self.y += (n * y) as f64;
+    }
 }
 
 /// A labelled segmentation with per-region statistics.
@@ -175,11 +213,16 @@ impl Segmentation {
         out
     }
 
-    /// The runs of every region, in row-major order.
-    pub fn members(&self) -> Vec<Vec<Run>> {
-        let mut out = vec![Vec::new(); self.n];
+    /// The runs, and the first one of each row (and the end).
+    pub fn runs(&self) -> (&[Run], &[u32]) {
+        (&self.runs, &self.rows)
+    }
+
+    /// Where the regions are.
+    pub fn areas(&self, w: usize) -> Vec<Area> {
+        let mut out = vec![Area::EMPTY; self.n];
         for r in &self.runs {
-            out[r.label as usize].push(*r);
+            out[r.label as usize].add(r, w);
         }
         out
     }
@@ -438,10 +481,10 @@ impl Chunk {
         }
     }
 
-    /// The neighbours (4-connected) of every part, as `flat[first[p] ..
-    /// first[p + 1]]`, possibly with repeats. The parts of this chunk are
-    /// numbered from `bases[1]` on, those of the ones above and below from
-    /// the other two.
+    /// The neighbours (4-connected) of every part once each: where its list
+    /// starts, and all lists, each closed by [`END`]. The parts of this chunk
+    /// are numbered from `bases[1]` on, those of the ones above and below
+    /// from the other two.
     fn neighbours(
         &self,
         above: Option<&Chunk>,
@@ -478,7 +521,27 @@ impl Chunk {
                 pairs.push((a, bases[2] + b))
             });
         }
-        gather(self.parts.len(), &pairs)
+        let (first, mut flat) = gather(self.parts.len(), &pairs);
+        let mut starts = Vec::with_capacity(self.parts.len());
+        let mut lists = Vec::with_capacity(flat.len() + self.parts.len());
+        for f in first.windows(2) {
+            let list = &mut flat[f[0] as usize..f[1] as usize];
+            let start = lists.len();
+            starts.push(start as u32);
+            if list.len() > 24 {
+                list.sort_unstable();
+                let new = |k: usize| k == 0 || list[k] != list[k - 1];
+                lists.extend((0..list.len()).filter(|&k| new(k)).map(|k| list[k]));
+            } else {
+                for &o in list.iter() {
+                    if !lists[start..].contains(&o) {
+                        lists.push(o);
+                    }
+                }
+            }
+            lists.push(END);
+        }
+        (starts, lists)
     }
 }
 
@@ -564,18 +627,21 @@ fn fetch<T>(items: &[T], i: u32) {
 
 /// Everything about a region side by side: the merging jumps around. The
 /// neighbours of a merged region are the lists of its parts: a chain through
-/// `next`, whose end is `tail` of the surviving region.
+/// `next`.
 #[derive(Clone, Copy)]
 struct Region {
     mean: Rgb,
+    /// 0 once it is part of another one.
     size: u32,
-    parent: u32,
+    /// The end of the chain, or the region that this one is part of.
+    link: u32,
     next: u32,
-    tail: u32,
     key: u32,
+    /// Its own list of neighbours.
+    list: u32,
 }
 
-/// The end of a chain.
+/// The end of a chain, or of a list.
 const END: u32 = u32::MAX;
 
 /// The regions before anything is merged by size.
@@ -585,20 +651,36 @@ struct Regions {
     bases: Vec<u32>,
     all: Vec<Region>,
     sums: Vec<[f64; 3]>,
-    /// Neighbours: see [`gather`].
-    first: Vec<u32>,
-    flat: Vec<u32>,
+    /// All lists of neighbours, each closed by [`END`].
+    lists: Vec<u32>,
     /// Whether sums do not depend on their order.
     whole: bool,
 }
 
+/// The region that `i` is part of now.
+#[inline(always)]
 fn root(regions: &mut [Region], mut i: u32) -> u32 {
-    while regions[i as usize].parent != i {
-        let up = regions[regions[i as usize].parent as usize].parent;
-        regions[i as usize].parent = up;
+    while regions[i as usize].size == 0 {
+        let up = regions[i as usize].link;
+        let above = &regions[up as usize];
+        if above.size == 0 {
+            regions[i as usize].link = above.link;
+        }
         i = up;
     }
     i
+}
+
+/// Region `r` becomes part of `t`.
+#[inline(always)]
+fn absorb(regions: &mut [Region], r: u32, t: u32) {
+    let own = regions[r as usize];
+    let into = &mut regions[t as usize];
+    into.size += own.size;
+    let end = std::mem::replace(&mut into.link, own.link);
+    regions[end as usize].next = r;
+    regions[r as usize].size = 0;
+    regions[r as usize].link = t;
 }
 
 impl Regions {
@@ -619,28 +701,24 @@ impl Regions {
         });
         let n = bases[chunks.len()] as usize;
         let (mut all, mut sums) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let mut first: Vec<u32> = Vec::with_capacity(n + 1);
         let mut flat = Vec::with_capacity(lists.iter().map(|l| l.1.len()).sum());
         for (c, (starts, list)) in chunks.iter().zip(&lists) {
             let base = flat.len() as u32;
-            first.extend(starts[..c.parts.len()].iter().map(|s| base + s));
             flat.extend_from_slice(list);
-            for p in &c.parts {
-                let i = all.len() as u32;
+            for (p, start) in c.parts.iter().zip(starts) {
                 all.push(Region {
                     mean: mean(p.sum, p.size as f64),
                     size: p.size,
-                    parent: i,
+                    link: all.len() as u32,
                     next: END,
-                    tail: i,
                     key: p.key,
+                    list: base + start,
                 });
                 sums.push(p.sum);
             }
         }
-        first.push(flat.len() as u32);
         // Parts of one region that are in several chunks.
-        let mut lost = Vec::new();
+        let mut grown = Vec::new();
         for (c, two) in chunks.windows(2).enumerate() {
             let (a, b) = (&two[0], &two[1]);
             let (upper, lower) = (a.row(a.rows.len() - 2), b.row(0));
@@ -650,22 +728,15 @@ impl Regions {
                 let x = root(&mut all, bases[c] + seam[i].label);
                 let y = root(&mut all, bases[c + 1] + seam[j].label);
                 if x != y && all[x as usize].key == all[y as usize].key {
-                    all[x.max(y) as usize].parent = x.min(y);
-                    lost.push(x.max(y));
+                    let (x, y) = (x.min(y), x.max(y));
+                    absorb(&mut all, y, x);
+                    let sum = std::mem::take(&mut sums[y as usize]);
+                    for (a, b) in sums[x as usize].iter_mut().zip(sum) {
+                        *a += b;
+                    }
+                    grown.push(x);
                 }
             });
-        }
-        for &p in &lost {
-            let r = root(&mut all, p) as usize;
-            let p = p as usize;
-            all[r].size += all[p].size;
-            all[p].size = 0;
-            let sum = std::mem::take(&mut sums[p]);
-            for (a, b) in sums[r].iter_mut().zip(sum) {
-                *a += b;
-            }
-            let end = std::mem::replace(&mut all[r].tail, p as u32);
-            all[end as usize].next = p as u32;
         }
         let whole = chunks.iter().all(|c| c.whole);
         let mut out = Self {
@@ -673,8 +744,7 @@ impl Regions {
             bases,
             all,
             sums,
-            first,
-            flat,
+            lists: flat,
             whole,
         };
         if out.in_order(src) {
@@ -682,8 +752,8 @@ impl Regions {
                 r.mean = mean(*s, r.size as f64);
             }
         } else {
-            for &p in &lost {
-                let r = root(&mut out.all, p) as usize;
+            for r in grown {
+                let r = r as usize;
                 out.all[r].mean = mean(out.sums[r], out.all[r].size as f64);
             }
         }
@@ -728,8 +798,10 @@ impl Regions {
     /// Regions below `min_size` merge into the most similar neighbour
     /// (ties: the first by colour and position), in rounds.
     fn merge(&mut self, order: &[u32], min_size: f64) {
-        let (regions, first, flat) = (&mut self.all[..], &self.first[..], &self.flat[..]);
-        let list = |p: u32| &flat[first[p as usize] as usize..first[p as usize + 1] as usize];
+        let (regions, lists) = (&mut self.all[..], &mut self.lists);
+        // Who has seen a region last, and what it has seen.
+        let mut seen = vec![END; regions.len()];
+        let mut near: Vec<u32> = Vec::new();
         let mut small = order.to_vec();
         // Merge rounds (the prototype caps at 40).
         for _ in 0..40 {
@@ -746,28 +818,34 @@ impl Regions {
                 // have them on their way before they are needed.
                 if let Some(&next) = small.get(k + 24) {
                     fetch(regions, next);
-                    fetch(first, next);
                 }
                 if let Some(&next) = small.get(k + 16) {
-                    fetch(flat, first[next as usize]);
+                    fetch(lists, regions[next as usize].list);
                 }
                 if let Some(&next) = small.get(k + 8) {
-                    for &o in list(next).iter().take(12) {
+                    let list = &lists[regions[next as usize].list as usize..];
+                    for &o in list.iter().take(8).take_while(|&&o| o != END) {
                         fetch(regions, o);
+                        fetch(&seen, o);
                     }
                 }
                 let own = regions[r as usize];
                 if own.size == 0 || own.size as f64 >= min_size {
                     continue;
                 }
+                seen[r as usize] = r;
+                near.clear();
                 let mut best: Option<(f64, u32, u32)> = None;
                 let mut part = r;
                 while part != END {
-                    for &o in list(part) {
-                        let t = root(regions, o);
-                        if t == r || best.is_some_and(|b| b.2 == t) {
+                    let mut at = regions[part as usize].list as usize;
+                    while lists[at] != END {
+                        let t = root(regions, lists[at]);
+                        at += 1;
+                        if std::mem::replace(&mut seen[t as usize], r) == r {
                             continue;
                         }
+                        near.push(t);
                         let to = &regions[t as usize];
                         let d = dist2(own.mean, to.mean);
                         if best.is_none_or(|b| d < b.0 || (d == b.0 && (to.key, t) < (b.1, b.2))) {
@@ -777,17 +855,21 @@ impl Regions {
                     part = regions[part as usize].next;
                 }
                 let Some((_, _, t)) = best else { continue };
+                if own.next != END {
+                    // One short list instead of the whole chain.
+                    regions[r as usize].list = lists.len() as u32;
+                    regions[r as usize].next = END;
+                    regions[r as usize].link = r;
+                    lists.extend(near.iter().filter(|&&o| o != t));
+                    lists.push(END);
+                }
                 let into = &mut regions[t as usize];
                 let (a, b) = (into.size as f64, own.size as f64);
                 for c in 0..3 {
                     into.mean[c] =
                         ((into.mean[c] as f64 * a + own.mean[c] as f64 * b) / (a + b)) as f32;
                 }
-                into.size += own.size;
-                let end = std::mem::replace(&mut into.tail, own.tail);
-                regions[end as usize].next = r;
-                regions[r as usize].size = 0;
-                regions[r as usize].parent = t;
+                absorb(regions, r, t);
                 merged_any = true;
             }
             if !merged_any {
@@ -800,7 +882,7 @@ impl Regions {
     fn finish(mut self, order: &[u32], src: &[Rgb], workers: usize) -> Segmentation {
         if !self.in_order(src) {
             for i in 0..self.all.len() {
-                if self.all[i].parent != i as u32 {
+                if self.all[i].size == 0 {
                     let r = root(&mut self.all, i as u32) as usize;
                     let sum = self.sums[i];
                     for (a, b) in self.sums[r].iter_mut().zip(sum) {
@@ -948,245 +1030,6 @@ pub fn agglomerative(
         near[big as usize] = ns;
     }
     seg.merged(&mut parent, src, workers)
-}
-
-// ---------------------------------------------------------------------------
-// Distance transform and skeleton of one region
-
-/// Exact squared Euclidean distance to the nearest `false`
-/// pixel (Meijster et al. 2000).
-pub fn edt_squared(mask: &[bool], w: usize, h: usize, workers: usize) -> Vec<i32> {
-    const INF: i32 = 1 << 28;
-    // Phase 1: distance to the nearest `false` in the column. The rows
-    // of a block of columns are swept together.
-    let mut g = vec![INF; w * h];
-    let mut prev = vec![INF; w];
-    let sweep = |prev: &mut [i32], row: &mut [i32], mask: &[bool]| {
-        with_avx2(|| {
-            for ((d, g), &m) in prev.iter_mut().zip(row).zip(mask) {
-                *d = if m { (*d + 1).min(INF) } else { 0 };
-                *g = (*g).min(*d);
-            }
-        })
-    };
-    for y in 0..h {
-        sweep(
-            &mut prev,
-            &mut g[y * w..(y + 1) * w],
-            &mask[y * w..(y + 1) * w],
-        );
-    }
-    prev.fill(INF);
-    for y in (0..h).rev() {
-        sweep(
-            &mut prev,
-            &mut g[y * w..(y + 1) * w],
-            &mask[y * w..(y + 1) * w],
-        );
-    }
-    // Phase 2: per row, the lower envelope of parabolas.
-    let mut out = vec![0i32; w * h];
-    par_rows(&mut out, w, 16, workers, |y0, chunk| {
-        let mut s: Vec<usize> = Vec::with_capacity(w);
-        let mut t: Vec<i32> = Vec::with_capacity(w);
-        for (dy, out) in chunk.chunks_mut(w).enumerate() {
-            s.clear();
-            t.clear();
-            let row = &g[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for x in 0..w {
-                let gx = row[x];
-                if gx >= INF {
-                    continue;
-                }
-                loop {
-                    if let Some(&sx) = s.last() {
-                        let gs = row[sx];
-                        // Intersection of parabolas sx and x.
-                        let sep = ((x as i32 * x as i32 + gx * gx)
-                            - (sx as i32 * sx as i32 + gs * gs))
-                            / (2 * (x as i32 - sx as i32));
-                        if sep < *t.last().unwrap() {
-                            s.pop();
-                            t.pop();
-                            continue;
-                        }
-                        s.push(x);
-                        t.push(sep + 1);
-                    } else {
-                        s.push(x);
-                        t.push(i32::MIN / 2);
-                    }
-                    break;
-                }
-            }
-            if s.is_empty() {
-                // No `false` in any column of this row.
-                for (o, g) in out.iter_mut().zip(row) {
-                    *o = (*g).min(INF).saturating_mul((*g).min(INF));
-                }
-                continue;
-            }
-            let mut k = s.len() - 1;
-            for x in (0..w).rev() {
-                while k > 0 && t[k] > x as i32 {
-                    k -= 1;
-                }
-                let dx = x as i32 - s[k] as i32;
-                let gs = row[s[k]];
-                out[x] = dx * dx + gs * gs;
-            }
-        }
-    });
-    out
-}
-
-/// A bitmap with an empty frame around it, so that every pixel has
-/// eight neighbours.
-struct Framed {
-    w: usize,
-    px: Vec<u8>,
-}
-
-impl Framed {
-    fn new(src: &[bool], w: usize, h: usize) -> (Self, Vec<u32>) {
-        let fw = w + 2;
-        let mut px = vec![0u8; fw * (h + 2)];
-        let mut set = Vec::new();
-        for y in 0..h {
-            // Few pixels are set: look at many together first.
-            for (k, some) in src[y * w..(y + 1) * w].chunks(64).enumerate() {
-                if !some.iter().fold(false, |any, &p| any | p) {
-                    continue;
-                }
-                for (x, _) in some.iter().enumerate().filter(|p| *p.1) {
-                    let i = (y + 1) * fw + k * 64 + x + 1;
-                    px[i] = 1;
-                    set.push(i as u32);
-                }
-            }
-        }
-        (Self { w: fw, px }, set)
-    }
-}
-
-/// Zhang-Suen thinning (at most 200 iterations).
-pub fn thin(binary: &[bool], w: usize, h: usize, workers: usize) -> Vec<bool> {
-    let (mut img, mut set) = Framed::new(binary, w, h);
-    let fw = img.w;
-    for _ in 0..200 {
-        let mut changed = false;
-        for step in 0..2 {
-            let goes = |i: u32| {
-                let i = i as usize;
-                // P2..P9 clockwise from north.
-                let p = [
-                    i - fw,
-                    i - fw + 1,
-                    i + 1,
-                    i + fw + 1,
-                    i + fw,
-                    i + fw - 1,
-                    i - 1,
-                    i - fw - 1,
-                ]
-                .map(|j| img.px[j]);
-                let a = (0..8).filter(|&k| p[k] == 0 && p[(k + 1) % 8] == 1).count();
-                let b: u32 = p.iter().map(|&v| v as u32).sum();
-                let cond = if step == 0 {
-                    (p[0] * p[2] * p[4] == 0) && (p[2] * p[4] * p[6] == 0)
-                } else {
-                    (p[0] * p[2] * p[6] == 0) && (p[0] * p[4] * p[6] == 0)
-                };
-                (2..=6).contains(&b) && a == 1 && cond
-            };
-            const PIECE: usize = 4096;
-            let workers = if set.len() < 2 * PIECE { 1 } else { workers };
-            let delete = par_map(set.len().div_ceil(PIECE), workers, |k| {
-                set[k * PIECE..]
-                    .iter()
-                    .take(PIECE)
-                    .copied()
-                    .filter(|&i| goes(i))
-                    .collect::<Vec<u32>>()
-            })
-            .concat();
-            for &i in &delete {
-                img.px[i as usize] = 0;
-                changed = true;
-            }
-            if !delete.is_empty() {
-                set.retain(|&i| img.px[i as usize] == 1);
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut out = vec![false; w * h];
-    for i in set {
-        let i = i as usize;
-        out[(i / fw - 1) * w + i % fw - 1] = true;
-    }
-    out
-}
-
-/// Ordered pixel chains of a skeleton (x, y): start at the
-/// remaining pixel with the fewest neighbours (ties:
-/// topmost, leftmost), walk preferring to keep direction.
-pub fn skeleton_paths(skel: &[bool], w: usize, h: usize) -> Vec<Vec<(f64, f64)>> {
-    let (mut img, set) = Framed::new(skel, w, h);
-    let fw = img.w as i32;
-    let offs: [(i32, i32); 8] = [
-        (-1, -1),
-        (-1, 0),
-        (-1, 1),
-        (0, -1),
-        (0, 1),
-        (1, -1),
-        (1, 0),
-        (1, 1),
-    ];
-    let degree = |img: &Framed, i: i32| {
-        offs.iter()
-            .filter(|o| img.px[(i + o.0 * fw + o.1) as usize] == 1)
-            .count() as u32
-    };
-    // Degrees only fall: a pixel is queued again when its degree does,
-    // and an entry counts if it is still the pixel's degree.
-    let mut queue: BinaryHeap<Reverse<(u32, u32)>> = set
-        .iter()
-        .map(|&i| Reverse((degree(&img, i as i32), i)))
-        .collect();
-    let mut paths = Vec::new();
-    while let Some(Reverse((d, i))) = queue.pop() {
-        if img.px[i as usize] == 0 || degree(&img, i as i32) != d {
-            continue;
-        }
-        let mut cur = i as i32;
-        let mut heading: Option<(i32, i32)> = None;
-        let mut path = Vec::new();
-        loop {
-            path.push((((cur % fw) - 1) as f64, ((cur / fw) - 1) as f64));
-            img.px[cur as usize] = 0;
-            let mut best: Option<(i32, (i32, i32))> = None;
-            for o in offs {
-                let q = cur + o.0 * fw + o.1;
-                if img.px[q as usize] == 0 {
-                    continue;
-                }
-                queue.push(Reverse((degree(&img, q), q as u32)));
-                let dot = heading.map_or(0, |d| o.0 * d.0 + o.1 * d.1);
-                if best.is_none_or(|b| dot > b.0) {
-                    best = Some((dot, o));
-                }
-            }
-            let Some((_, o)) = best else { break };
-            heading = Some(o);
-            cur += o.0 * fw + o.1;
-        }
-        paths.push(path);
-    }
-    paths
 }
 
 #[cfg(target_arch = "x86_64")]
