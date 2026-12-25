@@ -214,20 +214,6 @@ fn round_half_even(x: f64) -> i64 {
     }
 }
 
-/// scipy.ndimage's `reflect` boundary: index -1 is pixel 0, -2 is
-/// pixel 1, index n is pixel n-1 (reflection about the edge pixel).
-fn reflect_index(i: i64, n: i64) -> usize {
-    let period = 2 * n;
-    let mut m = i % period;
-    if m < 0 {
-        m += period;
-    }
-    if m >= n {
-        m = period - 1 - m;
-    }
-    m as usize
-}
-
 /// scipy's 1-D Gaussian kernel: radius `int(4 * sigma + 0.5)`,
 /// weights `exp(-0.5 * (d / sigma)^2)`, normalized.
 fn gaussian_kernel(sigma: f64) -> Vec<f64> {
@@ -249,31 +235,7 @@ fn gaussian_kernel(sigma: f64) -> Vec<f64> {
 /// `gaussian_filter` semantics (reflect boundary, fixed order).
 fn gaussian_blur(field: &[f64], w: usize, h: usize, sigma: f64) -> Vec<f64> {
     let kernel = gaussian_kernel(sigma);
-    let radius = (kernel.len() / 2) as i64;
-    let (nw, nh) = (w as i64, h as i64);
-    let mut tmp = vec![0.0f64; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0f64;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sx = reflect_index(x as i64 + i as i64 - radius, nw);
-                acc += k * field[y * w + sx];
-            }
-            tmp[y * w + x] = acc;
-        }
-    }
-    let mut out = vec![0.0f64; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0f64;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sy = reflect_index(y as i64 + i as i64 - radius, nh);
-                acc += k * tmp[sy * w + x];
-            }
-            out[y * w + x] = acc;
-        }
-    }
-    out
+    ae_plugin_kit::imaging::blur_reflected_f64(field, w, h, &kernel)
 }
 
 /// Bilinear sample of an `w` x `h` field at `(y, x)` in pixel-index

@@ -1,0 +1,69 @@
+diff --git a/tracks/30_sketchlines/crates/sketchlines_plugin/src/effect.rs b/tracks/30_sketchlines/crates/sketchlines_plugin/src/effect.rs
+index 44d1a05..32911c6 100644
+--- a/tracks/30_sketchlines/crates/sketchlines_plugin/src/effect.rs
++++ b/tracks/30_sketchlines/crates/sketchlines_plugin/src/effect.rs
+@@ -250,27 +250,46 @@ fn gaussian_kernel(sigma: f64) -> Vec<f64> {
+ fn gaussian_blur(field: &[f64], w: usize, h: usize, sigma: f64) -> Vec<f64> {
+     let kernel = gaussian_kernel(sigma);
+     let radius = (kernel.len() / 2) as i64;
+-    let (nw, nh) = (w as i64, h as i64);
+-    let mut tmp = vec![0.0f64; w * h];
+-    for y in 0..h {
+-        for x in 0..w {
+-            let mut acc = 0.0f64;
+-            for (i, &k) in kernel.iter().enumerate() {
+-                let sx = reflect_index(x as i64 + i as i64 - radius, nw);
+-                acc += k * field[y * w + sx];
+-            }
+-            tmp[y * w + x] = acc;
++    if w == 0 || h == 0 {
++        return vec![];
++    }
++    let mut tmp = vec![0.; w * h];
++    let mut padded = vec![0.; w + 2 * radius as usize];
++    for (src, dst) in field.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
++        for (x, v) in padded.iter_mut().enumerate() {
++            *v = src[reflect_index(x as i64 - radius as i64, w as i64)];
++        }
++        extern "C" {
++            fn fx_filter(
++                src: *const f64,
++                n: usize,
++                k: *const f64,
++                m: usize,
++                dst: *mut f64,
++                l: usize,
++            ) -> i32;
++        }
++        unsafe {
++            assert_eq!(
++                fx_filter(
++                    padded.as_ptr(),
++                    padded.len(),
++                    kernel.as_ptr(),
++                    kernel.len(),
++                    dst.as_mut_ptr(),
++                    w
++                ),
++                0
++            );
+         }
+     }
+-    let mut out = vec![0.0f64; w * h];
+-    for y in 0..h {
+-        for x in 0..w {
+-            let mut acc = 0.0f64;
+-            for (i, &k) in kernel.iter().enumerate() {
+-                let sy = reflect_index(y as i64 + i as i64 - radius, nh);
+-                acc += k * tmp[sy * w + x];
++    let mut out = vec![0.; w * h];
++    for (y, row) in out.chunks_exact_mut(w).enumerate() {
++        for (i, &k) in kernel.iter().enumerate() {
++            let sy = reflect_index(y as i64 + i as i64 - radius as i64, h as i64);
++            for (acc, &v) in row.iter_mut().zip(&tmp[sy * w..][..w]) {
++                *acc += k * v;
+             }
+-            out[y * w + x] = acc;
+         }
+     }
+     out
