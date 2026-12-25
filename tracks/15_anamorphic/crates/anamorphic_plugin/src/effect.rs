@@ -514,7 +514,7 @@ fn render_rows<T: Send>(
         let mut lin = vec![[0.0f32; 4]; w];
         let mut bright = Bright::new(w, long.len().max(short.len()) / 2);
         let mut blurred = [(); 2].map(|_| (vec![0.0f32; w * 3], vec![false; blocks]));
-        let (mut lines, mut weights) = (Vec::new(), Vec::new());
+        let (mut near, mut lines, mut weights) = (Vec::new(), Vec::new(), Vec::new());
         for (y, row) in (y0..).zip(chunk.chunks_mut(row_len)) {
             frame.linear_row(y, &mut lin);
             // The bright pass was empty if the glow's row is.
@@ -526,6 +526,14 @@ fn render_rows<T: Send>(
                     bright.blur(kernel, out, some);
                 }
             }
+            // The rows with highlights that the glow comes from.
+            near.clear();
+            if let Some(glow) = &glow {
+                for (i, &k) in ky.iter().enumerate() {
+                    let y = (y + i).saturating_sub(ky.len() / 2).min(h - 1);
+                    near.extend(glow[y / ROWS][y % ROWS].as_ref().map(|g| (g, k)));
+                }
+            }
             for (b, lin) in lin.chunks_mut(BLOCK).enumerate() {
                 let at = b * BLOCK * 3..b * BLOCK * 3 + lin.len() * 3;
                 let blur = |i: usize| {
@@ -535,15 +543,10 @@ fn render_rows<T: Send>(
                 // The rows of this block that are other than zero.
                 lines.clear();
                 weights.clear();
-                if let Some(glow) = &glow {
-                    for (i, &k) in ky.iter().enumerate() {
-                        let y = (y + i).saturating_sub(ky.len() / 2).min(h - 1);
-                        if let Some(g) = &glow[y / ROWS][y % ROWS] {
-                            if g.some[b] {
-                                lines.push(&g.row[at.clone()]);
-                                weights.push(k);
-                            }
-                        }
+                for &(g, k) in &near {
+                    if g.some[b] {
+                        lines.push(&g.row[at.clone()]);
+                        weights.push(k);
                     }
                 }
                 let mut sum = [0.0f32; BLOCK * 3];
