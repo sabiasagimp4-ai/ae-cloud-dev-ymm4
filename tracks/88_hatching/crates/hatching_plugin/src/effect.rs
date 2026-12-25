@@ -16,6 +16,7 @@ use ae_plugin_kit::parallel::{
     new_rows, par_map, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const SCALE_MIN: f32 = 0.25;
@@ -111,12 +112,6 @@ impl Params {
 /// Workers for a `w x h` frame.
 pub fn default_workers(w: usize, h: usize) -> usize {
     workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS)
-}
-
-/// The `n`-th number of the SplitMix64 stream, uniform in [lo, hi).
-fn uniform(seed: u64, n: u64, lo: f64, hi: f64) -> f64 {
-    let state = seed.wrapping_add(n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    lo + (hi - lo) * ae_detmath::SplitMix64::new(state).next_f64()
 }
 
 /// SciPy reflect (half-sample symmetric), unlike reflect-101.
@@ -382,29 +377,27 @@ fn levels(w: usize, h: usize, scale: f32, next: &mut u64) -> Vec<Level> {
 }
 
 impl Level {
-    /// The seeds `from..to`, jittered around the grid. The stream has all x
-    /// offsets first, then all y offsets, both in row-major mesh order.
-    fn seeds(&self, rng: u64, from: usize, to: usize) -> Vec<[f32; 2]> {
+    /// The seeds of the grid's `rows`, jittered. The stream has the x offsets
+    /// of all rows first, then the y offsets.
+    fn seeds(&self, rng: u64, rows: Range<usize>) -> [Vec<f32>; 2] {
         let reach = (self.spacing as f64) / 3.0;
-        let (n, first) = (self.count as u64, self.first);
-        (from..to)
-            .map(|i| {
-                let gx = self.xs[i % self.columns] as f64;
-                let gy = self.ys[i / self.columns] as f64;
-                [
-                    (gx + uniform(rng, first + i as u64, -(self.spacing as f64) / 3.0, reach))
-                        as f32,
-                    (gy + uniform(
-                        rng,
-                        first + n + i as u64,
-                        -(self.spacing as f64) / 3.0,
-                        reach,
-                    )) as f32,
-                ]
-            })
-            .collect()
+        let state = |n: u64| rng.wrapping_add(n.wrapping_mul(GOLDEN));
+        let mut seeds = [0; 2].map(|_| Vec::with_capacity(rows.len() * self.columns));
+        for row in rows {
+            let n = self.first + (row * self.columns) as u64;
+            let mut at = self.xs.clone();
+            kernels::jitter(&mut at, state(n), reach);
+            seeds[0].extend_from_slice(&at);
+            at.fill(self.ys[row]);
+            kernels::jitter(&mut at, state(n + self.count as u64), reach);
+            seeds[1].extend_from_slice(&at);
+        }
+        seeds
     }
 }
+
+/// What the state of a SplitMix64 stream grows by.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Rows of the frame that one job traces: the levels share the part of the
 /// field that is in the cache.
@@ -416,10 +409,10 @@ fn trace_plate(field: &Field, levels: &[Level], rng: u64, paper: Paper, workers:
     par_map(field.h.div_ceil(ROWS_PER_JOB), workers, |job| {
         let rows = (job * ROWS_PER_JOB) as f32..((job + 1) * ROWS_PER_JOB) as f32;
         for level in levels {
-            let from = level.ys.partition_point(|&y| y < rows.start) * level.columns;
-            let to = level.ys.partition_point(|&y| y < rows.end) * level.columns;
-            let seeds = level.seeds(rng, from, to);
-            kernels::trace(field, &seeds, &level.values, paper);
+            let from = level.ys.partition_point(|&y| y < rows.start);
+            let to = level.ys.partition_point(|&y| y < rows.end);
+            let [x, y] = level.seeds(rng, from..to);
+            kernels::trace(field, &x, &y, &level.values, paper);
         }
     });
 }
@@ -687,10 +680,17 @@ mod kernels {
     /// draws it. Points of a line are at least a fifth of a pixel apart (the
     /// step is 0.4 or more, the direction at least 1/2 long), so none of its
     /// segments is empty.
-    pub fn trace(field: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+    pub fn trace(field: &Field, x: &[f32], y: &[f32], level: &Values, paper: Paper) {
         assert!(field.w > 0 && field.h > 0 && field.pixels.len() == field.w * field.h);
-        on_avx2!(avx2::trace(field, seeds, level, paper));
-        plain::trace(field, seeds, level, paper)
+        on_avx2!(avx2::trace(field, x, y, level, paper));
+        plain::trace(field, x, y, level, paper)
+    }
+
+    /// Moves every value by a number of the SplitMix64 stream that starts at
+    /// `state`, uniform in [-reach, reach).
+    pub fn jitter(at: &mut [f32], state: u64, reach: f64) {
+        on_avx2!(avx2::jitter(at, state, reach));
+        plain::jitter(at, state, reach)
     }
 
     /// Returns how many pixels are done.
@@ -809,14 +809,21 @@ mod kernels {
             })
         }
 
-        pub fn trace(field: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+        pub fn jitter(at: &mut [f32], state: u64, reach: f64) {
+            let mut stream = ae_detmath::SplitMix64::new(state);
+            for v in at {
+                *v = (*v as f64 + (-reach + (reach + reach) * stream.next_f64())) as f32;
+            }
+        }
+
+        pub fn trace(field: &Field, x: &[f32], y: &[f32], level: &Values, paper: Paper) {
             let (w, h) = (field.w, field.h);
             let turn = |x: f32, y: f32| match level.angle {
                 Some((co, si)) => (x * co - y * si, x * si + y * co),
                 None => (x, y),
             };
             let pixel = |[x, y]: [f32; 2]| (x as i32, y as i32);
-            for &seed in seeds {
+            for seed in x.iter().zip(y).map(|(&x, &y)| [x, y]) {
                 let [tone, tx, ty, grad] = sample(field, seed[0], seed[1]);
                 if tone >= level.threshold || (level.gated && grad <= LIGHT_GRAD_MIN) {
                     continue;
@@ -1279,220 +1286,294 @@ mod kernels {
             _mm256_add_ps(_mm256_mul_ps(ax, bx), _mm256_mul_ps(ay, by))
         }
 
-        /// Eight walks side by side from the points `(x, y)` in the unit
-        /// directions `(u, v)`. The first four go backward: their segments
-        /// are drawn towards the seed. Walks that end stay where they are.
+        /// Seeds whose lines are traced together.
+        const BATCH: usize = 256;
+
+        /// Points on their way: x, y and the unit direction. They are read and
+        /// written eight at a time.
+        type Walks = [[f32; BATCH + 8]; 4];
+
+        /// The lanes of `v` in `bits`, in order, moved to the front.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn walk<const HOW: u8>(
+        fn packed(v: [__m256; 4], bits: u32) -> [__m256; 4] {
+            const ORDER: [[u8; 8]; 256] = {
+                let mut order = [[0; 8]; 256];
+                let mut bits = 0;
+                while bits < 256 {
+                    let (mut lane, mut n) = (0, 0);
+                    while lane < 8 {
+                        if bits >> lane & 1 == 1 {
+                            order[bits][n] = lane as u8;
+                            n += 1;
+                        }
+                        lane += 1;
+                    }
+                    bits += 1;
+                }
+                order
+            };
+            // SAFETY: eight bytes.
+            let order = unsafe {
+                _mm256_cvtepu8_epi32(_mm_loadl_epi64(ORDER[bits as usize].as_ptr().cast()))
+            };
+            v.map(|v| _mm256_permutevar8x32_ps(v, order))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn load(walks: &Walks, i: usize) -> [__m256; 4] {
+            assert!(i <= BATCH);
+            // SAFETY: eight values from `i` on.
+            [0, 1, 2, 3].map(|f| unsafe { _mm256_loadu_ps(walks[f].as_ptr().add(i)) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn store(walks: &mut Walks, i: usize, v: [__m256; 4]) {
+            assert!(i <= BATCH);
+            for (to, v) in walks.iter_mut().zip(v) {
+                // SAFETY: eight values from `i` on.
+                unsafe { _mm256_storeu_ps(to.as_mut_ptr().add(i), v) };
+            }
+        }
+
+        /// The first `n` lanes.
+        fn front(n: usize) -> u32 {
+            if n >= 8 {
+                255
+            } else {
+                (1 << n) - 1
+            }
+        }
+
+        /// Takes the first `n` walks to their ends, all by one step after the
+        /// other; only those that go on are kept. With `BACK` they go against
+        /// their directions, and their segments are drawn towards the seed.
+        #[target_feature(enable = "avx2")]
+        fn walk<const HOW: u8, const BACK: bool>(
             f: &Field,
             level: &Values,
             paper: Paper,
-            start: &[[f32; 8]; 4],
-            count: u32,
+            walks: &mut Walks,
+            mut n: usize,
         ) {
-            // SAFETY: arrays of eight.
-            let [mut x, mut y, mut u, mut v] =
-                unsafe { [0, 1, 2, 3].map(|i| _mm256_loadu_ps(start[i].as_ptr())) };
             let set = |v: f32| _mm256_set1_ps(v);
             let zero = _mm256_setzero_ps();
             let sign = set(-0.0);
             let step = set(level.step);
             let limit = set(level.threshold + 0.08);
             let (right, below) = (set((f.w - 1) as f32), set((f.h - 1) as f32));
-            let mut alive = _mm256_castsi256_ps(_mm256_cmpgt_epi32(
-                _mm256_set1_epi32(count as i32),
-                _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3),
-            ));
-            let backward = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
-            let (mut px, mut py) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
-            for n in 0..MAX_STEPS {
-                let nx = _mm256_add_ps(x, _mm256_mul_ps(step, u));
-                let ny = _mm256_add_ps(y, _mm256_mul_ps(step, v));
-                let [tone, tx, ty, _] = sample::<HOW>(f, nx, ny);
-                let (ax, ay) = rotate(level, tx, ty);
-                let back = _mm256_cmp_ps::<_CMP_LT_OQ>(dot(ax, ay, u, v), zero);
-                let flip = _mm256_and_ps(back, sign);
-                let (ax, ay) = (_mm256_xor_ps(ax, flip), _mm256_xor_ps(ay, flip));
-                let ok = [
-                    _mm256_cmp_ps::<_CMP_LT_OQ>(tone, limit),
-                    _mm256_cmp_ps::<_CMP_GT_OQ>(dot(ax, ay, u, v), set(0.5)),
-                    _mm256_cmp_ps::<_CMP_GT_OQ>(nx, zero),
-                    _mm256_cmp_ps::<_CMP_LT_OQ>(nx, right),
-                    _mm256_cmp_ps::<_CMP_GT_OQ>(ny, zero),
-                    _mm256_cmp_ps::<_CMP_LT_OQ>(ny, below),
-                ];
-                alive = ok.into_iter().fold(alive, |a, b| _mm256_and_ps(a, b));
-                let bits = _mm256_movemask_ps(alive) as u32;
-                if bits == 0 {
-                    return;
+            for count in 0..MAX_STEPS {
+                let mut kept = 0;
+                for i in (0..n).step_by(8) {
+                    let [x, y, mut u, mut v] = load(walks, i);
+                    if BACK && count == 0 {
+                        (u, v) = (_mm256_xor_ps(u, sign), _mm256_xor_ps(v, sign));
+                    }
+                    let nx = _mm256_add_ps(x, _mm256_mul_ps(step, u));
+                    let ny = _mm256_add_ps(y, _mm256_mul_ps(step, v));
+                    let [tone, tx, ty, _] = sample::<HOW>(f, nx, ny);
+                    let (ax, ay) = rotate(level, tx, ty);
+                    let back = _mm256_cmp_ps::<_CMP_LT_OQ>(dot(ax, ay, u, v), zero);
+                    let flip = _mm256_and_ps(back, sign);
+                    let (ax, ay) = (_mm256_xor_ps(ax, flip), _mm256_xor_ps(ay, flip));
+                    let ok = [
+                        _mm256_cmp_ps::<_CMP_GT_OQ>(dot(ax, ay, u, v), set(0.5)),
+                        _mm256_cmp_ps::<_CMP_GT_OQ>(nx, zero),
+                        _mm256_cmp_ps::<_CMP_LT_OQ>(nx, right),
+                        _mm256_cmp_ps::<_CMP_GT_OQ>(ny, zero),
+                        _mm256_cmp_ps::<_CMP_LT_OQ>(ny, below),
+                    ];
+                    let dark = _mm256_cmp_ps::<_CMP_LT_OQ>(tone, limit);
+                    let ok = ok.into_iter().fold(dark, |a, b| _mm256_and_ps(a, b));
+                    let bits = _mm256_movemask_ps(ok) as u32 & front(n - i);
+                    if bits == 0 {
+                        continue;
+                    }
+                    let pixels = |x, y| [_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y)];
+                    draw::<BACK>(paper, bits, count == 0, pixels(x, y), pixels(nx, ny));
+                    store(walks, kept, packed([nx, ny, ax, ay], bits));
+                    kept += bits.count_ones() as usize;
                 }
-                x = _mm256_blendv_ps(x, nx, alive);
-                y = _mm256_blendv_ps(y, ny, alive);
-                (u, v) = (ax, ay);
-                let (qx, qy) = (_mm256_cvttps_epi32(x), _mm256_cvttps_epi32(y));
-                draw(paper, bits, n == 0, backward, [px, py], [qx, qy]);
-                (px, py) = (qx, qy);
+                n = kept;
             }
         }
 
         /// The segments between the pixels `p` and `q` of the walks in `bits`,
-        /// from `q` to `p` where `backward`. Up to two pixels apart, what lies
-        /// between the ends is one step from the first towards the last (or
-        /// is the last): no loop is needed.
+        /// from `q` to `p` if `BACK`; `p` is on the paper already unless this
+        /// is the `first` step. One pixel apart there is only `q` to draw, two
+        /// apart also the one a step from the start towards the end.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn draw(
+        fn draw<const BACK: bool>(
             paper: Paper,
             bits: u32,
             first: bool,
-            backward: __m256i,
             [px, py]: [__m256i; 2],
             [qx, qy]: [__m256i; 2],
         ) {
             let (dx, dy) = (_mm256_sub_epi32(qx, px), _mm256_sub_epi32(qy, py));
-            let far = _mm256_cmpgt_epi32(
-                _mm256_max_epi32(_mm256_abs_epi32(dx), _mm256_abs_epi32(dy)),
-                _mm256_set1_epi32(2),
-            );
-            let far = _mm256_movemask_ps(_mm256_castsi256_ps(far)) as u32 & bits;
-            let mut index = [[0i32; 8]; 2];
-            let mut inside = [0u32; 2];
-            // One step from p towards q, or from q towards p.
+            let distance = _mm256_max_epi32(_mm256_abs_epi32(dx), _mm256_abs_epi32(dy));
+            let beyond = |n: i32| {
+                let v = _mm256_cmpgt_epi32(distance, _mm256_set1_epi32(n));
+                _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32 & bits
+            };
+            let (moved, apart, far) = (beyond(0), beyond(1), beyond(2));
             let one = _mm256_set1_epi32(1);
             let (sx, sy) = (_mm256_sign_epi32(one, dx), _mm256_sign_epi32(one, dy));
-            let mx =
-                _mm256_blendv_epi8(_mm256_add_epi32(px, sx), _mm256_sub_epi32(qx, sx), backward);
-            let my =
-                _mm256_blendv_epi8(_mm256_add_epi32(py, sy), _mm256_sub_epi32(qy, sy), backward);
-            let (w, h) = (
-                _mm256_set1_epi32(paper.w as i32),
-                _mm256_set1_epi32(paper.h as i32),
-            );
-            let within = |v: __m256i, n: __m256i| {
+            let middle = if BACK {
+                [_mm256_sub_epi32(qx, sx), _mm256_sub_epi32(qy, sy)]
+            } else {
+                [_mm256_add_epi32(px, sx), _mm256_add_epi32(py, sy)]
+            };
+            let (w, h) = (paper.w as i32, paper.h as i32);
+            let within = |v: __m256i, n: i32| {
                 _mm256_andnot_si256(
                     _mm256_cmpgt_epi32(_mm256_setzero_si256(), v),
-                    _mm256_cmpgt_epi32(n, v),
+                    _mm256_cmpgt_epi32(_mm256_set1_epi32(n), v),
                 )
             };
-            for (i, (x, y)) in [(mx, my), (qx, qy)].into_iter().enumerate() {
+            // The dots: where they are and which of them to set.
+            let mut index = [0i32; 24];
+            let mut left = 0;
+            let mut dots = |i: usize, [x, y]: [__m256i; 2], wanted: u32| {
                 let to = _mm256_add_epi32(x, _mm256_set1_epi32(paper.shift as i32));
                 let ok =
                     _mm256_and_si256(within(y, h), _mm256_and_si256(within(x, w), within(to, w)));
-                inside[i] = _mm256_movemask_ps(_mm256_castsi256_ps(ok)) as u32;
-                let at = _mm256_add_epi32(_mm256_mullo_epi32(y, w), to);
-                // SAFETY: an array of eight.
-                unsafe { _mm256_storeu_si256(index[i].as_mut_ptr().cast(), at) };
+                let at = _mm256_add_epi32(_mm256_mullo_epi32(y, _mm256_set1_epi32(w)), to);
+                // SAFETY: `i` is 0, 1 or 2.
+                unsafe { _mm256_storeu_si256(index.as_mut_ptr().add(8 * i).cast(), at) };
+                left |= (_mm256_movemask_ps(_mm256_castsi256_ps(ok)) as u32 & wanted) << (8 * i);
+            };
+            dots(0, [qx, qy], moved & !far);
+            if apart & !far != 0 {
+                dots(1, middle, apart & !far);
             }
-            if first || far != 0 {
-                let pixels = |x: __m256i, y: __m256i| {
-                    let mut a = [[0i32; 8]; 2];
+            if first {
+                dots(2, [px, py], bits & !far);
+            }
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                left &= left - 1;
+                // SAFETY: the pixel was found to be inside.
+                let m = unsafe { paper.mask.get_unchecked(index[i] as usize) };
+                m.store(m.load(Ordering::Relaxed) | paper.bit, Ordering::Relaxed);
+            }
+            if far != 0 {
+                let mut at = [[0i32; 8]; 4];
+                for (to, v) in at.iter_mut().zip([px, py, qx, qy]) {
                     // SAFETY: arrays of eight.
-                    unsafe {
-                        _mm256_storeu_si256(a[0].as_mut_ptr().cast(), x);
-                        _mm256_storeu_si256(a[1].as_mut_ptr().cast(), y);
-                    }
-                    move |i: usize| (a[0][i], a[1][i])
-                };
-                let (p, q) = (pixels(px, py), pixels(qx, qy));
-                let mut left = if first { bits } else { far };
-                while left != 0 {
-                    let i = left.trailing_zeros() as usize;
-                    left &= left - 1;
-                    paper.dot(p(i).0, p(i).1);
-                    if far >> i & 1 == 1 {
-                        if i < 4 {
-                            paper.line(q(i), p(i));
-                        } else {
-                            paper.line(p(i), q(i));
-                        }
-                    }
+                    unsafe { _mm256_storeu_si256(to.as_mut_ptr().cast(), v) };
                 }
-            }
-            for (at, inside) in index.iter().zip(inside) {
-                let mut left = bits & !far & inside;
-                while left != 0 {
-                    let i = left.trailing_zeros() as usize;
-                    left &= left - 1;
-                    // SAFETY: the pixel was found to be inside.
-                    let m = unsafe { paper.mask.get_unchecked(at[i] as usize) };
-                    m.store(m.load(Ordering::Relaxed) | paper.bit, Ordering::Relaxed);
+                for i in (0..8).filter(|i| far >> i & 1 == 1) {
+                    let (p, q) = ((at[0][i], at[1][i]), (at[2][i], at[3][i]));
+                    let (from, to) = if BACK { (q, p) } else { (p, q) };
+                    paper.line(from, to);
                 }
             }
         }
 
         #[target_feature(enable = "avx2")]
-        pub fn trace(f: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+        pub fn trace(f: &Field, x: &[f32], y: &[f32], level: &Values, paper: Paper) {
             if f.turned {
-                trace_in::<AS_THEY_ARE>(f, seeds, level, paper)
+                trace_in::<AS_THEY_ARE>(f, x, y, level, paper)
             } else {
-                trace_in::<TURN>(f, seeds, level, paper)
+                trace_in::<TURN>(f, x, y, level, paper)
             }
         }
 
         #[target_feature(enable = "avx2")]
-        fn trace_in<const HOW: u8>(f: &Field, seeds: &[[f32; 2]], level: &Values, paper: Paper) {
+        fn trace_in<const HOW: u8>(f: &Field, x: &[f32], y: &[f32], level: &Values, paper: Paper) {
             assert!(paper.w == f.w && paper.h == f.h && paper.mask.len() == f.w * f.h);
             let set = |v: f32| _mm256_set1_ps(v);
-            // Walks waiting for their group: x, y and direction.
-            let mut start = [[0.0f32; 8]; 4];
-            let mut waiting = 0;
-            for group in seeds.chunks(8) {
-                let mut at = [[0.0f32; 8]; 2];
-                for (i, p) in group.iter().enumerate() {
-                    (at[0][i], at[1][i]) = (p[0], p[1]);
+            let mut walks: Walks = [[0.0; BATCH + 8]; 4];
+            for (x, y) in x.chunks(BATCH).zip(y.chunks(BATCH)) {
+                // The seeds that are dark enough, with the field there.
+                walks[0][..x.len()].copy_from_slice(x);
+                walks[1][..y.len()].copy_from_slice(y);
+                let mut n = 0;
+                for i in (0..x.len()).step_by(8) {
+                    let [px, py, ..] = load(&walks, i);
+                    let [tone, tx, ty, grad] = if level.gated {
+                        sample::<ROOT>(f, px, py)
+                    } else {
+                        sample::<AS_THEY_ARE>(f, px, py)
+                    };
+                    let mut out = _mm256_cmp_ps::<_CMP_GE_OQ>(tone, set(level.threshold));
+                    if level.gated {
+                        let flat = _mm256_cmp_ps::<_CMP_LE_OQ>(grad, set(LIGHT_GRAD_MIN));
+                        out = _mm256_or_ps(out, flat);
+                    }
+                    let bits = !_mm256_movemask_ps(out) as u32 & front(x.len() - i);
+                    store(&mut walks, n, packed([px, py, tx, ty], bits));
+                    n += bits.count_ones() as usize;
                 }
-                // SAFETY: arrays of eight, here and below.
-                let (x, y) = unsafe {
-                    (
-                        _mm256_loadu_ps(at[0].as_ptr()),
-                        _mm256_loadu_ps(at[1].as_ptr()),
-                    )
-                };
-                let [tone, mut tx, mut ty, grad] = if level.gated {
-                    sample::<ROOT>(f, x, y)
-                } else {
-                    sample::<AS_THEY_ARE>(f, x, y)
-                };
-                let mut out = _mm256_cmp_ps::<_CMP_GE_OQ>(tone, set(level.threshold));
-                if level.gated {
-                    let flat = _mm256_cmp_ps::<_CMP_LE_OQ>(grad, set(LIGHT_GRAD_MIN));
-                    out = _mm256_or_ps(out, flat);
+                for i in (0..n).step_by(8) {
+                    let [px, py, mut tx, mut ty] = load(&walks, i);
+                    if HOW == TURN {
+                        [_, tx, ty, _] = sample::<TURN>(f, px, py);
+                    }
+                    let (dx, dy) = rotate(level, tx, ty);
+                    let norm = _mm256_sqrt_ps(dot(dx, dy, dx, dy));
+                    let norm = _mm256_add_ps(norm, set(1.0e-12));
+                    let unit = [_mm256_div_ps(dx, norm), _mm256_div_ps(dy, norm)];
+                    store(&mut walks, i, [px, py, unit[0], unit[1]]);
                 }
-                let mut left = !_mm256_movemask_ps(out) as u32 & ((1u32 << group.len()) - 1);
-                if left == 0 {
-                    continue;
-                }
-                if HOW == TURN {
-                    [_, tx, ty, _] = sample::<TURN>(f, x, y);
-                }
-                let (dx, dy) = rotate(level, tx, ty);
-                let norm = _mm256_sqrt_ps(dot(dx, dy, dx, dy));
-                let norm = _mm256_add_ps(norm, set(1.0e-12));
-                let mut unit = [[0.0f32; 8]; 2];
+                walk::<HOW, true>(f, level, paper, &mut walks.clone(), n);
+                walk::<HOW, false>(f, level, paper, &mut walks, n);
+            }
+        }
+
+        /// The low halves of the products with `c`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn times(a: __m256i, c: u64) -> __m256i {
+            let (low, high) = (
+                _mm256_set1_epi64x(c as i64),
+                _mm256_set1_epi64x((c >> 32) as i64),
+            );
+            let cross = _mm256_add_epi64(
+                _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), low),
+                _mm256_mul_epu32(a, high),
+            );
+            _mm256_add_epi64(_mm256_mul_epu32(a, low), _mm256_slli_epi64::<32>(cross))
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn jitter(at: &mut [f32], state: u64, reach: f64) {
+            let done = at.len() / 4 * 4;
+            let ahead = |n: u64| state.wrapping_add(n.wrapping_mul(GOLDEN)) as i64;
+            // The state after each lane's number.
+            let mut z = _mm256_setr_epi64x(ahead(1), ahead(2), ahead(3), ahead(4));
+            let next = _mm256_set1_epi64x(4u64.wrapping_mul(GOLDEN) as i64);
+            let set = |v: f64| _mm256_set1_pd(v);
+            // 2^52 and 2^84: numbers put below their leading bits are exact.
+            let (small, large) = (
+                set(4_503_599_627_370_496.0),
+                set(19_342_813_113_834_066_795_298_816.0),
+            );
+            for v in at.chunks_exact_mut(4) {
+                let a = _mm256_xor_si256(z, _mm256_srli_epi64::<30>(z));
+                let a = times(a, 0xbf58_476d_1ce4_e5b9);
+                let a = _mm256_xor_si256(a, _mm256_srli_epi64::<27>(a));
+                let a = times(a, 0x94d0_49bb_1331_11eb);
+                let a = _mm256_xor_si256(a, _mm256_srli_epi64::<31>(a));
+                let a = _mm256_srli_epi64::<11>(a);
+                let low = _mm256_blend_epi32::<0xaa>(a, _mm256_castpd_si256(small));
+                let high = _mm256_or_si256(_mm256_srli_epi64::<32>(a), _mm256_castpd_si256(large));
+                let high = _mm256_sub_pd(_mm256_castsi256_pd(high), _mm256_add_pd(large, small));
+                let a = _mm256_add_pd(high, _mm256_castsi256_pd(low));
+                let unit = _mm256_mul_pd(a, set(1.0 / (1u64 << 53) as f64));
+                let by = _mm256_add_pd(set(-reach), _mm256_mul_pd(set(reach + reach), unit));
+                // SAFETY: four values.
                 unsafe {
-                    _mm256_storeu_ps(unit[0].as_mut_ptr(), _mm256_div_ps(dx, norm));
-                    _mm256_storeu_ps(unit[1].as_mut_ptr(), _mm256_div_ps(dy, norm));
+                    let from = _mm256_cvtps_pd(_mm_loadu_ps(v.as_ptr()));
+                    _mm_storeu_ps(v.as_mut_ptr(), _mm256_cvtpd_ps(_mm256_add_pd(from, by)));
                 }
-                while left != 0 {
-                    let i = left.trailing_zeros() as usize;
-                    left &= left - 1;
-                    for (to, sign) in [(waiting, -1.0), (waiting + 4, 1.0)] {
-                        start[0][to] = at[0][i];
-                        start[1][to] = at[1][i];
-                        start[2][to] = unit[0][i] * sign;
-                        start[3][to] = unit[1][i] * sign;
-                    }
-                    waiting += 1;
-                    if waiting == 4 {
-                        walk::<HOW>(f, level, paper, &start, 4);
-                        waiting = 0;
-                    }
-                }
+                z = _mm256_add_epi64(z, next);
             }
-            if waiting > 0 {
-                walk::<HOW>(f, level, paper, &start, waiting as u32);
-            }
+            plain::jitter(&mut at[done..], ahead(done as u64) as u64, reach);
         }
 
         #[target_feature(enable = "avx2")]
@@ -1614,8 +1695,8 @@ mod tests {
             shift: 0,
             bit: 1,
         };
-        let seeds = level.seeds(9, 0, level.count);
-        kernels::trace(&flat, &seeds, &level.values, paper);
+        let [x, y] = level.seeds(9, 0..level.ys.len());
+        kernels::trace(&flat, &x, &y, &level.values, paper);
         assert!(mask.iter().all(|m| m.load(Ordering::Relaxed) == 0));
         let bright_small = image(8, 8, |_, _| [0.9, 0.9, 0.9, 1.0]);
         assert!(render(Params::default(), &bright_small)
@@ -1827,7 +1908,11 @@ mod tests {
 
             for (scale, shift) in [(0.25, 0), (1.0, -3), (1.25, 5), (4.0, 2)] {
                 for level in levels(w, h, scale, &mut 0) {
-                    let seeds = level.seeds(9, 0, level.count);
+                    let [xs, ys] = level.seeds(9, 0..level.ys.len());
+                    let mut plain = level.xs.clone();
+                    let state = 9u64.wrapping_add(level.first.wrapping_mul(GOLDEN));
+                    kernels::plain::jitter(&mut plain, state, level.spacing as f64 / 3.0);
+                    assert!(xs.is_empty() || xs[..plain.len()] == plain);
                     let draw = |plain: bool, field: &Field| -> Vec<u8> {
                         let mask: Vec<AtomicU8> = (0..w * h).map(|_| AtomicU8::new(2)).collect();
                         let paper = Paper {
@@ -1838,9 +1923,9 @@ mod tests {
                             bit: 1,
                         };
                         if plain {
-                            kernels::plain::trace(field, &seeds, &level.values, paper);
+                            kernels::plain::trace(field, &xs, &ys, &level.values, paper);
                         } else {
-                            kernels::trace(field, &seeds, &level.values, paper);
+                            kernels::trace(field, &xs, &ys, &level.values, paper);
                         }
                         mask.into_iter().map(AtomicU8::into_inner).collect()
                     };
