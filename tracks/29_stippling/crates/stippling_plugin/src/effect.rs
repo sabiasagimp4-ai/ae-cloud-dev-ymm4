@@ -377,30 +377,8 @@ fn gaussian_blur(src: &[f64], iw: usize, ih: usize, sigma: f64) -> Vec<f64> {
         }
         k
     };
-    let (nw, nh) = (iw as i64, ih as i64);
-    let mut tmp = vec![0.0f64; iw * ih];
-    for y in 0..ih {
-        for x in 0..iw {
-            let mut acc = 0.0f64;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sx = reflect_index(x as i64 + i as i64 - radius as i64, nw);
-                acc += k * src[y * iw + sx];
-            }
-            tmp[y * iw + x] = acc;
-        }
-    }
-    let mut out = vec![0.0f64; iw * ih];
-    for y in 0..ih {
-        for x in 0..iw {
-            let mut acc = 0.0f64;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sy = reflect_index(y as i64 + i as i64 - radius as i64, nh);
-                acc += k * tmp[sy * iw + x];
-            }
-            out[y * iw + x] = acc;
-        }
-    }
-    out
+    let (field, w, h) = (src, iw, ih);
+    ae_plugin_kit::imaging::blur_reflected_f64(field, w, h, &kernel)
 }
 
 /// Sobel magnitude of the buffer luminance, normalized to a maximum
@@ -536,7 +514,14 @@ fn nearest_point(
 /// pixel to its exact nearest dot and moving each dot to the
 /// centroid of its pixels, weighted by `weights`. Dots whose cell
 /// is empty keep their position (the prototype's rule).
-fn lloyd_relax(points: &mut [[f64; 2]], weights: &[f64], iw: usize, ih: usize, iterations: usize) {
+fn lloyd_relax(
+    points: &mut [[f64; 2]],
+    weights: &[f64],
+    iw: usize,
+    ih: usize,
+    iterations: usize,
+    workers: usize,
+) {
     let n = points.len();
     if n == 0 {
         return;
@@ -545,6 +530,7 @@ fn lloyd_relax(points: &mut [[f64; 2]], weights: &[f64], iw: usize, ih: usize, i
     let bw = (iw as f64 / cell).ceil() as usize;
     let bh = (ih as f64 / cell).ceil() as usize;
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); bw * bh];
+    let mut owner = vec![0usize; iw * ih];
     let mut mass = vec![0.0f64; n];
     let mut sx = vec![0.0f64; n];
     let mut sy = vec![0.0f64; n];
@@ -560,17 +546,24 @@ fn lloyd_relax(points: &mut [[f64; 2]], weights: &[f64], iw: usize, ih: usize, i
         mass.iter_mut().for_each(|v| *v = 0.0);
         sx.iter_mut().for_each(|v| *v = 0.0);
         sy.iter_mut().for_each(|v| *v = 0.0);
-        for y in 0..ih {
-            for x in 0..iw {
-                let idx = nearest_point(
-                    &buckets,
-                    bw,
-                    bh,
-                    cell,
-                    points,
-                    x as f64 + 0.5,
-                    y as f64 + 0.5,
-                );
+        // Assign independently but reduce moments in the original raster order.
+        ae_plugin_kit::parallel::for_each_row_chunk(&mut owner, iw, workers, |first, rows| {
+            for (dy, row) in rows.chunks_exact_mut(iw).enumerate() {
+                for (x, id) in row.iter_mut().enumerate() {
+                    *id = nearest_point(
+                        &buckets,
+                        bw,
+                        bh,
+                        cell,
+                        points,
+                        x as f64 + 0.5,
+                        (first + dy) as f64 + 0.5,
+                    );
+                }
+            }
+        });
+        for (y, row) in owner.chunks_exact(iw).enumerate() {
+            for (x, &idx) in row.iter().enumerate() {
                 let wgt = weights[y * iw + x];
                 mass[idx] += wgt;
                 sx[idx] += wgt * (x as f64 + 0.5);
@@ -590,6 +583,7 @@ fn lloyd_relax(points: &mut [[f64; 2]], weights: &[f64], iw: usize, ih: usize, i
 /// dots, in buffer coordinates. `dark` is the blurred darkness
 /// field, `lum` the buffer luminance.
 fn stipple_points(
+    workers: usize,
     s: &Settings,
     dark: &[f64],
     lum: &[f64],
@@ -614,7 +608,7 @@ fn stipple_points(
     }
     let mut main = rejection_sample(&mut rng, s.points as usize, &dens, iw, ih);
     let weights: Vec<f64> = dark.iter().map(|&d| d + LLOYD_WEIGHT_FLOOR).collect();
-    lloyd_relax(&mut main, &weights, iw, ih, LLOYD_ITERATIONS);
+    lloyd_relax(&mut main, &weights, iw, ih, LLOYD_ITERATIONS, workers);
     // Edge dots, after relaxation (the prototype's order). A flat
     // image has no edges: the field is all zero and no dots are
     // invented.
@@ -701,7 +695,16 @@ fn draw_dots(
 
 /// The settings applied to `input` (whole frame).
 pub fn render(settings: Settings, input: &Image) -> Image {
-    render_with_workers(settings, input, 1)
+    use ae_plugin_kit::parallel::{workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
+    render_with_workers(
+        settings,
+        input,
+        workers_for(
+            input.pixels.len(),
+            DEFAULT_MIN_ELEMENTS,
+            DEFAULT_MAX_WORKERS,
+        ),
+    )
 }
 
 /// `region` of the result. The dot layout depends on the whole
@@ -716,10 +719,8 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
     }
 }
 
-/// The sampling and relaxation are sequential, so the worker count
-/// changes nothing; the parameter exists for symmetry with the
-/// other tracks (and their worker-independence test).
-pub fn render_with_workers(settings: Settings, input: &Image, _workers: usize) -> Image {
+/// Sampling and centroid reductions keep their original order.
+pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) -> Image {
     let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
     if w == 0 || h == 0 {
@@ -772,7 +773,7 @@ pub fn render_with_workers(settings: Settings, input: &Image, _workers: usize) -
     let dark_raw: Vec<f64> = lum_in.iter().map(|&l| (1.0 - l).clamp(0.0, 1.0)).collect();
     let sigma = DARKNESS_BLUR_SIGMA_REF * BUFFER_LONG_SIDE as f64 / REF_LONG_SIDE;
     let dark = gaussian_blur(&dark_raw, iw, ih, sigma);
-    let (main, edge) = stipple_points(&s, &dark, &lum_in, iw, ih);
+    let (main, edge) = stipple_points(workers, &s, &dark, &lum_in, iw, ih);
     let grey = draw_dots(
         &s,
         &Buffer {
