@@ -89,12 +89,7 @@ fn fetch(px: &[[f32; 4]], at: usize) {
 /// The flags of one row; `next` is the pixel after it in memory.
 fn steps_row(row: &[[f32; 4]], next: Option<&[f32; 4]>, below: &[[f32; 4]], out: &mut [u8]) {
     assert!(below.len() == row.len() && out.len() == row.len());
-    let (mut done, mut opaque) = (0, true);
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
-        (done, opaque) = unsafe { steps_wide(row, below, out) };
-    }
+    let (done, mut opaque) = steps_many(row, below, out);
     for i in done..row.len() {
         let after = row.get(i + 1).or(next).unwrap_or(&row[i]);
         out[i] = u8::from(pixels_differ(&row[i], after)) * RIGHT
@@ -104,6 +99,17 @@ fn steps_row(row: &[[f32; 4]], next: Option<&[f32; 4]>, below: &[[f32; 4]], out:
     if !opaque {
         out[0] |= CLEAR;
     }
+}
+
+/// The part of `steps_row` that goes many pixels at a time, if this CPU can.
+fn steps_many(row: &[[f32; 4]], below: &[[f32; 4]], out: &mut [u8]) -> (usize, bool) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { steps_wide(row, below, out) };
+    }
+    let _ = (row, below, out);
+    (0, true)
 }
 
 /// `steps_row` eight pixels at a time; returns how many are
