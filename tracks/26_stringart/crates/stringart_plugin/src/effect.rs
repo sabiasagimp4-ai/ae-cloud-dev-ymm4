@@ -600,6 +600,7 @@ fn rect_pins(iw: usize, ih: usize, n: u32) -> Vec<[f64; 2]> {
 /// and so are its sums along every chord: a thread changes some hundred
 /// pixels, and each of them a few dozen sums. The sums bound the scores
 /// from above so closely that seldom more than one chord is left to score.
+/// (The same walk in Blood: blood/effects/26_stringart/stringart.blood.)
 struct Chords {
     width: usize,
     pins: Vec<[f64; 2]>,
