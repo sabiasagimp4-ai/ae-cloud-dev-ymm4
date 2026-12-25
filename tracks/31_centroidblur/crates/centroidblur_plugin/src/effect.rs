@@ -75,7 +75,7 @@ pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::imaging::{
-    blur_channels, gaussian_kernel, luma709, sample_bilinear, smoothstep32, srgb_to_linear, Edge,
+    blur_channels, gaussian_kernel, luma709, sample_bilinear, smoothstep32, Edge,
 };
 use ae_plugin_kit::parallel::{
     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
@@ -261,8 +261,15 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     let (hw, hh) = ((w + 1) / 2, (h + 1) / 2);
     let mut moments = vec![[0.0f32; 3]; hw * hh];
     for_each_row_chunk(&mut moments, hw, workers, |by0, chunk| {
+        let mut lin = vec![[0.; 3]; w * 2];
         for (dy, row) in chunk.chunks_mut(hw).enumerate() {
             let by = by0 + dy;
+            let first = 2 * by * w;
+            let pair = &mut lin[..(w * h - first).min(2 * w)];
+            for (dst, p) in pair.iter_mut().zip(&clean.pixels[first..]) {
+                *dst = [p[0], p[1], p[2]];
+            }
+            ae_plugin_kit::imaging::srgb_to_linear_slice(pair.as_flattened_mut());
             for (bx, cell) in row.iter_mut().enumerate() {
                 let mut acc = [0.0f32; 3];
                 let mut n = 0.0f32;
@@ -270,12 +277,7 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
                     for ddx in 0..2 {
                         let (x, y) = (2 * bx + ddx, 2 * by + ddy);
                         if x < w && y < h {
-                            let p = clean.pixels[y * w + x];
-                            let lum = luma709([
-                                srgb_to_linear(p[0]),
-                                srgb_to_linear(p[1]),
-                                srgb_to_linear(p[2]),
-                            ]);
+                            let lum = luma709(pair[ddy * w + x]);
                             let wt = (lum + WEIGHT_FLOOR).max(0.0);
                             acc[0] += wt;
                             acc[1] += x as f32 * wt;

@@ -1,0 +1,50 @@
+diff --git a/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs b/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
+index 4d0c92d..1ef2509 100644
+--- a/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
++++ b/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
+@@ -259,6 +259,23 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     // coordinates directly. Half-res cell (bx, by) holds the field
+     // value at the full-res position (2 * bx + 0.5, 2 * by + 0.5).
+     let (hw, hh) = ((w + 1) / 2, (h + 1) / 2);
++    let mut lin = vec![[0.0f32; 3]; w * h];
++    for_each_row_chunk(&mut lin, w, workers, |first, rows| {
++        for (dst, p) in rows.iter_mut().zip(&clean.pixels[first * w..]) {
++            *dst = [p[0], p[1], p[2]];
++        }
++        let rgb = rows.as_flattened_mut();
++        extern "C" {
++            fn fx_decode_rgb(rgb: *mut f32, n: usize) -> i32;
++        }
++        unsafe {
++            assert_eq!(fx_decode_rgb(rgb.as_mut_ptr(), rgb.len()), 0);
++        }
++        let done = rgb.len() / 8 * 8;
++        for v in &mut rgb[done..] {
++            *v = srgb_to_linear(*v);
++        }
++    });
+     let mut moments = vec![[0.0f32; 3]; hw * hh];
+     for_each_row_chunk(&mut moments, hw, workers, |by0, chunk| {
+         for (dy, row) in chunk.chunks_mut(hw).enumerate() {
+@@ -270,12 +287,7 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+                     for ddx in 0..2 {
+                         let (x, y) = (2 * bx + ddx, 2 * by + ddy);
+                         if x < w && y < h {
+-                            let p = clean.pixels[y * w + x];
+-                            let lum = luma709([
+-                                srgb_to_linear(p[0]),
+-                                srgb_to_linear(p[1]),
+-                                srgb_to_linear(p[2]),
+-                            ]);
++                            let lum = luma709(lin[y * w + x]);
+                             let wt = (lum + WEIGHT_FLOOR).max(0.0);
+                             acc[0] += wt;
+                             acc[1] += x as f32 * wt;
+@@ -288,6 +300,7 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+             }
+         }
+     });
++    drop(lin);
+     let kernel = gaussian_kernel(s.radius as f64 * SIGMA_PER_RADIUS * 0.5);
+     let blurred = blur_channels::<3>(&moments, hw, hh, &kernel, &kernel, Edge::Clamp, workers);
+     let mut centroid: Vec<[f32; 2]> = Vec::with_capacity(hw * hh);
