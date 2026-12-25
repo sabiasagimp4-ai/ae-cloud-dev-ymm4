@@ -1,0 +1,213 @@
+diff --git a/tracks/45_hexpixel/crates/hexpixel_ffi/src/lib.rs b/tracks/45_hexpixel/crates/hexpixel_ffi/src/lib.rs
+index df17f90..f157f2e 100644
+--- a/tracks/45_hexpixel/crates/hexpixel_ffi/src/lib.rs
++++ b/tracks/45_hexpixel/crates/hexpixel_ffi/src/lib.rs
+@@ -246,6 +246,18 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let (from, to) = (in_ptr as usize, out_ptr as usize);
++    let apart = from + in_len <= to || to + out_len <= from;
++    if format == ONMK_FORMAT_BGRA8_PREMULT
++        && apart
++        && w >= 4
++        && ae_plugin_kit::host_pixels::is_opaque(input, in_stride, w, h)
++    {
++        // SAFETY: same guarantee as the input buffer, which it does not touch.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, (w, h));
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/45_hexpixel/crates/hexpixel_plugin/src/effect.rs b/tracks/45_hexpixel/crates/hexpixel_plugin/src/effect.rs
+index 15cae66..c68d115 100644
+--- a/tracks/45_hexpixel/crates/hexpixel_plugin/src/effect.rs
++++ b/tracks/45_hexpixel/crates/hexpixel_plugin/src/effect.rs
+@@ -462,6 +462,185 @@ fn render_pixel(
+     }
+ }
+ 
++/// One of the two rectangular lattices of hexagon centres along one axis:
++/// what it says about each column (or row) of a frame. See
++/// [`PolyGrid::hex_cell`], which is the pixel-wise form.
++struct Lattice {
++    /// Squared distance to the nearest centre, in cells.
++    near: Vec<f64>,
++    /// That centre, in integer lattice units.
++    index: Vec<f64>,
++    /// Squared distance to it in pixels.
++    dist: Vec<f64>,
++    /// The source column (or row) under it.
++    source: Vec<u32>,
++}
++
++impl Lattice {
++    /// `cell(position)`: distance to the centre in cells and its index.
++    fn new(n: usize, unit: f64, cell: impl Fn(f64) -> (f64, f64)) -> Self {
++        let at = |k: usize| k as f64 + 0.5;
++        let index = |k: usize| cell(at(k)).1;
++        let square = |v: f64| v * v;
++        Self {
++            near: (0..n).map(|k| square(cell(at(k)).0)).collect(),
++            index: (0..n).map(index).collect(),
++            dist: (0..n).map(|k| square(at(k) - index(k) * unit)).collect(),
++            source: (0..n).map(|k| source(index(k) * unit, n)).collect(),
++        }
++    }
++}
++
++/// The source column (or row) of a sampling point, edge-clamped.
++fn source(at: f64, n: usize) -> u32 {
++    (at.floor() as i64).clamp(0, n as i64 - 1) as u32
++}
++
++/// The grid over a whole frame, by axis.
++enum Plan {
++    /// Source columns and rows.
++    Square(Vec<u32>, Vec<u32>),
++    /// x / size per column.
++    Tri(Vec<f64>),
++    /// Both lattices in x and in y (hexagons and N-gons).
++    Hex([Lattice; 2], [Lattice; 2]),
++}
++
++impl Plan {
++    fn new(g: &PolyGrid, w: usize, h: usize) -> Self {
++        let centre = |k: usize| k as f64 + 0.5;
++        match g.mode {
++            Mode::Square => {
++                let line = |n: usize| {
++                    (0..n)
++                        .map(|k| source(((centre(k) * g.inv_size).floor() + 0.5) * g.size, n))
++                        .collect()
++                };
++                Plan::Square(line(w), line(h))
++            }
++            Mode::Tri => Plan::Tri((0..w).map(|k| centre(k) * g.inv_size).collect()),
++            Mode::Hex | Mode::Ngon => {
++                let column = |u: f64, first: f64| {
++                    let f = u.floor();
++                    (u - f - 0.5, 2.0 * f + first)
++                };
++                let row = |u: f64, first: f64| {
++                    let q = (u * INV_SQRT3).floor();
++                    (u - q * SQRT3 - SQRT3_2, 6.0 * q + first)
++                };
++                let i = g.inv_size;
++                Plan::Hex(
++                    [
++                        Lattice::new(w, g.ux, |p| column(p * i, 1.0)),
++                        Lattice::new(w, g.ux, |p| column(p * i - 0.5, 2.0)),
++                    ],
++                    [
++                        Lattice::new(h, g.uy, |p| row(p * i, 3.0)),
++                        Lattice::new(h, g.uy, |p| row(p * i - SQRT3_2, 6.0)),
++                    ],
++                )
++            }
++        }
++    }
++}
++
++mod blood {
++    #[link(name = "blood_hexpixel")]
++    extern "C" {
++        pub fn fx_hex_palette(row: *const u8, row_len: usize, cols: *const u32, cols_len: usize,
++            out: *mut u32, out_len: usize) -> i32;
++        pub fn fx_hex_row(near_a: *const f64, na: usize, near_b: *const f64, nb: usize, ya: f64, yb: f64,
++            pal_a: *const u32, pa: usize, pal_b: *const u32, pb: usize, out: *mut u32, out_len: usize) -> i32;
++        pub fn fx_hex_mix(own: *const u8, own_len: usize, cells: *const u32, cells_len: usize, amount: f64,
++            dst: *mut u8, dst_len: usize) -> i32;
++        pub fn fx_tri_row(src: *const u8, src_len: usize, stride: u64, px: *const f64, px_len: usize,
++            v: f64, h: f64, size: f64, half: *const f64, half_len: usize, rows: *const u32, rows_len: usize,
++            out: *mut u32, out_len: usize) -> i32;
++        pub fn fx_ngon_row(src: *const u8, src_len: usize, stride: u64, height: u64, py: f64,
++            near_a: *const f64, l0: usize, near_b: *const f64, l1: usize, ya: f64, yb: f64,
++            pal_a: *const u32, l2: usize, pal_b: *const u32, l3: usize,
++            ca: *const f64, l4: usize, cb: *const f64, l5: usize,
++            da2: *const f64, l6: usize, db2: *const f64, l7: usize, ra: f64, rb: f64, ea: f64, eb: f64,
++            ux: f64, uy: f64, nx: *const f64, l8: usize, ny: *const f64, l9: usize, r: f64, rcirc2: f64,
++            out: *mut u32, out_len: usize) -> i32;
++    }
++}
++
++/// An opaque BGRA8 frame of at least four columns, rows drawn by
++/// `blood/effects/45_hexpixel/hexpixel.blood`.
++#[allow(dead_code)]
++pub fn render_bgra8(
++    settings: Settings,
++    src: &[u8],
++    src_stride: usize,
++    dst: &mut [u8],
++    dst_stride: usize,
++    (w, h): (usize, usize),
++) {
++    let s = settings.sanitized();
++    let g = s.grid();
++    let plan = Plan::new(&g, w, h);
++    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    ae_plugin_kit::parallel::par_rows(dst, dst_stride, 32, workers, |y0, rows| {
++        let mut pal = [(u32::MAX, vec![0u32; w]), (u32::MAX, vec![0u32; w])];
++        let mut cells = vec![0u32; w];
++        let load = |pal: &mut (u32, Vec<u32>), row: u32, cols: &[u32]| {
++            if pal.0 != row {
++                pal.0 = row;
++                let line = &src[row as usize * src_stride..][..w * 4];
++                // SAFETY: plain slices; Blood checks every access.
++                unsafe {
++                    blood::fx_hex_palette(line.as_ptr(), line.len(), cols.as_ptr(), w, pal.1.as_mut_ptr(), w);
++                }
++            }
++        };
++        for (y, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
++            let row = &mut row[..w * 4];
++            // SAFETY: as above, in all calls.
++            unsafe {
++                match &plan {
++                    Plan::Square(xs, ys) => {
++                        load(&mut pal[0], ys[y], xs);
++                        cells.copy_from_slice(&pal[0].1);
++                    }
++                    Plan::Tri(xs) => {
++                        let v = (y as f64 + 0.5) / g.tri_h;
++                        let j = v.floor();
++                        let vc = [j + 1.0 / 3.0, j + 2.0 / 3.0];
++                        let half = vc.map(|vc| vc * g.size * 0.5);
++                        let rows = vc.map(|vc| source(vc * g.tri_h, h));
++                        blood::fx_tri_row(src.as_ptr(), src.len(), src_stride as u64, xs.as_ptr(), w,
++                            v, v - j, g.size, half.as_ptr(), 2, rows.as_ptr(), 2, cells.as_mut_ptr(), w);
++                    }
++                    Plan::Hex([a, b], [la, lb]) => {
++                        load(&mut pal[0], la.source[y], &a.source);
++                        load(&mut pal[1], lb.source[y], &b.source);
++                        let n = g.sides as usize;
++                        if g.mode == Mode::Hex {
++                            blood::fx_hex_row(a.near.as_ptr(), w, b.near.as_ptr(), w, la.near[y], lb.near[y],
++                                pal[0].1.as_ptr(), w, pal[1].1.as_ptr(), w, cells.as_mut_ptr(), w);
++                        } else {
++                            blood::fx_ngon_row(src.as_ptr(), src.len(), src_stride as u64, h as u64, y as f64 + 0.5,
++                                a.near.as_ptr(), w, b.near.as_ptr(), w, la.near[y], lb.near[y],
++                                pal[0].1.as_ptr(), w, pal[1].1.as_ptr(), w,
++                                a.index.as_ptr(), w, b.index.as_ptr(), w, a.dist.as_ptr(), w, b.dist.as_ptr(), w,
++                                la.index[y], lb.index[y], la.dist[y], lb.dist[y],
++                                g.ux, g.uy, g.nx.as_ptr(), n, g.ny.as_ptr(), n, g.r, g.rcirc2,
++                                cells.as_mut_ptr(), w);
++                        }
++                    }
++                }
++                if s.amount >= 1.0 {
++                    std::ptr::copy_nonoverlapping(cells.as_ptr().cast(), row.as_mut_ptr(), w * 4);
++                } else {
++                    blood::fx_hex_mix(src[y * src_stride..].as_ptr(), w * 4, cells.as_ptr(), w, s.amount as f64,
++                        row.as_mut_ptr(), w * 4);
++                }
++            }
++        }
++    });
++}
++
+ /// The settings applied to `input` (whole frame), the grid
+ /// anchored at the layer origin.
+ pub fn render(settings: Settings, input: &Image) -> Image {
