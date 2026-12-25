@@ -1,8 +1,24 @@
 diff --git a/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs b/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
-index 1685fba..c182299 100644
+index 1685fba..22e1f8a 100644
 --- a/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
 +++ b/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
-@@ -531,6 +531,22 @@ unsafe fn process_window_inner(
+@@ -382,6 +382,15 @@ unsafe fn process_inner(
+         }
+         return ONMK_OK;
+     }
++    if format == ONMK_FORMAT_BGRA8_PREMULT {
++        // SAFETY: lengths as validated; the input is copied, it may be the output.
++        unsafe {
++            let input = slice::from_raw_parts(in_ptr, in_stride * (h - 1) + row_bytes).to_vec();
++            let out = slice::from_raw_parts_mut(out_ptr, out_stride * (h - 1) + row_bytes);
++            effect::blood_window(&settings, &[(&input, in_stride, 0)], frame, out, out_stride, w, h);
++        }
++        return ONMK_OK;
++    }
+     let decoded = decode_frame(in_ptr, in_stride, w, h, format, bytes_per_pixel);
+     let workers = workers_for(&decoded);
+     let rendered = effect::render_window(&settings, &[Some(&decoded)], frame, workers)
+@@ -531,6 +540,22 @@ unsafe fn process_window_inner(
          };
          past.push(entry);
      }

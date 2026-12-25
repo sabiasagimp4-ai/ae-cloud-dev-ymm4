@@ -906,13 +906,27 @@ pub fn render_window<'a>(
 /// of one size, straight into another one: the bytes of decoding, rendering
 /// and encoding with `ae_plugin_kit::host_pixels`, without the images in
 /// between. At least one frame must be present.
-pub fn render_window_bgra8<'a>(
+pub fn render_window_bgra8(
+    s: &Settings,
+    frames: &[Option<(&[u8], usize)>],
+    frame: i64,
+    (out, out_stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    window_bgra8(s, frames, frame, (out, out_stride), width, height, workers);
+}
+
+/// [`render_window_bgra8`] on up to `workers` threads.
+fn window_bgra8<'a>(
     s: &Settings,
     frames: &[Option<(&'a [u8], usize)>],
     frame: i64,
     (out, out_stride): (&mut [u8], usize),
     width: usize,
     height: usize,
+    workers: usize,
 ) {
     let mut layers: Vec<((&'a [u8], usize), f32)> = Vec::new();
     for (age, data) in frames.iter().enumerate() {
@@ -924,7 +938,6 @@ pub fn render_window_bgra8<'a>(
         layers.push((*data, w));
     }
     assert!(!layers.is_empty(), "a window has a frame");
-    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         let weights: Vec<f32> = layers.iter().map(|l| l.1).collect();
@@ -953,6 +966,31 @@ pub fn render_window_bgra8<'a>(
         out,
         out_stride,
     );
+}
+
+/// [`render_window_bgra8`] of a single frame into the frame itself.
+pub fn render_in_place_bgra8(
+    s: &Settings,
+    frame: i64,
+    (data, stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    if s.shake_enabled() {
+        // Reads other rows than it writes.
+        let input = data.to_vec();
+        let frames = [Some((&input[..], stride))];
+        return render_window_bgra8(s, &frames, frame, (data, stride), width, height);
+    }
+    // Blocks small enough that their copies stay in the cache.
+    const BLOCK: usize = 8;
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    par_rows(data, stride, BLOCK, workers, |_, rows| {
+        let input = rows.to_vec();
+        let height = rows.len().div_ceil(stride);
+        let frames = [Some((&input[..], stride))];
+        window_bgra8(s, &frames, frame, (rows, stride), width, height, 1);
+    });
 }
 
 /// The composite pixel by pixel; `layers` holds the available frames, all
@@ -2835,6 +2873,18 @@ mod tests {
                 let mut want = vec![0; w * h * 4];
                 encode_bgra8(&scalar(&decoded), &mut want, w * 4);
                 assert!(got == want, "{s:?} {w}x{h}");
+
+                // One padded frame, into another and into itself.
+                let stride = w * 4 + 4;
+                let mut single = vec![3; stride * h];
+                for (to, from) in single.chunks_mut(stride).zip(data[0].chunks(w * 4)) {
+                    to[..w * 4].copy_from_slice(from);
+                }
+                let mut want = vec![3; stride * h];
+                let frames = [Some((&single[..], stride))];
+                render_window_bgra8(s, &frames, 9, (&mut want, stride), w, h);
+                render_in_place_bgra8(s, 9, (&mut single, stride), w, h);
+                assert!(single == want, "in place: {s:?} {w}x{h}");
             }
         }
     }

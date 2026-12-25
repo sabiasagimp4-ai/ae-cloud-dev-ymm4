@@ -384,6 +384,13 @@ unsafe fn process_inner(
         return ONMK_OK;
     }
     if format == ONMK_FORMAT_BGRA8_PREMULT {
+        if in_ptr == out_ptr && in_stride == out_stride {
+            // SAFETY: the one buffer covers the frame.
+            let data =
+                unsafe { slice::from_raw_parts_mut(out_ptr, out_stride * (h - 1) + row_bytes) };
+            effect::render_in_place_bgra8(&settings, frame, (data, out_stride), w, h);
+            return ONMK_OK;
+        }
         let past = [None; 0];
         // SAFETY: strides validated above, buffers guaranteed by the caller.
         unsafe {
