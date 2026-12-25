@@ -377,6 +377,80 @@ impl<'a> Blur<'a> {
         acc
     }
 
+    /// The colour at a pixel, for scattered ones: keeps nothing at all.
+    pub fn point(&self, x: usize, y: usize) -> Rgb {
+        assert!(x < self.w && y < self.h);
+        let (r, len) = (self.radius(), self.kernel.len());
+        with_scratch(4 * len + 4 * 3 * (len + 1), |all| {
+            let (rows, lines) = all.split_at_mut(4 * len);
+            // The rows that are in the picture, along x.
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.h));
+            let first = y0 + r - y;
+            self.along_x(x, y0..y1, &mut rows[4 * first..], 4, lines);
+            for k in 0..first {
+                rows.copy_within(4 * first..4 * first + 4, 4 * k);
+            }
+            let end = first + y1 - y0;
+            for k in end..len {
+                rows.copy_within(4 * end - 4..4 * end, 4 * k);
+            }
+            let mut sum = [0.0f32; 4];
+            let shape = Shape {
+                across: 4,
+                rows: 1,
+                from: 0,
+                to: 0,
+            };
+            weigh(rows, 4, &self.kernel, &mut sum, shape);
+            [sum[0], sum[1], sum[2]]
+        })
+    }
+
+    /// The pass along x at one column: three numbers and an idle one per
+    /// row, `to` apart. `lines` is room for 4 x 3 (kernel + 1) numbers.
+    fn along_x(
+        &self,
+        x: usize,
+        ys: std::ops::Range<usize>,
+        out: &mut [f32],
+        to: usize,
+        lines: &mut [f32],
+    ) {
+        let r = self.radius();
+        let x0 = x as isize - r as isize;
+        let shape = Shape {
+            across: 4,
+            rows: ys.len(),
+            from: 3 * self.w,
+            to,
+        };
+        // A number more than the pixel has is read, and not used.
+        if x0 >= 0 && x + r + 1 < self.w {
+            let src = &self.src.as_flattened()[3 * (ys.start * self.w + x0 as usize)..];
+            weigh(src, 3, &self.kernel, out, shape);
+            return;
+        }
+        let stride = 3 * (self.kernel.len() + 1);
+        for y in ys.clone().step_by(4) {
+            let rows = 4.min(ys.end - y);
+            for (k, line) in lines.chunks_exact_mut(stride).take(rows).enumerate() {
+                self.padded(y + k, x0, line);
+            }
+            let shape = Shape {
+                from: stride,
+                rows,
+                ..shape
+            };
+            weigh(
+                lines,
+                3,
+                &self.kernel,
+                &mut out[(y - ys.start) * to..],
+                shape,
+            );
+        }
+    }
+
     /// The colours at `xs` by `ys`, row by row, keeping nothing: for grids
     /// wider than a few pixels.
     pub fn grid(&self, xs: &[usize], ys: &[usize], workers: usize) -> Vec<Rgb> {
@@ -388,40 +462,18 @@ impl<'a> Blur<'a> {
         // The rows that any of `ys` looks at, along x.
         let mut rows = vec![0.0f32; n * self.h];
         let to = Shared(rows.as_mut_ptr());
-        each(self.h.div_ceil(4), workers, |b| {
-            let y0 = 4 * b;
-            let count = 4.min(self.h - y0);
+        each(self.h.div_ceil(8), workers, |b| {
+            let y0 = 8 * b;
+            let count = 8.min(self.h - y0);
             let looked = ys.iter().any(|&y| y + r + 1 > y0 && y < y0 + count + r);
             if !looked {
                 return;
             }
             // SAFETY: these rows are this thread's.
             let out = unsafe { to.part(y0 * n, count * n) };
-            let len = 2 * r + 1;
-            with_scratch(4 * 3 * (len + 1), |lines| {
+            with_scratch(4 * 3 * (self.kernel.len() + 1), |lines| {
                 for (i, &x) in xs.iter().enumerate() {
-                    let shape = Shape {
-                        across: 4,
-                        rows: count,
-                        from: 3 * self.w,
-                        to: n,
-                    };
-                    let x0 = x as isize - r as isize;
-                    // A number more than the pixel has is read, and not used.
-                    if x0 >= 0 && x + r + 1 < self.w {
-                        let src = &self.src.as_flattened()[3 * (y0 * self.w + x0 as usize)..];
-                        weigh(src, 3, &self.kernel, &mut out[4 * i..], shape);
-                    } else {
-                        let stride = 3 * (len + 1);
-                        for (k, line) in lines.chunks_exact_mut(stride).take(count).enumerate() {
-                            self.padded(y0 + k, x0, line);
-                        }
-                        let shape = Shape {
-                            from: stride,
-                            ..shape
-                        };
-                        weigh(lines, 3, &self.kernel, &mut out[4 * i..], shape);
-                    }
+                    self.along_x(x, y0..y0 + count, &mut out[4 * i..], n, lines);
                 }
             });
         });
@@ -844,12 +896,47 @@ mod avx2 {
         }
     }
 
+    /// Four numbers in each of eight rows, two rows in a vector.
+    ///
+    /// # Safety
+    /// As [`block`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pairs(
+        src: *const f32,
+        step: usize,
+        kernel: &[f32],
+        out: *mut f32,
+        (from, to): (usize, usize),
+    ) {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut src = src;
+        for kw in kernel {
+            let kw = _mm256_broadcast_ss(kw);
+            for (j, a) in acc.iter_mut().enumerate() {
+                let two = src.add(2 * j * from);
+                let v = _mm256_castps128_ps256(_mm_loadu_ps(two));
+                let v = _mm256_insertf128_ps::<1>(v, _mm_loadu_ps(two.add(from)));
+                *a = _mm256_add_ps(*a, _mm256_mul_ps(v, kw));
+            }
+            src = src.add(step);
+        }
+        for (j, a) in acc.iter().enumerate() {
+            _mm_storeu_ps(out.add(2 * j * to), _mm256_castps256_ps128(*a));
+            _mm_storeu_ps(out.add((2 * j + 1) * to), _mm256_extractf128_ps::<1>(*a));
+        }
+    }
+
     /// # Safety
     /// As [`block`].
     #[target_feature(enable = "avx2")]
     pub unsafe fn weigh(src: *const f32, step: usize, kernel: &[f32], out: *mut f32, s: Shape) {
         let gaps = (s.from, s.to);
         let mut j = 0;
+        while s.across == 4 && j + 8 <= s.rows {
+            pairs(src.add(j * s.from), step, kernel, out.add(j * s.to), gaps);
+            j += 8;
+        }
         while j < s.rows {
             // Twelve sums at a time keep the adders busy.
             let four = s.rows - j >= 4 && s.across < 96;

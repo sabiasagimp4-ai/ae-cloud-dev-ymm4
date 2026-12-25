@@ -101,13 +101,15 @@ use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
     for_each_row_chunk, new_rows, par_map, par_rows, workers_for, DEFAULT_MIN_ELEMENTS,
 };
-use ae_plugin_kit::separable::{convolve_map, Sampled};
+use ae_plugin_kit::separable::convolve_map;
 use ae_plugin_kit::simd::with_avx2;
 use std::sync::{Arc, Mutex};
 
 // This file is also compiled by path into the preview and the FFI.
 #[path = "blur.rs"]
 mod blur;
+#[path = "flow.rs"]
+mod flow;
 #[path = "frame.rs"]
 mod frame;
 #[path = "raster.rs"]
@@ -118,6 +120,7 @@ mod segment;
 mod steps;
 
 use blur::{Blur, SIDE};
+use flow::{Flow, Swirl};
 use raster::{dist2_to_segment, Strokes};
 #[cfg(test)]
 use segment::{edt_squared, segment, thin};
@@ -507,27 +510,38 @@ fn unpack(c: u32) -> Rgb {
     [c & 255, c >> 8 & 255, c >> 16 & 255].map(|v| v as i32 as f32 / 255.0)
 }
 
-/// The value at percentile `pct` (0..100) of an ascending
-/// sorted slice, with linear interpolation between closest
+/// The value at percentile `pct` (0..100) of the `n` numbers that
+/// `get(first, numbers)` writes, with linear interpolation between closest
 /// ranks — numpy's default `percentile` method, computed in
 /// f64 and narrowed once.
-fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
-    if values.is_empty() {
+fn percentile(n: usize, pct: f64, workers: usize, get: impl Fn(usize, &mut [f32]) + Sync) -> f32 {
+    if n == 0 {
         return 0.0;
     }
-    let rank = pct / 100.0 * (values.len() - 1) as f64;
+    let rank = pct / 100.0 * (n - 1) as f64;
     let frac = rank - rank.floor();
     let mut rank = rank.floor() as usize;
     // Non-negative floats sort like their bits: find the bucket of the
     // rank by its leading bits and sort only that.
     let bucket = |v: f32| (v.to_bits() >> 17) as usize;
+    const PIECE: usize = 256;
     let parts = workers.max(1);
-    let per = values.len().div_ceil(parts);
+    let per = n.div_ceil(parts).next_multiple_of(PIECE);
+    let pieces = |part: usize, f: &mut dyn FnMut(&[f32])| {
+        let mut some = [0.0f32; PIECE];
+        for at in (part * per..((part + 1) * per).min(n)).step_by(PIECE) {
+            let some = &mut some[..PIECE.min(n - at)];
+            get(at, some);
+            f(some);
+        }
+    };
     let counts = par_map(parts, workers, |p| {
         let mut count = vec![0u32; 1 << 15];
-        for &v in values.iter().skip(p * per).take(per) {
-            count[bucket(v)] += 1;
-        }
+        pieces(p, &mut |some| {
+            for &v in some {
+                count[bucket(v)] += 1;
+            }
+        });
         count
     });
     let mut b = 0;
@@ -539,7 +553,34 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
         rank -= n;
         b += 1;
     }
-    let mut near: Vec<f32> = values.iter().copied().filter(|&v| bucket(v) == b).collect();
+    // Those of the bucket, and the smallest one beyond.
+    let found = par_map(parts, workers, |p| {
+        let (mut near, mut next) = (Vec::new(), f32::INFINITY);
+        let from = (b as u32) << 17;
+        let last = from | 0x1_ffff;
+        pieces(p, &mut |some| {
+            with_avx2(|| {
+                let any = some
+                    .iter()
+                    .fold(false, |any, v| any | (from..=last).contains(&v.to_bits()));
+                if any {
+                    near.extend(some.iter().copied().filter(|&v| bucket(v) == b));
+                }
+                next = some.iter().fold(
+                    next,
+                    |m, &v| {
+                        if v.to_bits() > last && v < m {
+                            v
+                        } else {
+                            m
+                        }
+                    },
+                );
+            })
+        });
+        (near, next)
+    });
+    let mut near: Vec<f32> = found.iter().flat_map(|f| f.0.iter().copied()).collect();
     near.sort_unstable_by(f32::total_cmp);
     let lo = near[rank];
     let hi = if frac == 0.0 {
@@ -547,11 +588,7 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
     } else if rank + 1 < near.len() {
         near[rank + 1]
     } else {
-        values
-            .iter()
-            .copied()
-            .filter(|&v| bucket(v) > b)
-            .fold(f32::INFINITY, f32::min)
+        found.iter().map(|f| f.1).fold(f32::INFINITY, f32::min)
     };
     (lo as f64 * (1.0 - frac) + hi as f64 * frac) as f32
 }
@@ -586,22 +623,6 @@ fn gauss_rgb(img: &[Rgb], w: usize, h: usize, sigma: f32, workers: usize) -> Vec
     gauss_map(w, h, sigma, workers, |i| img[i], |v| v)
 }
 
-/// [`gauss_map`] for a few pixels only.
-fn gauss_sampled<const C: usize>(
-    w: usize,
-    h: usize,
-    sigma: f32,
-    workers: usize,
-    get: impl Fn(usize) -> [f32; C] + Sync,
-) -> Sampled<C> {
-    let kernel = if sigma <= 0.0 {
-        vec![1.0]
-    } else {
-        gaussian_kernel(sigma)
-    };
-    Sampled::new(w, h, kernel, workers, get)
-}
-
 /// The blur of the image `get(pixel)`, as `put(blurred)` per pixel.
 fn gauss_map<const C: usize, T: Copy + Send>(
     w: usize,
@@ -623,24 +644,8 @@ fn gauss_map<const C: usize, T: Copy + Send>(
     unsafe { convolve_map(w, h, &kernel, workers, get, put) }
 }
 
-/// numpy `gradient` as (d/dx, d/dy): central differences inside,
-/// one-sided at the borders.
-fn gradient(plane: &[f32], w: usize, h: usize, workers: usize) -> Vec<[f32; 2]> {
-    // SAFETY: every pair is written.
-    unsafe {
-        new_rows(w * h, w, 32, workers, |y0, rows| {
-            with_avx2(|| {
-                for (dy, row) in rows.chunks_mut(w).enumerate() {
-                    for (x, o) in row.iter_mut().enumerate() {
-                        *o = gradient_at(plane, w, h, x, y0 + dy);
-                    }
-                }
-            })
-        })
-    }
-}
-
-/// [`gradient`] at one pixel.
+/// numpy `gradient` as (d/dx, d/dy) at one pixel: central differences
+/// inside, one-sided at the borders.
 #[inline(always)]
 fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2] {
     let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
@@ -650,41 +655,6 @@ fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2
         (plane[y * w + r] - plane[y * w + l]) * half(r - l),
         (plane[dn * w + x] - plane[up * w + x]) * half(dn - up),
     ]
-}
-
-/// [`gradient`] of the blurred luma of `img`.
-fn luma_gradient(img: &[Rgb], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<[f32; 2]> {
-    gradient(&blurred_luma(img, w, h, sigma, workers), w, h, workers)
-}
-
-fn blurred_luma(img: &[Rgb], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<f32> {
-    gauss_map(w, h, sigma, workers, |i| [luma3(img[i])], |v| v[0])
-}
-
-/// Bilinear sample of a plane at a continuous position,
-/// coordinates clamped to the frame (scipy `map_coordinates`
-/// order 1, mode "nearest").
-fn sample_bilinear(
-    uv: &impl Fn(usize) -> [f32; 2],
-    w: usize,
-    h: usize,
-    sx: f64,
-    sy: f64,
-) -> [f32; 2] {
-    let x = sx.clamp(0.0, (w - 1) as f64);
-    let y = sy.clamp(0.0, (h - 1) as f64);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = (x - x0 as f64) as f32;
-    let fy = (y - y0 as f64) as f32;
-    let corners = [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(uv);
-    std::array::from_fn(|c| {
-        let top = corners[0][c] * (1.0 - fx) + corners[1][c] * fx;
-        let bot = corners[2][c] * (1.0 - fx) + corners[3][c] * fx;
-        top * (1.0 - fy) + bot * fy
-    })
 }
 
 /// An RGB painting in progress: [`pack`]ed colours, or [`BARE`] where the
@@ -820,7 +790,7 @@ fn trace_stroke(
     pts
 }
 
-/// [`gradient`] at a pixel of the blur (by the 9 numbers of `kernel`) of the
+/// [`gradient_at`] a pixel of the blur (by the 9 numbers of `kernel`) of the
 /// luma of `img`.
 #[inline(always)]
 fn gray_gradient(
@@ -1538,112 +1508,9 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
 // ---------------------------------------------------------------------------
 // Hays & Essa 2004: tensor orientation field + field tracing
 
-/// The smoothed structure tensor (xx, xy, yy).
-fn smooth_tensor(
-    grad: &[[f32; 2]],
-    w: usize,
-    h: usize,
-    sigma: f32,
-    workers: usize,
-) -> Vec<[f32; 3]> {
-    gauss_map(w, h, sigma, workers, |i| products(grad[i]), |v| v)
-}
-
+/// The structure tensor (xx, xy, yy) of a gradient.
 fn products([x, y]: [f32; 2]) -> [f32; 3] {
     [x * x, x * y, y * y]
-}
-
-/// Stroke direction (perpendicular to the gradient) from the
-/// Gaussian-smoothed structure tensor — the standard equivalent of the
-/// paper's RBF orientation gathering. A unit vector whose sign is
-/// arbitrary (a stroke direction is an axis, not an arrow).
-fn tensor_direction([jxx, jxy, jyy]: [f32; 3]) -> [f32; 2] {
-    let theta =
-        0.5 * ae_detmath::atan2(2.0 * jxy as f64, (jxx - jyy) as f64) + std::f64::consts::FRAC_PI_2;
-    let (sin, cos) = ae_detmath::sin_cos(theta);
-    [cos as f32, sin as f32]
-}
-
-/// Walk the direction field from an anchor, both ways (the
-/// prototype's `trace_field` with back = true): each step
-/// samples the field bilinearly at the current position,
-/// flips it to keep heading, blends 0.8 new + 0.2 old, and
-/// advances. The anchor itself is part of the polyline.
-fn trace_field(
-    uv: &impl Fn(usize) -> [f32; 2],
-    w: usize,
-    h: usize,
-    x: f64,
-    y: f64,
-    step: f64,
-    n_steps: usize,
-) -> Vec<(f64, f64)> {
-    fn sample(
-        uv: &impl Fn(usize) -> [f32; 2],
-        w: usize,
-        h: usize,
-        cx: f64,
-        cy: f64,
-        dx: f64,
-        dy: f64,
-    ) -> Option<(f64, f64)> {
-        let ix = cx.round_ties_even() as i64;
-        let iy = cy.round_ties_even() as i64;
-        if !(0 <= ix && ix < w as i64 && 0 <= iy && iy < h as i64) {
-            return None;
-        }
-        let [vx, vy] = sample_bilinear(uv, w, h, cx, cy);
-        let (mut vx, mut vy) = (vx as f64, vy as f64);
-        if vx * dx + vy * dy < 0.0 {
-            vx = -vx;
-            vy = -vy;
-        }
-        let n = (vx * vx + vy * vy).sqrt();
-        if n < 1e-6 {
-            return None;
-        }
-        Some((vx / n, vy / n))
-    }
-    fn walk(
-        uv: &impl Fn(usize) -> [f32; 2],
-        w: usize,
-        h: usize,
-        sx: f64,
-        sy: f64,
-        mut dx: f64,
-        mut dy: f64,
-        step: f64,
-        n_steps: usize,
-    ) -> Vec<(f64, f64)> {
-        let mut pts = Vec::new();
-        let (mut cx, mut cy) = (sx, sy);
-        for _ in 0..n_steps {
-            let Some(d) = sample(uv, w, h, cx, cy, dx, dy) else {
-                break;
-            };
-            dx = 0.8 * d.0 + 0.2 * dx;
-            dy = 0.8 * d.1 + 0.2 * dy;
-            let n = (dx * dx + dy * dy).sqrt();
-            dx /= n;
-            dy /= n;
-            cx += dx * step;
-            cy += dy * step;
-            if !(0.0 <= cx && cx < w as f64 && 0.0 <= cy && cy < h as f64) {
-                break;
-            }
-            pts.push((cx, cy));
-        }
-        pts
-    }
-    let ix = (x.round_ties_even() as usize).min(w - 1);
-    let iy = (y.round_ties_even() as usize).min(h - 1);
-    let [dx0, dy0] = uv(iy * w + ix).map(|v| v as f64);
-    let fwd = walk(uv, w, h, x, y, dx0, dy0, step, n_steps);
-    let bwd = walk(uv, w, h, x, y, -dx0, -dy0, step, n_steps);
-    let mut out: Vec<(f64, f64)> = bwd.into_iter().rev().collect();
-    out.push((x, y));
-    out.extend(fwd);
-    out
 }
 
 /// Jittered anchor grid (the prototype's `_anchors`): two
@@ -1686,16 +1553,25 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
     let per = src.len().div_ceil(parts).max(1);
     let sums = par_map(parts, workers, |p| {
         with_avx2(|| {
-            let mut sum = [0.0f64; 3];
-            let mut whole = true;
-            for px in src.iter().skip(p * per).take(per) {
-                for c in 0..3 {
-                    let v = px[c] * UNIT;
-                    whole &= (0.0..=UNIT).contains(&v) && v.floor() == v;
-                    sum[c] += px[c] as f64;
+            let some = &src[(p * per).min(src.len())..((p + 1) * per).min(src.len())];
+            let (eights, rest) = some.as_flattened().as_chunks::<24>();
+            let odd = |v: f32| {
+                let v = v * UNIT;
+                !(0.0..=UNIT).contains(&v) | (v.floor() != v)
+            };
+            let (mut sum, mut any) = ([0.0f64; 24], [false; 24]);
+            for px in eights {
+                for ((s, any), &v) in sum.iter_mut().zip(&mut any).zip(px) {
+                    *any |= odd(v);
+                    *s += v as f64;
                 }
             }
-            (sum, whole)
+            for ((s, any), &v) in sum.iter_mut().zip(&mut any).zip(rest) {
+                *any |= odd(v);
+                *s += v as f64;
+            }
+            let of = |c: usize| sum.iter().skip(c).step_by(3).sum::<f64>();
+            ([of(0), of(1), of(2)], !any.contains(&true))
         })
     });
     let mut sum = [0.0f64; 3];
@@ -1767,15 +1643,23 @@ fn hays_essa_strokes(
     let scale = image_scale(w, h);
     let eff = scale * s.stroke_scale as f64;
     let mut rng = Rng::new(stream_seed(SEED_HAYS_ESSA, s.seed));
-    let grad = luma_gradient(src, w, h, 1.5, workers);
-    let gmag = per_pixel(w * h, w, workers, |i| {
-        let [gx, gy] = grad[i];
-        (gx * gx + gy * gy).sqrt()
+    let luma = flow::blurred_luma(src, w, h, 1.5, workers);
+    let grads = flow::gradient_products(&luma, w, h, workers);
+    drop(luma);
+    let gmag = |i: usize| (grads[i][0] + grads[i][2]).sqrt();
+    let edge_thr = percentile(w * h, 55.0, workers, |at, out| {
+        with_avx2(|| {
+            for (o, p) in out.iter_mut().zip(&grads[at..]) {
+                *o = (p[0] + p[2]).sqrt();
+            }
+        })
     });
-    let edge_thr = percentile(&gmag, 55.0, workers);
-    // Directions are only computed where a stroke asks for one.
+    // Strokes that follow the field look at most of it, the others only at
+    // their anchors.
     let sigma = if vangogh { 16.0 } else { 5.0 };
-    let tensor = smooth_tensor(&grad, w, h, (sigma * scale) as f32, workers);
+    let kernel = gaussian_kernel((sigma * scale) as f32);
+    let some = Blur::new(&grads, w, h, kernel);
+    let all = vangogh.then(|| gauss_rgb(&grads, w, h, (sigma * scale) as f32, workers));
     // Swirl: rotate the field by a smoothed-noise angle
     // field (amplitude 0.85 rad at Swirl = 1).
     let noise = vangogh.then(|| {
@@ -1787,21 +1671,22 @@ fn hays_essa_strokes(
             workers,
         )
     });
-    let mx = noise
-        .as_ref()
-        .map_or(0.0, |n| 0.0f32.max(n.min.abs()).max(n.max.abs()));
-    let amp = 0.85 * s.swirl as f64;
-    let uv = |i: usize| {
-        let d = tensor_direction(tensor[i]);
-        let Some(noise) = &noise else { return d };
-        let phi = (noise.field[i] / (mx + 1e-9)) as f64 * amp;
-        let (sin, cos) = ae_detmath::sin_cos(phi);
-        let [x, y] = d.map(|v| v as f64);
-        [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32]
+    let flow = Flow {
+        w,
+        h,
+        tensor: |x: usize, y: usize| match &all {
+            Some(all) => all[y * w + x],
+            None => some.point(x, y),
+        },
+        swirl: noise.as_ref().map(|n| Swirl {
+            field: &n.field,
+            most: 0.0f32.max(n.min.abs()).max(n.max.abs()) + 1e-9,
+            amp: 0.85 * s.swirl as f64,
+        }),
     };
     let mut canvas = Canvas::bare(w, h, workers);
     let mut drawn = Strokes::default();
-    let ref_img = gauss_sampled(w, h, (4.0 * scale) as f32, workers, |i| src[i]);
+    let ref_img = Blur::new(src, w, h, gaussian_kernel((4.0 * scale) as f32));
     let mean = mean_colour(src, workers);
     let layers = if vangogh {
         &VANGOGH_LAYERS
@@ -1810,50 +1695,51 @@ fn hays_essa_strokes(
     };
     for &(spacing, len, wid, edge_only) in layers {
         let sp = ((spacing * eff) as i32).max(3);
-        // Van Gogh's strokes: the draws first, in order, then the paths.
-        let mut starts = Vec::new();
-        for (x, y) in anchors(w, h, sp, &mut rng, 0.38) {
-            let ix = x.round_ties_even() as usize;
-            let iy = y.round_ties_even() as usize;
-            if edge_only && gmag[iy * w + ix] < edge_thr {
+        let steps = ((len * eff / 3.5) as i32).max(2) as usize;
+        let mut spots = anchors(w, h, sp, &mut rng, 0.38);
+        let pixel =
+            |(x, y): (f64, f64)| (x.round_ties_even() as usize, y.round_ties_even() as usize);
+        spots.retain(|&at| {
+            let (ix, iy) = pixel(at);
+            !(edge_only && gmag(iy * w + ix) < edge_thr)
+        });
+        // What the picture says there; the random numbers follow in order.
+        const PIECE: usize = 32;
+        let found = par_map(spots.len().div_ceil(PIECE), workers, |k| {
+            let some = spots[k * PIECE..].iter().take(PIECE);
+            some.map(|&(x, y)| {
+                let (ix, iy) = pixel((x, y));
+                let c = ref_img.point(ix, iy);
+                if vangogh {
+                    (c, [0.0; 2], flow.trace(x, y, 3.5 * eff, steps))
+                } else {
+                    (c, flow.at(ix, iy), Vec::new())
+                }
+            })
+            .collect::<Vec<_>>()
+        });
+        for (&(x, y), (c, dir, path)) in spots.iter().zip(found.into_iter().flatten()) {
+            if vangogh {
+                let qcol = pack(jitter_colour(c, &mut rng, 0.03));
+                if path.len() >= 2 {
+                    drawn.capsule(&path, wid * eff / 2.0, qcol, 0);
+                }
                 continue;
             }
-            let c = ref_img.at(iy * w + ix);
-            let col = if vangogh {
-                jitter_colour(c, &mut rng, 0.03)
-            } else {
-                // Equalise toward the mean, then jitter.
-                let eq = [
-                    (mean[0] + (c[0] as f64 - mean[0]) * 0.88).clamp(0.0, 1.0) as f32,
-                    (mean[1] + (c[1] as f64 - mean[1]) * 0.88).clamp(0.0, 1.0) as f32,
-                    (mean[2] + (c[2] as f64 - mean[2]) * 0.88).clamp(0.0, 1.0) as f32,
-                ];
-                jitter_colour(eq, &mut rng, 0.055)
-            };
-            let qcol = pack(col);
-            if vangogh {
-                starts.push((x, y, qcol));
-            } else {
-                let [mut dx, mut dy] = uv(iy * w + ix).map(|v| v as f64);
-                let ang = rng.uniform(-0.06, 0.06);
-                let (sin, cos) = ae_detmath::sin_cos(ang);
-                let rx = dx * cos - dy * sin;
-                let ry = dx * sin + dy * cos;
-                dx = rx;
-                dy = ry;
-                let lh = len * eff / 2.0;
-                let pts = [(x - dx * lh, y - dy * lh), (x + dx * lh, y + dy * lh)];
-                drawn.capsule(&pts, wid * eff / 2.0, qcol, 0);
-            }
-        }
-        let steps = ((len * eff / 3.5) as i32).max(2) as usize;
-        let paths = par_map(starts.len(), workers, |k| {
-            trace_field(&uv, w, h, starts[k].0, starts[k].1, 3.5 * eff, steps)
-        });
-        for (pts, &(_, _, qcol)) in paths.iter().zip(&starts) {
-            if pts.len() >= 2 {
-                drawn.capsule(pts, wid * eff / 2.0, qcol, 0);
-            }
+            // Equalise toward the mean, then jitter.
+            let eq = [
+                (mean[0] + (c[0] as f64 - mean[0]) * 0.88).clamp(0.0, 1.0) as f32,
+                (mean[1] + (c[1] as f64 - mean[1]) * 0.88).clamp(0.0, 1.0) as f32,
+                (mean[2] + (c[2] as f64 - mean[2]) * 0.88).clamp(0.0, 1.0) as f32,
+            ];
+            let qcol = pack(jitter_colour(eq, &mut rng, 0.055));
+            let [dx, dy] = dir.map(|v| v as f64);
+            let ang = rng.uniform(-0.06, 0.06);
+            let (sin, cos) = ae_detmath::sin_cos(ang);
+            let (dx, dy) = (dx * cos - dy * sin, dx * sin + dy * cos);
+            let lh = len * eff / 2.0;
+            let pts = [(x - dx * lh, y - dy * lh), (x + dx * lh, y + dy * lh)];
+            drawn.capsule(&pts, wid * eff / 2.0, qcol, 0);
         }
     }
     canvas.draw(drawn, workers);
@@ -1924,10 +1810,17 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     });
-    let grad = luma_gradient(src, w, h, 1.5, workers);
+    let luma = flow::blurred_luma(src, w, h, 1.5, workers);
+    let grads = flow::gradient_products(&luma, w, h, workers);
+    drop(luma);
     // Directions and colours are only read along the strokes.
-    let tensor = gauss_sampled(w, h, (6.0 * scale) as f32, workers, |i| products(grad[i]));
-    let uv = |i: usize| tensor_direction(tensor.at(i));
+    let tensor = Blur::new(&grads, w, h, gaussian_kernel((6.0 * scale) as f32));
+    let flow = Flow {
+        w,
+        h,
+        tensor: |x: usize, y: usize| tensor.at(x, y),
+        swirl: None,
+    };
     // Ground: the coarse region mosaic itself.
     let ground = seg.per_pixel(workers, |l| seg.means[l]);
     let mut canvas = Canvas::from_field(w, h, &ground, workers);
@@ -1944,9 +1837,9 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
         .collect();
     sizes.sort_unstable_by(f64::total_cmp);
     sizes.dedup();
-    let refs: Vec<Sampled<3>> = sizes
+    let refs: Vec<Blur> = sizes
         .iter()
-        .map(|rs| gauss_sampled(w, h, (rs * 0.6) as f32, workers, |i| src[i]))
+        .map(|rs| Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32)))
         .collect();
     for level in 0..2 {
         let brush = |r: usize| COMP_BRUSH[cls[r] as usize][level] * scale * ss;
@@ -1973,7 +1866,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                     continue;
                 }
                 let c = unpack(canvas.px[y * w + x]);
-                let rp = ref_img.at(y * w + x);
+                let rp = ref_img.point(x, y);
                 let err =
                     ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                 if err as f64 <= thresh {
@@ -1981,7 +1874,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                 }
                 let steps = ((2.2 * rs) / (rs * 0.55)) as i32;
                 let steps = steps.max(2) as usize;
-                let mut pts = trace_field(&uv, w, h, x as f64, y as f64, rs * 0.55, steps);
+                let mut pts = flow.trace(x as f64, y as f64, rs * 0.55, steps);
                 if pts.len() < 2 {
                     pts = vec![(x as f64, y as f64), (x as f64 + rs, y as f64)];
                 }
@@ -2263,14 +2156,20 @@ mod tests {
         assert_eq!(s.seed, SEED_MAX);
     }
 
+    fn percentile_of(v: &[f32], pct: f64, workers: usize) -> f32 {
+        percentile(v.len(), pct, workers, |at, out| {
+            out.copy_from_slice(&v[at..][..out.len()])
+        })
+    }
+
     #[test]
     fn percentile_interpolates_like_numpy() {
         let v: Vec<f32> = (0..=10).map(|i| i as f32).collect();
-        assert_eq!(percentile(&v, 0.0, 3), 0.0);
-        assert_eq!(percentile(&v, 50.0, 3), 5.0);
-        assert_eq!(percentile(&v, 100.0, 3), 10.0);
-        assert!((percentile(&v, 55.0, 3) - 5.5).abs() < 1e-6);
-        assert_eq!(percentile(&[], 55.0, 3), 0.0);
+        assert_eq!(percentile_of(&v, 0.0, 3), 0.0);
+        assert_eq!(percentile_of(&v, 50.0, 3), 5.0);
+        assert_eq!(percentile_of(&v, 100.0, 3), 10.0);
+        assert!((percentile_of(&v, 55.0, 3) - 5.5).abs() < 1e-6);
+        assert_eq!(percentile_of(&[], 55.0, 3), 0.0);
     }
 
     #[test]

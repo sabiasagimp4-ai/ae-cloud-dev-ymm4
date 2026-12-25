@@ -2,7 +2,7 @@
 //! the pixel formulas in [`one_in`] and [`one_out`]; designed in
 //! `blood/effects/84_paint/frame.blood`.
 
-use super::{unpack, unpremul, Rgb};
+use super::{luma3, unpack, unpremul, Rgb};
 use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 
 /// Colours (premultiplied) and alpha of a pixel of a frame.
@@ -40,6 +40,21 @@ pub fn row_in(px: &[u8], out: &mut [Rgb], alpha: Option<&mut [f32]>) {
         if let Some(alpha) = &mut alpha {
             alpha[i] = a;
         }
+    }
+}
+
+/// [`luma3`] of a row.
+pub fn lumas(row: &[Rgb], out: &mut [f32]) {
+    assert!(row.len() == out.len());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        done = row.len() / 8 * 8;
+        // SAFETY: AVX2 is present, `done` pixels are in both slices.
+        unsafe { avx2::lumas(row.as_ptr().cast(), out.as_mut_ptr(), done) };
+    }
+    for (o, p) in out.iter_mut().zip(row).skip(done) {
+        *o = luma3(*p);
     }
 }
 
@@ -162,6 +177,18 @@ pub mod avx2 {
             for (k, v) in together(c).into_iter().enumerate() {
                 _mm256_storeu_ps(out.add(3 * i + 8 * k), v);
             }
+        }
+    }
+
+    /// # Safety
+    /// Needs AVX2 and `n` (a multiple of 8) pixels and numbers.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn lumas(px: *const f32, out: *mut f32, n: usize) {
+        let k = [0.2126, 0.7152, 0.0722].map(|v| _mm256_set1_ps(v));
+        for i in (0..n).step_by(8) {
+            let [r, g, b] = colours(px.add(3 * i));
+            let v = _mm256_add_ps(_mm256_mul_ps(r, k[0]), _mm256_mul_ps(g, k[1]));
+            _mm256_storeu_ps(out.add(i), _mm256_add_ps(v, _mm256_mul_ps(b, k[2])));
         }
     }
 
