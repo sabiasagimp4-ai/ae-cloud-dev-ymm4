@@ -42,6 +42,7 @@ mod effect;
 static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
     ae_plugin_kit::frame_alloc::FrameAlloc::new();
 
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
@@ -382,6 +383,22 @@ unsafe fn process_inner(
         }
         return ONMK_OK;
     }
+    if format == ONMK_FORMAT_BGRA8_PREMULT {
+        let past = [None; 0];
+        // SAFETY: strides validated above, buffers guaranteed by the caller.
+        unsafe {
+            render_bytes(
+                &settings,
+                (in_ptr, in_stride),
+                &past,
+                frame,
+                (out_ptr, out_stride),
+                w,
+                h,
+            )
+        };
+        return ONMK_OK;
+    }
     let decoded = decode_frame(in_ptr, in_stride, w, h, format, bytes_per_pixel);
     let workers = workers_for(&decoded);
     let rendered = effect::render_window(&settings, &[Some(&decoded)], frame, workers)
@@ -462,6 +479,48 @@ pub unsafe extern "C" fn onmk_stepprint_process_window(
     }
 }
 
+/// The BGRA8 frames of a window, straight into the output frame. Frames
+/// that share memory with the output are read from a copy.
+///
+/// # Safety
+/// Every pointer covers `h` rows of `w` pixels at its stride (which is at
+/// least a row long), readable or, for `out`, writable.
+unsafe fn render_bytes(
+    settings: &Settings,
+    base: (*const u8, usize),
+    past: &[Option<(*const u8, usize)>],
+    frame: i64,
+    (out, out_stride): (*mut u8, usize),
+    w: usize,
+    h: usize,
+) {
+    let len = |stride: usize| stride * (h - 1) + w * 4;
+    let end = out as usize + len(out_stride);
+    let frames: Vec<Option<(Cow<[u8]>, usize)>> = std::iter::once(&Some(base))
+        .chain(past)
+        .map(|f| {
+            let (ptr, stride) = (*f)?;
+            // SAFETY: the caller's promise; a frame that the output overlaps
+            // is not read after this copy.
+            let data = unsafe { slice::from_raw_parts(ptr, len(stride)) };
+            let shared = (ptr as usize) < end && (out as usize) < ptr as usize + data.len();
+            let data = if shared {
+                Cow::Owned(data.to_vec())
+            } else {
+                Cow::Borrowed(data)
+            };
+            Some((data, stride))
+        })
+        .collect();
+    let refs: Vec<_> = frames
+        .iter()
+        .map(|f| f.as_ref().map(|(data, stride)| (&data[..], *stride)))
+        .collect();
+    // SAFETY: the caller's promise; no frame in `refs` overlaps it.
+    let out = unsafe { slice::from_raw_parts_mut(out, len(out_stride)) };
+    effect::render_window_bgra8(settings, &refs, frame, (out, out_stride), w, h);
+}
+
 /// Validating body of [`onmk_stepprint_process_window`].
 ///
 /// # Safety
@@ -530,6 +589,21 @@ unsafe fn process_window_inner(
             }
         };
         past.push(entry);
+    }
+    if format == ONMK_FORMAT_BGRA8_PREMULT {
+        // SAFETY: strides validated above, buffers guaranteed by the caller.
+        unsafe {
+            render_bytes(
+                &settings,
+                (base_ptr, base_stride),
+                &past,
+                frame,
+                (out_ptr, out_stride),
+                w,
+                h,
+            )
+        };
+        return ONMK_OK;
     }
     // Decode everything before writing anything (the output may
     // alias the base frame's buffer).

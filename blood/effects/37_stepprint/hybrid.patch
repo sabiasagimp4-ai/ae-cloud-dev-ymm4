@@ -1,0 +1,286 @@
+diff --git a/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs b/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
+index 1685fba..c182299 100644
+--- a/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
++++ b/tracks/37_stepprint/crates/stepprint_ffi/src/lib.rs
+@@ -531,6 +531,22 @@ unsafe fn process_window_inner(
+         };
+         past.push(entry);
+     }
++    if format == ONMK_FORMAT_BGRA8_PREMULT {
++        let len = |stride: usize| stride * (h - 1) + row_bytes;
++        let mut all = vec![(base_ptr, base_stride, 0)];
++        all.extend(past.iter().enumerate().filter_map(|(i, e)| e.map(|(p, s)| (p, s, i + 1))));
++        let (o0, o1) = (out_ptr as usize, out_ptr as usize + len(out_stride));
++        if all.iter().all(|(p, s, _)| *p as usize + len(*s) <= o0 || o1 <= *p as usize) {
++            // SAFETY: lengths as validated, no overlap.
++            unsafe {
++                let frames: Vec<(&[u8], usize, usize)> =
++                    all.iter().map(|&(p, s, age)| (slice::from_raw_parts(p, len(s)), s, age)).collect();
++                let out = slice::from_raw_parts_mut(out_ptr, len(out_stride));
++                effect::blood_window(&settings, &frames, frame, out, out_stride, w, h);
++            }
++            return ONMK_OK;
++        }
++    }
+     // Decode everything before writing anything (the output may
+     // alias the base frame's buffer).
+     let base = decode_frame(base_ptr, base_stride, w, h, format, bytes_per_pixel);
+diff --git a/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs b/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
+index 79b76e2..3298301 100644
+--- a/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
++++ b/tracks/37_stepprint/crates/stepprint_plugin/src/effect.rs
+@@ -866,6 +866,254 @@ pub fn render_window(
+ // Tests
+ // ---------------------------------------------------------------------
+ 
++// blood/effects/37_stepprint/stepprint.blood
++#[link(name = "blood_stepprint")]
++extern "C" {
++    fn fx_step_bytes(
++        dst: *mut u8, dst_len: usize, mem: *const u8, mem_len: usize, rows: *const u64, n: usize,
++        kind: i32, mode: i32, fac: *const f32, fac_len: usize, order: *const i32, order_len: usize,
++        con: *const f32, con_len: usize, solid: bool, alpha: f32, masked: bool, dark: bool, lo: f64, soft: f64,
++    ) -> i32;
++    fn fx_step_floats(
++        dst: *mut f32, dst_len: usize, mem: *const u8, mem_len: usize, rows: *const u64, n: usize,
++        kind: i32, mode: i32, fac: *const f32, fac_len: usize, order: *const i32, order_len: usize,
++        con: *const f32, con_len: usize, solid: bool, alpha: f32, masked: bool, dark: bool, lo: f64, soft: f64,
++    ) -> i32;
++    fn fx_step_mean(dst: *mut u8, len: usize, mem: *const u8, mem_len: usize, rows: *const u64, n: usize, magic: u32, shift: u32) -> i32;
++    fn fx_step_over(dst: *mut u8, len: usize, src: *const u8, src_len: usize, mode: i32) -> i32;
++    fn fx_step_solid(src: *const u8, len: usize) -> i32;
++    fn fx_step_shake(
++        dst: *mut u8, len: usize, tile: *const f32, tile_len: usize, x0: f64, y0: f64, tw: f64, th: f64,
++        ox: f64, dx: f64, ry: f64, cx: f64, cy: f64, cos: f64, sin: f64, inv: f64,
++    ) -> i32;
++}
++
++struct Plan {
++    kind: i32,
++    mode: i32,
++    fac: Vec<f32>,
++    order: Vec<i32>,
++    con: Vec<f32>,
++    solid: bool,
++    alpha: f32,
++    masked: bool,
++    dark: bool,
++    lo: f64,
++    soft: f64,
++    /// Merge order on bytes: (mode, layers), mode 0 = whole-number mean.
++    whole: Option<(i32, Vec<usize>)>,
++}
++
++fn plan(s: &Settings, weights: &[f32]) -> Plan {
++    let n = weights.len();
++    let masked = s.threshold_enabled();
++    let soft = (s.threshold_softness as f64).max(1.0 / 512.0);
++    let t = s.threshold as f64;
++    let dark = s.threshold_target == ThresholdTarget::Dark;
++    let mode = s.blend_mode as i32;
++    let from = usize::from(s.method == Method::Motion);
++    let total: f32 = weights[from..].iter().sum();
++    let fac: Vec<f32> = if total > 0.0 && s.method != Method::Stack {
++        weights[from..].iter().map(|w| w / total).collect()
++    } else {
++        vec![]
++    };
++    let mut alpha = fac.iter().fold(0.0f32, |a, f| a + f);
++    let on = if masked { 256 } else { 0 };
++    // (layer, weight, masked)
++    let mut steps: Vec<(i32, f32, i32)> = vec![];
++    match s.method {
++        Method::Average if masked => steps.extend((0..n).map(|i| (i as i32, weights[i], on))),
++        Method::Stack if s.stack_order == StackOrder::BaseOnTop && n > 1 => {
++            steps.extend((1..n).rev().map(|i| (i as i32, weights[i], on)));
++            steps.push((0, 1.0, 0));
++        }
++        Method::Stack => {
++            steps.push((0, 1.0, 0));
++            steps.extend((1..n).map(|i| (i as i32, weights[i], on)));
++        }
++        _ => {}
++    }
++    let mut solid = !masked || s.method == Method::Motion || mode == 2 || match s.method {
++        Method::Stack => steps[0].2 == 0,
++        _ => alpha == 1.0,
++    };
++    solid &= s.method != Method::Motion || n > 1;
++    let mut con = vec![];
++    let mut ab = 0.0f32;
++    for (i, &(_, w, _)) in steps.iter().enumerate() {
++        let exact = (0..256).all(|c| (c as f32 / 255.0 * w) / w == c as f32 / 255.0);
++        let ao = if i == 0 { w } else if mode == 2 { ab + w } else { w + ab * (1.0 - w) };
++        con.extend([w, f32::from(u8::from(exact)), w * (1.0 - ab), w * ab, (1.0 - w) * ab, ab, ao, 0.0]);
++        ab = ao;
++    }
++    if s.method == Method::Stack {
++        alpha = ab;
++    }
++    let even = |w: &[f32]| w.iter().all(|x| *x == w[0]);
++    let whole = match s.method {
++        _ if masked => None,
++        Method::Average if n % 2 == 1 && even(weights) => Some((0, (0..n).collect())),
++        Method::Stack if weights.iter().all(|w| *w == 1.0) => {
++            let order: Vec<usize> = steps.iter().map(|s| s.0 as usize).collect();
++            match mode {
++                2 if n % 2 == 1 => Some((0, order)),
++                1 | 3 | 6 | 7 | 8 => Some((mode, order)),
++                _ => None,
++            }
++        }
++        _ => None,
++    };
++    Plan {
++        kind: match s.method {
++            Method::Average => i32::from(masked),
++            Method::Stack => 2,
++            Method::Motion => 3,
++        },
++        mode, fac, con, solid, alpha, masked, dark, soft, whole,
++        order: steps.iter().map(|s| s.0 | s.2).collect(),
++        lo: if dark { 1.0 - t + soft } else { t - soft },
++    }
++}
++
++impl Plan {
++    /// Composites pixels starting at `rows` (offsets into `mem`).
++    unsafe fn bytes(&self, dst: &mut [u8], mem: (*const u8, usize), rows: &[u64]) {
++        fx_step_bytes(
++            dst.as_mut_ptr(), dst.len(), mem.0, mem.1, rows.as_ptr(), rows.len(), self.kind, self.mode,
++            self.fac.as_ptr(), self.fac.len(), self.order.as_ptr(), self.order.len(), self.con.as_ptr(), self.con.len(),
++            self.solid, self.alpha, self.masked, self.dark, self.lo, self.soft,
++        );
++    }
++    unsafe fn floats(&self, dst: &mut [f32], mem: (*const u8, usize), rows: &[u64]) {
++        fx_step_floats(
++            dst.as_mut_ptr(), dst.len(), mem.0, mem.1, rows.as_ptr(), rows.len(), self.kind, self.mode,
++            self.fac.as_ptr(), self.fac.len(), self.order.as_ptr(), self.order.len(), self.con.as_ptr(), self.con.len(),
++            self.solid, self.alpha, self.masked, self.dark, self.lo, self.soft,
++        );
++    }
++}
++
++/// `frames`: (bytes, stride, age), the base first.
++pub fn blood_window(s: &Settings, frames: &[(&[u8], usize, usize)], frame: i64, out: &mut [u8], stride: usize, w: usize, h: usize) {
++    let mut weights: Vec<f32> = vec![];
++    for (_, _, age) in frames {
++        let lw = layer_weight(s, *age);
++        if !weights.is_empty() && lw < MIN_LAYER_WEIGHT {
++            break;
++        }
++        weights.push(lw);
++    }
++    let frames = &frames[..weights.len()];
++    let plan = plan(s, &weights);
++    // One slice that spans every frame.
++    let start = frames.iter().map(|f| f.0.as_ptr() as usize).min().unwrap();
++    let end = frames.iter().map(|f| f.0.as_ptr() as usize + f.0.len()).max().unwrap();
++    let mem = (start as *const u8, end - start);
++    let mem_at = (mem.0 as usize, mem.1);
++    let whole = w / 8 * 32;
++    let workers = (w * h / 65_536).clamp(1, std::thread::available_parallelism().map_or(1, usize::from));
++    // The rest of a row, padded with transparent pixels.
++    let tail = |y: usize| {
++        let mut t = vec![0u8; 32 * frames.len()];
++        for (f, t) in frames.iter().zip(t.chunks_mut(32)) {
++            t[..w * 4 - whole].copy_from_slice(&f.0[y * f.1 + whole..][..w * 4 - whole]);
++        }
++        t
++    };
++    let tails: Vec<u64> = (0..frames.len()).map(|i| 32 * i as u64).collect();
++    let rows_at = |y: usize| -> Vec<u64> {
++        frames.iter().map(|f| (f.0.as_ptr() as usize - mem_at.0 + y * f.1) as u64).collect()
++    };
++    let shake = s.shake_enabled();
++    if !shake {
++        ae_plugin_kit::parallel::par_rows(out, stride, 16, workers, |y0, rows| {
++            for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
++                let at = rows_at(y);
++                let mem = (mem_at.0 as *const u8, mem_at.1);
++                let row = &mut row[..w * 4];
++                // SAFETY: lengths as passed.
++                unsafe {
++                    if let Some((mode, order)) = &plan.whole {
++                        let src = |i: usize| &frames[i].0[y * frames[i].1..][..w * 4];
++                        let solid = || w % 8 == 0 && (0..at.len()).all(|i| fx_step_solid(src(i).as_ptr(), w * 4) == 1);
++                        if *mode == 0 && (plan.kind == 0 || solid()) {
++                            let n = at.len() as u32;
++                            let shift = (2 * n).ilog2();
++                            let magic = ((1u32 << (16 + shift)) + 2 * n - 1) / (2 * n);
++                            fx_step_mean(row.as_mut_ptr(), whole, mem.0, mem.1, at.as_ptr(), at.len(), magic, shift);
++                            if whole < w * 4 {
++                                let mut end = [0u8; 32];
++                                plan.bytes(&mut end, (tail(y).as_ptr(), 32 * at.len()), &tails);
++                                row[whole..].copy_from_slice(&end[..w * 4 - whole]);
++                            }
++                            continue;
++                        }
++                        if *mode != 0 && solid() {
++                            let order = if *mode == 1 { &order[order.len() - 1..] } else { &order[..] };
++                            row.copy_from_slice(src(order[0]));
++                            for &i in &order[1..] {
++                                fx_step_over(row.as_mut_ptr(), w * 4, src(i).as_ptr(), w * 4, *mode);
++                            }
++                            fx_step_over(row.as_mut_ptr(), w * 4, src(0).as_ptr(), w * 4, 0);
++                            continue;
++                        }
++                    }
++                    plan.bytes(&mut row[..whole], mem, &at);
++                    if whole < w * 4 {
++                        let mut end = [0u8; 32];
++                        plan.bytes(&mut end, (tail(y).as_ptr(), 32 * at.len()), &tails);
++                        row[whole..].copy_from_slice(&end[..w * 4 - whole]);
++                    }
++                }
++            }
++        });
++        return;
++    }
++    let (tw, th) = (w + 4, h + 4);
++    // SAFETY: every row is written.
++    let tile: Vec<f32> = unsafe {
++        ae_plugin_kit::parallel::new_rows(tw * th * 4, tw * 4, 16, workers, |y0, rows| {
++            for (y, row) in (y0..th).zip(rows.chunks_mut(tw * 4)) {
++                if y < 2 || y >= h + 2 {
++                    row.fill(0.0);
++                    continue;
++                }
++                let mem = (mem_at.0 as *const u8, mem_at.1);
++                row[..8].fill(0.0);
++                row[tw * 4 - 8..].fill(0.0);
++                let row = &mut row[8..tw * 4 - 8];
++                plan.floats(&mut row[..whole], mem, &rows_at(y - 2));
++                if whole < w * 4 {
++                    let mut end = [0f32; 32];
++                    plan.floats(&mut end, (tail(y - 2).as_ptr(), 32 * frames.len()), &tails);
++                    row[whole..].copy_from_slice(&end[..w * 4 - whole]);
++                }
++            }
++        })
++    };
++    let base = base_frame(s, frame);
++    let dx = s.shake_position as f64 * hash01(s.seed, base, 1);
++    let dy = s.shake_position as f64 * hash01(s.seed, base, 2);
++    let (sin, cos) = ae_detmath::sin_cos(s.shake_rotation as f64 * hash01(s.seed, base, 3) * std::f64::consts::PI / 180.0);
++    let inv = 1.0 / (1.0 + s.shake_zoom as f64 * hash01(s.seed, base, 4));
++    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
++    ae_plugin_kit::parallel::par_rows(out, stride, 16, workers, |y0, rows| {
++        for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
++            let ry = y as f64 + 0.5 - cy - dy;
++            let go = |dst: &mut [u8], ox: f64| unsafe {
++                fx_step_shake(dst.as_mut_ptr(), dst.len(), tile.as_ptr(), tile.len(), -2.0, -2.0, tw as f64, th as f64, ox, dx, ry, cx, cy, cos, sin, inv);
++            };
++            go(&mut row[..whole], 0.5);
++            if whole < w * 4 {
++                let mut end = [0u8; 32];
++                go(&mut end, (whole / 4) as f64 + 0.5);
++                row[whole..w * 4].copy_from_slice(&end[..w * 4 - whole]);
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
