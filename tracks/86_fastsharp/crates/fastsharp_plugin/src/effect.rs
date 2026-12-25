@@ -94,15 +94,15 @@ pub const PASSTHROUGH_RADIUS: f32 = 0.05;
 /// Row blocks for the vertical pass: every block starts on a
 /// multiple of `RESTART` (see the module docs on worker
 /// invariance).
-const RESTART: usize = 256;
+pub(crate) const RESTART: usize = 256;
 
 /// Horizontal restarts only bound f32 drift (rows are never
 /// split across workers, so invariance does not need them);
 /// a longer interval is fine there.
-const RESTART_H: usize = 512;
+pub(crate) const RESTART_H: usize = 512;
 
 /// Rec.709 luma weights (the prototype's, on the stored values).
-const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+pub(crate) const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {

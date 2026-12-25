@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the speed tables from bench.py's JSON.
 
-    tables.py results.json
+    tables.py results.json [README track numbers...]
 
 docs/speed.md gets a summary and every pattern of every effect;
 tracks/*/README.md get their own table between the speed markers.
@@ -68,6 +68,8 @@ def main():
     ]
     for track, r in results.items():
         doc += [f"## {track}\n", table(r) + "\n"]
+        if len(sys.argv)>2 and track.split("_")[0] not in sys.argv[2:]:
+            continue
         readme = ROOT / "tracks" / track / "README.md"
         text = readme.read_text() if readme.exists() else f"# {track}\n"
         block = f"{BEGIN}\n## 速度（書き直し前と後）\n\n{HOW}\n\n{table(r)}\n{END}"
