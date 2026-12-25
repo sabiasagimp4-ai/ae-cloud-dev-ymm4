@@ -55,10 +55,10 @@ index 9ab6225..711af0b 100644
          ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
          _ => {
 diff --git a/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs b/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
-index 7866f00..5c67deb 100644
+index 7866f00..70dc201 100644
 --- a/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
 +++ b/tracks/09_sa_saido/crates/sa_saido_plugin/src/effect.rs
-@@ -286,6 +286,90 @@ pub fn render_with_workers(
+@@ -286,6 +286,92 @@ pub fn render_with_workers(
      Image::new(region.width, region.height, out)
  }
  
@@ -113,8 +113,10 @@ index 7866f00..5c67deb 100644
 +            }
 +        })
 +        .collect();
-+    let workers = workers_for(w * h * 64, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
-+    for_each_row_chunk(out, out_stride, workers, |y0, rows| {
++    let workers = workers_for(w * h * 64, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS).clamp(1, h);
++    // `for_each_row_chunk` wants whole rows, padding after the last included.
++    let block = h.div_ceil(ae_plugin_kit::pool::pieces(workers));
++    ae_plugin_kit::parallel::par_rows(out, out_stride, block, workers, |y0, rows| {
 +        let mut memo = vec![0u64; if expensive(space) && k != 1.0 { 1 << 15 } else { 1 }];
 +        for (r, row) in rows.chunks_mut(out_stride).enumerate() {
 +            let src = &input[(y0 + r) * in_stride..][..w * 4];

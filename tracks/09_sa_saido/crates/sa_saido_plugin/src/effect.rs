@@ -34,9 +34,10 @@ use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_chunk, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 use ae_plugin_kit::pixels::Rgba;
+use ae_plugin_kit::pool::pieces;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "effect_avx2.rs"]
@@ -521,8 +522,11 @@ pub fn render_bgra8(
     w: usize,
 ) {
     let job = Job::new(settings);
-    let workers = workers(w, out.len().div_ceil(out_stride));
-    for_each_row_chunk(out, out_stride, workers, |y0, rows| {
+    let h = out.len().div_ceil(out_stride);
+    let workers = workers(w, h).clamp(1, h.max(1));
+    // `for_each_row_chunk` wants whole rows, padding after the last included.
+    let block = h.div_ceil(pieces(workers));
+    par_rows(out, out_stride, block, workers, |y0, rows| {
         let mut worker = Worker {
             job: &job,
             dec: DecodeCache::new(job.tf),
@@ -530,7 +534,7 @@ pub fn render_bgra8(
         let same = job.k == 1.0;
         // Transparent black stays what it is.
         let mut memo = (expensive(job.space) && !same)
-            .then(|| Memo::new(w * rows.len() / out_stride, [0u8; 4]));
+            .then(|| Memo::new(w * rows.len().div_ceil(out_stride), [0u8; 4]));
         for (y, row) in (y0..).zip(rows.chunks_mut(out_stride)) {
             let src = input[y * in_stride..][..w * 4].as_chunks::<4>().0;
             let dst = row[..w * 4].as_chunks_mut::<4>().0;
