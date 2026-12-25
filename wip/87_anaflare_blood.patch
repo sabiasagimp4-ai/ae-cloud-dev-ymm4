@@ -1,0 +1,530 @@
+diff --git a/blood/effects/87_anaflare/anaflare.blood b/blood/effects/87_anaflare/anaflare.blood
+new file mode 100644
+index 0000000..65db3a0
+--- /dev/null
++++ b/blood/effects/87_anaflare/anaflare.blood
+@@ -0,0 +1,513 @@
++namespace anaflare
++
++// The lens flare of an 8-bit frame. The flare has half the resolution and is
++// mostly 0, so it is never stored: `rows` draws the one row of it that an
++// output row needs, stretches it and adds it at once, only between the first
++// and the last block that is not 0. The planes of the detection are blurred
++// with eight lines side by side, because a running sum cannot be split along
++// its line. Rows of planes are padded to whole blocks of eight.
++
++@inline(always) fn s8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
++
++@inline(always) fn at8(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
++
++fn padded(n: u64) -> u64 { (n + 7) / 8 * 8 }
++
++// Shuffles, spelled so that they compile to unpack and vperm2f128.
++@inline(always) fn low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)])
++}
++
++@inline(always) fn high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)])
++}
++
++@inline(always) fn low2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)])
++}
++
++@inline(always) fn high2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)])
++}
++
++@inline(always) fn near(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
++}
++
++@inline(always) fn far(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    std.simd.f32x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)])
++}
++
++@inline(always) fn four(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> [simd<f32, 8>; 4] {
++    let e = low(a, b)
++    let f = high(a, b)
++    let g = low(c, d)
++    let h = high(c, d)
++    [low2(e, g), high2(e, g), low2(f, h), high2(f, h)]
++}
++
++@inline(always) fn transpose(m: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
++    let l = four(m[0], m[1], m[2], m[3])
++    let r = four(m[4], m[5], m[6], m[7])
++    [near(l[0], r[0]), near(l[1], r[1]), near(l[2], r[2]), near(l[3], r[3]), far(l[0], r[0]), far(l[1], r[1]), far(l[2], r[2]), far(l[3], r[3])]
++}
++
++/// The numbers of 0..=1 stay, NaN too.
++@inline(always) fn clamp01(v: simd<f32, 8>) -> simd<f32, 8> {
++    let v = std.simd.f32x8.select(v < s8(0.0), s8(0.0), v)
++    std.simd.f32x8.select(v > s8(1.0), s8(1.0), v)
++}
++
++/// c / 255 for integers 0..=255, exactly: the first product is exact, the
++/// second one small.
++@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
++    let c = c.to_f32()
++    c * s8(0.003921508789062500) + c * s8(5.983838980000000e-8)
++}
++
++/// Straight R, G, B, A of eight premultiplied pixels.
++@inline(always) fn unpack(px: simd<u32, 8>) -> [simd<f32, 8>; 4] {
++    let byte = std.simd.u32x8.splat(255u32)
++    let r = unit((px >> 16) & byte)
++    let g = unit((px >> 8) & byte)
++    let b = unit(px & byte)
++    let full = std.simd.u32x8.splat(0xff000000u32)
++    if ((px & full) == full).all() {
++        [r, g, b, s8(1.0)]
++    } else {
++        let a = unit(px >> 24)
++        let zero = s8(0.0)
++        let some = a > zero
++        [std.simd.f32x8.select(some, r / a, zero), std.simd.f32x8.select(some, g / a, zero), std.simd.f32x8.select(some, b / a, zero), a]
++    }
++}
++
++/// The byte of a premultiplied colour, in the low byte of every lane.
++@inline(always) fn level(c: simd<f32, 8>, a: simd<f32, 8>, mut tmp: [u8]) -> simd<u32, 8> {
++    let v = c * a
++    // NaN fails the comparison, so it becomes 0.
++    let v = std.simd.f32x8.select(v > s8(0.0), v, s8(0.0))
++    let v = std.simd.f32x8.select(v < s8(1.0), v, s8(1.0))
++    // Truncation without a conversion: beside 2^23 the low mantissa byte is
++    // the rounded integer.
++    let q = v * s8(255.0) + s8(0.5)
++    let magic = s8(8388608.0)
++    let m = q + magic
++    std.simd.f32x8.select(m - magic > q, m - s8(1.0), m).store(mut tmp, 0)
++    std.simd.u32x8.load(tmp, 0)
++}
++
++@inline(always) fn luma(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
++    s8(0.2126) * r + s8(0.7152) * g + s8(0.0722) * b
++}
++
++fn luma1(src: [u8], at: u64) -> f32 {
++    let a = src[at + 3].to_f32() / 255.0
++    if a > 0.0 {
++        let r = src[at + 2].to_f32() / 255.0 / a
++        let g = src[at + 1].to_f32() / 255.0 / a
++        let b = src[at].to_f32() / 255.0 / a
++        0.2126 * r + 0.7152 * g + 0.0722 * b
++    } else {
++        0.0
++    }
++}
++
++/// Averages the luminance of 4x4 blocks (partial ones at the edges), one row
++/// of them per `padded(w / 4)` numbers of `out`, from row `first`. Every block
++/// is summed in row-major order: eight blocks side by side.
++@export("fx_small") pub fn small(src: [u8], w: u64, h: u64, stride: u64, first: u64, mut out: [f32]) -> i32 {
++    let dw = (w + 3) / 4
++    let pitch = padded(dw)
++    let whole = w / 32
++    let tmp: [f32; 8] = [0.0; 8]
++    for i in 0..out.len() / pitch {
++        let row = i * pitch
++        let y0 = (first + i) * 4
++        let y1 = std.num.min(y0 + 4, h)
++        for b in 0..whole {
++            let sum = s8(0.0)
++            for y in y0..y1 {
++                let line = src[(y * stride + b * 32) * 4..(y * stride + b * 32 + 32) * 4]
++                let l: [simd<f32, 8>; 4] = [sum; 4]
++                for k in 0..4 {
++                    let c = unpack(std.simd.u32x8.load(line, k * 32))
++                    l[k] = luma(c[0], c[1], c[2])
++                }
++                let m = four(l[0], l[1], l[2], l[3])
++                for k in 0..4 { sum = sum + m[k] }
++            }
++            // `four` leaves the blocks in the order 0 2 4 6 1 3 5 7.
++            (sum / s8((4 * (y1 - y0)).to_f32())).store_slice(mut tmp, 0)
++            for k in 0..4 {
++                out[row + b * 8 + k * 2] = tmp[k]
++                out[row + b * 8 + k * 2 + 1] = tmp[k + 4]
++            }
++        }
++        for x in whole * 8..dw {
++            let x1 = std.num.min(x * 4 + 4, w)
++            let sum: f32 = 0.0
++            for y in y0..y1 {
++                for q in x * 4..x1 { sum = sum + luma1(src, (y * stride + q) * 4) }
++            }
++            out[row + x] = sum / ((x1 - x * 4) * (y1 - y0)).to_f32()
++        }
++        for x in dw..pitch { out[row + x] = 0.0 }
++    }
++    0
++}
++
++/// One box over eight lines of n numbers side by side.
++@inline(always) fn box_lines(src: [f32], n: u64, width: u64, mut dst: [f32]) {
++    let r = width / 2
++    let inv = s8(1.0 / width.to_f32())
++    let sum = s8(0.0)
++    for i in 0..2 * r + 1 {
++        sum = sum + at8(src, std.num.min(if i > r { i - r } else { 0 }, n - 1) * 8)
++    }
++    for x in 0..n {
++        (sum * inv).store_slice(mut dst, x * 8)
++        let add = at8(src, std.num.min(x + r + 1, n - 1) * 8)
++        let sub = at8(src, (if x > r { x - r } else { 0 }) * 8)
++        sum = sum + (add - sub)
++    }
++}
++
++/// The three boxes; true when the result is in b.
++@inline(always) fn boxes(mut a: [f32], mut b: [f32], n: u64, widths: [u64]) -> bool {
++    let flip = false
++    for i in 0..3 {
++        if widths[i] > 1 {
++            if flip { box_lines(b, n, widths[i], mut a) } else { box_lines(a, n, widths[i], mut b) }
++            flip = !flip
++        }
++    }
++    flip
++}
++
++/// Blurs eight lines of n numbers in place, line i from i * step.
++@inline(always) fn across(mut plane: [f32], n: u64, step: u64, widths: [u64], mut a: [f32], mut b: [f32]) {
++    for x in 0..padded(n) / 8 {
++        let m: [simd<f32, 8>; 8] = [s8(0.0); 8]
++        for i in 0..8 { m[i] = at8(plane, i * step + x * 8) }
++        let t = transpose(m)
++        for i in 0..8 { t[i].store_slice(mut a, (x * 8 + i) * 8) }
++    }
++    let flip = boxes(mut a, mut b, n, widths)
++    for x in 0..padded(n) / 8 {
++        let m: [simd<f32, 8>; 8] = [s8(0.0); 8]
++        for i in 0..8 { m[i] = if flip { at8(b, (x * 8 + i) * 8) } else { at8(a, (x * 8 + i) * 8) } }
++        let t = transpose(m)
++        for i in 0..8 { t[i].store_slice(mut plane, i * step + x * 8) }
++    }
++}
++
++/// Blurs a plane of w by h numbers (space for a multiple of eight rows) in
++/// both directions; a and b have eight numbers for each place of a line.
++@export("fx_blur") pub fn blur(mut plane: [f32], w: u64, h: u64, widths: [u64], mut a: [f32], mut b: [f32]) -> i32 {
++    let pitch = padded(w)
++    for g in 0..padded(h) / 8 {
++        across(mut plane[g * 8 * pitch..(g + 1) * 8 * pitch], w, pitch, widths, mut a, mut b)
++    }
++    for x in 0..pitch / 8 {
++        for y in 0..h { at8(plane, y * pitch + x * 8).store_slice(mut a, y * 8) }
++        if boxes(mut a, mut b, h, widths) {
++            for y in 0..h { at8(b, y * 8).store_slice(mut plane, y * pitch + x * 8) }
++        } else {
++            for y in 0..h { at8(a, y * 8).store_slice(mut plane, y * pitch + x * 8) }
++        }
++    }
++    0
++}
++
++/// Local contrast times a brightness weight, into `blurred`.
++@export("fx_score") pub fn score(small: [f32], mut blurred: [f32]) -> i32 {
++    let i: u64 = 0
++    while i < small.len() {
++        let l = at8(small, i)
++        let weight = clamp01((l - s8(0.45)) / s8(0.55))
++        let d = l - at8(blurred, i)
++        (std.simd.f32x8.select(d > s8(0.0), d, s8(0.0)) * weight).store_slice(mut blurred, i)
++        i += 8
++    }
++    0
++}
++
++/// Turns eight rows of streak seeds (R, G, B planes of n numbers each) into
++/// finished streaks: a wide body and a thin core that is longer. `widths` are
++/// the boxes of the body, then of the core; `core` has the size of `rows`.
++@export("fx_smear") pub fn smear(mut rows: [f32], n: u64, widths: [u64], gain: f32, mut core: [f32], mut a: [f32], mut b: [f32]) -> i32 {
++    let pitch = padded(n)
++    let tint: [f32; 3] = [0.55, 0.70, 1.25]
++    let i: u64 = 0
++    while i < rows.len() {
++        at8(rows, i).store_slice(mut core, i)
++        i += 8
++    }
++    for c in 0..3 {
++        let plane = c * pitch
++        across(mut rows[plane..plane + 22 * pitch], n, 3 * pitch, widths[0..3], mut a, mut b)
++        across(mut core[plane..plane + 22 * pitch], n, 3 * pitch, widths[3..6], mut a, mut b)
++        for y in 0..8 {
++            let x: u64 = 0
++            while x < pitch {
++                let at = plane + y * 3 * pitch + x
++                let v = (at8(rows, at) * s8(0.8) + at8(core, at) * s8(1.1)) * s8(tint[c]) * s8(gain)
++                (s8(0.0) + v).store_slice(mut rows, at)
++                x += 8
++            }
++        }
++    }
++    0
++}
++
++/// 1 inside, 0 from distance 1 on.
++@inline(always) fn disc(d2: simd<f32, 8>, soft: simd<f32, 8>) -> simd<f32, 8> {
++    let t = clamp01((s8(1.0) - std.simd.f32x8.sqrt(d2)) / soft)
++    t * t * (s8(3.0) - s8(2.0) * t)
++}
++
++/// The blocks where an ellipse of half width rx can be above 0 in a row at
++/// height dy: a little too many, for what the distance rounds down.
++@inline(always) fn reach(cx: f32, rx: f32, dy: f32, fw: u64) -> [u64; 2] {
++    let rest = 1.0 - dy * dy
++    let none: [u64; 2] = [0; 2]
++    if rest > 0.0 {
++        let half = rx * rest.sqrt() + 2.0 + rx * 0.001
++        let lo = (cx - half).floor()
++        let hi = (cx + half).ceil()
++        if hi < 0.0 {
++            none
++        } else {
++            let first = if lo > 0.0 { lo.to_u64() / 8 } else { 0 }
++            let last = std.num.min(hi.to_u64(), fw - 1) / 8 + 1
++            [std.num.min(first, last), last]
++        }
++    } else {
++        none
++    }
++}
++
++/// The blocks lo..hi of a shape. `kind` 0 is a halo, 1 a ghost outside of the
++/// disc cut out of its rim, 2 one inside. The planes have a spare block first.
++@inline(always) fn add_blocks(s: [f32], kind: u64, y: f32, lo: u64, hi: u64, plane: u64, mut flare: [f32]) {
++    let dy = (y - s[1]) / s[3]
++    let dy2 = s8(dy * dy)
++    let ey = (y - s[1]) / s[6]
++    let ey2 = s8(ey * ey)
++    let cx = s8(s[0])
++    let kx = s8(1.0 / s[2])
++    let ex = s8(1.0 / s[5])
++    let soft = s8(s[4])
++    let gain = s8(s[10])
++    let zero = s8(0.0)
++    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
++    for b in lo..hi {
++        let x = s8((b * 8).to_f32()) + ramp - cx
++        let dx = x * kx
++        let d = disc(dx * dx + dy2, soft)
++        let shape = if kind == 0 {
++            d
++        } else {
++            let rim = if kind == 1 {
++                clamp01(d)
++            } else {
++                let ix = x * ex
++                clamp01(d - disc(ix * ix + ey2, soft))
++            }
++            d * s8(0.42) + rim * s8(0.30)
++        }
++        // Nothing where the disc is 0, even for an infinite colour.
++        let some = d > zero
++        for c in 0..3 {
++            let at = c * plane + 8 + b * 8
++            let v = std.simd.f32x8.select(some, shape * s8(s[7 + c]) * gain, zero)
++            (at8(flare, at) + v).store_slice(mut flare, at)
++        }
++    }
++}
++
++/// One output row of the flare: draws row y of it into `line` (three planes
++/// with a spare block before and after each) and stretches it into `out`.
++/// Returns the output blocks that are not 0.
++@inline(always) fn stretch(y: u64, w: u64, fw: u64, shapes: [f32], streak: [f32], left: [u32], tx: [f32], mut line: [f32], mut out: [f32]) -> [u64; 2] {
++    let pitch = padded(fw)
++    let plane = pitch + 16
++    let wide = padded(w) + 8
++    let i: u64 = 0
++    while i < line.len() {
++        s8(0.0).store_slice(mut line, i)
++        i += 8
++    }
++    let lo: u64 = 1000000
++    let hi: u64 = 0
++    if streak.len() > 0 {
++        for c in 0..3 {
++            let x: u64 = 0
++            while x < pitch {
++                at8(streak, c * pitch + x).store_slice(mut line, c * plane + 8 + x)
++                x += 8
++            }
++        }
++        lo = 0
++        hi = pitch / 8
++    }
++    let fy = y.to_f32()
++    let n: u64 = 0
++    while n < shapes.len() {
++        let s = shapes[n..n + 11]
++        let all = reach(s[0], s[2], (fy - s[1]) / s[3], fw)
++        if all[0] < all[1] {
++            if s[5] > 0.0 {
++                let cut = reach(s[0], s[5], (fy - s[1]) / s[6], fw)
++                let p = std.num.min(std.num.max(cut[0], all[0]), all[1])
++                let q = std.num.min(std.num.max(cut[1], p), all[1])
++                add_blocks(s, 1, fy, all[0], p, plane, mut line)
++                add_blocks(s, 2, fy, p, q, plane, mut line)
++                add_blocks(s, 1, fy, q, all[1], plane, mut line)
++            } else {
++                add_blocks(s, 0, fy, all[0], all[1], plane, mut line)
++            }
++            lo = std.num.min(lo, all[0])
++            hi = std.num.max(hi, all[1])
++        }
++        n += 11
++    }
++    if lo >= hi {
++        [0, 0]
++    } else {
++        // One block more on both sides for the taps beside the span.
++        let x0 = if lo > 0 { lo - 1 } else { 0 }
++        let x1 = std.num.min(hi + 1, (w + 15) / 16)
++        if fw * 2 == w {
++            for c in 0..3 {
++                let f = line[c * plane..c * plane + plane]
++                for b in x0..x1 {
++                    let mid = at8(f, 8 + b * 8) * s8(0.75)
++                    let even = at8(f, 7 + b * 8) * s8(0.25) + mid
++                    let odd = mid + at8(f, 9 + b * 8) * s8(0.25)
++                    let e = low(even, odd)
++                    let g = high(even, odd)
++                    near(e, g).store_slice(mut out, c * wide + b * 16)
++                    far(e, g).store_slice(mut out, c * wide + b * 16 + 8)
++                }
++                // The outer half pixels lie on the edge; the other tap still
++                // counts when it is infinite.
++                if x0 == 0 { out[c * wide] = f[8] * 1.0 + f[8 + std.num.min(1, fw - 1)] * 0.0 }
++                if x1 * 16 >= w { out[c * wide + w - 1] = f[7 + fw] * 1.0 + f[7 + fw] * 0.0 }
++            }
++        } else {
++            for c in 0..3 {
++                let f = line[c * plane + 8..c * plane + 8 + fw]
++                for x in x0 * 16..std.num.min(x1 * 16, w) {
++                    let a = left[x].to_u64()
++                    let b = std.num.min(a + 1, fw - 1)
++                    out[c * wide + x] = f[a] * (1.0 - tx[x]) + f[b] * tx[x]
++                }
++            }
++        }
++        [x0 * 2, std.num.min(x1 * 2, (w + 7) / 8)]
++    }
++}
++
++/// Copied pixels: every byte survives the way through straight f32 and back,
++/// except the hidden colour of transparent pixels.
++@inline(always) fn copy(src: [u8], mut out: [u8], from: u64, to: u64) {
++    let x = from
++    let zero = std.simd.u32x8.splat(0u32)
++    let alpha = std.simd.u32x8.splat(0xff000000u32)
++    while x + 8 <= to {
++        let px = std.simd.u32x8.load(src, x * 4)
++        std.simd.u32x8.select((px & alpha) == zero, zero, px).store(mut out, x * 4)
++        x += 8
++    }
++    while x < to {
++        let some = src[x * 4 + 3] != 0
++        for c in 0..4 { out[x * 4 + c] = if some { src[x * 4 + c] } else { 0 } }
++        x += 1
++    }
++}
++
++/// Output rows from `first`: the source plus the flare. `size`: w, h, strides
++/// of source and output in pixels, first row. `shapes` has eleven numbers for
++/// each: centre, half axes, softness, half axes of the inner disc (0 for a
++/// halo), colour, gain. Row y of the flare has its streaks at place at[y] - 1
++/// of `streaks`, if at[y] is not 0. Working memory: `line` for three planes of
++/// padded(fw) + 16 numbers, `rest` for six of padded(w) + 8.
++@export("fx_rows") pub fn rows(src: [u8], size: [u64], intensity: f32, shapes: [f32], at: [u32], streaks: [f32], left: [u32], tx: [f32], mut line: [f32], mut rest: [f32], mut out: [u8]) -> i32 {
++    let w = size[0]
++    let h = size[1]
++    let fw = (w + 1) / 2
++    let fh = (h + 1) / 2
++    let pitch = padded(fw)
++    let wide = padded(w) + 8
++    let scale = fh.to_f32() / h.to_f32()
++    let held: [u64; 2] = [1000000; 2]
++    let spans: [[u64; 2]; 2] = [[0; 2]; 2]
++    let pad: [u8; 32] = [0; 32]
++    let tmp: [u8; 32] = [0; 32]
++    let amount = s8(intensity)
++    let zero = s8(0.0)
++    let y = size[4]
++    let start: u64 = 0
++    while y < h && start < out.len() {
++        let fy = (y.to_f32() + 0.5) * scale - 0.5
++        let last = (fh - 1).to_f32()
++        let fy = if fy < 0.0 { 0.0 } else if fy > last { last } else { fy }
++        let ya = fy.floor().to_u64()
++        let yb = std.num.min(ya + 1, fh - 1)
++        let ty = fy - ya.to_f32()
++        for k in 0..2 {
++            let row = if k == 0 { ya } else { yb }
++            let slot = row % 2
++            if held[slot] != row {
++                held[slot] = row
++                let n = at[row].to_u64()
++                let streak = if n > 0 { streaks[(n - 1) * 3 * pitch..n * 3 * pitch] } else { streaks[0..0] }
++                spans[slot] = stretch(row, w, fw, shapes, streak, left, tx, mut line, mut rest[slot * 3 * wide..(slot + 1) * 3 * wide])
++            }
++        }
++        let sa = spans[ya % 2]
++        let sb = spans[yb % 2]
++        let ta = sa[0] < sa[1]
++        let tb = sb[0] < sb[1]
++        let lo = if ta && tb { std.num.min(sa[0], sb[0]) } else if ta { sa[0] } else { sb[0] }
++        let hi = std.num.max(sa[1], sb[1])
++        let from = src[y * size[2] * 4..(y * size[2] + w) * 4]
++        copy(from, mut out[start..start + w * 4], 0, std.num.min(lo * 8, w))
++        copy(from, mut out[start..start + w * 4], std.num.min(hi * 8, w), w)
++        let fa = rest[ya % 2 * 3 * wide..(ya % 2 + 1) * 3 * wide]
++        let fb = rest[yb % 2 * 3 * wide..(yb % 2 + 1) * 3 * wide]
++        let top = s8(1.0 - ty)
++        let bottom = s8(ty)
++        for b in lo..hi {
++            let whole = b * 8 + 8 <= w
++            if !whole {
++                for i in 0..(w - b * 8) * 4 { pad[i] = from[b * 32 + i] }
++            }
++            let px = if whole { std.simd.u32x8.load(from, b * 32) } else { std.simd.u32x8.load(pad, 0) }
++            let v = unpack(px)
++            let c3: [simd<f32, 8>; 3] = [zero; 3]
++            for c in 0..3 {
++                // The rows hold older numbers outside of their spans.
++                let a = if b >= sa[0] && b < sa[1] { at8(fa, c * wide + b * 8) } else { zero }
++                let d = if b >= sb[0] && b < sb[1] { at8(fb, c * wide + b * 8) } else { zero }
++                c3[c] = v[c] + (a * top + d * bottom) * amount
++            }
++            let r = level(c3[0], v[3], mut tmp)
++            let g = level(c3[1], v[3], mut tmp)
++            let l = level(c3[2], v[3], mut tmp)
++            let byte = std.simd.u32x8.splat(255u32)
++            let done = (px & std.simd.u32x8.splat(0xff000000u32)) | (l & byte) | ((g & byte) << 8) | ((r & byte) << 16)
++            if whole {
++                done.store(mut out, start + b * 32)
++            } else {
++                done.store(mut pad, 0)
++                for i in 0..(w - b * 8) * 4 { out[start + b * 32 + i] = pad[i] }
++            }
++        }
++        y += 1
++        start += size[3] * 4
++    }
++    0
++}
+diff --git a/blood/effects/87_anaflare/package.blood b/blood/effects/87_anaflare/package.blood
+new file mode 100644
+index 0000000..5d8a909
+--- /dev/null
++++ b/blood/effects/87_anaflare/package.blood
+@@ -0,0 +1,5 @@
++Package {
++    name: "anaflare"
++    ffi: Ffi { symbols: ["fx_*"] }
++    deps: [Dep { name: "shared", source: .Path { path: "../../shared" } }]
++}
