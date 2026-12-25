@@ -385,29 +385,18 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
     let mut lines: Vec<(Vec<Anchor>, [f32; 3], u16)> = Vec::new();
     let mut labels0 = q.labels.clone();
     if with_lines {
-        let mask = strokes::line_mask(input, min_width / 2 + 1, keep, workers);
-        let mut m = vec![0u16; w * h];
-        for_each_row_chunk(&mut m, w, workers, |first_row, chunk| {
-            let first = first_row * w;
-            for ((v, &t), &l) in chunk.iter_mut().zip(&mask[first..]).zip(&q.labels[first..]) {
-                *v = if l == CLEAR { CLEAR } else { t as u16 };
-            }
-        });
-        let mut taken = vec![false; w * h];
-        for_each_row_chunk(&mut taken, w, workers, |first_row, chunk| {
-            for (v, &t) in chunk.iter_mut().zip(&mask[first_row * w..]) {
-                *v = t == strokes::DARK;
-            }
-        });
-        let mc = regions::components(&m, w, h, workers);
+        let tones = strokes::line_bits(&prep.luma, w, h, min_width / 2 + 1, keep, workers);
+        let mc = regions::mask_components(
+            (&tones.dark, strokes::DARK),
+            (&tones.bright, strokes::BRIGHT),
+            w.div_ceil(64),
+            w,
+            h,
+            workers,
+        );
         let min_line = (3 * min_width).max(6);
-        let picked: Vec<usize> = (0..mc.count)
-            .filter(|&c| {
-                let tone = mc.label[c];
-                (tone == strokes::DARK as u16 || tone == strokes::BRIGHT as u16)
-                    && mc.area(c) >= min_line
-            })
-            .collect();
+        let picked: Vec<usize> = (0..mc.count).filter(|&c| mc.area(c) >= min_line).collect();
+        let mut taken: Vec<bool> = mc.label.iter().map(|&t| t == strokes::DARK).collect();
         // Every line on its own, in parallel; kept in order.
         let outlined = par_map(picked.len(), workers, |i| {
             let c = picked[i];
@@ -438,16 +427,17 @@ pub fn vectorize_guided(s: &Settings, input: &Image, guide: Option<&[u32]>) -> S
             for path in paths {
                 lines.push((path, colour, label));
             }
-            if mc.label[c] == strokes::BRIGHT as u16 {
-                for p in mc.pixels(c) {
-                    taken[p as usize] = true;
-                }
-            }
+            taken[c] = true;
         }
         // Region colours must not be tinted by the lines: `labels0` keeps the
         // line pixels under their own (dark) label.
         labels0 = q.labels.clone();
-        regions::fill_masked(&mut q.labels, &taken, w, h, workers);
+        let runs: Vec<regions::Run> = mc
+            .in_raster_order()
+            .filter(|&(_, c)| taken[c])
+            .map(|(run, _)| run)
+            .collect();
+        regions::fill_runs(&mut q.labels, &runs, w, h);
     }
     let sigma = finite_or(s.edge_smooth, 0.0).clamp(0.0, MAX_EDGE_SMOOTH as f32) as f64 * px as f64;
     regions::smooth_labels(&mut q.labels, w, h, sigma, CLEAR, workers);
