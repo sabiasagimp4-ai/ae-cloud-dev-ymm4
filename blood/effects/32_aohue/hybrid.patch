@@ -1,0 +1,489 @@
+diff --git a/tracks/32_aohue/crates/aohue_plugin/src/effect.rs b/tracks/32_aohue/crates/aohue_plugin/src/effect.rs
+index 29c82b8..b85b8cb 100644
+--- a/tracks/32_aohue/crates/aohue_plugin/src/effect.rs
++++ b/tracks/32_aohue/crates/aohue_plugin/src/effect.rs
+@@ -355,105 +355,27 @@ fn disc_at(
+ /// prefix sums in the original's order: O(w) per row regardless of
+ /// radius. The window truncates at the edges and the weights
+ /// renormalize (unlike the disc stage, which replicates edges).
+-fn box_pass_h(
+-    v: &[f32],
+-    valid: &[f32],
+-    out: &mut [f32],
+-    w: usize,
+-    h: usize,
+-    r: i32,
+-    workers: usize,
+-) {
+-    let _ = h;
++fn box_pass_h(v: &[f32], valid: &[f32], out: &mut [f32], w: usize, r: usize, workers: usize) {
+     for_each_row_chunk(out, w, workers, |y0, chunk| {
+-        let mut sum_v = vec![0.0f32; w + 1];
+-        let mut sum_w = vec![0.0f32; w + 1];
+-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
+-            let y = y0 + dy;
+-            let base = y * w;
+-            sum_v[0] = 0.0;
+-            sum_w[0] = 0.0;
+-            for x in 0..w {
+-                let idx = base + x;
+-                sum_v[x + 1] = sum_v[x] + v[idx] * valid[idx];
+-                sum_w[x + 1] = sum_w[x] + valid[idx];
+-            }
+-            for x in 0..w {
+-                let lo = (x as i32 - r).max(0) as usize;
+-                let hi = (x as i32 + r).min(w as i32 - 1) as usize;
+-                let wsum = sum_w[hi + 1] - sum_w[lo];
+-                row[x] = if wsum > 0.0 {
+-                    (sum_v[hi + 1] - sum_v[lo]) / wsum
+-                } else {
+-                    v[base + x]
+-                };
++        let mut sums = vec![0.0f32; 16 * (w + 1)];
++        let mut pad = vec![0.0f32; 24 * w];
++        for (i, rows) in chunk.chunks_mut(8 * w).enumerate() {
++            let at = (y0 + 8 * i) * w;
++            let n = rows.len();
++            if n == 8 * w {
++                blood::box_rows(&v[at..at + n], &valid[at..at + n], w, r, &mut sums, rows);
++            } else {
++                let (a, rest) = pad.split_at_mut(8 * w);
++                let (b, c) = rest.split_at_mut(8 * w);
++                a[..n].copy_from_slice(&v[at..at + n]);
++                b[..n].copy_from_slice(&valid[at..at + n]);
++                blood::box_rows(a, b, w, r, &mut sums, c);
++                rows.copy_from_slice(&c[..n]);
+             }
+         }
+     });
+ }
+ 
+-/// The vertical axis, in column blocks of 16 as in the original.
+-/// Each column's prefix sum runs top to bottom in a fixed order,
+-/// so the result does not depend on the block layout.
+-fn box_pass_v(v: &[f32], valid: &[f32], out: &mut [f32], w: usize, h: usize, r: i32) {
+-    let block = w.min(16);
+-    let mut sum_v = vec![0.0f32; (h + 1) * block];
+-    let mut sum_w = vec![0.0f32; (h + 1) * block];
+-    for x0 in (0..w).step_by(block) {
+-        let count = block.min(w - x0);
+-        for c in 0..count {
+-            sum_v[c] = 0.0;
+-            sum_w[c] = 0.0;
+-        }
+-        for y in 0..h {
+-            let prev = y * block;
+-            let next = prev + block;
+-            let base = y * w + x0;
+-            for c in 0..count {
+-                sum_v[next + c] = sum_v[prev + c] + v[base + c] * valid[base + c];
+-                sum_w[next + c] = sum_w[prev + c] + valid[base + c];
+-            }
+-        }
+-        for y in 0..h {
+-            let lo = (y as i32 - r).max(0) as usize;
+-            let hi = (y as i32 + r).min(h as i32 - 1) as usize;
+-            let low = lo * block;
+-            let high = (hi + 1) * block;
+-            let base = y * w + x0;
+-            for c in 0..count {
+-                let wsum = sum_w[high + c] - sum_w[low + c];
+-                out[base + c] = if wsum > 0.0 {
+-                    (sum_v[high + c] - sum_v[low + c]) / wsum
+-                } else {
+-                    v[base + c]
+-                };
+-            }
+-        }
+-    }
+-}
+-
+-/// Three box-average passes (H+V each) at the quantized radius
+-/// `r = max(1, round(radius / sqrt(3)))` — the quantization is the
+-/// original's, kept (KNOWN_ISSUES 2-1).
+-fn fast_blur_in_place(
+-    v: &mut [f32],
+-    valid: &[f32],
+-    w: usize,
+-    h: usize,
+-    radius: f32,
+-    workers: usize,
+-) {
+-    if radius < 0.5 {
+-        return;
+-    }
+-    let r = ((radius / 3.0f32.sqrt()).round() as i32).max(1);
+-    let mut scratch = vec![0.0f32; v.len()];
+-    for _ in 0..3 {
+-        box_pass_h(v, valid, &mut scratch, w, h, r, workers);
+-        box_pass_v(&scratch, valid, v, w, h, r);
+-    }
+-}
+-
+ /// The cavity mask: binarized disc difference, blurred, gamma'd.
+ /// `l` is the OKLab L field, `valid` the validity (alpha) plane.
+ fn line_art(
+@@ -464,35 +386,63 @@ fn line_art(
+     s: &Settings,
+     workers: usize,
+ ) -> Vec<f32> {
++    // Zeros beside the frame, without weight: they change no sum.
++    let pw = w.next_multiple_of(16);
+     let threshold = s.line_threshold.clamp(0.0, 1.0) * LINE_THRESHOLD_SCALE;
+-    let small = disc_kernel(1.0);
+-    let large = disc_kernel(1.6);
+-    let mut line = vec![0.0f32; w * h];
+-    for_each_row_chunk(&mut line, w, workers, |y0, chunk| {
++    let taps: Vec<f32> = disc_kernel(1.6)
++        .iter()
++        .flat_map(|t| [(t.dx + 1) as f32, (t.dy + 1) as f32, t.weight])
++        .collect();
++    let mut weight = vec![0.0f32; pw * h];
++    for (to, from) in weight.chunks_exact_mut(pw).zip(valid.chunks_exact(w)) {
++        to[..w].copy_from_slice(from);
++    }
++    let mut line = vec![0.0f32; pw * h];
++    for_each_row_chunk(&mut line, pw, workers, |y0, chunk| {
++        let stride = pw + 2;
++        let (mut v3, mut valid3) = (vec![0.0f32; 3 * stride], vec![0.0f32; 3 * stride]);
++        for (dy, row) in chunk.chunks_mut(pw).enumerate() {
++            for (field, rows) in [(l, &mut v3), (valid, &mut valid3)] {
++                for (i, to) in rows.chunks_exact_mut(stride).enumerate() {
++                    let from = &field[(y0 + dy + i).saturating_sub(1).min(h - 1) * w..][..w];
++                    to[0] = from[0];
++                    to[1..=w].copy_from_slice(from);
++                    to[w + 1] = from[w - 1];
++                }
++            }
++            blood::lines(&v3, &valid3, stride, &taps, threshold, s.invert_lines, row);
++            row[w..].fill(0.0);
++        }
++    });
++    if s.radius >= 0.5 {
++        let r = ((s.radius / 3.0f32.sqrt()).round() as i32).max(1) as usize;
++        let mut scratch = vec![0.0f32; line.len()];
++        for _ in 0..3 {
++            box_pass_h(&line, &weight, &mut scratch, pw, r, workers);
++            for x in (0..pw).step_by(16) {
++                blood::box_columns(&scratch, &weight, pw, x, r, &mut line);
++            }
++        }
++    }
++    let exponent = 1.0 / s.contrast.max(0.1);
++    let mut mask = vec![0.0f32; w * h];
++    for_each_row_chunk(&mut mask, w, workers, |y0, chunk| {
++        let mut raised = vec![0.0f32; pw];
+         for (dy, row) in chunk.chunks_mut(w).enumerate() {
+-            let y = y0 + dy;
+-            for (x, cell) in row.iter_mut().enumerate() {
+-                let dog =
+-                    disc_at(l, valid, w, h, x, y, &small) - disc_at(l, valid, w, h, x, y, &large);
+-                let is_line = if s.invert_lines {
+-                    dog > threshold
+-                } else {
+-                    dog < -threshold
+-                };
+-                *cell = if is_line && valid[y * w + x] > 0.0 {
+-                    1.0
++            let line = &line[(y0 + dy) * pw..][..w];
++            raised.iter_mut().zip(line).for_each(|(v, l)| *v = unit(*l));
++            blood::raise(&mut raised, exponent as f64);
++            for ((m, v), l) in row.iter_mut().zip(&raised).zip(line) {
++                // Below, the kernel's powers may underflow.
++                *m = if *l > 0.0 && *l < 1e-25 {
++                    ae_detmath::pow(*l as f64, exponent as f64) as f32
+                 } else {
+-                    0.0
++                    *v
+                 };
+             }
+         }
+     });
+-    fast_blur_in_place(&mut line, valid, w, h, s.radius, workers);
+-    let exponent = 1.0 / s.contrast.max(0.1);
+-    for v in line.iter_mut() {
+-        *v = ae_detmath::pow(unit(*v) as f64, exponent as f64) as f32;
+-    }
+-    line
++    mask
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -551,41 +501,76 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     // as the original builds it from the source alpha. In sRGB mode
+     // the straight colour is clamped to 0..1 before decoding; in
+     // Linear mode it feeds OKLab raw.
+-    let mut l_field = vec![0.0f32; w * h];
+-    for_each_row_chunk(&mut l_field, w, workers, |y0, chunk| {
+-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
++    // A row of L, a row of a, a row of b.
++    let stride = w.next_multiple_of(16);
++    let mut lab = vec![0.0f32; 3 * stride * h];
++    for_each_row_chunk(&mut lab, 3 * stride, workers, |y0, chunk| {
++        let mut linear = vec![0.0f32; 3 * stride];
++        for (dy, lab) in chunk.chunks_mut(3 * stride).enumerate() {
+             let src = &clean.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
+-            for (cell, p) in row.iter_mut().zip(src) {
+-                let c = if s.linear {
+-                    [p[0], p[1], p[2]]
+-                } else {
+-                    [
+-                        srgb_to_linear(unit(p[0])),
+-                        srgb_to_linear(unit(p[1])),
+-                        srgb_to_linear(unit(p[2])),
+-                    ]
+-                };
+-                *cell = unit(to_lab(c)[0]);
++            for (c, plane) in linear.chunks_exact_mut(stride).enumerate() {
++                for (v, p) in plane.iter_mut().zip(src) {
++                    *v = if s.linear { p[c] } else { unit(p[c]) };
++                }
++            }
++            if !s.linear {
++                blood::linear(&mut linear);
++            }
++            if linear.iter().all(|v| v.abs() < 1e30) {
++                blood::lab(&linear, stride, lab);
++            } else {
++                for x in 0..w {
++                    let c = [linear[x], linear[stride + x], linear[2 * stride + x]];
++                    for (c, v) in to_lab(c).into_iter().enumerate() {
++                        lab[c * stride + x] = v;
++                    }
++                }
+             }
+         }
+     });
++    let mut l_field = vec![0.0f32; w * h];
++    for (row, lab) in l_field
++        .chunks_exact_mut(w)
++        .zip(lab.chunks_exact(3 * stride))
++    {
++        row.iter_mut().zip(lab).for_each(|(v, l)| *v = unit(*l));
++    }
+     let valid: Vec<f32> = clean.pixels.iter().map(|p| unit(p[3])).collect();
+     let mask = line_art(&l_field, &valid, w, h, &s, workers);
+ 
+     let mut out = vec![[0.0f32; 4]; w * h];
+     for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
++        let mut wanted = vec![0.0f32; stride];
++        let mut gain = vec![1.0f32; stride];
++        let mut boosted = vec![0.0f32; 3 * stride];
+         for (dy, row) in chunk.chunks_mut(w).enumerate() {
+             let y = y0 + dy;
+             let src = &clean.pixels[y * w..(y + 1) * w];
++            if s.output_mode == OutputMode::Composite {
++                for ((m, p), mask) in wanted.iter_mut().zip(src).zip(&mask[y * w..]) {
++                    let inside = p[3] > 0.0 && gamut([p[0], p[1], p[2]]);
++                    *m = if inside { *mask } else { 0.0 };
++                }
++                let lab = &lab[3 * y * stride..][..3 * stride];
++                blood::boost(lab, &wanted, s.amount, &mut gain, &mut boosted);
++                if !s.linear {
++                    for x in (0..stride).step_by(16) {
++                        if gain[x..x + 16].iter().any(|&g| g != 1.0) {
++                            for c in 0..3 {
++                                blood::encode(&mut boosted[c * stride + x..][..16]);
++                            }
++                        }
++                    }
++                }
++            }
+             for (x, (cell, p)) in row.iter_mut().zip(src).enumerate() {
+                 let i = y * w + x;
+                 let rgb = match s.output_mode {
+                     OutputMode::Composite => {
+-                        let m = mask[i];
+-                        if s.amount == 0.0 || p[3] <= 0.0 || m == 0.0 {
++                        if gain[x] == 1.0 {
+                             [p[0], p[1], p[2]]
+                         } else {
+-                            chroma([p[0], p[1], p[2]], m, s.amount, s.linear)
++                            std::array::from_fn(|c| boosted[c * stride + x])
+                         }
+                     }
+                     OutputMode::Lines => {
+@@ -604,6 +589,183 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     Image::new(w, h, out)
+ }
+ 
++/// The kernels of `blood/effects/32_aohue`.
++mod blood {
++    extern "C" {
++        fn fx_linear(xs: *mut f32, xs_len: usize) -> i32;
++        fn fx_encode(xs: *mut f32, xs_len: usize) -> i32;
++        fn fx_lab(
++            linear: *const f32,
++            linear_len: usize,
++            w: u64,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_boost(
++            lab: *const f32,
++            lab_len: usize,
++            mask: *const f32,
++            mask_len: usize,
++            amount: f32,
++            gain: *mut f32,
++            gain_len: usize,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_lines(
++            v: *const f32,
++            v_len: usize,
++            valid: *const f32,
++            valid_len: usize,
++            stride: u64,
++            taps: *const f32,
++            taps_len: usize,
++            threshold: f32,
++            invert: bool,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_box_rows(
++            v: *const f32,
++            v_len: usize,
++            valid: *const f32,
++            valid_len: usize,
++            w: u64,
++            r: u64,
++            sums: *mut f32,
++            sums_len: usize,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_box_columns(
++            v: *const f32,
++            v_len: usize,
++            valid: *const f32,
++            valid_len: usize,
++            w: u64,
++            x: u64,
++            r: u64,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_raise(xs: *mut f32, xs_len: usize, p: f64) -> i32;
++    }
++
++    pub fn linear(xs: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe { fx_linear(xs.as_mut_ptr(), xs.len()) };
++    }
++
++    pub fn encode(xs: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe { fx_encode(xs.as_mut_ptr(), xs.len()) };
++    }
++
++    pub fn lab(linear: &[f32], w: usize, out: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_lab(
++                linear.as_ptr(),
++                linear.len(),
++                w as u64,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    pub fn boost(lab: &[f32], mask: &[f32], amount: f32, gain: &mut [f32], out: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_boost(
++                lab.as_ptr(),
++                lab.len(),
++                mask.as_ptr(),
++                mask.len(),
++                amount,
++                gain.as_mut_ptr(),
++                gain.len(),
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    pub fn lines(
++        v: &[f32],
++        valid: &[f32],
++        stride: usize,
++        taps: &[f32],
++        threshold: f32,
++        invert: bool,
++        out: &mut [f32],
++    ) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_lines(
++                v.as_ptr(),
++                v.len(),
++                valid.as_ptr(),
++                valid.len(),
++                stride as u64,
++                taps.as_ptr(),
++                taps.len(),
++                threshold,
++                invert,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    pub fn box_rows(
++        v: &[f32],
++        valid: &[f32],
++        w: usize,
++        r: usize,
++        sums: &mut [f32],
++        out: &mut [f32],
++    ) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_box_rows(
++                v.as_ptr(),
++                v.len(),
++                valid.as_ptr(),
++                valid.len(),
++                w as u64,
++                r as u64,
++                sums.as_mut_ptr(),
++                sums.len(),
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    pub fn box_columns(v: &[f32], valid: &[f32], w: usize, x: usize, r: usize, out: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_box_columns(
++                v.as_ptr(),
++                v.len(),
++                valid.as_ptr(),
++                valid.len(),
++                w as u64,
++                x as u64,
++                r as u64,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    pub fn raise(xs: &mut [f32], p: f64) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe { fx_raise(xs.as_mut_ptr(), xs.len(), p) };
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

@@ -1,0 +1,271 @@
+namespace aohue
+
+// The hot loops of AoHue: linear RGB to OKLab, the line detection and its box
+// blurs, and the binary search of the largest chroma gain that stays in
+// gamut. Colours are planar rows of w values per channel.
+
+const STEPS: u64 = 12
+
+@inline(always) fn sp(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn ld(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+/// The odd cube root, by the bits of `pow(|v|, 1 / 3)`.
+@inline(always) fn cbrt(v: simd<f32, 8>) -> simd<f32, 8> {
+    let below = v < sp(0.0)
+    let x = std.simd.f32x8.select(below, -v, v).to_array()
+    let lo = shared.pow4(std.simd.f64x4.from_array([x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()]), 1.0 / 3.0).to_array()
+    let hi = shared.pow4(std.simd.f64x4.from_array([x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]), 1.0 / 3.0).to_array()
+    let r = std.simd.f32x8.from_array([
+        lo[0].to_f32(), lo[1].to_f32(), lo[2].to_f32(), lo[3].to_f32(),
+        hi[0].to_f32(), hi[1].to_f32(), hi[2].to_f32(), hi[3].to_f32()])
+    std.simd.f32x8.select(below, -r, r)
+}
+
+/// OKLab of finite linear colours; `out` has room for L alone or all three.
+/// Whole groups of eight only.
+@export("fx_lab") pub fn lab(linear: [f32], w: u64, mut out: [f32]) -> i32 {
+    let all = out.len() >= 3 * w
+    let x: u64 = 0
+    while x + 8 <= w {
+        let r = ld(linear, x)
+        let g = ld(linear, w + x)
+        let b = ld(linear, 2 * w + x)
+        let l = cbrt(sp(0.4122214708) * r + sp(0.5363325363) * g + sp(0.0514459929) * b)
+        let m = cbrt(sp(0.2119034982) * r + sp(0.6806995451) * g + sp(0.1073969566) * b)
+        let s = cbrt(sp(0.0883024619) * r + sp(0.2817188376) * g + sp(0.6299787005) * b)
+        (sp(0.2104542553) * l + sp(0.7936177850) * m - sp(0.0040720468) * s).store_slice(mut out, x)
+        if all {
+            (sp(1.9779984951) * l - sp(2.4285922050) * m + sp(0.4505937099) * s).store_slice(mut out, w + x)
+            (sp(0.0259040371) * l + sp(0.7827717662) * m - sp(0.8086757660) * s).store_slice(mut out, 2 * w + x)
+        }
+        x += 8
+    }
+    0
+}
+
+struct Rgb { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+
+/// Linear RGB of (l, a k, b k).
+@inline(always) fn from_lab(l: simd<f32, 8>, a0: simd<f32, 8>, b0: simd<f32, 8>, k: simd<f32, 8>) -> Rgb {
+    let a = a0 * k
+    let b = b0 * k
+    let u = l + sp(0.3963377774) * a + sp(0.2158037573) * b
+    let v = l - sp(0.1055613458) * a - sp(0.0638541728) * b
+    let s = l - sp(0.0894841775) * a - sp(1.2914855480) * b
+    let u = u * u * u
+    let v = v * v * v
+    let s = s * s * s
+    Rgb {
+        r: sp(4.0767416621) * u - sp(3.3077115913) * v + sp(0.2309699292) * s,
+        g: sp(-1.2684380046) * u + sp(2.6097574011) * v - sp(0.3413193965) * s,
+        b: sp(-0.0041960863) * u - sp(0.7034186147) * v + sp(1.7076147010) * s,
+    }
+}
+
+/// Clears the lanes of `k` outside 0..=1.
+@inline(always) fn within(v: simd<f32, 8>, k: simd<f32, 8>) -> simd<f32, 8> {
+    let k = std.simd.f32x8.select(v >= sp(0.0), k, sp(0.0))
+    std.simd.f32x8.select(v <= sp(1.0), k, sp(0.0))
+}
+
+/// The gain of every pixel (1: leave it alone) and its boosted linear colour,
+/// for whole groups of 16. Two vectors side by side: the search's steps
+/// depend on each other.
+@export("fx_boost") pub fn boost(lab: [f32], mask: [f32], amount: f32, mut gain: [f32], mut out: [f32]) -> i32 {
+    let w = mask.len()
+    let one = sp(1.0)
+    let zero = sp(0.0)
+    let x: u64 = 0
+    while x + 16 <= w {
+        let m0 = ld(mask, x)
+        let m1 = ld(mask, x + 8)
+        if (m0 > zero).any() || (m1 > zero).any() {
+            let l0 = ld(lab, x)
+            let l1 = ld(lab, x + 8)
+            let a0 = ld(lab, w + x)
+            let a1 = ld(lab, w + x + 8)
+            let b0 = ld(lab, 2 * w + x)
+            let b1 = ld(lab, 2 * w + x + 8)
+            let lo0 = one
+            let lo1 = one
+            let hi0 = one + sp(amount) * m0
+            let hi1 = one + sp(amount) * m1
+            for i in 0..STEPS {
+                let g0 = (lo0 + hi0) * sp(0.5)
+                let g1 = (lo1 + hi1) * sp(0.5)
+                let q0 = from_lab(l0, a0, b0, g0)
+                let q1 = from_lab(l1, a1, b1, g1)
+                let ok0 = within(q0.r, within(q0.g, within(q0.b, one))) > zero
+                let ok1 = within(q1.r, within(q1.g, within(q1.b, one))) > zero
+                lo0 = std.simd.f32x8.select(ok0, g0, lo0)
+                hi0 = std.simd.f32x8.select(ok0, hi0, g0)
+                lo1 = std.simd.f32x8.select(ok1, g1, lo1)
+                hi1 = std.simd.f32x8.select(ok1, hi1, g1)
+            }
+            let g0 = std.simd.f32x8.select(m0 > zero, lo0, one)
+            let g1 = std.simd.f32x8.select(m1 > zero, lo1, one)
+            g0.store_slice(mut gain, x)
+            g1.store_slice(mut gain, x + 8)
+            let q0 = from_lab(l0, a0, b0, g0)
+            let q1 = from_lab(l1, a1, b1, g1)
+            q0.r.store_slice(mut out, x)
+            q1.r.store_slice(mut out, x + 8)
+            q0.g.store_slice(mut out, w + x)
+            q1.g.store_slice(mut out, w + x + 8)
+            q0.b.store_slice(mut out, 2 * w + x)
+            q1.b.store_slice(mut out, 2 * w + x + 8)
+        } else {
+            one.store_slice(mut gain, x)
+            one.store_slice(mut gain, x + 8)
+        }
+        x += 16
+    }
+    0
+}
+
+/// sRGB to linear light, whole groups of eight.
+@export("fx_linear") pub fn linear(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        shared.srgb_to_linear8(ld(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Linear light to sRGB, whole groups of eight.
+@export("fx_encode") pub fn encode(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        shared.linear_to_srgb8(ld(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Line detection in the middle one of three rows: 1 where the lightness
+/// (weighted by `valid`) differs from its surroundings by more than
+/// `threshold`. Pixel x is at index x + 1 of each row of `stride` values.
+/// `taps`: column and row (0..=2) and weight.
+@export("fx_lines") pub fn lines(v: [f32], valid: [f32], stride: u64, taps: [f32], threshold: f32, invert: bool, mut out: [f32]) -> i32 {
+    let zero = sp(0.0)
+    let x: u64 = 0
+    while x + 8 <= out.len() {
+        let acc = zero
+        let sum = zero
+        let t: u64 = 0
+        while t < taps.len() {
+            let at = taps[t + 1].to_u64() * stride + x + taps[t].to_u64()
+            let k = sp(taps[t + 2]) * ld(valid, at)
+            acc = acc + ld(v, at) * k
+            sum = sum + k
+            t += 3
+        }
+        let own = ld(v, stride + x + 1)
+        let here = ld(valid, stride + x + 1)
+        let some = here > zero
+        let small = std.simd.f32x8.select(some, own * here / here, own)
+        let large = std.simd.f32x8.select(sum > zero, acc / sum, own)
+        let dog = small - large
+        let edge = if invert { dog > sp(threshold) } else { dog < sp(-threshold) }
+        std.simd.f32x8.select(some, std.simd.f32x8.select(edge, sp(1.0), zero), zero).store_slice(mut out, x)
+        x += 8
+    }
+    0
+}
+
+/// Weighted box means along x of eight rows of `w` values. `sums` has room
+/// for 16 * (w + 1) values.
+@export("fx_box_rows") pub fn box_rows(v: [f32], valid: [f32], w: u64, r: u64, mut sums: [f32], mut out: [f32]) -> i32 {
+    let a = sp(0.0)
+    let b = a
+    a.store_slice(mut sums, 0)
+    b.store_slice(mut sums, 8)
+    for x in 0..w {
+        let k = column(valid, w, x)
+        a = a + column(v, w, x) * k
+        b = b + k
+        a.store_slice(mut sums, 16 * x + 16)
+        b.store_slice(mut sums, 16 * x + 24)
+    }
+    for x in 0..w {
+        let lo = 16 * (if x > r { x - r } else { 0 })
+        let hi = 16 * std.num.min(x + r + 1, w)
+        let m = mean(ld(sums, hi) - ld(sums, lo), ld(sums, hi + 8) - ld(sums, lo + 8), column(v, w, x)).to_array()
+        for i in 0..8 { out[i * w + x] = m[i] }
+    }
+    0
+}
+
+/// Value x of eight rows.
+@inline(always) fn column(v: [f32], w: u64, x: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([v[x], v[w + x], v[2 * w + x], v[3 * w + x], v[4 * w + x], v[5 * w + x], v[6 * w + x], v[7 * w + x]])
+}
+
+/// sum / weight, or `own` without weight.
+@inline(always) fn mean(sum: simd<f32, 8>, weight: simd<f32, 8>, own: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(weight > sp(0.0), sum / weight, own)
+}
+
+/// Weighted box means along y of the 16 columns from `x` on. Both ends of the
+/// window are prefix sums that run down the columns.
+@export("fx_box_columns") pub fn box_columns(v: [f32], valid: [f32], w: u64, x: u64, r: u64, mut out: [f32]) -> i32 {
+    let h = v.len() / w
+    let zero = sp(0.0)
+    let a0 = zero
+    let a1 = zero
+    let p0 = zero
+    let p1 = zero
+    let b0 = zero
+    let b1 = zero
+    let q0 = zero
+    let q1 = zero
+    for y in 0..std.num.min(r, h) {
+        let at = y * w + x
+        let k0 = ld(valid, at)
+        let k1 = ld(valid, at + 8)
+        a0 = a0 + ld(v, at) * k0
+        a1 = a1 + ld(v, at + 8) * k1
+        p0 = p0 + k0
+        p1 = p1 + k1
+    }
+    for y in 0..h {
+        if y + r < h {
+            let at = (y + r) * w + x
+            let k0 = ld(valid, at)
+            let k1 = ld(valid, at + 8)
+            a0 = a0 + ld(v, at) * k0
+            a1 = a1 + ld(v, at + 8) * k1
+            p0 = p0 + k0
+            p1 = p1 + k1
+        }
+        if y > r {
+            let at = (y - r - 1) * w + x
+            let k0 = ld(valid, at)
+            let k1 = ld(valid, at + 8)
+            b0 = b0 + ld(v, at) * k0
+            b1 = b1 + ld(v, at + 8) * k1
+            q0 = q0 + k0
+            q1 = q1 + k1
+        }
+        let at = y * w + x
+        mean(a0 - b0, p0 - q0, ld(v, at)).store_slice(mut out, at)
+        mean(a1 - b1, p1 - q1, ld(v, at + 8)).store_slice(mut out, at + 8)
+    }
+    0
+}
+
+/// Values to the power `p`, whole groups of eight.
+@export("fx_raise") pub fn raise(mut xs: [f32], p: f64) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let x = ld(xs, i).to_array()
+        let lo = shared.pow4(std.simd.f64x4.from_array([x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()]), p).to_array()
+        let hi = shared.pow4(std.simd.f64x4.from_array([x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]), p).to_array()
+        std.simd.f32x8.from_array([
+            lo[0].to_f32(), lo[1].to_f32(), lo[2].to_f32(), lo[3].to_f32(),
+            hi[0].to_f32(), hi[1].to_f32(), hi[2].to_f32(), hi[3].to_f32()]).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
