@@ -1089,7 +1089,8 @@ impl Plan {
             Method::Average => mode == BlendMode::Add || alpha == 1.0,
             Method::Stack => mode == BlendMode::Add || !order[0].2,
             Method::Motion => true,
-        } && !(method == Method::Motion && n == 1);
+        } && !(method == Method::Motion && n == 1)
+            && n <= MAX_SHUTTER_FRAMES as usize;
         let mut ab = 0.0f32;
         let steps: Vec<Step> = order
             .iter()
@@ -1128,7 +1129,7 @@ impl Plan {
                 Some(Whole::Last)
             }
             (Method::Stack, _) if n == 1 => Some(Whole::Capped),
-            _ if masked => None,
+            _ if masked || n > MAX_SHUTTER_FRAMES as usize => None,
             (Method::Average, _) if n == 1 && total > 0.0 => Some(Whole::Same),
             (Method::Average, _) if even && total > 0.0 => Some(Whole::Mean(false)),
             (Method::Motion, _) if n > 1 && even && total > 0.0 => Some(Whole::MeanDifference),
@@ -1201,6 +1202,8 @@ mod avx2 {
     const HARD_LIGHT: i32 = BlendMode::HardLight as i32;
     const DIVIDE: i32 = BlendMode::Divide as i32;
     const EXCLUSION: i32 = BlendMode::Exclusion as i32;
+
+    const MAX_LAYERS: usize = super::MAX_SHUTTER_FRAMES as usize;
 
     /// Runs `$f::<KIND, MODE, P>` for the plan.
     macro_rules! per_composite {
@@ -1707,6 +1710,13 @@ mod avx2 {
     fn opaque<const KIND: i32, const MODE: i32>(plan: &Plan, rows: &[&[u8]], x: usize) -> Px {
         // SAFETY: AVX2 is present.
         let get = |layer: usize| rgb(unsafe { u8::load(rows[layer], x) });
+        // `clamp_px`, with nothing to divide by at full alpha.
+        let clamped = |p: [__m256; 3], a: __m256| {
+            if !plan.masked && plan.alpha == 1.0 {
+                return [clamp01(p[0]), clamp01(p[1]), clamp01(p[2]), a];
+            }
+            clamp_px(&[p[0], p[1], p[2], a])
+        };
         let zero = num(0.0);
         let mut p = [zero; 3];
         let mut a = num(plan.alpha);
@@ -1724,11 +1734,16 @@ mod avx2 {
                 }
                 p = std::array::from_fn(|k| add(p[k], mul(blend::<DIFFERENCE>(base[k], c[k]), m)));
             }
-            return clamp_px(&[p[0], p[1], p[2], a]);
+            return clamped(p, a);
         }
+        // The masked merges read the frames of the average again.
+        let mut frames = [std::mem::MaybeUninit::<[__m256; 3]>::uninit(); MAX_LAYERS];
         if KIND != STACK {
             for (i, share) in plan.shares.iter().enumerate() {
                 let c = get(i);
+                if KIND == AVERAGE_MASKED {
+                    frames[i].write(c);
+                }
                 p = std::array::from_fn(|k| add(p[k], mul(c[k], num(*share))));
             }
             if KIND == AVERAGE {
@@ -1736,7 +1751,12 @@ mod avx2 {
             }
         }
         for (i, step) in plan.steps.iter().enumerate() {
-            let c = get(step.layer);
+            let c = if KIND == AVERAGE_MASKED && step.layer < plan.shares.len() {
+                // SAFETY: written above.
+                unsafe { frames[step.layer].assume_init() }
+            } else {
+                get(step.layer)
+            };
             let mut f = num(step.weight);
             if step.masked {
                 f = mul(f, mask::<true>(plan, &c));
@@ -1763,6 +1783,12 @@ mod avx2 {
                     add(v, mul(left, p[k]))
                 });
             } else {
+                // A full source over a full backdrop is the blend alone (but
+                // for infinities, which only Divide makes).
+                if MODE != DIVIDE && step.weight == 1.0 && step.ab == 1.0 {
+                    p = std::array::from_fn(|k| blend::<MODE>(p[k], c[k]));
+                    continue;
+                }
                 p = std::array::from_fn(|k| {
                     let cs = if step.exact {
                         c[k]
@@ -1787,10 +1813,7 @@ mod avx2 {
                 });
             }
         }
-        if !plan.masked && plan.alpha == 1.0 {
-            return [clamp01(p[0]), clamp01(p[1]), clamp01(p[2]), a];
-        }
-        clamp_px(&[p[0], p[1], p[2], a])
+        clamped(p, a)
     }
 
     #[inline]
@@ -1907,7 +1930,14 @@ mod avx2 {
         let n = rows.len();
         let last = plan.steps.last().map_or(0, |s| s.layer);
         let mut skipped = None;
+        // Ties are frequent for an even number of frames unless they are
+        // alike: after one, groups go to `rest` without a try.
+        let mut pause = 0;
         for x in (0..plan.width).step_by(8) {
+            if pause > 0 {
+                pause -= 1;
+                continue;
+            }
             // SAFETY: AVX2 is present.
             let get = |i: usize| unsafe { u8::load(rows[i], x) };
             let step = |i: usize| get(plan.steps[i].layer);
@@ -1952,7 +1982,7 @@ mod avx2 {
                         });
                         mean(s, n - 1)
                     })
-                    .filter(|m| m.1 || n == 2)
+                    .filter(|m| m.1)
                     .map(|m| _mm256_or_si256(m.0, alpha)),
                 Whole::Darken => is_solid().then(|| merged(&|a, b| _mm256_min_epu8(a, b))),
                 Whole::Lighten => is_solid().then(|| merged(&|a, b| _mm256_max_epu8(a, b))),
@@ -1975,8 +2005,10 @@ mod avx2 {
                     }
                     store_bytes(out, x, px);
                 }
-                (None, None) => skipped = Some(x),
-                (None, _) => {}
+                (None, from) => {
+                    skipped = from.or(Some(x));
+                    pause = 15;
+                }
             }
         }
         if let Some(from) = skipped {
@@ -2019,6 +2051,9 @@ mod avx2 {
             per_composite!(plan, composite::<P>(plan, rows, 0, plan.width, out));
         }
     }
+
+    /// Rows between a composited row of a tile and the one it prefetches.
+    const AHEAD: usize = 3;
 
     /// A part of the composite: premultiplied pixels from (x, y) on, with
     /// transparent ones around the frame.
@@ -2117,6 +2152,16 @@ mod avx2 {
                 let (from, to) = (from.max(xs.0), to.min(xs.1));
                 let (first, end) = (from.max(0), to.min(w as isize));
                 if first < end {
+                    // The hardware does not see the next row coming.
+                    rows((y as usize + AHEAD).min(h - 1), list);
+                    for row in list.iter() {
+                        let bytes = std::mem::size_of_val(&row[..P::ITEMS]);
+                        let row = row.as_ptr().cast::<i8>();
+                        for at in (first as usize * bytes..end as usize * bytes).step_by(64) {
+                            // SAFETY: inside the row.
+                            unsafe { _mm_prefetch::<_MM_HINT_T0>(row.add(at)) };
+                        }
+                    }
                     rows(y as usize, list);
                     let out = &mut row[(first - xs.0) as usize..];
                     let (first, end) = (first as usize, end as usize);
@@ -2673,5 +2718,124 @@ mod tests {
         let out = render_window(&s, &[Some(&a), Some(&b)], 5, 1).unwrap();
         assert_eq!((out.width, out.height), (2, 2));
         assert_px(&out, 0, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Every composite in every form: the pixel formulas and their AVX2
+    /// version, on odd values and on bytes.
+    #[test]
+    fn fast_windows_equal_the_pixel_formulas_for_any_value() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            -0.0,
+            0.0,
+            1e-7,
+            3e18,
+            -2.0,
+            1.0,
+        ];
+        let sizes = [(1, 1), (7, 5), (45, 19)];
+        let floats = |w: usize, h: usize, n: usize| {
+            let px = (0..w * h).map(|i| {
+                std::array::from_fn(|c| match (i * 7 + c * 3 + n * 5) % 13 {
+                    k @ 0..=8 if (i + n) % 5 == 0 => odd[k],
+                    _ => ((i + n * 17) * 13 + c * 101) as f32 % 1021.0 / 900.0,
+                })
+            });
+            Image::new(w, h, px.collect())
+        };
+        // Groups that are opaque, mixed (also colours above their alpha) and
+        // empty; the frames alike in some rows.
+        let bytes = |w: usize, h: usize, n: usize| -> Vec<u8> {
+            (0..w * h * 4)
+                .map(|i| {
+                    let n = if i / (w * 4) % 3 == 0 { 0 } else { n };
+                    match (i / 32 % 5, i % 4) {
+                        (0..=2, 3) => 255,
+                        (3, 3) if (i + n) % 8 == 3 => 0,
+                        _ => ((i + n * 57) * 31 + i / 251) as u8,
+                    }
+                })
+                .collect()
+        };
+        let base = Settings::default();
+        let mut all = Vec::new();
+        for (decay, threshold, shutter) in [
+            (0.0, 0.0, 3),
+            (0.0, 0.0, 4),
+            (0.3, 0.0, 6),
+            (0.0, 0.5, 3),
+            (0.2, 0.4, 5),
+            (1.0, 0.0, 2),
+        ] {
+            for (method, shake) in [
+                (Method::Average, 0.0),
+                (Method::Motion, 0.0),
+                (Method::Stack, 0.0),
+                (Method::Stack, 0.3),
+            ] {
+                for mode in 1..=15 {
+                    if method != Method::Stack && threshold == 0.0 && mode > 1 {
+                        continue;
+                    }
+                    for stack_order in [StackOrder::PastOnTop, StackOrder::BaseOnTop] {
+                        all.push(Settings {
+                            shutter_frames: shutter,
+                            method,
+                            blend_mode: BlendMode::from_popup(mode),
+                            stack_order,
+                            decay,
+                            threshold,
+                            threshold_target: ThresholdTarget::from_popup(1 + mode % 2),
+                            shake_position: shake * 20.0,
+                            shake_rotation: shake * 90.0,
+                            shake_zoom: shake * 2.0,
+                            ..base
+                        });
+                    }
+                }
+            }
+        }
+        for (w, h) in sizes {
+            let images: Vec<Image> = (0..6).map(|n| floats(w, h, n)).collect();
+            let data: Vec<Vec<u8>> = (0..6).map(|n| bytes(w, h, n)).collect();
+            for (i, s) in all.iter().enumerate() {
+                // Frames that are missing, the base among them.
+                let there = |age: &usize| (i % 4 != 1 || *age != 1) && (i % 8 != 2 || *age != 0);
+                let ages: Vec<usize> = (0..s.shutter()).filter(there).collect();
+                let mut weights: Vec<f32> = ages.iter().map(|a| layer_weight(s, *a)).collect();
+                let dropped = weights.iter().skip(1).position(|w| *w < MIN_LAYER_WEIGHT);
+                weights.truncate(dropped.map_or(ages.len(), |n| n + 1));
+                let scalar = |images: &[Image]| {
+                    let layers: Vec<(&Image, f32)> = ages
+                        .iter()
+                        .zip(&weights)
+                        .map(|(a, w)| (&images[*a], *w))
+                        .collect();
+                    render_window_scalar(s, &layers, 9, 1)
+                };
+                let age = 0..s.shutter();
+                let frames: Vec<Option<&Image>> =
+                    age.clone().map(|a| there(&a).then(|| &images[a])).collect();
+                let got = render_window(s, &frames, 9, 3).unwrap();
+                for (i, (a, b)) in got.pixels.iter().zip(&scalar(&images).pixels).enumerate() {
+                    let same = |c: usize| {
+                        a[c].to_bits() == b[c].to_bits() || (a[c].is_nan() && b[c].is_nan())
+                    };
+                    assert!((0..4).all(same), "{s:?} {w}x{h} {i}: {a:?} {b:?}");
+                }
+                let frames: Vec<Option<(&[u8], usize)>> = age
+                    .map(|a| there(&a).then(|| (&data[a][..], w * 4)))
+                    .collect();
+                let mut got = vec![9; w * h * 4];
+                render_window_bgra8(s, &frames, 9, (&mut got, w * 4), w, h);
+                let decoded: Vec<Image> =
+                    data.iter().map(|d| decode_bgra8(d, w * 4, w, h)).collect();
+                let mut want = vec![0; w * h * 4];
+                encode_bgra8(&scalar(&decoded), &mut want, w * 4);
+                assert!(got == want, "{s:?} {w}x{h}");
+            }
+        }
     }
 }
