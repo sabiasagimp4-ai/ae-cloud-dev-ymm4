@@ -35,10 +35,12 @@ static ALLOC: ae_plugin_kit::frame_alloc::FrameAlloc =
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
+use ae_plugin_kit::host_pixels::{
+    decode_bgra8, decode_rgba32f, decode_row_bgra8, encode_bgra8, encode_rgba32f, encode_row_bgra8,
+};
 use effect::{
-    Mode, Settings, CENTER_MAX, CENTER_MIN, MAX_LINES, MAX_OPACITY, MAX_PINS, MAX_RADIUS, MIN_PINS,
-    MIN_RADIUS,
+    Frame, Mode, Settings, CENTER_MAX, CENTER_MIN, MAX_LINES, MAX_OPACITY, MAX_PINS, MAX_RADIUS,
+    MIN_PINS, MIN_RADIUS,
 };
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
@@ -252,10 +254,18 @@ unsafe fn process_inner(
     };
     let in_len = in_stride * (h - 1) + row_bytes;
     let out_len = out_stride * (h - 1) + row_bytes;
+    let settings = settings_from(params, params_len);
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    let apart = from + in_len <= to || to + out_len <= from;
+    let in_place = from == to && in_stride == out_stride;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && (apart || in_place) {
+        // SAFETY: as the caller guarantees; both frames are apart or the same.
+        unsafe { render_bgra8(settings, in_ptr, in_stride, out_ptr, out_stride, w, h) };
+        return ONMK_OK;
+    }
     // SAFETY: lengths and strides validated above; the caller guarantees
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
-    let settings = settings_from(params, params_len);
     let decoded = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {
@@ -279,6 +289,65 @@ unsafe fn process_inner(
         }
     }
     ONMK_OK
+}
+
+/// A BGRA8 frame without float images around the effect: rows are decoded
+/// where they are needed and encoded as soon as they are done.
+///
+/// # Safety
+/// The buffers must hold `h` rows of `w * 4` bytes at their strides, be
+/// readable and writable, and either not overlap or be the same.
+unsafe fn render_bgra8(
+    settings: Settings,
+    in_ptr: *const u8,
+    in_stride: usize,
+    out_ptr: *mut u8,
+    out_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    use ae_plugin_kit::parallel;
+    let workers = parallel::workers_for(
+        w * h,
+        parallel::DEFAULT_MIN_ELEMENTS,
+        parallel::DEFAULT_MAX_WORKERS,
+    );
+    // The addresses, for the worker threads.
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    let read = |x: usize, y: usize, row: &mut [[f32; 4]]| {
+        // SAFETY: inside the buffer; no reference to these bytes is alive.
+        let bytes = unsafe {
+            slice::from_raw_parts(
+                (from as *const u8).add(y * in_stride + x * 4),
+                row.len() * 4,
+            )
+        };
+        decode_row_bgra8(bytes, row);
+    };
+    let frame = Frame::new(settings, w, h, workers, read);
+    let block = frame.block(workers);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    ae_plugin_kit::pool::run(workers.min(h.div_ceil(block)), &|_| {
+        let mut row = vec![[0.0f32; 4]; w];
+        loop {
+            let y0 = next.fetch_add(block, std::sync::atomic::Ordering::Relaxed);
+            if y0 >= h {
+                break;
+            }
+            let mut renderer = frame.renderer();
+            for y in y0..(y0 + block).min(h) {
+                // From here on only this row of the input is read, and it
+                // before its bytes are written.
+                read(0, y, &mut row);
+                renderer.row(y, &mut row);
+                // SAFETY: inside the buffer; this thread's row.
+                let bytes = unsafe {
+                    slice::from_raw_parts_mut((to as *mut u8).add(y * out_stride), w * 4)
+                };
+                encode_row_bgra8(&row, bytes);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
