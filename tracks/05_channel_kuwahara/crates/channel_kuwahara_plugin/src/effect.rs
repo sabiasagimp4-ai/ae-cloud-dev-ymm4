@@ -326,9 +326,12 @@ fn render_rows(
                 && (s.window != Window::Circle || Shape::circle(s.size(c), ds).is_some())
         })
         .collect();
+    // Nothing filtered: the pixels themselves, without a detour through the
+    // colour space, which is not exact.
+    let copy = channels.is_empty() && s.view == View::Result;
     let compose = lanes::Composer {
         source,
-        space: s.space,
+        space: if copy { ColorSpace::Rgb } else { s.space },
         view: s.view,
         channels: &channels,
         opaque,
@@ -910,6 +913,40 @@ mod tests {
                         bits(&render_with_workers(s, &input, full, workers)),
                         "{window:?} {space:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Also with signed zeros, colours without alpha and channels of size 0.
+    #[test]
+    fn same_bits_as_pixel_by_pixel() {
+        for (w, h) in [(37, 21), (17, 3), (1, 1)] {
+            let mut input = noisy(w, h);
+            for (i, p) in input.pixels.iter_mut().enumerate() {
+                if i % 5 == 0 {
+                    p[i % 3] = -0.0;
+                }
+            }
+            let full = Region::full(w, h);
+            for three in [[0.0; 3], [0.0, 2.5, 0.0], [3.0, 0.0, 4.5]] {
+                for window in all_windows() {
+                    for space in [ColorSpace::Rgb, ColorSpace::YCbCr, ColorSpace::Lab] {
+                        for view in [View::Result, View::Channel1, View::Channel3] {
+                            let s = Settings {
+                                window,
+                                space,
+                                view,
+                                aspect: 0.5,
+                                ..sizes(three[0], three[1], three[2])
+                            };
+                            assert_eq!(
+                                bits(&render_with_workers(s, &input, full, 2)),
+                                bits(&render_pixelwise(s, &input, full, 2)),
+                                "{w}x{h} {s:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
