@@ -175,6 +175,9 @@ mod avx {
             mul(mul(t, t), sub(f(3.), mul(f(2.), t)))
         };
         let n = (s.levels - 1) as f32;
+        let ids = _mm256_setr_ps(0., 1., 2., 3., 4., 5., 6., 7.);
+        let low = div(ids, f(n));
+        let step = sub(div(add(ids, one), f(n)), low);
         let soft = (s.band_softness / 100.) as f32;
         let sat = (s.saturation / 100.) as f32;
         let threshold = (s.edge_threshold / 100.) as f32;
@@ -197,7 +200,15 @@ mod avx {
             } else {
                 smooth(0.5 - soft * 0.5, 0.5 + soft * 0.5, frac)
             };
-            let band = lerp(div(i, f(n)), div(add(i, one), f(n)), blend);
+            let band = if n <= 8. {
+                let index = _mm256_cvttps_epi32(i);
+                add(
+                    _mm256_permutevar8x32_ps(low, index),
+                    mul(_mm256_permutevar8x32_ps(step, index), blend),
+                )
+            } else {
+                lerp(div(i, f(n)), div(add(i, one), f(n)), blend)
+            };
             let valid = _mm256_cmp_ps::<_CMP_GT_OQ>(level, f(1e-5));
             let gain = div(band, _mm256_blendv_ps(one, level, valid));
             let mut color = source.map(|v| _mm256_blendv_ps(band, mul(v, gain), valid));
@@ -213,9 +224,11 @@ mod avx {
                 let br = load(c, 2);
                 let gx = sub(triple(tr, load(b, 2), br), triple(tl, load(b, 0), bl));
                 let gy = sub(triple(bl, load(c, 1), br), triple(tl, load(a, 1), tr));
-                let mag = _mm256_sqrt_ps(add(mul(gx, gx), mul(gy, gy)));
-                // Zero coverage cannot change a BGRA8 channel.
-                if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(mag, f(threshold * 8.))) != 255 {
+                let norm = add(mul(gx, gx), mul(gy, gy));
+                let limit = threshold * 8.;
+                // Strictly below the rounded square implies below the exact square.
+                if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(norm, f(limit * limit))) != 255 {
+                    let mag = _mm256_sqrt_ps(norm);
                     let t = smooth(threshold * 8., threshold * 8. + edge, mag);
                     for j in 0..3 {
                         color[j] = lerp(color[j], f(s.ink_color[j]), t);

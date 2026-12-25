@@ -16,3 +16,14 @@ namespace toon
     }
     0
 }
+
+@export("fx_bands") pub fn bands(n: f32, mut data: [f32]) -> i32 {
+    let v: f32 = 0.0
+    for i in 0..8 {
+        let low = v / n
+        v += 1.0
+        data[i] = low
+        data[i+8] = v / n - low
+    }
+    0
+}
