@@ -11,7 +11,11 @@
 //! Transcendentals go through `ae_detmath`, like the copies did, so a
 //! native preview matches the .aex pixel for pixel.
 
-use crate::parallel::for_each_row_chunk;
+use weigh::{weigh_along, weigh_lines};
+
+pub mod light;
+pub mod polar;
+pub mod weigh;
 
 // ---------------------------------------------------------------------------
 // sRGB transfer (the plain pair, as in tracks 15/17/20/21)
@@ -276,38 +280,51 @@ pub fn blur_channels_h<const CH: usize>(
     workers: usize,
 ) -> Vec<[f32; CH]> {
     let r = kernel.len() / 2;
-    let mut out = vec![[0.0f32; CH]; w * h];
     if w == 0 || h == 0 {
-        return out;
+        return vec![[0.0f32; CH]; w * h];
     }
-    let idx: Vec<usize> = (0..w + 2 * r)
-        .map(|p| edge_index(p, 0, r, w, edge))
+    // The columns left and right of the frame.
+    let outside: Vec<(usize, usize)> = (0..r)
+        .chain(w + r..w + 2 * r)
+        .map(|p| (p, edge_index(p, 0, r, w, edge)))
         .collect();
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        let mut padded = vec![[0.0f32; CH]; w + 2 * r];
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &f[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (slot, &sx) in padded.iter_mut().zip(&idx) {
-                *slot = src[sx];
-            }
-            for (x, cell) in row.iter_mut().enumerate() {
-                let window = &padded[x..x + kernel.len()];
-                let mut acc = [0.0f32; CH];
-                for (&k, sample) in kernel.iter().zip(window) {
-                    for c in 0..CH {
-                        acc[c] += k * sample[c];
-                    }
+    // SAFETY: arrays of floats; every pixel is written.
+    unsafe {
+        blurred_rows(w, h, workers, |y0, chunk| {
+            let mut padded = vec![[0.0f32; CH]; w + 2 * r];
+            for (src, row) in f[y0 * w..].chunks_exact(w).zip(chunk.chunks_exact_mut(w)) {
+                padded[r..r + w].copy_from_slice(src);
+                for &(p, x) in &outside {
+                    padded[p] = src[x];
                 }
-                *cell = acc;
+                weigh_along(padded.as_flattened(), CH, kernel, row.as_flattened_mut());
             }
-        }
-    });
-    out
+        })
+    }
 }
 
-/// `f` convolved with `kernel` along y. Rows are accumulated tap by tap
-/// (contiguous reads); each pixel sees its taps in kernel order with the
-/// same f32 operations as a per-pixel loop.
+/// A `w x h` image whose rows `f(first_row, rows)` writes completely, in one
+/// piece per thread (or a few).
+///
+/// # Safety
+/// As for [`crate::parallel::new_rows`].
+unsafe fn blurred_rows<T: Copy + Send>(
+    w: usize,
+    h: usize,
+    workers: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) -> Vec<T> {
+    let workers = workers.clamp(1, h.max(1));
+    let block = h.div_ceil(crate::pool::pieces(workers)).max(1);
+    crate::parallel::new_rows(w * h, w, block, workers, f)
+}
+
+/// Bytes of source rows that a filter across rows may keep in use: more
+/// would leave the second-level cache.
+const ACROSS_BYTES: usize = 1 << 20;
+
+/// `f` convolved with `kernel` along y; each pixel sees its taps in kernel
+/// order with the same f32 operations as a per-pixel loop.
 pub fn blur_channels_v<const CH: usize>(
     f: &[[f32; CH]],
     w: usize,
@@ -316,23 +333,33 @@ pub fn blur_channels_v<const CH: usize>(
     edge: Edge,
     workers: usize,
 ) -> Vec<[f32; CH]> {
+    if w == 0 || h == 0 {
+        return vec![[0.0f32; CH]; w * h];
+    }
     let r = kernel.len() / 2;
-    let mut out = vec![[0.0f32; CH]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sy = edge_index(y, i, r, h, edge);
-                let src = &f[sy * w..(sy + 1) * w];
-                for (acc, sample) in row.iter_mut().zip(src) {
-                    for c in 0..CH {
-                        acc[c] += k * sample[c];
-                    }
+    let f = f.as_flattened();
+    let row_len = w * CH;
+    // With many taps, a strip of columns at a time.
+    let strip = ACROSS_BYTES / 4 / kernel.len().max(1);
+    let strip = strip.next_multiple_of(weigh::BLOCK).min(row_len);
+    // SAFETY: arrays of floats; every pixel is written.
+    unsafe {
+        blurred_rows(w, h, workers, |y0, chunk| {
+            let mut lines: Vec<&[f32]> = Vec::with_capacity(kernel.len());
+            for x in (0..row_len).step_by(strip) {
+                let n = strip.min(row_len - x);
+                let rows = chunk.as_flattened_mut().chunks_exact_mut(row_len);
+                for (dy, row) in rows.enumerate() {
+                    lines.clear();
+                    lines.extend((0..kernel.len()).map(|i| {
+                        let sy = edge_index(y0 + dy, i, r, h, edge);
+                        &f[sy * row_len + x..][..n]
+                    }));
+                    weigh_lines(&lines, kernel, &mut row[x..x + n]);
                 }
             }
-        }
-    });
-    out
+        })
+    }
 }
 
 /// Separable convolution of the `CH`-channel field `f`: horizontal with
@@ -353,52 +380,13 @@ pub fn blur_channels<const CH: usize>(
 
 /// `f` convolved with `kernel` along x (clamp to edge).
 pub fn blur_plane_h(f: &[f32], w: usize, h: usize, kernel: &[f32], workers: usize) -> Vec<f32> {
-    let r = kernel.len() / 2;
-    let mut out = vec![0.0f32; w * h];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    // Clamp-padded scratch row: pixel x, tap i reads padded[x + i], the
-    // same sample and the same tap order as the direct loop.
-    let idx: Vec<usize> = (0..w + 2 * r)
-        .map(|p| p.saturating_sub(r).min(w - 1))
-        .collect();
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        let mut padded = vec![0.0f32; w + 2 * r];
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &f[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (slot, &sx) in padded.iter_mut().zip(&idx) {
-                *slot = src[sx];
-            }
-            for (x, cell) in row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (&k, &v) in kernel.iter().zip(&padded[x..x + kernel.len()]) {
-                    acc += k * v;
-                }
-                *cell = acc;
-            }
-        }
-    });
-    out
+    blur_channels_h(f.as_chunks::<1>().0, w, h, kernel, Edge::Clamp, workers).into_flattened()
 }
 
-/// `f` convolved with `kernel` along y (clamp to edge). Rows accumulate
-/// tap by tap, so each pixel sees its taps in kernel order.
+/// `f` convolved with `kernel` along y (clamp to edge). Each pixel sees its
+/// taps in kernel order.
 pub fn blur_plane_v(f: &[f32], w: usize, h: usize, kernel: &[f32], workers: usize) -> Vec<f32> {
-    let r = kernel.len() / 2;
-    let mut out = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (i, &k) in kernel.iter().enumerate() {
-                let sy = (y + i).saturating_sub(r).min(h - 1);
-                for (acc, &v) in row.iter_mut().zip(&f[sy * w..(sy + 1) * w]) {
-                    *acc += k * v;
-                }
-            }
-        }
-    });
-    out
+    blur_channels_v(f.as_chunks::<1>().0, w, h, kernel, Edge::Clamp, workers).into_flattened()
 }
 
 /// Separable convolution of the scalar field `f` with `kernel` (clamp to
@@ -437,134 +425,6 @@ pub fn sample_bilinear<const CH: usize>(
         *o = top * (1.0 - fy) + bot * fy;
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Polar space (tracks 17/19): unwrap a frame around a centre into an
-// image whose rows are angle and columns are radius, blur along
-// either axis, and sample back.
-
-pub mod polar {
-    use super::{blur_channels_h, sample_bilinear, Edge};
-    use crate::parallel::for_each_row_chunk;
-
-    /// Angle samples for a polar image of `nr` radius columns: the
-    /// track's fixed count `n_theta`, thinned only when the polar
-    /// image would pass `cap` pixels. A zero radius gets one row.
-    pub fn theta_samples(nr: usize, n_theta: usize, cap: usize) -> usize {
-        if nr == 0 {
-            return 1;
-        }
-        n_theta.min(cap / nr).max(1)
-    }
-
-    /// Unwrap `f` around (`cx`, `cy`): row `j` is the angle
-    /// `j * 2 * PI / nt`, column `i` is the integer radius `i`,
-    /// sampled bilinearly with edge extension.
-    #[allow(clippy::too_many_arguments)]
-    pub fn to_polar<const CH: usize>(
-        f: &[[f32; CH]],
-        w: usize,
-        h: usize,
-        cx: f32,
-        cy: f32,
-        nr: usize,
-        nt: usize,
-        workers: usize,
-    ) -> Vec<[f32; CH]> {
-        // Deterministic trig (ae_detmath, no libm): a one-ulp platform
-        // difference in sin/cos must not be able to diverge the .aex
-        // from the preview.
-        let trig: Vec<(f32, f32)> = (0..nt)
-            .map(|j| {
-                let t = std::f64::consts::TAU * j as f64 / nt as f64;
-                let (s, c) = ae_detmath::sin_cos(t);
-                (c as f32, s as f32)
-            })
-            .collect();
-        let mut polar = vec![[0.0f32; CH]; nr * nt];
-        for_each_row_chunk(&mut polar, nr, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(nr).enumerate() {
-                let (cos, sin) = trig[y0 + dy];
-                for (i, px) in row.iter_mut().enumerate() {
-                    let r = i as f32;
-                    *px = sample_bilinear(f, w, h, cx + r * cos, cy + r * sin);
-                }
-            }
-        });
-        polar
-    }
-
-    /// `polar` convolved with `kernel` along the radius (each angle
-    /// row independently, reflected at the ends — scipy's default
-    /// mode). This smears light along the radius once mapped back.
-    pub fn blur_radius<const CH: usize>(
-        polar: &[[f32; CH]],
-        nr: usize,
-        nt: usize,
-        kernel: &[f32],
-        workers: usize,
-    ) -> Vec<[f32; CH]> {
-        blur_channels_h(polar, nr, nt, kernel, Edge::Reflect101, workers)
-    }
-
-    /// `polar` convolved with `kernel` along the angle (each radius
-    /// column independently, wrapping — the angle is a circle). This
-    /// smears light along the tangent once mapped back.
-    pub fn blur_theta<const CH: usize>(
-        polar: &[[f32; CH]],
-        nr: usize,
-        nt: usize,
-        kernel: &[f32],
-        workers: usize,
-    ) -> Vec<[f32; CH]> {
-        let r = kernel.len() / 2;
-        let mut out = vec![[0.0f32; CH]; nr * nt];
-        for_each_row_chunk(&mut out, nr, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(nr).enumerate() {
-                let t = y0 + dy;
-                for x in 0..nr {
-                    let mut acc = [0.0f32; CH];
-                    for (i, &k) in kernel.iter().enumerate() {
-                        let st = (t as isize + i as isize - r as isize).rem_euclid(nt as isize);
-                        let src = polar[st as usize * nr + x];
-                        for c in 0..CH {
-                            acc[c] += k * src[c];
-                        }
-                    }
-                    row[x] = acc;
-                }
-            }
-        });
-        out
-    }
-
-    /// Bilinear sample of a polar image at angle row `ft` (in
-    /// samples, wrapping) and radius `r` (in samples, clamped to the
-    /// sampled range) — the backward map.
-    pub fn sample_polar<const CH: usize>(
-        polar: &[[f32; CH]],
-        nr: usize,
-        nt: usize,
-        ft: f32,
-        r: f32,
-    ) -> [f32; CH] {
-        let floor_t = ft.floor();
-        let t0 = (floor_t as isize).rem_euclid(nt as isize) as usize;
-        let t1 = (t0 + 1) % nt;
-        let fr_t = ft - floor_t;
-        let r = r.clamp(0.0, (nr - 1) as f32);
-        let r0 = r.floor() as usize;
-        let r1 = (r0 + 1).min(nr - 1);
-        let fr_r = r - r0 as f32;
-        let mut out = [0.0f32; CH];
-        for (c, o) in out.iter_mut().enumerate() {
-            let top = polar[t0 * nr + r0][c] * (1.0 - fr_r) + polar[t0 * nr + r1][c] * fr_r;
-            let bot = polar[t1 * nr + r0][c] * (1.0 - fr_r) + polar[t1 * nr + r1][c] * fr_r;
-            *o = top * (1.0 - fr_t) + bot * fr_t;
-        }
-        out
-    }
 }
 
 #[cfg(test)]
