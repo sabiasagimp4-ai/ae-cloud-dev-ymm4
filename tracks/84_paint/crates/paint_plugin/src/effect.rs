@@ -112,6 +112,8 @@ mod blur;
 mod flow;
 #[path = "frame.rs"]
 mod frame;
+#[path = "ground.rs"]
+mod ground;
 #[path = "queue.rs"]
 mod queue;
 #[path = "raster.rs"]
@@ -121,14 +123,16 @@ mod relief;
 #[path = "segment.rs"]
 mod segment;
 #[cfg(target_arch = "x86_64")]
-#[path = "steps.rs"]
-mod steps;
+#[cfg(target_arch = "x86_64")]
+#[path = "smooth.rs"]
+mod smooth;
 #[path = "windows.rs"]
 mod windows;
 
 use axes::Framed;
-use blur::{blurred, Bands, Blur, SIDE};
+use blur::{blurred, Bands, Blur};
 use flow::{Flow, Swirl};
+use ground::Ground;
 use raster::Strokes;
 #[cfg(test)]
 use segment::segment;
@@ -716,35 +720,9 @@ impl Canvas {
         strokes.draw(&mut self.px, self.w, None, workers);
     }
 
-    /// For every strip of the ground's cells: whether something of them shows.
-    fn shows(&self, workers: usize) -> Vec<Vec<bool>> {
-        let h = self.px.len() / self.w;
-        par_map(self.w.div_ceil(SIDE), workers, |strip| {
-            let x = strip * SIDE;
-            let row = |y: usize| &self.px[y * self.w + x..][..SIDE.min(self.w - x)];
-            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
-            (0..h)
-                .step_by(SIDE)
-                .map(|y| (y..(y + SIDE).min(h)).any(bare))
-                .collect()
-        })
-    }
-
-    /// Puts the ground, a blurred picture, where nothing has been painted.
-    fn ground(&mut self, blurred: &Blur, workers: usize) {
-        let w = self.w;
-        let shows = self.shows(workers);
-        let wanted = |x: usize, y: usize| shows[x / SIDE][y / SIDE];
-        let px = blur::Shared(self.px.as_mut_ptr());
-        // SAFETY: every row of a cell comes once.
-        let row = |x: usize, y: usize| unsafe { px.part(y * w + x, SIDE.min(w - x)) };
-        blurred.packed(workers, wanted, |x, y, colours| {
-            for (p, c) in row(x, y).iter_mut().zip(colours) {
-                if *p == BARE {
-                    *p = *c;
-                }
-            }
-        });
+    /// Puts the ground where nothing has been painted.
+    fn ground(&mut self, ground: &Ground, workers: usize) {
+        ground.fill(&mut self.px, workers);
     }
 }
 
@@ -893,26 +871,28 @@ fn paint98(
     let scale = image_scale(w, h);
     let mut canvas = Canvas::bare(w, h, workers);
     let ground = gaussian_kernel((radii[0] * scale) as f32);
-    let src = Bands::new(src, w, h, workers);
-    canvas.ground(&Blur::new(&src, ground), workers);
+    let bands = Bands::new(src, w, h, workers);
+    // Only looked at where a stroke might start and where it shows at the end.
+    let ground = Ground::new(src, &bands, ground, workers);
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
     let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
     for &radius in radii {
         let rs = (radius * scale).max(2.0);
         // Only looked at where a stroke might start and along the strokes.
-        let ref_img = Blur::new(&src, gaussian_kernel((rs * 0.6) as f32));
+        let ref_img = Blur::new(&bands, gaussian_kernel((rs * 0.6) as f32));
         let grad = |x: usize, y: usize| gray_gradient(&ref_img, &gray_kernel, w, h, x, y);
         let step = ((rs * 0.9) as i64).max(3) as usize;
         let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
         let columns: Vec<usize> = (step / 2..w).step_by(step).collect();
         let refs = ref_img.grid(&columns, &rows, workers);
+        let painted = ground.grid(&canvas.px, &columns, &rows, workers);
         let seeds = par_map(rows.len(), workers, |k| {
             let y = rows[k];
             let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();
-            let refs = &refs[k * columns.len()..];
-            for (&x, &rp) in columns.iter().zip(refs) {
-                let c = unpack(canvas.px[y * w + x]);
+            let refs = refs.iter().zip(&painted).skip(k * columns.len());
+            for (&x, (&rp, &px)) in columns.iter().zip(refs) {
+                let c = unpack(px);
                 let err =
                     ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                 if err as f64 > thresh {
@@ -966,6 +946,7 @@ fn paint98(
         );
         canvas.draw(drawn, workers);
     }
+    canvas.ground(&ground, workers);
     (canvas, strokes)
 }
 
@@ -1176,7 +1157,8 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
     }
     canvas.draw(drawn, workers);
     let bands = Bands::new(src, w, h, workers);
-    let ground = Blur::new(&bands, gaussian_kernel((16.0 * scale) as f32));
+    let ground = gaussian_kernel((16.0 * scale) as f32);
+    let ground = Ground::new(src, &bands, ground, workers);
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1374,7 +1356,8 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
     }
     canvas.draw(drawn, workers);
     let bands = Bands::new(src, w, h, workers);
-    let ground = Blur::new(&bands, gaussian_kernel((7.0 * scale) as f32));
+    let ground = gaussian_kernel((7.0 * scale) as f32);
+    let ground = Ground::new(src, &bands, ground, workers);
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1496,7 +1479,8 @@ fn hays_essa_strokes(
     }
     canvas.draw(drawn, workers);
     let ground_sigma = if vangogh { 13.0 } else { 11.0 };
-    let ground = Blur::new(&bands, gaussian_kernel((ground_sigma * scale) as f32));
+    let ground = gaussian_kernel((ground_sigma * scale) as f32);
+    let ground = Ground::new(src, &bands, ground, workers);
     canvas.ground(&ground, workers);
     canvas.px
 }
