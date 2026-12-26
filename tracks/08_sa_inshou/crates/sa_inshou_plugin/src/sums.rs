@@ -265,7 +265,8 @@ fn sum_row<'a>(
     cur: &mut [Sum],
     above: impl Fn(usize) -> &'a Sum + Copy,
 ) {
-    let mut acc = [0; CHANNELS];
+    let mut acc: Sum = [0; CHANNELS];
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut x = 0;
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {

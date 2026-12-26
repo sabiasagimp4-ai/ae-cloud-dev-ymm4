@@ -140,6 +140,7 @@ impl Tile {
         };
         for y in 0..h {
             let (row, to) = (row(y), &mut self.picture[y * ACROSS..][..w.div_ceil(8)]);
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut done = 0;
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
