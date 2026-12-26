@@ -3328,9 +3328,50 @@ struct Post<'a> {
     dark: Option<TileMap>,
     curvature32: f32,
     cell32: f32,
+    /// The line noise's hashes, where that saves work.
+    lattice: Option<Lattice>,
     /// Allow the AVX2 build (false forces the baseline
     /// build; a test pins that both give the same pixels).
     simd: bool,
+}
+
+/// The hashes at the corners of every cell of the line
+/// noise on the frame: left, right, and the same below.
+struct Lattice {
+    /// Cells per row.
+    stride: usize,
+    cells: Vec<[f32; 4]>,
+}
+
+/// Cells up to which the hashes are worked out in advance.
+const LATTICE_MAX: usize = 3 << 20;
+
+impl Lattice {
+    /// `None` if the cells are too many.
+    fn new(w: usize, h: usize, cell: f32, workers: usize) -> Option<Self> {
+        // A position on the frame, divided, may round up.
+        let [stride, rows] = [w, h].map(|n| (n as f64 / cell as f64) as usize + 2);
+        (stride * rows <= LATTICE_MAX).then(|| {
+            let [cells] = new_planes(stride, rows, workers, |y, [out]| {
+                lattice_row(y as f32, out);
+            });
+            Self { stride, cells }
+        })
+    }
+}
+
+simd_rows! {
+    fn lattice_row(y: f32, out: &mut [[f32; 4]]) {
+        for (x, o) in out.iter_mut().enumerate() {
+            let x = x as f32;
+            *o = [
+                hash21(x, y),
+                hash21(x + 1.0, y),
+                hash21(x, y + 1.0),
+                hash21(x + 1.0, y + 1.0),
+            ];
+        }
+    }
 }
 
 /// The traces of a row's pixels, forward and backward:
@@ -3362,6 +3403,7 @@ impl<'a> Post<'a> {
         } else {
             Vec::new()
         };
+        let cell32 = s.line_grain.max(0.6) as f32;
         Self {
             s,
             fs,
@@ -3381,7 +3423,11 @@ impl<'a> Post<'a> {
             }),
             img32,
             curvature32: s.curvature as f32,
-            cell32: s.line_grain.max(0.6) as f32,
+            cell32,
+            lattice: dv
+                .line_on
+                .then(|| Lattice::new(w, h, cell32, workers))
+                .flatten(),
             simd,
         }
     }
@@ -4569,94 +4615,122 @@ mod avx2 {
         sub(v, _mm256_floor_ps(v))
     }
 
-    /// `value_noise`
+    /// `value_noise` between the corners of a cell.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn value_noise(x: __m256, y: __m256) -> __m256 {
+    fn blend(corners: [__m256; 4], ux: __m256, uy: __m256) -> __m256 {
+        let [a, b, c, d] = corners;
+        let v = add(add(a, mul(sub(b, a), ux)), mul(sub(c, a), uy));
+        add(v, mul(mul(add(sub(sub(a, b), c), d), ux), uy))
+    }
+
+    /// `hash21` at the four corners of a cell, whose hashes
+    /// share their first halves.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn corners(ix: __m256, iy: __m256) -> [__m256; 4] {
         let one = ps(1.0);
-        let (ix, iy) = (_mm256_floor_ps(x), _mm256_floor_ps(y));
-        let (fx, fy) = (sub(x, ix), sub(y, iy));
-        let smooth = |f| mul(mul(f, f), sub(ps(3.0), mul(ps(2.0), f)));
-        let (ux, uy) = (smooth(fx), smooth(fy));
-        // hash21 at the four corners shares its first half.
-        let column = |v| {
-            let v = frac(mul(v, ps(0.1031)));
+        let half = |v, k| {
+            let v = frac(mul(v, k));
             (v, add(v, ps(33.33)))
         };
-        let line = |v| {
-            let v = frac(mul(v, ps(0.1030)));
-            (v, add(v, ps(33.33)))
-        };
-        let (x0, x1) = (column(ix), column(add(ix, one)));
-        let (y0, y1) = (line(iy), line(add(iy, one)));
+        let (x0, x1) = (half(ix, ps(0.1031)), half(add(ix, one), ps(0.1031)));
+        let (y0, y1) = (half(iy, ps(0.1030)), half(add(iy, one), ps(0.1030)));
         let hash = |(x, xs): (__m256, __m256), (y, ys): (__m256, __m256)| {
             let d = add(mul(x, ys), mul(y, xs));
             let (x, y) = (add(x, d), add(y, d));
             frac(mul(add(x, y), x))
         };
-        let (a, b, c, d) = (hash(x0, y0), hash(x1, y0), hash(x0, y1), hash(x1, y1));
-        let v = add(add(a, mul(sub(b, a), ux)), mul(sub(c, a), uy));
-        add(v, mul(mul(add(sub(sub(a, b), c), d), ux), uy))
+        [hash(x0, y0), hash(x1, y0), hash(x0, y1), hash(x1, y1)]
     }
 
     /// `pow07_walk32`
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn pow07(x: __m256) -> __m256 {
+    fn pow07<const N: usize>(x: [__m256; N]) -> [__m256; N] {
         let one = ps(1.0);
-        let bits = _mm256_castps_si256(_mm256_max_ps(x, ps(1e-20)));
-        let e = _mm256_cvtepi32_ps(_mm256_sub_epi32(
-            _mm256_srai_epi32::<23>(bits),
-            _mm256_set1_epi32(127),
-        ));
-        let m = _mm256_or_si256(
-            _mm256_and_si256(bits, _mm256_set1_epi32(0x007f_ffff)),
-            _mm256_set1_epi32(0x3f80_0000),
-        );
-        let m = _mm256_castsi256_ps(m);
-        let big = _mm256_cmp_ps::<_CMP_GT_OQ>(m, ps(std::f32::consts::SQRT_2));
-        let m = _mm256_blendv_ps(m, mul(m, ps(0.5)), big);
-        let e = add(e, _mm256_and_ps(big, one));
-        let sr = _mm256_div_ps(sub(m, one), add(m, one));
-        let s2 = mul(sr, sr);
-        let mut p = ps(1.0 / 9.0);
+        let zero = [_mm256_setzero_ps(); N];
+        let (mut e, mut sr, mut s2) = (zero, zero, zero);
+        for i in 0..N {
+            let bits = _mm256_castps_si256(_mm256_max_ps(x[i], ps(1e-20)));
+            let m = _mm256_or_si256(
+                _mm256_and_si256(bits, _mm256_set1_epi32(0x007f_ffff)),
+                _mm256_set1_epi32(0x3f80_0000),
+            );
+            let m = _mm256_castsi256_ps(m);
+            let big = _mm256_cmp_ps::<_CMP_GT_OQ>(m, ps(std::f32::consts::SQRT_2));
+            // Half of it there: one less in the exponent.
+            let less = _mm256_and_si256(_mm256_castps_si256(big), _mm256_set1_epi32(1 << 23));
+            let m = _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_castps_si256(m), less));
+            let exponent = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                _mm256_srai_epi32::<23>(bits),
+                _mm256_set1_epi32(127),
+            ));
+            e[i] = add(exponent, _mm256_and_ps(big, one));
+            sr[i] = _mm256_div_ps(sub(m, one), add(m, one));
+        }
+        for i in 0..N {
+            s2[i] = mul(sr[i], sr[i]);
+        }
+        let mut p = [ps(1.0 / 9.0); N];
         for c in [1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
-            p = add(ps(c), mul(s2, p));
+            for i in 0..N {
+                p[i] = add(ps(c), mul(s2[i], p[i]));
+            }
         }
-        let ln_m = mul(mul(ps(2.0), sr), p);
         let (hi, lo) = (ps(0.693_145_75), ps(1.428_606_8e-6));
-        let y = mul(ps(0.7), add(mul(e, hi), add(mul(e, lo), ln_m)));
-        let n = _mm256_floor_ps(add(mul(y, ps(std::f32::consts::LOG2_E)), ps(0.5)));
-        let r = sub(sub(y, mul(n, hi)), mul(n, lo));
-        let mut p = ps(1.0 / 720.0);
-        for c in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
-            p = add(ps(c), mul(r, p));
+        let (mut n, mut r) = (zero, zero);
+        for i in 0..N {
+            let ln_m = mul(mul(ps(2.0), sr[i]), p[i]);
+            let y = mul(ps(0.7), add(mul(e[i], hi), add(mul(e[i], lo), ln_m)));
+            n[i] = _mm256_floor_ps(add(mul(y, ps(std::f32::consts::LOG2_E)), ps(0.5)));
+            r[i] = sub(sub(y, mul(n[i], hi)), mul(n[i], lo));
         }
-        let scale = _mm256_slli_epi32::<23>(_mm256_add_epi32(
-            _mm256_cvttps_epi32(n),
-            _mm256_set1_epi32(127),
-        ));
-        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(x, _mm256_setzero_ps());
-        _mm256_and_ps(mul(p, _mm256_castsi256_ps(scale)), some)
+        let mut p = [ps(1.0 / 720.0); N];
+        for c in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+            for i in 0..N {
+                p[i] = add(ps(c), mul(r[i], p[i]));
+            }
+        }
+        for i in 0..N {
+            let scale = _mm256_slli_epi32::<23>(_mm256_add_epi32(
+                _mm256_cvttps_epi32(n[i]),
+                _mm256_set1_epi32(127),
+            ));
+            let some = _mm256_cmp_ps::<_CMP_GT_OQ>(x[i], _mm256_setzero_ps());
+            p[i] = _mm256_and_ps(mul(p[i], _mm256_castsi256_ps(scale)), some);
+        }
+        p
     }
 
     /// `line_noise32` for a herd, in parts for the same
     /// reason as the steps.
-    struct Noise {
+    struct Noise<'a> {
         /// Half a cell: the positions are halved already.
         cell: f32,
-        /// phi_n^0.7
-        seed: [__m256; GROUPS],
+        lattice: Option<&'a Lattice>,
+        /// phi_n
+        phi: [__m256; GROUPS],
+        /// The cells, and the smoothed way into them.
+        ix: [__m256; GROUPS],
+        iy: [__m256; GROUPS],
+        ux: [__m256; GROUPS],
+        uy: [__m256; GROUPS],
         value: [__m256; GROUPS],
     }
 
-    impl Noise {
+    impl<'a> Noise<'a> {
         #[target_feature(enable = "avx2")]
-        fn new(cell: f32) -> Self {
+        fn new(cell: f32, lattice: Option<&'a Lattice>) -> Self {
             let zero = [_mm256_setzero_ps(); GROUPS];
             Self {
                 cell: 0.5 * cell,
-                seed: zero,
+                lattice,
+                phi: zero,
+                ix: zero,
+                iy: zero,
+                ux: zero,
+                uy: zero,
                 value: zero,
             }
         }
@@ -4664,32 +4738,109 @@ mod avx2 {
         /// Adds the weighted noise at the herd to `acc`.
         ///
         /// # Safety
-        /// As for `fetch_phi`.
+        /// As for `fetch_phi`; `inside` promises that the
+        /// herd is on the frame.
         #[target_feature(enable = "avx2")]
         unsafe fn sample(
             &mut self,
             herd: &Herd,
+            inside: bool,
             phi: *const f32,
             weight: f32,
             acc: &mut [__m256; GROUPS],
         ) {
-            for (seed, taps) in self.seed.iter_mut().zip(&herd.taps) {
-                *seed = pow07(unit(fetch_phi(phi, taps)));
+            self.fetch(herd, phi);
+            self.split(herd);
+            match self.lattice {
+                Some(lattice) if inside => self.look_up(lattice),
+                _ => {
+                    for g in 0..GROUPS {
+                        let at = corners(self.ix[g], self.iy[g]);
+                        self.value[g] = blend(at, self.ux[g], self.uy[g]);
+                    }
+                }
             }
+            self.mix(weight, acc);
+        }
+
+        /// phi_n at the taps.
+        ///
+        /// # Safety
+        /// As for `fetch_phi`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn fetch(&mut self, herd: &Herd, phi: *const f32) {
+            for (phi8, taps) in self.phi.iter_mut().zip(&herd.taps) {
+                *phi8 = unit(fetch_phi(phi, taps));
+            }
+        }
+
+        /// The cells the walks are in.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn split(&mut self, herd: &Herd) {
             let cell = ps(self.cell);
-            for (value, walk) in self.value.iter_mut().zip(&herd.walks) {
-                let at = |v: &Wide| _mm256_div_ps(narrow(v), cell);
-                *value = value_noise(at(&walk.x), at(&walk.y));
+            for (g, walk) in herd.walks.iter().enumerate() {
+                let split = |v: &Wide| {
+                    let v = _mm256_div_ps(narrow(v), cell);
+                    let floor = _mm256_floor_ps(v);
+                    let f = sub(v, floor);
+                    (floor, mul(mul(f, f), sub(ps(3.0), mul(ps(2.0), f))))
+                };
+                (self.ix[g], self.ux[g]) = split(&walk.x);
+                (self.iy[g], self.uy[g]) = split(&walk.y);
             }
+        }
+
+        /// The values and phi to the noise, weighted.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn mix(&self, weight: f32, acc: &mut [__m256; GROUPS]) {
             const EDGE: f32 = SEED_EDGE as f32;
-            for g in 0..GROUPS {
-                let z = _mm256_div_ps(sub(self.value[g], ps(0.5)), ps(0.19));
-                let k = add(
-                    ps(1.0 - EDGE),
-                    mul(ps(EDGE), add(ps(0.25), mul(ps(0.75), self.seed[g]))),
-                );
-                let n = add(mul(mul(z, k), ps(0.5)), ps(0.5));
-                acc[g] = add(acc[g], mul(n, ps(weight)));
+            const N: usize = 8;
+            for g in (0..GROUPS).step_by(N) {
+                let seed = pow07::<N>(std::array::from_fn(|i| self.phi[g + i]));
+                for (g, seed) in (g..).zip(seed) {
+                    let z = _mm256_div_ps(sub(self.value[g], ps(0.5)), ps(0.19));
+                    let k = add(
+                        ps(1.0 - EDGE),
+                        mul(ps(EDGE), add(ps(0.25), mul(ps(0.75), seed))),
+                    );
+                    let n = add(mul(mul(z, k), ps(0.5)), ps(0.5));
+                    acc[g] = add(acc[g], mul(n, ps(weight)));
+                }
+            }
+        }
+
+        /// The noise values from hashes worked out before.
+        ///
+        /// # Safety
+        /// The cells must be on the lattice.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn look_up(&mut self, lattice: &Lattice) {
+            // From 2^22 on the mantissa counts halves: twice
+            // the index, times 8 the bytes.
+            const BASE: f32 = 4_194_304.0;
+            const { assert!(LATTICE_MAX < BASE as usize) };
+            let cells = lattice
+                .cells
+                .as_ptr()
+                .cast::<f32>()
+                .wrapping_byte_sub(8 * BASE.to_bits() as usize);
+            let stride = ps(lattice.stride as f32);
+            let mut at = [[0u32; 8]; GROUPS];
+            for (g, at) in at.iter_mut().enumerate() {
+                let i = add(add(mul(self.iy[g], stride), self.ix[g]), ps(BASE));
+                _mm256_storeu_ps(at.as_mut_ptr().cast(), i);
+            }
+            for (g, at) in at.iter().enumerate() {
+                let two = |j: usize| {
+                    let cell = |l: usize| _mm_loadu_ps(cells.wrapping_byte_add(8 * at[l] as usize));
+                    _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(cell(j)), cell(j + 4))
+                };
+                let at = transpose([two(0), two(1), two(2), two(3)]);
+                self.value[g] = blend(at, self.ux[g], self.uy[g]);
             }
         }
     }
@@ -4879,7 +5030,7 @@ mod avx2 {
         let field = Texture::new(&fs.w32, fs.fw, fs.fh);
         assert!(fs.phi32.len() == fs.w32.len());
         let mut herd = both_ways(from, blocks);
-        let mut noise = Noise::new(post.cell32);
+        let mut noise = Noise::new(post.cell32, post.lattice.as_ref());
         let mut pace = Pace::new(spec.hstep, post.curvature32);
         let c = pace.constants;
         let mut acc = [_mm256_setzero_ps(); GROUPS];
@@ -4897,7 +5048,7 @@ mod avx2 {
             let weight = if i == 0 { 1.0 } else { spec.weights[i - 1] };
             // SAFETY: the taps are the field's, and the two
             // textures are the same size.
-            unsafe { noise.sample(&herd, rebased(&fs.phi32), weight, &mut acc) };
+            unsafe { noise.sample(&herd, inside, rebased(&fs.phi32), weight, &mut acc) };
             if i < spec.steps {
                 herd.read(&field);
                 herd.turn(&pace);
