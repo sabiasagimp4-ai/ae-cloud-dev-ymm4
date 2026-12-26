@@ -1,7 +1,9 @@
 //! The ground of a painting: a blurred picture in steps of 1/255, made only
 //! where it shows.
 
-use super::blur::{each, Bands, Blur, Shared, ROW, SIDE};
+#[cfg(target_arch = "x86_64")]
+use super::blur::{each, ROW};
+use super::blur::{Bands, Blur, Shared, SIDE};
 #[cfg(target_arch = "x86_64")]
 use super::smooth::{Open, Smooth};
 use super::{pack, Rgb, BARE};
