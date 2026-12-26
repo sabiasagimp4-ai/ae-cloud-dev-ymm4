@@ -2360,9 +2360,24 @@ mod tests {
         build_fields(dark, kernels::fast(), 3)
     }
 
+    /// scipy's `gaussian_filter`: along the rows, then along the columns.
+    fn blurred(field: &[f64], w: usize, h: usize, kernel: &[f64]) -> Vec<f64> {
+        let r = (kernel.len() / 2) as isize;
+        let filter = |field: &[f64], [dx, dy]: [isize; 2]| -> Vec<f64> {
+            let at = |i: usize| {
+                let (x, y) = ((i % w) as isize, (i / w) as isize);
+                kernel.iter().zip(-r..).fold(0.0, |sum, (weight, d)| {
+                    let (x, y) = (reflect_index(x + d * dx, w), reflect_index(y + d * dy, h));
+                    sum + weight * field[y * w + x]
+                })
+            };
+            (0..w * h).map(at).collect()
+        };
+        filter(&filter(field, [1, 0]), [0, 1])
+    }
+
     #[test]
     fn fields_are_the_decimated_and_blurred_darkness() {
-        use ae_plugin_kit::imaging::blur_reflected_f64;
         for (w, h) in SIZES {
             let img = scene(w, h);
             let row: Vec<f64> = img
@@ -2370,14 +2385,14 @@ mod tests {
                 .iter()
                 .map(|p| darkness([p[0] as f64, p[1] as f64, p[2] as f64]))
                 .collect();
-            let full = blur_reflected_f64(&row, w, h, &gaussian_kernel::<9>(1.0));
+            let full = blurred(&row, w, h, &gaussian_kernel::<9>(1.0));
             let f = fields(&img);
             let (ds_x, ds_y) = (axis_ds(w), axis_ds(h));
             for (i, v) in f.dark.iter().enumerate() {
                 let at = i / f.fw * ds_y * w + i % f.fw * ds_x;
                 assert_eq!(*v, full[at].clamp(0.0, 1.0), "{w}x{h} {i}");
             }
-            let resid = blur_reflected_f64(&f.dark, f.fw, f.fh, &gaussian_kernel::<7>(0.8));
+            let resid = blurred(&f.dark, f.fw, f.fh, &gaussian_kernel::<7>(0.8));
             assert_eq!(f.resid, resid, "{w}x{h}");
         }
     }
