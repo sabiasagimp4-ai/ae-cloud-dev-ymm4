@@ -245,7 +245,7 @@ fn gaussian_kernel<const N: usize>(sigma: f64) -> [f64; N] {
 /// Bilinear sample of an `w` x `h` field at `(y, x)` in pixel-index
 /// coordinates (scipy `map_coordinates` order 1, mode 'nearest':
 /// coordinates clamp to the border).
-fn sample_bilinear(field: impl Fn(usize) -> f64, w: usize, h: usize, y: f64, x: f64) -> f64 {
+fn sample_bilinear(mut field: impl FnMut(usize) -> f64, w: usize, h: usize, y: f64, x: f64) -> f64 {
     let cy = y.clamp(0.0, (h - 1) as f64);
     let cx = x.clamp(0.0, (w - 1) as f64);
     let y0 = cy.floor() as usize;
@@ -312,18 +312,18 @@ fn darkness(p: [f64; 3]) -> f64 {
 
 /// The rows that a vertical filter of `N` taps needs, kept while the filter
 /// goes down the field.
-struct Rows<const N: usize> {
+struct Rows<const N: usize, T = f64> {
     len: usize,
-    rows: Vec<f64>,
+    rows: Vec<T>,
     /// The number of the row in each slot.
     held: [usize; N],
 }
 
-impl<const N: usize> Rows<N> {
+impl<const N: usize, T: Copy + Default> Rows<N, T> {
     fn new(len: usize) -> Self {
         Self {
             len,
-            rows: vec![0.0; N * len],
+            rows: vec![T::default(); N * len],
             held: [usize::MAX; N],
         }
     }
@@ -331,12 +331,7 @@ impl<const N: usize> Rows<N> {
     /// The rows around row `y` of `h`, reflected at the border. `make`
     /// computes a row that is not there yet. The rows of one window follow
     /// each other, so no two of them share a slot.
-    fn around(
-        &mut self,
-        y: usize,
-        h: usize,
-        mut make: impl FnMut(usize, &mut [f64]),
-    ) -> [&[f64]; N] {
+    fn around(&mut self, y: usize, h: usize, mut make: impl FnMut(usize, &mut [T])) -> [&[T]; N] {
         let window: [usize; N] =
             std::array::from_fn(|tap| reflect_index((y + tap) as isize - (N / 2) as isize, h));
         for y in window {
@@ -478,23 +473,31 @@ struct Fields {
     /// which heading is the best. It has a row and a value more, which the
     /// bilinear samples at the border read and weight with 0.
     near: Vec<f32>,
-    /// The structure tensor's contour axis (radians, modulo pi) and
-    /// coherence; empty if Directionality is 0.
-    grain: Vec<[f64; 2]>,
+    /// The darkness before its blur, and the weights that smooth its
+    /// structure tensor: what the exact axes come from.
+    dark: Vec<f64>,
+    wide: [f64; 17],
+    /// The contour axis (radians, less a quarter turn) and the coherence in
+    /// single precision, for the same scores: the axis is NaN where it is
+    /// not precise enough, until a line comes there. It is the less precise
+    /// the lower the coherence is, except where that has a sign: there both
+    /// are the rounded exact ones. Empty if Directionality is 0 or without
+    /// the fast kernels, which alone use it.
+    grain: Vec<[f32; 2]>,
     /// The tiles that can seed a line.
     peaks: Vec<Peak>,
 }
 
 /// The peak of the tile that has the field pixel `index`.
-fn peak(resid: &[f64], fw: usize, index: usize) -> Peak {
+fn peak(resid: &[f64], near: &[f32], fw: usize, index: usize) -> Peak {
     let (x0, y0) = (index % fw / TILE * TILE, index / fw / TILE * TILE);
-    let rows = &resid[y0 * fw..];
-    let rows = &rows[..rows.len().min(TILE * fw)];
-    let (value, at) = kernels::peak(rows, fw, x0, (fw - x0).min(TILE));
+    let rows = y0 * fw..resid.len().min((y0 + TILE) * fw);
+    let (resid, near) = (&resid[rows.clone()], &near[rows]);
+    let (value, at) = kernels::peak(resid, near, fw, x0, (fw - x0).min(TILE));
     (value.to_bits(), Reverse((y0 * fw + at) as u32))
 }
 
-fn build_fields(dark: &Dark, with_grain: bool, workers: usize) -> Fields {
+fn build_fields(dark: Dark, with_grain: bool, workers: usize) -> Fields {
     let (fw, fh) = (dark.fw, dark.fh);
     let soft: [f64; 7] = gaussian_kernel(RESID_BLUR_SIGMA);
     let wide: [f64; 17] = gaussian_kernel(TENSOR_SIGMA);
@@ -504,6 +507,7 @@ fn build_fields(dark: &Dark, with_grain: bool, workers: usize) -> Fields {
     let mut near = Vec::with_capacity(fw * fh + fw + 1);
     let grain_len = if with_grain { fw * fh } else { 0 };
     let mut grain = Vec::with_capacity(grain_len);
+    let narrow = std::array::from_fn(|i| wide[8 + i] as f32);
     let block = fh.div_ceil(workers).next_multiple_of(TILE) * fw;
     let mut grains = grain.spare_capacity_mut()[..grain_len].chunks_mut(block);
     let blocks: Vec<_> = resid.spare_capacity_mut()[..fw * fh]
@@ -517,13 +521,15 @@ fn build_fields(dark: &Dark, with_grain: bool, workers: usize) -> Fields {
         let (resid, near, mut grain): (
             &mut [MaybeUninit<f64>],
             &mut [MaybeUninit<f32>],
-            Option<&mut [MaybeUninit<[f64; 2]>]>,
+            Option<&mut [MaybeUninit<[f32; 2]>]>,
         ) = taken.expect("each block is taken once");
         let mut padded = Padded::<7>::new(fw);
         let mut across = Rows::<7>::new(fw);
-        let mut products = [0; 3].map(|_| Padded::<17>::new(fw));
-        let mut tensor = Rows::<17>::new(if with_grain { 3 * fw } else { 0 });
-        let mut sums = vec![0.0; if with_grain { 3 * fw } else { 0 }];
+        let (n, padded_n) = if with_grain { (fw, fw + 16) } else { (0, 0) };
+        let mut products = [0; 3].map(|_| vec![0.0f32; padded_n]);
+        let mut tensor = Rows::<17, f32>::new(3 * n);
+        let mut sums = vec![0.0f32; 3 * n];
+        let mut faint = false;
         for y in 0..resid.len() / fw {
             let window = across.around(y0 + y, fh, |y, to| {
                 padded.row().copy_from_slice(line(y));
@@ -538,28 +544,40 @@ fn build_fields(dark: &Dark, with_grain: bool, workers: usize) -> Fields {
             // Structure tensor of the (unblurred) field.
             let window = tensor.around(y0 + y, fh, |y, to| {
                 let [xx, xy, yy] = &mut products;
-                let (up, down) = (line(y.max(1) - 1), line((y + 1).min(fh - 1)));
-                let part = if 0 < y && y + 1 < fh { 2.0 } else { 1.0 };
-                gradient_products(line(y), up, down, part, [xx.row(), xy.row(), yy.row()]);
+                let inner = [xx, xy, yy].map(|v| &mut v[8..8 + fw]);
+                faint |= products_of(rows_around(&dark.values, fw, fh, y), inner);
                 for (to, p) in to.chunks_exact_mut(fw).zip(&mut products) {
-                    kernels::blur_across(p.reflected(), &wide, to);
+                    for i in 0..8 {
+                        p[i] = p[8 + reflect_index(i as isize - 8, fw)];
+                        p[8 + fw + i] = p[8 + reflect_index((fw + i) as isize, fw)];
+                    }
+                    let p = &p[..];
+                    kernels::blur_near(std::array::from_fn(|tap| &p[tap..]), &narrow, to);
                 }
             });
-            kernels::blur_down(&window, &wide, &mut sums);
+            kernels::blur_near(window, &narrow, &mut sums);
             let (xx, rest) = sums.split_at(fw);
             let (xy, yy) = rest.split_at(fw);
             let grain = &mut grain[y * fw..][..fw];
-            grain.fill(MaybeUninit::new([0.0; 2]));
+            // Without a value, the axis comes from the exact tensor.
+            grain.fill(MaybeUninit::new([f32::NAN, 0.0]));
             // SAFETY: just initialized.
-            let grain = unsafe { &mut *(grain as *mut [MaybeUninit<[f64; 2]>] as *mut [[f64; 2]]) };
-            kernels::orient(xx, xy, yy, grain);
+            let grain = unsafe { &mut *(grain as *mut [MaybeUninit<[f32; 2]>] as *mut [[f32; 2]]) };
+            if !faint {
+                kernels::orient(xx, xy, yy, grain);
+            }
         }
         // SAFETY: the loop has written every row.
-        let resid = unsafe { &*(resid as *const [MaybeUninit<f64>] as *const [f64]) };
+        let (resid, near) = unsafe {
+            (
+                &*(resid as *const [MaybeUninit<f64>] as *const [f64]),
+                &*(near as *const [MaybeUninit<f32>] as *const [f32]),
+            )
+        };
         let mut peaks = Vec::new();
         for y in (0..resid.len() / fw).step_by(TILE) {
             for x in (0..fw).step_by(TILE) {
-                let (value, Reverse(at)) = peak(resid, fw, y * fw + x);
+                let (value, Reverse(at)) = peak(resid, near, fw, y * fw + x);
                 if f64::from_bits(value) >= START_THRESH {
                     peaks.push((value, Reverse(at + (y0 * fw) as u32)));
                 }
@@ -580,29 +598,114 @@ fn build_fields(dark: &Dark, with_grain: bool, workers: usize) -> Fields {
         fh,
         resid,
         near,
+        dark: dark.values,
+        wide,
         grain,
         peaks: peaks.concat(),
     }
 }
 
-/// The products gx * gx, gx * gy and gy * gy of the gradient (numpy's: central
-/// differences inside, one-sided at the borders) of a row, given the rows
-/// `up` and `down` of it that are `part` rows apart.
-fn gradient_products(row: &[f64], up: &[f64], down: &[f64], part: f64, out: [&mut [f64]; 3]) {
+/// A row of the field, and its neighbours above and below with their distance
+/// in rows: less than 2 at the borders, whose rows are their own neighbours.
+type Around<'a> = ([&'a [f64]; 3], f64);
+
+fn rows_around(field: &[f64], fw: usize, fh: usize, y: usize) -> Around<'_> {
+    let row = |y: usize| &field[y * fw..][..fw];
+    let part = if 0 < y && y + 1 < fh { 2.0 } else { 1.0 };
+    ([row(y.max(1) - 1), row(y), row((y + 1).min(fh - 1))], part)
+}
+
+/// The gradient (x, y) at column `x` with numpy's semantics: central
+/// differences inside, one-sided at the borders.
+#[inline(always)]
+fn gradient(([up, row, down], part): Around, x: usize) -> [f64; 2] {
     let n = row.len();
-    let mut set = |x: usize, gx: f64| {
-        // A one-sided difference is not divided; by 1 changes nothing.
-        let gy = (down[x] - up[x]) / part;
+    let gx = if n == 1 {
+        0.0
+    } else if x == 0 {
+        row[1] - row[0]
+    } else if x == n - 1 {
+        row[x] - row[x - 1]
+    } else {
+        (row[x + 1] - row[x - 1]) / 2.0
+    };
+    // A one-sided difference is not divided; by 1 changes nothing.
+    [gx, (down[x] - up[x]) / part]
+}
+
+/// What the gradients are multiplied by before their products are taken in
+/// single precision, a power of 2: then even the smallest ones that come from
+/// rounded darknesses do not underflow.
+const ENLARGED: f64 = (1u64 << 60) as f64;
+
+/// Enlarged gradients below this, except 0, would lose precision.
+const FAINT: f32 = 1.0 / (1u64 << 40) as f32;
+
+/// The products gx * gx, gx * gy and gy * gy of the enlarged gradient of a
+/// row. Returns whether one of the gradients was too small for them.
+fn products_of(around: Around, out: [&mut [f32]; 3]) -> bool {
+    let n = around.0[1].len();
+    let mut faint = false;
+    for x in [0, n - 1] {
+        let [gx, gy] = gradient(around, x).map(|g| (g * ENLARGED) as f32);
+        faint |= [gx, gy].iter().any(|g| *g != 0.0 && g.abs() < FAINT);
         out[0][x] = gx * gx;
         out[1][x] = gx * gy;
         out[2][x] = gy * gy;
-    };
-    if n == 1 {
-        return set(0, 0.0);
     }
-    set(0, row[1] - row[0]);
-    set(n - 1, row[n - 1] - row[n - 2]);
-    kernels::gradient_products(row, up, down, part, out);
+    faint | kernels::products(around, out)
+}
+
+/// The products of the gradient at the 17 columns around `x`, added up with
+/// the weights in their order.
+#[inline(always)]
+fn smoothed_products(around: Around, weights: &[f64; 17], x: usize) -> [f64; 3] {
+    let ([up, row, down], part) = around;
+    let fw = row.len();
+    let mut terms = [[0.0f64; 17]; 3];
+    if 9 <= x && x + 9 < fw {
+        let at = |row: &[f64], x: usize| -> [f64; 17] { row[x - 8..x + 9].try_into().unwrap() };
+        let (before, after) = (at(row, x - 1), at(row, x + 1));
+        let (up, down) = (at(up, x), at(down, x));
+        // The same as a division by 1 or 2.
+        let share = 1.0 / part;
+        for i in 0..17 {
+            let gx = (after[i] - before[i]) * 0.5;
+            let gy = (down[i] - up[i]) * share;
+            terms[0][i] = weights[i] * (gx * gx);
+            terms[1][i] = weights[i] * (gx * gy);
+            terms[2][i] = weights[i] * (gy * gy);
+        }
+    } else {
+        for i in 0..17 {
+            let [gx, gy] = gradient(around, reflect_index((x + i) as isize - 8, fw));
+            terms[0][i] = weights[i] * (gx * gx);
+            terms[1][i] = weights[i] * (gx * gy);
+            terms[2][i] = weights[i] * (gy * gy);
+        }
+    }
+    let mut sums = [0.0f64; 3];
+    for i in 0..17 {
+        for (sum, terms) in sums.iter_mut().zip(&terms) {
+            *sum += terms[i];
+        }
+    }
+    sums
+}
+
+/// The contour axis (radians, modulo pi, the lowest-variance one) and the
+/// coherence of a structure tensor.
+fn orient([xx, xy, yy]: [f64; 3]) -> [f64; 2] {
+    let theta = 0.5 * ae_detmath::atan2(2.0 * xy, xx - yy);
+    let trace = xx + yy;
+    let d = xx - yy;
+    let spread = (d * d + 4.0 * xy * xy).max(0.0).sqrt();
+    let coherence = if trace > 1e-12 {
+        (spread / (trace + 1e-12)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [theta + std::f64::consts::FRAC_PI_2, coherence]
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +814,7 @@ impl Fields {
     /// Probe score of the heading with the given sine and cosine from `pos`
     /// (y, x): the weighted residual sampled at the three probe distances
     /// ahead.
+    #[inline(always)]
     fn probe(&self, pos: [f64; 2], [sin, cos]: [f64; 2]) -> f64 {
         let mut s = 0.0f64;
         for k in 0..3 {
@@ -721,24 +825,59 @@ impl Fields {
         s
     }
 
-    /// The contour axis and the coherence at `pos`.
-    fn grain_at(&self, pos: [f64; 2]) -> [f64; 2] {
-        if self.grain.is_empty() {
-            return [0.0; 2];
+    /// The contour axis and the coherence of the pixel, from the products of
+    /// the gradients around it: smoothed along each row, then down.
+    #[inline(always)]
+    fn grain_of(&self, y: usize, x: usize) -> [f64; 2] {
+        let (fw, fh) = (self.fw, self.fh);
+        let mut sums = [0.0f64; 3];
+        for (i, down) in self.wide.iter().enumerate() {
+            let around = rows_around(&self.dark, fw, fh, reflect_index((y + i) as isize - 8, fh));
+            let row = smoothed_products(around, &self.wide, x);
+            for (sum, v) in sums.iter_mut().zip(row) {
+                *sum += down * v;
+            }
         }
-        [0, 1].map(|c| sample_bilinear(|i| self.grain[i][c], self.fw, self.fh, pos[0], pos[1]))
+        orient(sums)
+    }
+
+    /// The contour axis and the coherence at `pos`.
+    #[inline(always)]
+    fn grain_at(&self, pos: [f64; 2]) -> [f64; 2] {
+        let mut taken = [[0.0; 2]; 4];
+        let mut n = 0;
+        // The four pixels around, in the order that `sample_bilinear` has.
+        let mut take = |i: usize| {
+            taken[n] = self.grain_of(i / self.fw, i % self.fw);
+            n += 1;
+            0.0
+        };
+        sample_bilinear(&mut take, self.fw, self.fh, pos[0], pos[1]);
+        [0, 1].map(|c| {
+            let mut i = 0;
+            let next = |_| {
+                i += 1;
+                taken[i - 1][c]
+            };
+            sample_bilinear(next, self.fw, self.fh, pos[0], pos[1])
+        })
     }
 
     /// The best one of the `lanes` of the fan around `heading`, or none if
     /// it is not good enough.
+    #[inline(always)]
     fn best<const N: usize>(
         &self,
         fan: &Fan<N>,
         lanes: impl Iterator<Item = usize>,
         pos: [f64; 2],
         heading: f64,
-        [axis, coherence]: [f64; 2],
     ) -> Option<usize> {
+        let [axis, coherence] = if fan.aligned > 0.0 {
+            self.grain_at(pos)
+        } else {
+            [0.0; 2]
+        };
         let along = ae_detmath::sin_cos(axis);
         let (mut best, mut at) = (-1.0e9f64, None);
         for i in lanes {
@@ -774,17 +913,6 @@ impl Fields {
                 *v = 0.0;
             }
             self.near[y * self.fw + x] = *v as f32;
-        }
-    }
-
-    /// Erase one stamp centred at the field pixel `middle`, clamping the
-    /// result at 0 immediately (the prototype's speck / failed-seed path,
-    /// `np.maximum(resid - erase * w, 0)`).
-    fn erase_stamp(&mut self, middle: [i64; 2], stamp: &[(i64, i64, f64)], dirty: &mut Dirty) {
-        for one in stamp {
-            let one = std::slice::from_ref(one);
-            self.stamp(middle, one, dirty);
-            self.settle(middle, one);
         }
     }
 
@@ -838,7 +966,7 @@ fn next_seed(peaks: &mut BinaryHeap<Peak>, f: &Fields, dirty: &mut Dirty) -> Opt
         if !std::mem::take(&mut dirty.tiles[tile]) {
             return Some(index);
         }
-        let new = peak(&f.resid, f.fw, index);
+        let new = peak(&f.resid, &f.near, f.fw, index);
         if f64::from_bits(new.0) < START_THRESH {
             PeekMut::pop(top);
         } else if *top != new {
@@ -885,7 +1013,7 @@ fn grow_lines(f: &mut Fields, s: &Settings, max_lines: usize) -> Lines {
             // outward): erase a stamp at the seed itself, otherwise it would
             // be reseeded forever.
             lines.points.truncate(start);
-            f.erase_stamp(seed.map(|v| v as i64), &rules.stamp, &mut dirty);
+            kernels::erase_stamp(f, &rules, &mut dirty, seed);
         }
     }
     lines
@@ -1013,9 +1141,9 @@ pub fn draw(settings: Settings, source: Source, w: usize, h: usize, workers: usi
         return drawing;
     }
     let dark = dark_field(source, w, h, workers);
-    let mut fields = build_fields(&dark, s.directionality > 0.0, workers);
     let scale = [dark.ds_x, dark.ds_y];
-    drop(dark);
+    let with_grain = s.directionality > 0.0 && kernels::fast();
+    let mut fields = build_fields(dark, with_grain, workers);
     let lines = grow_lines(&mut fields, &s, max_lines);
     drawing.ink = rasterize(&lines, scale, w, h, s.pen_width as f64, workers);
     drawing
@@ -1153,38 +1281,57 @@ mod kernels {
         plain::blur_down(rows, weights, out)
     }
 
-    /// [`super::gradient_products`] for all but the ends of the row.
-    pub fn gradient_products(
-        row: &[f64],
-        up: &[f64],
-        down: &[f64],
-        part: f64,
-        out: [&mut [f64]; 3],
-    ) {
-        on_avx2!(avx2::gradient_products(row, up, down, part, out));
-        plain::gradient_products(row, up, down, part, out)
+    /// Whether the fast versions are used.
+    pub fn fast() -> bool {
+        on_avx2!(true);
+        false
     }
 
-    /// The contour axis (the lowest-variance one) and the coherence of the
-    /// tensors of a row.
-    pub fn orient(xx: &[f64], xy: &[f64], yy: &[f64], out: &mut [[f64; 2]]) {
+    /// [`super::products_of`] for all but the ends of the row.
+    pub fn products(around: Around, out: [&mut [f32]; 3]) -> bool {
+        on_avx2!(avx2::products(around, out));
+        plain::products(around, out)
+    }
+
+    /// The weighted sum of the taps, in any order; `weights` are those of the
+    /// middle one and of the ones after it, which the ones before it share.
+    pub fn blur_near(taps: [&[f32]; 17], weights: &[f32; 9], out: &mut [f32]) {
+        on_avx2!(avx2::blur_near(taps, weights, out));
+        plain::blur_near(taps, weights, out)
+    }
+
+    /// The [`Fields::grain`] of a row, given the tensors of enlarged
+    /// gradients.
+    #[allow(unused_variables)]
+    pub fn orient(xx: &[f32], xy: &[f32], yy: &[f32], out: &mut [[f32; 2]]) {
         assert!(xx.len() == out.len() && xy.len() == out.len() && yy.len() == out.len());
         on_avx2!(avx2::orient(xx, xy, yy, out));
-        plain::orient(xx, xy, yy, out)
     }
 
     /// The largest value of the `n` columns from `x0` on and the index of the
-    /// first pixel that has it. No value is negative.
-    pub fn peak(rows: &[f64], fw: usize, x0: usize, n: usize) -> (f64, usize) {
-        assert!(rows.len() % fw == 0 && x0 + n <= fw && n > 0);
-        on_avx2!(avx2::peak(rows, fw, x0, n));
+    /// first pixel that has it. No value is negative; `near` has the same
+    /// ones in single precision.
+    pub fn peak(rows: &[f64], near: &[f32], fw: usize, x0: usize, n: usize) -> (f64, usize) {
+        assert!(rows.len() % fw == 0 && x0 + n <= fw && n > 0 && near.len() == rows.len());
+        on_avx2!(avx2::peak(rows, near, fw, x0, n));
         plain::peak(rows, fw, x0, n)
     }
 
-    /// Asks for the parts of the fields that a line from `seed` needs.
+    /// Erase one stamp centred at the field pixel `middle` (y, x), clamping
+    /// the result at 0 immediately (the prototype's speck / failed-seed path,
+    /// `np.maximum(resid - erase * w, 0)`).
+    pub fn erase_stamp(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, middle: [usize; 2]) {
+        assert!(f.resid.len() == f.fw * f.fh && f.near.len() >= f.resid.len());
+        assert!(middle[0] < f.fh && middle[1] < f.fw);
+        on_avx2!(avx2::erase_stamp(f, rules, dirty, middle));
+        plain::erase_stamp(f, rules, dirty, middle)
+    }
+
+    /// Asks for the parts of the fields that a search of the tile and a line
+    /// from its peak `seed` need.
     #[allow(unused_variables)]
     pub fn expect(f: &Fields, seed: [f64; 2]) {
-        on_avx2!(avx2::expect(f, seed, [0.0; 2]));
+        on_avx2!(avx2::expect_seed(f, seed));
     }
 
     /// Grows a line from the last one of `points`, the seed: at each step the
@@ -1193,7 +1340,7 @@ mod kernels {
     pub fn grow(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, points: &mut Vec<[f64; 2]>) {
         assert_eq!(f.resid.len(), f.fw * f.fh);
         assert_eq!(f.near.len(), f.fw * (f.fh + 1) + 1);
-        assert!(f.grain.is_empty() || f.grain.len() == f.fw * f.fh);
+        assert!(rules.first.aligned == 0.0 || !fast() || f.grain.len() == f.fw * f.fh);
         on_avx2!(avx2::grow(f, rules, dirty, points));
         plain::grow(f, rules, dirty, points)
     }
@@ -1290,40 +1437,49 @@ mod kernels {
         }
 
         #[inline(always)]
-        pub fn gradient_products(
-            row: &[f64],
-            up: &[f64],
-            down: &[f64],
-            part: f64,
-            [xx, xy, yy]: [&mut [f64]; 3],
-        ) {
+        pub fn products(([up, row, down], part): Around, [xx, xy, yy]: [&mut [f32]; 3]) -> bool {
             let n = row.len();
             let (up, down) = (&up[..n], &down[..n]);
             let (xx, xy, yy) = (&mut xx[..n], &mut xy[..n], &mut yy[..n]);
+            let (across, along) = (ENLARGED / 2.0, ENLARGED / part);
+            let mut faint = 0u32;
             for x in 1..n.max(1) - 1 {
-                let gx = (row[x + 1] - row[x - 1]) / 2.0;
-                let gy = (down[x] - up[x]) / part;
+                let gx = ((row[x + 1] - row[x - 1]) * across) as f32;
+                let gy = ((down[x] - up[x]) * along) as f32;
                 xx[x] = gx * gx;
                 xy[x] = gx * gy;
                 yy[x] = gy * gy;
+                faint |= ((gx != 0.0) & (gx.abs() < FAINT)) as u32;
+                faint |= ((gy != 0.0) & (gy.abs() < FAINT)) as u32;
             }
+            faint != 0
         }
 
-        pub fn orient(xx: &[f64], xy: &[f64], yy: &[f64], out: &mut [[f64; 2]]) {
-            for (x, to) in out.iter_mut().enumerate() {
-                let (xx, xy, yy) = (xx[x], xy[x], yy[x]);
-                let theta = 0.5 * ae_detmath::atan2(2.0 * xy, xx - yy);
-                let trace = xx + yy;
-                let d = xx - yy;
-                let spread = (d * d + 4.0 * xy * xy).max(0.0).sqrt();
-                *to = [
-                    theta + std::f64::consts::FRAC_PI_2,
-                    if trace > 1e-12 {
-                        (spread / (trace + 1e-12)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
-                ];
+        #[inline(always)]
+        pub fn blur_near(taps: [&[f32]; 17], weights: &[f32; 9], out: &mut [f32]) {
+            const LANES: usize = 16;
+            let n = out.len();
+            let taps = taps.map(|t| &t[..n]);
+            let mut x = 0;
+            while x + LANES <= n {
+                let at =
+                    |tap: usize| -> &[f32; LANES] { taps[tap][x..x + LANES].try_into().unwrap() };
+                let mut sum = at(8).map(|v| weights[0] * v);
+                for k in 1..9 {
+                    let (a, b) = (at(8 - k), at(8 + k));
+                    for i in 0..LANES {
+                        sum[i] += weights[k] * (a[i] + b[i]);
+                    }
+                }
+                out[x..x + LANES].copy_from_slice(&sum);
+                x += LANES;
+            }
+            for x in x..n {
+                let mut sum = weights[0] * taps[8][x];
+                for k in 1..9 {
+                    sum += weights[k] * (taps[8 - k][x] + taps[8 + k][x]);
+                }
+                out[x] = sum;
             }
         }
 
@@ -1341,7 +1497,7 @@ mod kernels {
 
         pub fn grow(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, points: &mut Vec<[f64; 2]>) {
             let mut pos = *points.last().expect("a seed");
-            let Some(turn) = f.best(&rules.first, 0..24, pos, 0.0, f.grain_at(pos)) else {
+            let Some(turn) = f.best(&rules.first, 0..24, pos, 0.0) else {
                 return;
             };
             let mut heading = rules.first.turns[turn];
@@ -1354,10 +1510,19 @@ mod kernels {
                 f.erase_segment(&middles(pos, new), &rules.stamp, dirty);
                 pos = new;
                 points.push(pos);
-                let Some(turn) = f.best(&rules.next, 0..13, pos, heading, f.grain_at(pos)) else {
+                let Some(turn) = f.best(&rules.next, 0..13, pos, heading) else {
                     break;
                 };
                 heading += rules.next.turns[turn];
+            }
+        }
+
+        pub fn erase_stamp(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, middle: [usize; 2]) {
+            let middle = middle.map(|v| v as i64);
+            for one in &rules.stamp {
+                let one = std::slice::from_ref(one);
+                f.stamp(middle, one, dirty);
+                f.settle(middle, one);
             }
         }
 
@@ -1466,99 +1631,167 @@ mod kernels {
         }
 
         #[target_feature(enable = "avx2")]
-        pub fn gradient_products(
-            row: &[f64],
-            up: &[f64],
-            down: &[f64],
-            part: f64,
-            out: [&mut [f64]; 3],
-        ) {
-            plain::gradient_products(row, up, down, part, out)
+        pub fn products(around: Around, out: [&mut [f32]; 3]) -> bool {
+            plain::products(around, out)
         }
 
         #[target_feature(enable = "avx2")]
-        pub fn orient(xx: &[f64], xy: &[f64], yy: &[f64], out: &mut [[f64; 2]]) {
-            let set = |v: f64| _mm256_set1_pd(v);
-            let zero = _mm256_setzero_pd();
-            let done = out.len() / 4 * 4;
-            for x in (0..done).step_by(4) {
-                // SAFETY: four values of each, of the lengths that `orient`
+        pub fn blur_near(taps: [&[f32]; 17], weights: &[f32; 9], out: &mut [f32]) {
+            plain::blur_near(taps, weights, out)
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn orient(xx: &[f32], xy: &[f32], yy: &[f32], out: &mut [[f32; 2]]) {
+            let done = out.len() / 8 * 8;
+            for x in (0..done).step_by(8) {
+                // SAFETY: eight values of each, of the lengths that `orient`
                 // checks.
-                let [xx, xy, yy] =
-                    unsafe { [xx, xy, yy].map(|v| _mm256_loadu_pd(v.as_ptr().add(x))) };
-                let d = _mm256_sub_pd(xx, yy);
-                let theta = ae_detmath::x4::avx2::atan2(_mm256_mul_pd(set(2.0), xy), d);
-                let axis = _mm256_add_pd(
-                    _mm256_mul_pd(set(0.5), theta),
-                    set(std::f64::consts::FRAC_PI_2),
-                );
-                let trace = _mm256_add_pd(xx, yy);
-                let spread = _mm256_add_pd(
-                    _mm256_mul_pd(d, d),
-                    _mm256_mul_pd(_mm256_mul_pd(set(4.0), xy), xy),
-                );
-                let part = _mm256_div_pd(_mm256_sqrt_pd(spread), _mm256_add_pd(trace, set(1e-12)));
-                let coherence = _mm256_and_pd(
-                    _mm256_min_pd(part, set(1.0)),
-                    _mm256_cmp_pd::<_CMP_GT_OQ>(trace, set(1e-12)),
-                );
-                let coherence = _mm256_max_pd(coherence, zero);
-                let (even, odd) = (
-                    _mm256_unpacklo_pd(axis, coherence),
-                    _mm256_unpackhi_pd(axis, coherence),
-                );
-                // SAFETY: four pairs.
                 unsafe {
-                    let to = out.as_mut_ptr().add(x).cast::<f64>();
-                    _mm256_storeu_pd(to, _mm256_permute2f128_pd::<0x20>(even, odd));
-                    _mm256_storeu_pd(to.add(4), _mm256_permute2f128_pd::<0x31>(even, odd));
+                    let tensor = [xx, xy, yy].map(|v| _mm256_loadu_ps(v.as_ptr().add(x)));
+                    let pairs = orient_8(tensor);
+                    let to = out.as_mut_ptr().add(x).cast::<f32>();
+                    _mm256_storeu_ps(to, pairs[0]);
+                    _mm256_storeu_ps(to.add(8), pairs[1]);
                 }
             }
-            plain::orient(&xx[done..], &xy[done..], &yy[done..], &mut out[done..]);
+            let rest = out.len() - done;
+            let mut last = [[0.0f32; 8]; 3];
+            for (last, v) in last.iter_mut().zip([xx, xy, yy]) {
+                last[..rest].copy_from_slice(&v[done..]);
+            }
+            let mut pairs = [[0.0f32; 2]; 8];
+            // SAFETY: eight values, eight pairs.
+            unsafe {
+                let two = orient_8(last.map(|v| _mm256_loadu_ps(v.as_ptr())));
+                _mm256_storeu_ps(pairs.as_mut_ptr().cast(), two[0]);
+                _mm256_storeu_ps(pairs.as_mut_ptr().add(4).cast(), two[1]);
+            }
+            out[done..].copy_from_slice(&pairs[..rest]);
+        }
+
+        /// Pairs of axis and coherence. The tensors' relative error is less
+        /// than 2e-6 (18 roundings on both ways through sums of values that
+        /// `trace` bounds), so `u` and `v` below are off by less than 3e-6.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn orient_8([xx, xy, yy]: [__m256; 3]) -> [__m256; 2] {
+            let set = |v: f32| _mm256_set1_ps(v);
+            let sign = set(-0.0);
+            const LEAST: f32 = (1e-12 * ENLARGED * ENLARGED) as f32;
+            let trace = _mm256_add_ps(xx, yy);
+            // (u, v) has the double angle and the length of the coherence.
+            let u = _mm256_div_ps(_mm256_sub_ps(xx, yy), trace);
+            let v = _mm256_div_ps(_mm256_add_ps(xy, xy), trace);
+            let length = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(u, u), _mm256_mul_ps(v, v)));
+            let coherence = _mm256_mul_ps(
+                length,
+                _mm256_div_ps(trace, _mm256_add_ps(trace, set(LEAST))),
+            );
+            let coherence = _mm256_min_ps(coherence, set(1.0));
+
+            // The arc tangent of the smaller over the larger one, turned by
+            // an eighth if that is above tan(pi / 8).
+            let (au, av) = (_mm256_andnot_ps(sign, u), _mm256_andnot_ps(sign, v));
+            let (small, large) = (_mm256_min_ps(au, av), _mm256_max_ps(au, av));
+            let turned =
+                _mm256_cmp_ps::<_CMP_GT_OQ>(small, _mm256_mul_ps(large, set(0.414_213_56)));
+            let t = _mm256_div_ps(
+                _mm256_blendv_ps(small, _mm256_sub_ps(small, large), turned),
+                _mm256_blendv_ps(large, _mm256_add_ps(small, large), turned),
+            );
+            let t2 = _mm256_mul_ps(t, t);
+            let mut p = set(8.053_744_5e-2);
+            for c in [-1.387_768_6e-1, 1.997_771_1e-1, -3.333_295e-1] {
+                p = _mm256_add_ps(_mm256_mul_ps(p, t2), set(c));
+            }
+            let angle = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(p, t2), t), t);
+            let eighth = _mm256_and_ps(turned, set(std::f32::consts::FRAC_PI_4));
+            let angle = _mm256_add_ps(angle, eighth);
+            // To the octant of (u, v).
+            let steep = _mm256_cmp_ps::<_CMP_GT_OQ>(av, au);
+            let other = _mm256_sub_ps(set(std::f32::consts::FRAC_PI_2), angle);
+            let angle = _mm256_blendv_ps(angle, other, steep);
+            let other = _mm256_sub_ps(set(std::f32::consts::PI), angle);
+            let angle = _mm256_blendv_ps(angle, other, u);
+            let angle = _mm256_xor_ps(angle, _mm256_and_ps(v, sign));
+            let axis = _mm256_mul_ps(angle, set(0.5));
+
+            // Not precise enough: a short (u, v), one whose angle can be half
+            // a turn either way, and a trace that can be on either side of
+            // the least one or is below it.
+            let less = |a, b| _mm256_cmp_ps::<_CMP_LT_OQ>(a, b);
+            let zero = _mm256_setzero_ps();
+            let doubt = _mm256_or_ps(
+                _mm256_or_ps(less(length, set(0.01)), less(trace, set(LEAST * 1.0001))),
+                _mm256_and_ps(less(u, zero), less(av, set(5.0e-6))),
+            );
+            // Without any gradient the tensor is 0, and so are both.
+            let none = _mm256_cmp_ps::<_CMP_EQ_OQ>(trace, zero);
+            let axis = _mm256_andnot_ps(none, _mm256_or_ps(axis, doubt));
+            let coherence = _mm256_blendv_ps(coherence, sign, none);
+            let (low, high) = (
+                _mm256_unpacklo_ps(axis, coherence),
+                _mm256_unpackhi_ps(axis, coherence),
+            );
+            [
+                _mm256_permute2f128_ps::<0x20>(low, high),
+                _mm256_permute2f128_ps::<0x31>(low, high),
+            ]
         }
 
         #[target_feature(enable = "avx2")]
-        pub fn peak(rows: &[f64], fw: usize, x0: usize, n: usize) -> (f64, usize) {
+        pub fn peak(rows: &[f64], near: &[f32], fw: usize, x0: usize, n: usize) -> (f64, usize) {
             if n != TILE {
                 return plain::peak(rows, fw, x0, n);
             }
-            let mut best = [_mm256_setzero_pd(); 4];
-            for row in rows.chunks_exact(fw) {
+            let two = |row: &[f32]| {
                 let row = &row[x0..x0 + TILE];
-                for (i, best) in best.iter_mut().enumerate() {
-                    // SAFETY: inside the 16 values.
-                    *best =
-                        _mm256_max_pd(*best, unsafe { _mm256_loadu_pd(row.as_ptr().add(4 * i)) });
+                // SAFETY: 16 values.
+                unsafe {
+                    let row = row.as_ptr();
+                    (_mm256_loadu_ps(row), _mm256_loadu_ps(row.add(8)))
+                }
+            };
+            let mut best = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for row in near.chunks_exact(fw) {
+                let (a, b) = two(row);
+                best = (_mm256_max_ps(best.0, a), _mm256_max_ps(best.1, b));
+            }
+            let all = _mm256_max_ps(best.0, best.1);
+            let all = _mm256_max_ps(all, _mm256_permute2f128_ps::<1>(all, all));
+            let all = _mm256_max_ps(all, _mm256_shuffle_ps::<0b01_00_11_10>(all, all));
+            let all = _mm256_max_ps(all, _mm256_shuffle_ps::<0b10_11_00_01>(all, all));
+            // Rounding keeps the order, so the largest value is one of those
+            // that are the largest in single precision.
+            let mut top = (f64::NEG_INFINITY, 0);
+            for (y, row) in near.chunks_exact(fw).enumerate() {
+                let (a, b) = two(row);
+                let same =
+                    [a, b].map(|v| _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(v, all)) as u32);
+                let mut same = same[0] | same[1] << 8;
+                while same != 0 {
+                    let i = y * fw + x0 + same.trailing_zeros() as usize;
+                    if rows[i] > top.0 {
+                        top = (rows[i], i);
+                    }
+                    same &= same - 1;
                 }
             }
-            let all = _mm256_max_pd(
-                _mm256_max_pd(best[0], best[1]),
-                _mm256_max_pd(best[2], best[3]),
-            );
-            let two = _mm_max_pd(_mm256_castpd256_pd128(all), _mm256_extractf128_pd::<1>(all));
-            let all = _mm256_broadcastsd_pd(_mm_max_pd(two, _mm_unpackhi_pd(two, two)));
-            for (y, row) in rows.chunks_exact(fw).enumerate() {
-                let row = &row[x0..x0 + TILE];
-                let mut same = 0;
-                for i in 0..4 {
-                    // SAFETY: inside the 16 values.
-                    let v = unsafe { _mm256_loadu_pd(row.as_ptr().add(4 * i)) };
-                    same |= _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(v, all)) << (4 * i);
-                }
-                if same != 0 {
-                    let x = x0 + same.trailing_zeros() as usize;
-                    return (_mm256_cvtsd_f64(all), y * fw + x);
-                }
-            }
-            unreachable!("one of the values is the largest")
+            top
         }
 
         /// What two scores in single precision can differ by if the true ones
-        /// do not: the probes are up to 7 px from the pixel of the position,
-        /// so a sample is not farther than 3e-6 px from its true place, and
-        /// no pixel is more than 1 above the next. That is less than 1e-5 of
-        /// a score; the rest is reserve.
-        const MARGIN: f32 = 5.0e-5;
+        /// do not, apart from the axis. The probes are up to 7 px from the
+        /// pixel of the position, so a sample is not farther than 3e-6 px
+        /// from its true place, and no pixel is more than 1 above the next:
+        /// that is less than 1e-5 of a score.
+        const MARGIN: f32 = 4.0e-5;
+
+        /// The same for the axis, times the least coherence of the pixels
+        /// that it comes from: the tensors are off by less than 3e-6 (see
+        /// [`orient_8`]), the axis by half of that over the coherence, and a
+        /// score by less than the axis.
+        const MARGIN_OF_AXIS: f32 = 4.0e-6;
 
         /// The best heading of the fan (see [`Fields::best`]) around the one
         /// with the given sine and cosine. The scores in single precision
@@ -1566,21 +1799,21 @@ mod kernels {
         #[inline]
         #[target_feature(enable = "avx2")]
         fn best<const N: usize>(
-            f: &Fields,
+            f: &mut Fields,
             fan: &Fan<N>,
             pos: [f64; 2],
             heading: f64,
             [sin, cos]: [f64; 2],
         ) -> Option<usize> {
-            let grain = grain_at(f, pos);
-            let (along_sin, along_cos) = {
-                let (s, c) = ae_detmath::x4::avx2::sin_cos(_mm256_set1_pd(grain[0]));
-                (_mm256_cvtsd_f64(s), _mm256_cvtsd_f64(c))
+            let (along, coherence, margin) = if fan.aligned > 0.0 {
+                grain_at(f, pos)
+            } else {
+                ([0.0; 2], 0.0, MARGIN)
             };
             let set = |v: f64| _mm256_set1_ps(v as f32);
             let (sin, cos) = (set(sin), set(cos));
-            let along = [set(along_sin), set(along_cos)];
-            let (plain, aligned) = (set(fan.plain), set(fan.aligned * grain[1]));
+            let along = along.map(|v| _mm256_set1_ps(v));
+            let (plain, aligned) = (set(fan.plain), set(fan.aligned * coherence as f64));
             // The pixel of the position, and the field's border from there.
             let base = [pos[0] as i64, pos[1] as i64];
             let part = [0, 1].map(|i| set(pos[i] - base[i] as f64));
@@ -1642,20 +1875,34 @@ mod kernels {
             let two = _mm_max_ps(four, _mm_movehl_ps(four, four));
             let top = _mm_cvtss_f32(_mm_max_ss(two, _mm_movehdup_ps(two)));
             const LEAST: f32 = MIN_SCORE as f32;
-            if top < LEAST - MARGIN {
+            if top < LEAST - margin {
                 return None;
             }
-            let near = _mm256_set1_ps(top - MARGIN);
+            let near = _mm256_set1_ps(top - margin);
             let mut close = 0u32;
             for (i, score) in scores.iter().enumerate().take(N / 8) {
                 let mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(*score, near));
                 close |= (mask as u32) << (8 * i);
             }
-            if close & (close - 1) == 0 && top > LEAST + MARGIN {
+            if close & (close - 1) == 0 && top > LEAST + margin {
                 return Some(close.trailing_zeros() as usize);
             }
+            exact_best(f, fan, close, pos, heading)
+        }
+
+        /// The best one of the `close` lanes.
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        fn exact_best<const N: usize>(
+            f: &Fields,
+            fan: &Fan<N>,
+            close: u32,
+            pos: [f64; 2],
+            heading: f64,
+        ) -> Option<usize> {
             let lanes = (0..N).filter(|i| close >> i & 1 != 0);
-            f.best(fan, lanes, pos, heading, grain)
+            f.best(fan, lanes, pos, heading)
         }
 
         /// The values at the indices and those after them.
@@ -1685,30 +1932,93 @@ mod kernels {
             }
         }
 
-        /// [`Fields::grain_at`].
+        /// The sine and the cosine of the contour axis and the coherence at
+        /// `pos` (see [`Fields::grain`]), and how close scores that they decide
+        /// can be.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn grain_at(f: &Fields, pos: [f64; 2]) -> [f64; 2] {
-            if f.grain.is_empty() || !f.inside(pos) {
-                return f.grain_at(pos);
-            }
-            let (y, x) = (pos[0] as usize, pos[1] as usize);
+        fn grain_at(f: &mut Fields, pos: [f64; 2]) -> ([f32; 2], f32, f32) {
+            let [y, x] = pos.map(|v| v as i32 as usize);
             let (ty, tx) = (pos[0] - y as f64, pos[1] - x as f64);
-            // SAFETY: a position inside has pixels after it on both axes.
-            let (top, below) = unsafe {
-                let p = f.grain.as_ptr().add(y * f.fw + x).cast::<f64>();
-                (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(2 * f.fw)))
-            };
-            let across = _mm256_setr_pd(1.0 - tx, 1.0 - tx, tx, tx);
-            let mix = |row: __m256d| {
-                let v = _mm256_mul_pd(row, across);
-                _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd::<1>(v))
-            };
-            let v = _mm_add_pd(
-                _mm_mul_pd(mix(top), _mm_set1_pd(1.0 - ty)),
-                _mm_mul_pd(mix(below), _mm_set1_pd(ty)),
-            );
-            [_mm_cvtsd_f64(v), _mm_cvtsd_f64(_mm_unpackhi_pd(v, v))]
+            let right = (x + 1 < f.fw) as usize;
+            let down = if y + 1 < f.fh { f.fw } else { 0 };
+            let at = y * f.fw + x;
+            let pixels = [at, at + right, at + down, at + down + right];
+            assert!(at + down + right < f.grain.len());
+            let mix = |a, b, t| _mm_add_ps(a, _mm_mul_ps(t, _mm_sub_ps(b, a)));
+            loop {
+                let grain = f.grain.as_ptr();
+                // SAFETY: inside of the field.
+                let [a, b, c, d] =
+                    pixels.map(|i| unsafe { _mm_castpd_ps(_mm_load_sd(grain.add(i).cast())) });
+                let (tx, ty) = (_mm_set1_ps(tx as f32), _mm_set1_ps(ty as f32));
+                let c4 = _mm_movehl_ps(_mm_unpacklo_ps(c, d), _mm_unpacklo_ps(a, b));
+                let precise = _mm_blendv_ps(c4, _mm_set1_ps(1.0), c4);
+                let two = _mm_min_ps(precise, _mm_movehl_ps(precise, precise));
+                let least = _mm_cvtss_f32(_mm_min_ss(two, _mm_movehdup_ps(two)));
+                let positive = _mm_castsi128_ps(_mm_setr_epi32(-1, i32::MAX, -1, i32::MAX));
+                let [a, b, c, d] = [a, b, c, d].map(|v| _mm_and_ps(v, positive));
+                let v = mix(mix(a, b, tx), mix(c, d, tx), ty);
+                let coherence = _mm_cvtss_f32(_mm_movehdup_ps(v));
+                // The axis less a quarter turn, in -pi/2..pi/2.
+                let v = _mm_moveldup_ps(v);
+                if _mm_comieq_ss(v, v) == 0 {
+                    refine(f, &pixels);
+                    continue;
+                }
+                // Taylor series of the cosine and, times -v, the sine.
+                let pair = |cos: f64, sin: f64| {
+                    _mm_setr_ps(cos as f32, sin as f32, cos as f32, sin as f32)
+                };
+                let v2 = _mm_mul_ps(v, v);
+                let v4 = _mm_mul_ps(v2, v2);
+                let two = |a, b| _mm_add_ps(a, _mm_mul_ps(b, v2));
+                let up = |a, b| _mm_add_ps(a, _mm_mul_ps(b, v4));
+                let p = up(
+                    two(
+                        pair(1.0 / 40_320.0, 1.0 / 362_880.0),
+                        pair(-1.0 / 3_628_800.0, -1.0 / 39_916_800.0),
+                    ),
+                    pair(1.0 / 479_001_600.0, 1.0 / 6_227_020_800.0),
+                );
+                let p = up(
+                    two(
+                        pair(1.0 / 24.0, 1.0 / 120.0),
+                        pair(-1.0 / 720.0, -1.0 / 5_040.0),
+                    ),
+                    p,
+                );
+                let p = up(two(pair(1.0, 1.0), pair(-0.5, -1.0 / 6.0)), p);
+                let sin = _mm_cvtss_f32(p);
+                let cos = -_mm_cvtss_f32(v) * _mm_cvtss_f32(_mm_movehdup_ps(p));
+                return ([sin, cos], coherence, MARGIN + MARGIN_OF_AXIS / least);
+            }
+        }
+
+        /// Sets those of the pixels that have no axis to the exact values.
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        fn refine(f: &mut Fields, pixels: &[usize; 4]) {
+            for &i in pixels {
+                if f.grain[i][0].is_nan() {
+                    let [axis, coherence] = f.grain_of(i / f.fw, i % f.fw);
+                    f.grain[i] = [
+                        (axis - std::f64::consts::FRAC_PI_2) as f32,
+                        -coherence as f32,
+                    ];
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn expect_seed(f: &Fields, seed: [f64; 2]) {
+            expect(f, seed, [0.0; 2]);
+            let [y, x] = seed.map(|v| v as usize / TILE * TILE);
+            for y in y..y + TILE {
+                let p = f.near.as_ptr().wrapping_add(y * f.fw + x);
+                _mm_prefetch::<_MM_HINT_T0>(p.cast());
+            }
         }
 
         /// Asks for the parts of the fields that a line needs which goes on
@@ -1726,15 +2036,15 @@ mod kernels {
                     }
                 };
             let at = |ahead: f64| {
-                let y = (pos[0] + ahead * way[0]) as isize;
-                (y * f.fw as isize + (pos[1] + ahead * way[1]) as isize) as isize
+                let [y, x] = [0, 1].map(|i| _mm_cvttsd_si64(_mm_set_sd(pos[i] + ahead * way[i])));
+                (y * f.fw as i64 + x) as isize
             };
             let near = f.near.as_ptr().wrapping_offset(at(4.0) - 5).cast();
             fetch(near, 4 * f.fw, -5..7, 40);
             let resid = f.resid.as_ptr().wrapping_offset(at(1.5) - 3).cast();
             fetch(resid, 8 * f.fw, -3..5, 56);
             let grain = f.grain.as_ptr().wrapping_offset(at(0.0)).cast();
-            fetch(grain, 16 * f.fw, 0..2, 16);
+            fetch(grain, 8 * f.fw, 0..2, 8);
         }
 
         #[target_feature(enable = "avx2")]
@@ -1784,7 +2094,7 @@ mod kernels {
             let (x0, x1) = (x[0].min(x[3]) - 2, x[0].max(x[3]) + 2);
             if y0 < 0
                 || x0 < 0
-                || y1 >= f.fh as i32
+                || y0 + 8 > f.fh as i32
                 || x0 + 8 > f.fw as i32
                 || y1 - y0 > 7
                 || x1 - x0 > 7
@@ -1797,7 +2107,6 @@ mod kernels {
                 dirty.mark(y, left);
                 dirty.mark(y, x1 as usize);
             }
-            let rows = (y1 - y0) as usize + 1;
             // SAFETY: the block is in the field, `rows` is at most 8, and the
             // stamps start up to three rows and columns after the block.
             unsafe {
@@ -1812,7 +2121,7 @@ mod kernels {
                 });
                 let mut resid = f.resid.as_mut_ptr().add(top * f.fw + left);
                 let mut near = f.near.as_mut_ptr().add(top * f.fw + left);
-                for row in 0..rows {
+                for row in 0..8 {
                     let half = [0, 4].map(|x| {
                         let mut v = _mm256_loadu_pd(resid.add(x));
                         for stamp in stamps {
@@ -1825,6 +2134,27 @@ mod kernels {
                     _mm256_storeu_ps(near, _mm256_set_m128(half[1], half[0]));
                     resid = resid.add(f.fw);
                     near = near.add(f.fw);
+                }
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn erase_stamp(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, middle: [usize; 2]) {
+            let [y, x] = middle;
+            if y < 2 || x < 2 || y + 2 >= f.fh || x + 6 > f.fw {
+                return plain::erase_stamp(f, rules, dirty, middle);
+            }
+            let (y, x) = (y - 2, x - 2);
+            for y in [y, y + 4] {
+                dirty.mark(y, x);
+                dirty.mark(y, x + 4);
+            }
+            for (y, stamp) in (y..y + 5).zip(&rules.blocks[0][3..]) {
+                let at = y * f.fw + x;
+                let (resid, near) = (&mut f.resid[at..at + 8], &mut f.near[at..at + 8]);
+                for ((v, near), w) in resid.iter_mut().zip(near).zip(stamp) {
+                    *v = (*v - w).max(0.0);
+                    *near = *v as f32;
                 }
             }
         }
@@ -1883,11 +2213,45 @@ mod kernels {
                     }
                 }
                 if radius < COVERS_SPINE {
-                    for [x, y] in plain::spine(s) {
-                        if (0..w as i64).contains(&x) && y < h as i64 && rows.contains(&y) {
-                            ink[(y - rows.start) as usize * stride + x as usize / 8] |=
-                                1 << (x % 8);
-                        }
+                    spine(s, &rows, [w, h, stride], ink);
+                }
+            }
+        }
+
+        /// Draws the pixels of [`plain::spine`].
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn spine(
+            s: &Segment,
+            rows: &std::ops::Range<i64>,
+            [w, h, stride]: [usize; 3],
+            ink: &mut [u8],
+        ) {
+            let set = |v: f64| _mm256_set1_pd(v);
+            let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+            let n = ((dx * dx + dy * dy).sqrt() / 0.5).ceil() as i32;
+            // 0 / 0 would be no place.
+            let parts = set(n.max(1) as f64);
+            for i in (0..=n).step_by(4) {
+                let i = _mm256_cvtepi32_pd(_mm_add_epi32(
+                    _mm_set1_epi32(i),
+                    _mm_setr_epi32(0, 1, 2, 3),
+                ));
+                // More than the last sample is the last one again.
+                let t = _mm256_div_pd(_mm256_min_pd(i, set(n as f64)), parts);
+                let at = [(s.a[0], dx), (s.a[1], dy)].map(|(a, d)| {
+                    // Rounds halves to even.
+                    _mm256_cvtpd_epi32(_mm256_add_pd(set(a), _mm256_mul_pd(t, set(d))))
+                });
+                let mut places = [[0i32; 4]; 2];
+                for (to, v) in places.iter_mut().zip(at) {
+                    // SAFETY: four values.
+                    unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), v) };
+                }
+                for (x, y) in places[0].into_iter().zip(places[1]) {
+                    let (x, y) = (x as i64, y as i64);
+                    if (0..w as i64).contains(&x) && y < h as i64 && rows.contains(&y) {
+                        ink[(y - rows.start) as usize * stride + x as usize / 8] |= 1 << (x % 8);
                     }
                 }
             }
@@ -1954,7 +2318,7 @@ mod kernels {
 mod tests {
     use super::*;
 
-    fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Image {
+    fn image(w: usize, h: usize, mut f: impl FnMut(usize, usize) -> [f32; 4]) -> Image {
         let mut px = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
@@ -1962,6 +2326,165 @@ mod tests {
             }
         }
         Image::new(w, h, px)
+    }
+
+    /// Shapes with edges in all directions, noise, and flat paper.
+    fn scene(w: usize, h: usize) -> Image {
+        let mut rng = ae_detmath::SplitMix64::new(7);
+        image(w, h, |x, y| {
+            let (dx, dy) = (x as f32 - w as f32 / 2.0, y as f32 - h as f32 / 2.0);
+            let ring = (dx * dx + dy * dy).sqrt() / 6.0 % 2.0;
+            let v = match (4 * x / w, 2 * y / h) {
+                (0, 0) => 1.0,
+                (3, 1) => rng.next_f64() as f32,
+                (3, 0) => (y / 7 % 2) as f32,
+                _ if ring < 1.0 => 0.1,
+                _ => 0.8,
+            };
+            [v, v * 0.9, v, 1.0]
+        })
+    }
+
+    const SIZES: [(usize, usize); 7] = [
+        (200, 130),
+        (97, 64),
+        (64, 41),
+        (17, 90),
+        (9, 8),
+        (5, 3),
+        (1, 6),
+    ];
+
+    fn fields(img: &Image) -> Fields {
+        let dark = dark_field(Source::Pixels(&img.pixels), img.width, img.height, 2);
+        build_fields(dark, kernels::fast(), 3)
+    }
+
+    #[test]
+    fn fields_are_the_decimated_and_blurred_darkness() {
+        use ae_plugin_kit::imaging::blur_reflected_f64;
+        for (w, h) in SIZES {
+            let img = scene(w, h);
+            let row: Vec<f64> = img
+                .pixels
+                .iter()
+                .map(|p| darkness([p[0] as f64, p[1] as f64, p[2] as f64]))
+                .collect();
+            let full = blur_reflected_f64(&row, w, h, &gaussian_kernel::<9>(1.0));
+            let f = fields(&img);
+            let (ds_x, ds_y) = (axis_ds(w), axis_ds(h));
+            for (i, v) in f.dark.iter().enumerate() {
+                let at = i / f.fw * ds_y * w + i % f.fw * ds_x;
+                assert_eq!(*v, full[at].clamp(0.0, 1.0), "{w}x{h} {i}");
+            }
+            let resid = blur_reflected_f64(&f.dark, f.fw, f.fh, &gaussian_kernel::<7>(0.8));
+            assert_eq!(f.resid, resid, "{w}x{h}");
+        }
+    }
+
+    /// The axes for the fast scores are as close to the exact ones as the
+    /// margins of the scores assume.
+    #[test]
+    fn axes_are_precise_where_they_say_so() {
+        for (w, h) in SIZES {
+            let f = fields(&scene(w, h));
+            let mut known = 0;
+            for (i, near) in f.grain.iter().enumerate() {
+                if near[0].is_nan() {
+                    continue;
+                }
+                known += 1;
+                let [axis, coherence] = f.grain_of(i / f.fw, i % f.fw);
+                let axis = axis - std::f64::consts::FRAC_PI_2;
+                assert!((near[1].abs() as f64 - coherence).abs() < 3.0e-6);
+                let off = (near[0] as f64 - axis).abs();
+                if near[1].is_sign_negative() {
+                    assert!(off < 1.0e-6);
+                } else {
+                    assert!(off < 1.5e-6 / near[1] as f64 + 5.0e-7, "{off} {near:?}");
+                }
+            }
+            if f.grain.len() > 1000 {
+                assert!(known > f.grain.len() / 2);
+            }
+        }
+    }
+
+    /// Grows line after line with the fast kernels and the plain ones, and
+    /// searches the whole field for each seed.
+    #[test]
+    fn fast_growth_and_seeds_are_the_plain_ones() {
+        for (w, h) in SIZES {
+            for directionality in [100.0, 0.0] {
+                let mut f = fields(&scene(w, h));
+                let mut slow = f.clone();
+                let rules = Rules::new(&Settings {
+                    directionality,
+                    ..Settings::default()
+                });
+                let mut peaks = BinaryHeap::from(std::mem::take(&mut f.peaks));
+                let tiles = || Dirty {
+                    tiles: vec![false; f.fw.div_ceil(TILE) * f.fh.div_ceil(TILE)],
+                    across: f.fw.div_ceil(TILE),
+                };
+                let (mut dirty, mut other) = (tiles(), tiles());
+                for _ in 0..300 {
+                    let (best, at) = kernels::plain::peak(&slow.resid, slow.fw, 0, slow.fw);
+                    let seed = next_seed(&mut peaks, &f, &mut dirty);
+                    assert_eq!(seed, (best >= START_THRESH).then_some(at));
+                    let Some(seed) = seed else { break };
+                    let seed = [seed / f.fw, seed % f.fw];
+                    let mut a = vec![seed.map(|v| v as f64)];
+                    let mut b = a.clone();
+                    kernels::grow(&mut f, &rules, &mut dirty, &mut a);
+                    kernels::plain::grow(&mut slow, &rules, &mut other, &mut b);
+                    assert_eq!(a, b, "{w}x{h}");
+                    if a.len() < 2 {
+                        kernels::erase_stamp(&mut f, &rules, &mut dirty, seed);
+                        kernels::plain::erase_stamp(&mut slow, &rules, &mut other, seed);
+                    }
+                    assert!(f.resid == slow.resid && f.near == slow.near, "{w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_drawing_is_the_plain_one() {
+        let (w, h) = (75, 40);
+        let mut rng = ae_detmath::SplitMix64::new(3);
+        let segments: Vec<_> = (0..60)
+            .map(|i| {
+                let a = [rng.next_f64() * 74.0, rng.next_f64() * 39.0];
+                let (sin, cos) = ae_detmath::sin_cos(i as f64 * std::f64::consts::PI / 12.0);
+                let b = [
+                    (a[0] + 6.0 * cos).clamp(0.0, 74.0),
+                    (a[1] + 6.0 * sin).clamp(0.0, 39.0),
+                ];
+                // Some along the pixel grid, with ties everywhere.
+                let whole = |p: [f64; 2]| p.map(|v| if i % 3 == 0 { v.floor() } else { v });
+                Segment {
+                    a: whole(a),
+                    b: whole(b),
+                }
+            })
+            .collect();
+        for radius in [0.0, 0.2, 0.5, 0.707, 0.93, 1.0, 2.5, 9.3] {
+            for s in &segments {
+                let s = std::slice::from_ref(s);
+                let [fast, plain] = [0, 1].map(|i| {
+                    let mut ink = vec![0u8; 10 * 32];
+                    if i == 0 {
+                        kernels::draw(s, radius, 8, w, h, &mut ink);
+                    } else {
+                        kernels::plain::draw(s, radius, 8, w, h, &mut ink);
+                    }
+                    ink.chunks_exact_mut(10).for_each(|row| row[9] &= 7);
+                    ink
+                });
+                assert_eq!(fast, plain, "{s:?} {radius}");
+            }
+        }
     }
 
     #[test]
