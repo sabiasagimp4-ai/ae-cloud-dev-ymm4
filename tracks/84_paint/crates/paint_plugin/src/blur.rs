@@ -174,8 +174,9 @@ impl Cells {
 pub struct Eight([f32; SIDE]);
 
 /// A picture in bands of eight rows: for every pixel along a band the eight
-/// first numbers below each other, then the second and the third ones. Along
-/// x that makes a filter's vectors aligned ones, whatever pixel they start at.
+/// first numbers below each other, after them the same of the second and of
+/// the third numbers. Along x that makes a filter's vectors aligned ones,
+/// whatever pixel they start at, and next to each other.
 pub struct Bands {
     pub w: usize,
     pub h: usize,
@@ -204,7 +205,7 @@ impl Bands {
             }
             for x in done..w {
                 for c in 0..3 {
-                    to[3 * x + c] = Eight(rows.map(|row| row[x][c]));
+                    to[c * w + x] = Eight(rows.map(|row| row[x][c]));
                 }
             }
         });
@@ -231,23 +232,26 @@ impl Bands {
         let r = kernel.len() / 2;
         assert!(out.len() >= bands.len() * V * SIDE && bands.end <= self.h.div_ceil(SIDE));
         assert!(x < self.w && first + V <= 3);
-        let row = 3 * self.w * SIDE;
-        let from = &numbers(&self.data)[bands.start * row..bands.end * row];
-        let at = |k: usize| ((x + k).saturating_sub(r).min(self.w - 1) * 3 + first) * SIDE;
+        let plane = self.w * SIDE;
+        let from = &numbers(&self.data)[bands.start * 3 * plane..bands.end * 3 * plane];
+        let at = |k: usize| first * plane + (x + k).saturating_sub(r).min(self.w - 1) * SIDE;
         AT.with_borrow_mut(|places| {
             places.clear();
             places.extend((0..kernel.len()).map(at));
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 is present; the places are in every band.
-                unsafe { avx2::columns::<V>(from, row, places, kernel, out) };
+                unsafe { avx2::columns::<V>(from, plane, places, kernel, out) };
                 return;
             }
-            for (from, out) in from.chunks_exact(row).zip(out.chunks_exact_mut(V * SIDE)) {
-                out.fill(0.0);
-                for (&at, kw) in places.iter().zip(kernel) {
-                    for (o, v) in out.iter_mut().zip(&from[at..]) {
-                        *o += v * kw;
+            let bands = from.chunks_exact(3 * plane);
+            for (from, out) in bands.zip(out.chunks_exact_mut(V * SIDE)) {
+                for (c, out) in out.chunks_exact_mut(SIDE).enumerate() {
+                    out.fill(0.0);
+                    for (&at, kw) in places.iter().zip(kernel) {
+                        for (o, v) in out.iter_mut().zip(&from[c * plane + at..]) {
+                            *o += v * kw;
+                        }
                     }
                 }
             }
@@ -255,37 +259,61 @@ impl Bands {
     }
 
     /// `kernel` along x for the pixels from `x` on of a band, as many as
-    /// there are in `out`; the ends of the rows are repeated.
+    /// there are in `out`: for each the eight numbers of every colour. The
+    /// ends of the rows are repeated.
     #[inline(always)]
     fn along_x(&self, band: usize, x: usize, kernel: &[f32], out: &mut [Eight]) {
         let (r, n) = (kernel.len() / 2, out.len() / 3);
         let len = n + 2 * r;
-        let shape = Shape {
-            across: ROW,
-            rows: n,
-            from: ROW,
-            to: ROW,
-        };
         let band = self.band(band);
         if x >= r && x - r + len <= self.w {
-            let src = numbers(&band[3 * (x - r)..]);
-            weigh(src, ROW, kernel, numbers_mut(out), shape);
+            strip(
+                &numbers(band)[(x - r) * SIDE..],
+                self.w * SIDE,
+                kernel,
+                numbers_mut(out),
+            );
             return;
         }
         BAND.with_borrow_mut(|line| {
             line.clear();
-            line.reserve(3 * len);
-            let from = (x.max(r) - r).min(self.w - 1);
-            for _ in 0..r.saturating_sub(x) {
-                line.extend_from_slice(&band[..3]);
+            for plane in band.chunks_exact(self.w) {
+                let at = |k: usize| (x + k).saturating_sub(r).min(self.w - 1);
+                line.extend((0..len).map(|k| plane[at(k)]));
             }
-            let inner = (self.w - from).min(len - line.len() / 3);
-            line.extend_from_slice(&band[3 * from..][..3 * inner]);
-            while line.len() < 3 * len {
-                line.extend_from_slice(&band[3 * (self.w - 1)..]);
-            }
-            weigh(numbers(line), ROW, kernel, numbers_mut(out), shape);
+            strip(numbers(line), len * SIDE, kernel, numbers_mut(out));
         });
+    }
+}
+
+/// `out[8 (3 j + c) + i] = sum over k of src[c plane + 8 (j + k) + i] kernel[k]`.
+fn strip(src: &[f32], plane: usize, kernel: &[f32], out: &mut [f32]) {
+    let rows = out.len() / ROW;
+    let need = (rows + kernel.len() - 1) * SIDE;
+    assert!(rows > 0 && need <= plane && 2 * plane + need <= src.len());
+    #[cfg(target_arch = "x86_64")]
+    if kernel.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present; the lengths were checked.
+        unsafe {
+            avx2::rows(
+                src.as_ptr(),
+                (SIDE, plane),
+                kernel,
+                out.as_mut_ptr(),
+                rows,
+                ROW,
+            )
+        };
+        return;
+    }
+    for (c, src) in src.chunks(plane).enumerate().take(3) {
+        let shape = Shape {
+            across: SIDE,
+            rows,
+            from: SIDE,
+            to: ROW,
+        };
+        weigh(src, SIDE, kernel, &mut out[c * SIDE..], shape);
     }
 }
 
@@ -546,8 +574,7 @@ impl<'a> Blur<'a> {
     /// The pass along x of one colour at a column, for the rows of a range of
     /// bands.
     pub fn column(&self, x: usize, colour: usize, bands: std::ops::Range<usize>, out: &mut [f32]) {
-        self.src
-            .columns::<1>(bands, x, colour, &self.kernel, out);
+        self.src.columns::<1>(bands, x, colour, &self.kernel, out);
     }
 
     /// The rows of a cell's strip after the pass along x: where row 0 of the
@@ -738,15 +765,15 @@ mod avx2 {
         [out[0], out[1], out[2]]
     }
 
-    /// The kernel over `V` vectors from the places `at` on in every band of
-    /// `row` numbers.
+    /// The kernel over the vectors at the places `at` in `V` of the three
+    /// planes of `plane` numbers that every band has.
     ///
     /// # Safety
     /// Needs AVX2, these numbers, and room for `V` vectors a band.
     #[target_feature(enable = "avx2")]
     pub unsafe fn columns<const V: usize>(
         src: &[f32],
-        row: usize,
+        plane: usize,
         at: &[usize],
         kernel: &[f32],
         out: &mut [f32],
@@ -755,7 +782,7 @@ mod avx2 {
         #[target_feature(enable = "avx2")]
         unsafe fn some<const V: usize, const R: usize>(
             src: *const f32,
-            row: usize,
+            plane: usize,
             at: &[usize],
             kernel: &[f32],
             out: *mut f32,
@@ -766,7 +793,7 @@ mod avx2 {
                 let src = src.add(at);
                 for (j, acc) in acc.iter_mut().enumerate() {
                     for (i, a) in acc.iter_mut().enumerate() {
-                        let v = _mm256_loadu_ps(src.add(j * row + 8 * i));
+                        let v = _mm256_loadu_ps(src.add((3 * j + i) * plane));
                         *a = _mm256_add_ps(*a, _mm256_mul_ps(v, kw));
                     }
                 }
@@ -777,25 +804,28 @@ mod avx2 {
                 }
             }
         }
-        let n = src.len() / row;
+        let n = src.len() / (3 * plane);
         let mut j = 0;
         while j < n {
-            let (src, out) = (src.as_ptr().add(j * row), out.as_mut_ptr().add(j * V * 8));
+            let (src, out) = (
+                src.as_ptr().add(3 * j * plane),
+                out.as_mut_ptr().add(j * V * 8),
+            );
             j += match n - j {
                 8.. if V == 1 => {
-                    some::<V, 8>(src, row, at, kernel, out);
+                    some::<V, 8>(src, plane, at, kernel, out);
                     8
                 }
                 4.. => {
-                    some::<V, 4>(src, row, at, kernel, out);
+                    some::<V, 4>(src, plane, at, kernel, out);
                     4
                 }
                 2.. => {
-                    some::<V, 2>(src, row, at, kernel, out);
+                    some::<V, 2>(src, plane, at, kernel, out);
                     2
                 }
                 _ => {
-                    some::<V, 1>(src, row, at, kernel, out);
+                    some::<V, 1>(src, plane, at, kernel, out);
                     1
                 }
             };
@@ -837,12 +867,14 @@ mod avx2 {
     /// Needs AVX2 and as many pixels in all of them.
     #[target_feature(enable = "avx2")]
     pub unsafe fn to_band(rows: &[&[Rgb]; SIDE], to: &mut [Eight], n: usize) {
+        let w = to.len() / 3;
         for i in (0..3 * n).step_by(8) {
             let v = std::array::from_fn(|k| unsafe {
                 _mm256_loadu_ps(rows[k].as_ptr().cast::<f32>().add(i))
             });
             for (k, v) in turned(v).into_iter().enumerate() {
-                _mm256_store_ps(to.as_mut_ptr().add(i + k).cast(), v);
+                let (x, c) = ((i + k) / 3, (i + k) % 3);
+                _mm256_store_ps(to.as_mut_ptr().add(c * w + x).cast(), v);
             }
         }
     }
@@ -952,20 +984,27 @@ mod avx2 {
         }
     }
 
-    /// `R` rows of three vectors, each made of the lines `ROW` numbers apart
+    /// `R` rows of three vectors, each made of the lines `step` numbers apart
     /// from its own on: a line is read once for all of them, and that is a
-    /// little faster than [`block`].
+    /// little faster than [`block`]. The vectors of a line are `gap` numbers
+    /// apart.
     ///
     /// # Safety
     /// Needs AVX2, `kernel.len() + R - 1` lines, more weights than rows, and
     /// room for the rows `to` numbers apart.
     #[target_feature(enable = "avx2")]
-    unsafe fn lines<const R: usize>(src: *const f32, kernel: &[f32], out: *mut f32, to: usize) {
+    unsafe fn lines<const R: usize>(
+        src: *const f32,
+        (step, gap): (usize, usize),
+        kernel: &[f32],
+        out: *mut f32,
+        to: usize,
+    ) {
         let n = kernel.len();
         let mut acc = [[_mm256_setzero_ps(); 3]; R];
         let mut add = |m: usize, rows: std::ops::Range<usize>| {
             let line: [__m256; 3] =
-                std::array::from_fn(|v| unsafe { _mm256_loadu_ps(src.add(m * ROW + 8 * v)) });
+                std::array::from_fn(|v| unsafe { _mm256_loadu_ps(src.add(m * step + v * gap)) });
             for j in rows {
                 let kw = unsafe { _mm256_broadcast_ss(kernel.get_unchecked(m - j)) };
                 for (a, l) in acc[j].iter_mut().zip(line) {
@@ -989,25 +1028,45 @@ mod avx2 {
         }
     }
 
+    /// Rows of [`lines`].
+    ///
+    /// # Safety
+    /// As there.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn rows(
+        src: *const f32,
+        gaps: (usize, usize),
+        kernel: &[f32],
+        out: *mut f32,
+        rows: usize,
+        to: usize,
+    ) {
+        let mut j = 0;
+        while j < rows {
+            let (src, out) = (src.add(j * gaps.0), out.add(j * to));
+            j += match rows - j {
+                1 => {
+                    lines::<1>(src, gaps, kernel, out, to);
+                    1
+                }
+                2 | 4 => {
+                    lines::<2>(src, gaps, kernel, out, to);
+                    2
+                }
+                _ => {
+                    lines::<3>(src, gaps, kernel, out, to);
+                    3
+                }
+            };
+        }
+    }
+
     /// # Safety
     /// As [`block`].
     #[target_feature(enable = "avx2")]
     pub unsafe fn weigh(src: *const f32, step: usize, kernel: &[f32], out: *mut f32, s: Shape) {
         if (step, s.from, s.across) == (ROW, ROW, ROW) && kernel.len() >= 8 {
-            let mut j = 0;
-            while j < s.rows {
-                let (src, out) = (src.add(j * ROW), out.add(j * s.to));
-                match s.rows - j {
-                    1 => lines::<1>(src, kernel, out, s.to),
-                    2 | 4 => lines::<2>(src, kernel, out, s.to),
-                    _ => lines::<3>(src, kernel, out, s.to),
-                }
-                j += match s.rows - j {
-                    1 => 1,
-                    2 | 4 => 2,
-                    _ => 3,
-                };
-            }
+            rows(src, (ROW, 8), kernel, out, s.rows, s.to);
             return;
         }
         let gaps = (s.from, s.to);

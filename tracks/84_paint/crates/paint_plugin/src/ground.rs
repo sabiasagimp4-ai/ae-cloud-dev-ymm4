@@ -214,8 +214,7 @@ impl<'a> Ground<'a> {
                         continue;
                     }
                     let out = &mut columns[place[*at] + run.start * SIDE..][..run.len() * SIDE];
-                    self.blur
-                        .column(strip * SIDE + at / 3, at % 3, run, out);
+                    self.blur.column(strip * SIDE + at / 3, at % 3, run, out);
                 }
             }
         } else {

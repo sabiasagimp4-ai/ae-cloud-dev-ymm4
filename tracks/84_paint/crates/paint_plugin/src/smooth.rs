@@ -292,14 +292,15 @@ pub struct Open {
 pub struct Smooth {
     w: usize,
     plan: Plan,
-    /// Values of the fine knots, for every knot along y those along x, three
-    /// numbers each.
+    /// Values of the fine knots, for every knot along y those along x: first
+    /// all reds, then the greens and the blues, as everywhere here.
     knots: Vec<f64>,
-    /// The exponentials along x: rows at the coarse knots along y, first all
-    /// reds, then the greens and the blues.
+    /// The exponentials along x: rows at the coarse knots along y.
     along_x: Vec<f32>,
     /// The exponentials along y: for every row the coarse knots along x.
     along_y: Vec<f32>,
+    fine: Vec<Eighth<6>>,
+    coarse: Vec<Eighth<4>>,
 }
 
 thread_local! {
@@ -352,7 +353,7 @@ impl Smooth {
             // SAFETY: AVX2 is present; this row is this thread's.
             unsafe {
                 sums_y(&sums, across, fine, m, &mut row);
-                values(&row, 3, fine, to.part(m * kx, kx));
+                values(&row, fine, to.part(m * kx, kx));
             }
         });
         let mut knots = vec![0.0f64; kx * ky];
@@ -392,7 +393,12 @@ impl Smooth {
             // SAFETY: AVX2 is present; this row is this thread's.
             unsafe {
                 coarse.around(m, down, |f, i, j| {
-                    axpy32(f as f32, &lines[i * n..][..n], &lines[j * n..][..n], &mut row)
+                    axpy32(
+                        f as f32,
+                        &lines[i * n..][..n],
+                        &lines[j * n..][..n],
+                        &mut row,
+                    )
                 });
                 tails_x(&row, &plan, to.part(m * n, n));
             }
@@ -404,13 +410,17 @@ impl Smooth {
         each(h.div_ceil(32), workers, |b| {
             for y in 32 * b..(32 * b + 32).min(h) {
                 // SAFETY: AVX2 is present; this row is this thread's.
-                unsafe { values32(&rough[y * wide..][..wide], 3, coarse, to.part(y * kx, kx)) };
+                unsafe { values32(&rough[y * wide..][..wide], coarse, to.part(y * kx, kx)) };
             }
         });
         // SAFETY: AVX2 is present.
-        let along_y = unsafe { tails_y(&rows, kx, h, &plan) };
+        let mut along_y = unsafe { tails_y(&rows, kx, h, &plan) };
+        // Eight knots are read from any one on.
+        along_y.resize(along_y.len() + 8, 0.0);
         Self {
             w,
+            fine: eighths(&plan.fine),
+            coarse: eighths(&plan.coarse),
             plan,
             knots,
             along_x,
@@ -432,31 +442,16 @@ impl Smooth {
         let (fine, coarse) = (&self.plan.fine, &self.plan.coarse);
         let (d, e) = (fine.every, coarse.every);
         let (kx, ex) = (3 * fine.knots(w), 3 * coarse.knots(w));
-        // Weights for the pixels between two knots, whole vectors of them.
-        let wide = e.next_multiple_of(8);
-        // The coarse ones are read from any fine knot on.
-        let need = kx + 10 * wide + 8;
         ROWS.with_borrow_mut(|all| {
-            if all.len() < need {
-                all.resize(need, 0.0);
-            }
-            let (knots, all) = all.split_at_mut(kx);
-            let (six, four) = all.split_at_mut(6 * wide);
+            // Eight knots are read from any one on.
+            all.resize(kx + 8, 0.0);
+            let knots = &mut all[..kx];
             row_of(&self.knots[y / d * kx..], &fine.spline[y % d], knots);
+            let knots = all.as_ptr();
+            let sides = self.along_y[y * ex..].as_ptr();
             let tails = self.along_x[y / e * 3 * w..][..12 * w].as_ptr();
             let down: [__m256; 4] =
                 std::array::from_fn(|b| _mm256_set1_ps(coarse.spline[y % e][b] as f32));
-            for (b, six) in six.chunks_exact_mut(wide).enumerate() {
-                for (p, o) in six.iter_mut().enumerate().take(d) {
-                    *o = fine.spline[p][b] as f32;
-                }
-            }
-            for (b, four) in four[..4 * wide].chunks_exact_mut(wide).enumerate() {
-                for (p, o) in four.iter_mut().enumerate().take(e) {
-                    *o = coarse.spline[p][b] as f32;
-                }
-            }
-            let sides = &self.along_y[y * ex..][..ex];
             let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
             let bare = _mm256_set1_epi32(BARE as i32);
             let s = &self.plan.slack;
@@ -464,91 +459,112 @@ impl Smooth {
             let base = _mm256_set1_ps(s.base);
             let top = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f80_0000));
             let round = _mm256_set1_ps((16.0 * U) as f32);
-            for x0 in (0..w).step_by(d) {
-                let end = (x0 + d).min(w);
-                let knot = knots.as_ptr().add(3 * (x0 / d));
-                let side = sides.as_ptr().add(3 * (x0 / e));
-                let phase = x0 % e;
-                for x in (x0..end).step_by(8) {
-                    let on = _mm256_cmpgt_epi32(_mm256_set1_epi32((end - x) as i32), lanes);
-                    let to = px.as_mut_ptr().add(x).cast::<i32>();
-                    let old = _mm256_maskload_epi32(to, on);
-                    let todo = _mm256_and_si256(_mm256_cmpeq_epi32(old, bare), on);
-                    if _mm256_testz_si256(todo, todo) != 0 {
+            let add = |a, b| _mm256_add_ps(a, b);
+            for x in (0..w).step_by(8) {
+                let on = _mm256_cmpgt_epi32(_mm256_set1_epi32((w - x) as i32), lanes);
+                let to = px.as_mut_ptr().add(x).cast::<i32>();
+                let old = _mm256_maskload_epi32(to, on);
+                let todo = _mm256_and_si256(_mm256_cmpeq_epi32(old, bare), on);
+                if _mm256_testz_si256(todo, todo) != 0 {
+                    continue;
+                }
+                let six = &self.fine[x % d];
+                let four = &self.coarse[x % e];
+                let (mut found, mut doubt) = (_mm256_setzero_si256(), [0i32; 3]);
+                for c in 0..3 {
+                    let knot = knots.add(c * (kx / 3) + x / d);
+                    let part = |b: usize| {
+                        let v = _mm256_permutevar8x32_ps(_mm256_loadu_ps(knot.add(b)), six.which);
+                        _mm256_mul_ps(v, six.weights[b])
+                    };
+                    let knot = sides.add(c * (ex / 3) + x / e);
+                    let less = |b: usize| {
+                        let v = _mm256_permutevar8x32_ps(_mm256_loadu_ps(knot.add(b)), four.which);
+                        _mm256_mul_ps(v, four.weights[b])
+                    };
+                    let tail = |b: usize| {
+                        let v = _mm256_maskload_ps(tails.add((3 * b + c) * w + x), on);
+                        _mm256_mul_ps(v, down[b])
+                    };
+                    let v = add(add(part(0), part(1)), part(2));
+                    let v = add(v, add(add(part(3), part(4)), part(5)));
+                    let t = add(add(less(0), less(1)), add(less(2), less(3)));
+                    let u = add(add(tail(0), tail(1)), add(tail(2), tail(3)));
+                    let v = _mm256_sub_ps(v, add(t, u));
+                    // Along x the partial sums are up to about `v` in the
+                    // mean, along y their largest power of two counts.
+                    let v = _mm256_max_ps(v, _mm256_setzero_ps());
+                    let of = |v: __m256| {
+                        let l = lines.map(|[a, b]| add(a, _mm256_mul_ps(b, v)));
+                        _mm256_min_ps(_mm256_min_ps(l[0], l[1]), l[2])
+                    };
+                    let high = add(_mm256_mul_ps(v, _mm256_set1_ps(1.001)), base);
+                    let slack = add(of(high), of(_mm256_and_ps(high, top)));
+                    let slack = add(add(slack, base), _mm256_mul_ps(high, round));
+                    let lo = super::frame::avx2::whole(_mm256_sub_ps(v, slack));
+                    let hi = super::frame::avx2::whole(add(v, slack));
+                    let sure = _mm256_castsi256_ps(_mm256_cmpeq_epi32(lo, hi));
+                    doubt[c] = !_mm256_movemask_ps(sure) & 255;
+                    let shift = _mm_cvtsi32_si128(8 * c as i32);
+                    found = _mm256_or_si256(found, _mm256_sll_epi32(lo, shift));
+                }
+                let any = doubt[0] | doubt[1] | doubt[2];
+                let bits = |v| _mm256_movemask_ps(_mm256_castsi256_ps(v));
+                if any & bits(todo) == 0 {
+                    _mm256_maskstore_epi32(to, todo, found);
+                    continue;
+                }
+                let mut all = [0u32; 8];
+                _mm256_storeu_si256(all.as_mut_ptr().cast(), found);
+                for (k, px) in all.into_iter().enumerate() {
+                    if bits(todo) >> k & 1 == 0 {
                         continue;
                     }
-                    let at = x - x0;
-                    let (mut found, mut doubt) = (_mm256_setzero_si256(), [0i32; 3]);
-                    for c in 0..3 {
-                        let part = |b: usize| {
-                            _mm256_mul_ps(
-                                _mm256_broadcast_ss(&*knot.add(3 * b + c)),
-                                _mm256_loadu_ps(six.as_ptr().add(b * wide + at)),
-                            )
-                        };
-                        let less = |b: usize| {
-                            _mm256_mul_ps(
-                                _mm256_broadcast_ss(&*side.add(3 * b + c)),
-                                _mm256_loadu_ps(four.as_ptr().add(b * wide + phase + at)),
-                            )
-                        };
-                        let add = |a, b| _mm256_add_ps(a, b);
-                        let v = add(add(part(0), part(1)), part(2));
-                        let v = add(v, add(add(part(3), part(4)), part(5)));
-                        let t = add(add(less(0), less(1)), add(less(2), less(3)));
-                        let side = |b: usize| {
-                            let v = _mm256_maskload_ps(tails.add((3 * b + c) * w + x), on);
-                            _mm256_mul_ps(v, down[b])
-                        };
-                        let u = add(add(side(0), side(1)), add(side(2), side(3)));
-                        let t = add(t, u);
-                        let v = _mm256_sub_ps(v, t);
-                        // Along x the partial sums are up to about `v` in the
-                        // mean, along y their largest power of two counts.
-                        let v = _mm256_max_ps(v, _mm256_setzero_ps());
-                        let of = |v: __m256| {
-                            let l = lines.map(|[a, b]| add(a, _mm256_mul_ps(b, v)));
-                            _mm256_min_ps(_mm256_min_ps(l[0], l[1]), l[2])
-                        };
-                        let high = _mm256_mul_ps(v, _mm256_set1_ps(1.001));
-                        let high = add(high, base);
-                        let slack = add(of(high), of(_mm256_and_ps(high, top)));
-                        let slack = add(add(slack, base), _mm256_mul_ps(high, round));
-                        let lo = super::frame::avx2::whole(_mm256_sub_ps(v, slack));
-                        let hi = super::frame::avx2::whole(add(v, slack));
-                        let sure = _mm256_castsi256_ps(_mm256_cmpeq_epi32(lo, hi));
-                        doubt[c] = !_mm256_movemask_ps(sure) & 255;
-                        let shift = _mm_cvtsi32_si128(8 * c as i32);
-                        found = _mm256_or_si256(found, _mm256_sll_epi32(lo, shift));
-                    }
-                    let any = doubt[0] | doubt[1] | doubt[2];
-                    let bits = |v| _mm256_movemask_ps(_mm256_castsi256_ps(v));
-                    if any & bits(todo) == 0 {
-                        _mm256_maskstore_epi32(to, todo, found);
+                    if any >> k & 1 == 0 {
+                        *to.add(k) = px as i32;
                         continue;
                     }
-                    let mut all = [0u32; 8];
-                    _mm256_storeu_si256(all.as_mut_ptr().cast(), found);
-                    for (k, px) in all.into_iter().enumerate() {
-                        if bits(todo) >> k & 1 == 0 {
-                            continue;
-                        }
-                        if any >> k & 1 == 0 {
-                            *to.add(k) = px as i32;
-                            continue;
-                        }
-                        let which = doubt.map(|d| (d >> k & 1) as u8);
-                        open.push(Open {
-                            x: (x + k) as u32,
-                            y: y as u32,
-                            px,
-                            which: which[0] | which[1] << 1 | which[2] << 2,
-                        });
-                    }
+                    let which = doubt.map(|d| (d >> k & 1) as u8);
+                    open.push(Open {
+                        x: (x + k) as u32,
+                        y: y as u32,
+                        px,
+                        which: which[0] | which[1] << 1 | which[2] << 2,
+                    });
                 }
             }
         });
     }
+}
+
+/// How eight pixels are made of the knots around them.
+struct Eighth<const N: usize> {
+    /// The knot of every pixel, counted from that of the first one.
+    which: __m256i,
+    /// The weights of the `N` knots from there on.
+    weights: [__m256; N],
+}
+
+/// [`Eighth`] for every place that the first pixel may have between knots.
+///
+/// # Safety
+/// Needs AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn eighths<const N: usize>(fit: &Fit) -> Vec<Eighth<N>> {
+    let d = fit.every;
+    (0..d)
+        .map(|p| {
+            let which: [i32; 8] = std::array::from_fn(|k| ((p + k) / d) as i32);
+            let weights = std::array::from_fn(|b| {
+                let v: [f32; 8] = std::array::from_fn(|k| fit.spline[(p + k) % d][b] as f32);
+                unsafe { _mm256_loadu_ps(v.as_ptr()) }
+            });
+            Eighth {
+                which: unsafe { _mm256_loadu_si256(which.as_ptr().cast()) },
+                weights,
+            }
+        })
+        .collect()
 }
 
 /// The largest number, if none is negative and all are finite.
@@ -597,54 +613,47 @@ unsafe fn sums_x<const EXACT: bool>(band: &[Eight], fit: &Fit, out: &mut [f32]) 
     // The edges as often as a sum may look at them.
     let pad = (-fit.centre(0)) as usize + fit.near.len();
     let over = fit.centre(count - 1) as usize + fit.near.len() - (w - 1);
+    let plane = pad + w + over;
     LINE.with_borrow_mut(|line| {
         line.clear();
-        line.reserve(3 * (pad + w + over));
-        for _ in 0..pad {
-            line.extend_from_slice(&band[..3]);
-        }
-        line.extend_from_slice(band);
-        for _ in 0..over {
-            line.extend_from_slice(&band[band.len() - 3..]);
+        line.reserve(3 * plane);
+        for band in band.chunks_exact(w) {
+            line.resize(line.len() + pad, band[0]);
+            line.extend_from_slice(band);
+            line.resize(line.len() + over, band[w - 1]);
         }
         let near32: Vec<f32> = fit.near.iter().map(|&v| v as f32).collect();
-        // Eight of the numbers that make up a row, below each other.
-        let mut some = [_mm256_setzero_ps(); 8];
         let rows = out.len() / (3 * count);
-        let mut flush = |some: [__m256; 8], first: usize, n: usize| {
-            let mut v = [0.0f32; 8];
-            for (k, r) in super::blur::turned(some).into_iter().enumerate().take(rows) {
-                let to = out.as_mut_ptr().add(k * 3 * count + first);
-                if n == 8 {
-                    _mm256_storeu_ps(to, r);
+        for first in (0..count).step_by(8) {
+            let n = (count - first).min(8);
+            // Eight neighbours in a row, below each other.
+            let mut some = [[_mm256_setzero_ps(); 8]; 3];
+            for k in 0..n {
+                let at = (pad as i64 + fit.centre(first + k)) as usize;
+                debug_assert!(at + 1 >= fit.near.len() && at + fit.near.len() <= plane);
+                let at = line.as_ptr().add(at).cast::<f32>();
+                let found = if EXACT {
+                    middle64(at, 8 * plane, &fit.near)
                 } else {
-                    _mm256_storeu_ps(v.as_mut_ptr(), r);
-                    std::ptr::copy_nonoverlapping(v.as_ptr(), to, n);
+                    middle32(at, 8 * plane, &near32)
+                };
+                for (some, v) in some.iter_mut().zip(found) {
+                    some[k] = v;
                 }
             }
-        };
-        let mut n = 0;
-        for m in 0..count {
-            let at = line
-                .as_ptr()
-                .add(3 * (pad as i64 + fit.centre(m)) as usize)
-                .cast::<f32>();
-            debug_assert!(3 * (pad as i64 + fit.centre(m)) as usize + 3 * fit.near.len() <= line.len());
-            let found = if EXACT {
-                middle64(at, &fit.near)
-            } else {
-                middle32(at, &near32)
-            };
-            for v in found {
-                some[n % 8] = v;
-                n += 1;
-                if n % 8 == 0 {
-                    flush(some, n - 8, 8);
+            for (c, some) in some.into_iter().enumerate() {
+                let some = super::blur::turned(some);
+                for (k, v) in some.into_iter().enumerate().take(rows) {
+                    let to = &mut out[(3 * k + c) * count + first..][..n];
+                    if n == 8 {
+                        _mm256_storeu_ps(to.as_mut_ptr(), v);
+                    } else {
+                        let mut l = [0.0f32; 8];
+                        _mm256_storeu_ps(l.as_mut_ptr(), v);
+                        to.copy_from_slice(&l[..n]);
+                    }
                 }
             }
-        }
-        if n % 8 != 0 {
-            flush(some, n / 8 * 8, n % 8);
         }
     });
 }
@@ -658,25 +667,25 @@ fn halves(v: __m256) -> [__m256d; 2] {
     ]
 }
 
-/// Three vectors, weighed with those on either side.
+/// Three vectors `plane` numbers apart, weighed with those on either side.
 ///
 /// # Safety
-/// Needs AVX2 and `3 near.len()` vectors on both sides.
+/// Needs AVX2 and `near.len() - 1` vectors on both sides of each.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn middle64(at: *const f32, near: &[f64]) -> [__m256; 3] {
+unsafe fn middle64(at: *const f32, plane: usize, near: &[f64]) -> [__m256; 3] {
     let mut acc = [[_mm256_setzero_pd(); 2]; 3];
     let first = _mm256_set1_pd(near[0]);
     for (c, a) in acc.iter_mut().enumerate() {
-        let v = halves(_mm256_loadu_ps(at.add(8 * c)));
+        let v = halves(_mm256_loadu_ps(at.add(c * plane)));
         *a = v.map(|v| _mm256_mul_pd(v, first));
     }
     for (i, n) in near.iter().enumerate().skip(1) {
         let n = _mm256_broadcast_sd(n);
         for (c, a) in acc.iter_mut().enumerate() {
             let v = _mm256_add_ps(
-                _mm256_loadu_ps(at.sub(24 * i).add(8 * c)),
-                _mm256_loadu_ps(at.add(24 * i + 8 * c)),
+                _mm256_loadu_ps(at.add(c * plane).sub(8 * i)),
+                _mm256_loadu_ps(at.add(c * plane + 8 * i)),
             );
             let [l, h] = halves(v);
             a[0] = _mm256_add_pd(a[0], _mm256_mul_pd(l, n));
@@ -690,16 +699,17 @@ unsafe fn middle64(at: *const f32, near: &[f64]) -> [__m256; 3] {
 /// As [`middle64`].
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn middle32(at: *const f32, near: &[f32]) -> [__m256; 3] {
+unsafe fn middle32(at: *const f32, plane: usize, near: &[f32]) -> [__m256; 3] {
     let first = _mm256_set1_ps(near[0]);
-    let mut acc: [__m256; 3] =
-        std::array::from_fn(|c| unsafe { _mm256_mul_ps(_mm256_loadu_ps(at.add(8 * c)), first) });
+    let mut acc: [__m256; 3] = std::array::from_fn(|c| unsafe {
+        _mm256_mul_ps(_mm256_loadu_ps(at.add(c * plane)), first)
+    });
     for (i, n) in near.iter().enumerate().skip(1) {
         let n = _mm256_broadcast_ss(n);
         for (c, a) in acc.iter_mut().enumerate() {
             let v = _mm256_add_ps(
-                _mm256_loadu_ps(at.sub(24 * i).add(8 * c)),
-                _mm256_loadu_ps(at.add(24 * i + 8 * c)),
+                _mm256_loadu_ps(at.add(c * plane).sub(8 * i)),
+                _mm256_loadu_ps(at.add(c * plane + 8 * i)),
             );
             *a = _mm256_add_ps(*a, _mm256_mul_ps(v, n));
         }
@@ -789,41 +799,43 @@ fn axpy32(f: f32, a: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
-/// The values of the knots along a row of sums, `C` numbers each.
+/// The values of the knots along x from the sums there.
 #[target_feature(enable = "avx2")]
-fn values(sums: &[f64], c: usize, fit: &Fit, out: &mut [f64]) {
-    let line = padded(sums, c, fit);
-    let (n, first) = (out.len(), c * fit.far.len());
-    for (j, &f) in fit.far.iter().enumerate() {
-        let f = if j == 0 { 0.5 * f } else { f };
-        axpy(f, &line[first - c * j..][..n], &line[first + c * j..][..n], out);
+fn values(sums: &[f64], fit: &Fit, out: &mut [f64]) {
+    let first = fit.far.len();
+    let (count, n) = (sums.len() / 3, out.len() / 3);
+    for (sums, out) in sums.chunks_exact(count).zip(out.chunks_exact_mut(n)) {
+        let line = padded(sums, fit);
+        for (j, &f) in fit.far.iter().enumerate() {
+            let f = if j == 0 { 0.5 * f } else { f };
+            axpy(f, &line[first - j..][..n], &line[first + j..][..n], out);
+        }
     }
 }
 
 #[target_feature(enable = "avx2")]
-fn values32(sums: &[f32], c: usize, fit: &Fit, out: &mut [f32]) {
-    let line = padded(sums, c, fit);
-    let (n, first) = (out.len(), c * fit.far.len());
-    for (j, &f) in fit.far.iter().enumerate() {
-        let f = if j == 0 { 0.5 * f as f32 } else { f as f32 };
-        axpy32(f, &line[first - c * j..][..n], &line[first + c * j..][..n], out);
+fn values32(sums: &[f32], fit: &Fit, out: &mut [f32]) {
+    let first = fit.far.len();
+    let (count, n) = (sums.len() / 3, out.len() / 3);
+    for (sums, out) in sums.chunks_exact(count).zip(out.chunks_exact_mut(n)) {
+        let line = padded(sums, fit);
+        for (j, &f) in fit.far.iter().enumerate() {
+            let f = if j == 0 { 0.5 * f as f32 } else { f as f32 };
+            axpy32(f, &line[first - j..][..n], &line[first + j..][..n], out);
+        }
     }
 }
 
 /// A row with its ends repeated so that the values of all knots are weighed
 /// sums at a distance from their own place on.
-fn padded<T: Copy>(sums: &[T], c: usize, fit: &Fit) -> Vec<T> {
-    let reach = fit.far.len() - 1;
-    // The first knot is one after the first sum, the last one two before.
+fn padded<T: Copy>(sums: &[T], fit: &Fit) -> Vec<T> {
+    // The first knot is one after the first sum, the last one two before the
+    // last.
     debug_assert!(fit.sums_before() == fit.before() + 1);
-    let mut line = Vec::with_capacity(sums.len() + 2 * c * reach);
-    for _ in 0..reach {
-        line.extend_from_slice(&sums[..c]);
-    }
+    let reach = fit.far.len() - 1;
+    let mut line = vec![sums[0]; reach];
     line.extend_from_slice(sums);
-    for _ in 0..reach {
-        line.extend_from_slice(&sums[sums.len() - c..]);
-    }
+    line.resize(line.len() + reach, sums[sums.len() - 1]);
     line
 }
 
