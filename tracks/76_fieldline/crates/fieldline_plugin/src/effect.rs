@@ -62,7 +62,7 @@
 
 use ae_plugin_kit::image::Image;
 use ae_plugin_kit::parallel::{for_each_row_chunk, for_each_row_range, new_rows};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Constants (FieldLineProcessor.cs / FieldLineCommon.hlsli)
@@ -2304,33 +2304,12 @@ fn stretch(
     w: usize,
     h: usize,
     workers: usize,
-) -> Transport {
-    let px = padded(w, h, workers, |y, out: &mut [[f64; 4]]| {
+) -> Vec<Aligned> {
+    let px = padded(w, h, workers, |y, out: &mut [Aligned]| {
         pick_row(dv, fs, advected, &prio[y * w..(y + 1) * w], w, h, y, out);
     });
-    let score = padded(w, h, workers, |y, out: &mut [f64]| {
-        for (o, px) in out.iter_mut().zip(&px[y * (w + 1)..]) {
-            *o = px[3];
-        }
-    });
-    let mut t = Transport {
-        stride: w + 1,
-        px,
-        score,
-    };
     let taps = StretchTaps::new(dv, fs, w, h, workers);
-    propagate(&mut t, &taps, dv.tie, dv.st_steps, workers);
-    t
-}
-
-/// The stretch buffer: (straight) colour and score per
-/// pixel, and the scores once more on their own, because
-/// most looks at a pixel end with its score. Both stored
-/// [`padded`].
-struct Transport {
-    stride: usize,
-    px: Vec<[f64; 4]>,
-    score: Vec<f64>,
+    propagate(px, &taps, dv.tie, dv.st_steps, workers)
 }
 
 simd_rows! {
@@ -2391,7 +2370,7 @@ fn pick_row(
     w: usize,
     h: usize,
     y: usize,
-    out: &mut [[f64; 4]],
+    out: &mut [Aligned],
 ) {
     let up = |p: &[f64]| {
         let mut row = vec![0.0; w];
@@ -2411,6 +2390,12 @@ fn pick_row(
         &phi0,
         &mut weights,
     );
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was checked above.
+        unsafe { avx2::pick_colors(advected, w, h, y, dist, [&rx, &ry], &weights, prio, out) };
+        return;
+    }
     for (x, out) in out.iter_mut().enumerate() {
         let own = straight_of(advected[y * w + x]);
         let mut acc = [own[0] * PICK_OWN, own[1] * PICK_OWN, own[2] * PICK_OWN];
@@ -2425,13 +2410,19 @@ fn pick_row(
                 wsum += wgt;
             }
         }
-        *out = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, prio[x]];
+        *out = Aligned([acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, prio[x]]);
     }
 }
 
-/// Size of the tiles the propagation looks at or skips.
-const TILE_W: usize = 16;
-const TILE_H: usize = 8;
+/// Colour and score where no vector straddles two cache
+/// lines.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Aligned([f64; 4]);
+
+/// Pixels next to each other that the propagation looks at
+/// together: one bit of a mask.
+const CELL: usize = 4;
 
 /// Where each pixel pulls from in every propagation pass:
 /// the radial field and the step are fixed, so the bilinear
@@ -2444,66 +2435,39 @@ struct StretchTaps {
     at: Vec<u32>,
     tx: Vec<f64>,
     ty: Vec<f64>,
-    /// Per tile the tiles it pulls from: first and last
-    /// column, first and last row.
-    from: Vec<[u32; 4]>,
+    /// How many cells and rows away the farthest texel is.
+    reach: [usize; 2],
 }
 
 impl StretchTaps {
     fn new(dv: &Derived, fs: &FieldSet, w: usize, h: usize, workers: usize) -> Self {
-        let [tx, ty] = new_planes(w, h, workers, |y, [tx, ty]| {
-            // The positions first, cut to the frame.
+        // The positions first, cut to the frame.
+        let [mut tx, mut ty] = new_planes(w, h, workers, |y, [tx, ty]| {
             upsample_row(&fs.r[0], fs, y, tx);
             upsample_row(&fs.r[1], fs, y, ty);
             tap_positions(y, dv.st_step_px, w, h, tx, ty);
         });
-        let at: Vec<u32> = {
-            let [at] = new_planes(w, h, workers, |y, [at]| {
-                let row = y * w..(y + 1) * w;
-                tap_texels(w + 1, &tx[row.clone()], &ty[row], at);
-            });
-            at
-        };
-        let (cols, bands) = (w.div_ceil(TILE_W), h.div_ceil(TILE_H));
-        let [from] = new_planes(cols, bands, workers, |band, [from]| {
-            for (col, from) in from.iter_mut().enumerate() {
-                let (mut lo, mut hi) = ([u32::MAX; 2], [0; 2]);
-                for y in band * TILE_H..((band + 1) * TILE_H).min(h) {
-                    for at in &at[y * w..][col * TILE_W..((col + 1) * TILE_W).min(w)] {
-                        let p = [at % (w as u32 + 1), at / (w as u32 + 1)];
-                        for i in 0..2 {
-                            lo[i] = lo[i].min(p[i]);
-                            hi[i] = hi[i].max(p[i] + 1);
-                        }
-                    }
-                }
-                let hi = [hi[0].min(w as u32 - 1), hi[1].min(h as u32 - 1)];
-                let (tw, th) = (TILE_W as u32, TILE_H as u32);
-                *from = [lo[0] / tw, hi[0] / tw, lo[1] / th, hi[1] / th];
+        let far = [0; 2].map(AtomicUsize::new);
+        let [at] = new_planes(w, h, workers, |y, [at]| {
+            let row = y * w..(y + 1) * w;
+            let mut row_far = [0; 2];
+            tap_texels(y, w + 1, &tx[row.clone()], &ty[row], at, &mut row_far);
+            for (far, row_far) in far.iter().zip(row_far) {
+                far.fetch_max(row_far as usize, Ordering::Relaxed);
             }
         });
-        let [tx, ty] = [tx, ty].map(|mut t| {
-            for_each_row_chunk(&mut t, w, workers, |_, rows| fractions(rows));
-            t
-        });
+        for t in [&mut tx, &mut ty] {
+            for_each_row_chunk(t, w, workers, |_, rows| fractions(rows));
+        }
+        let [cols, rows] = far.map(AtomicUsize::into_inner);
         Self {
             w,
             h,
             at,
             tx,
             ty,
-            from,
+            reach: [cols.div_ceil(CELL), rows],
         }
-    }
-
-    /// How many bands of tiles away a tile pulls from.
-    fn reach(&self) -> usize {
-        let cols = self.w.div_ceil(TILE_W);
-        let far = |(i, f): (usize, &[u32; 4])| {
-            let band = (i / cols) as u32;
-            band.saturating_sub(f[2]).max(f[3].saturating_sub(band))
-        };
-        self.from.iter().enumerate().map(far).max().unwrap_or(0) as usize
     }
 }
 
@@ -2518,12 +2482,25 @@ simd_rows! {
 }
 
 simd_rows! {
-    fn tap_texels(stride: usize, px: &[f64], py: &[f64], at: &mut [u32]) {
-        for ((at, px), py) in at.iter_mut().zip(px).zip(py) {
+    /// Row y's upper left texels, and how many columns and
+    /// rows the farthest texel is away.
+    fn tap_texels(
+        y: usize,
+        stride: usize,
+        px: &[f64],
+        py: &[f64],
+        at: &mut [u32],
+        far: &mut [i32; 2],
+    ) {
+        let y = y as i32;
+        for (x, ((at, px), py)) in at.iter_mut().zip(px).zip(py).enumerate() {
             // SAFETY: the positions are inside the frame.
             let (ix, iy) =
                 unsafe { (px.to_int_unchecked::<i32>(), py.to_int_unchecked::<i32>()) };
             *at = (iy * stride as i32 + ix) as u32;
+            let x = x as i32;
+            far[0] = far[0].max(x - ix).max(ix + 1 - x);
+            far[1] = far[1].max(y - iy).max(iy + 1 - y);
         }
     }
 }
@@ -2538,217 +2515,297 @@ simd_rows! {
     }
 }
 
-/// The new values of the pixels of a band that change.
-#[derive(Default)]
-struct Changes {
-    /// Indices in the [`padded`] buffers.
-    at: Vec<u32>,
-    px: Vec<[f64; 4]>,
-}
-
-/// The [`Transport`] while its workers read one part and
-/// write another.
-struct Shared {
-    px: *mut [f64; 4],
-    score: *mut f64,
-    stride: usize,
-    len: usize,
+/// The stretch buffer of the propagation: (straight) colour
+/// and score per pixel, [`padded`].
+///
+/// Pass n reads side n % 2 and writes the other one. All
+/// that differs between the two are the pixels the last
+/// pass raised, so whoever writes at least those has a
+/// whole new side.
+struct Sides {
+    px: [*mut Aligned; 2],
+    /// Per side, row by row, the cells the pass that wrote
+    /// the side raised pixels of.
+    raised: [*mut u64; 2],
+    /// `u64`s of a row of `raised`.
+    words: usize,
 }
 
 // SAFETY: who may touch which rows when is up to `propagate`.
-unsafe impl Sync for Shared {}
+unsafe impl Sync for Sides {}
 
-impl Shared {
-    /// Stores a band's changes.
-    ///
-    /// # Safety
-    /// Nobody else may use the band's rows meanwhile.
-    unsafe fn apply(&self, band: usize, changes: &mut Changes) {
-        for (at, px) in changes.at.drain(..).zip(changes.px.drain(..)) {
-            debug_assert!((at as usize) < self.len);
-            *self.px.add(at as usize) = px;
-            *self.score.add(at as usize) = px[3];
+/// Widens the set bits by `by` places both ways.
+fn widen(bits: &mut [u64], mut by: usize) {
+    let mut have = 0;
+    while by > 0 {
+        // Runs of 2 have + 1 bits, shifted without a gap.
+        let s = by.min(2 * have + 1).min(63);
+        let mut below = 0;
+        for i in 0..bits.len() {
+            let above = bits.get(i + 1).copied().unwrap_or(0);
+            let b = bits[i];
+            bits[i] = b | b << s | below >> (64 - s) | b >> s | above << (64 - s);
+            below = b;
         }
-        // The last column and row have a copy.
-        let copy = |from: usize, to: usize, n: usize| {
-            std::ptr::copy_nonoverlapping(self.px.add(from), self.px.add(to), n);
-            std::ptr::copy_nonoverlapping(self.score.add(from), self.score.add(to), n);
-        };
-        let rows = self.len / self.stride - 1;
-        for y in band * TILE_H..((band + 1) * TILE_H).min(rows) {
-            let end = (y + 1) * self.stride;
-            copy(end - 2, end - 1, 1);
-            if y == rows - 1 {
-                copy(end - self.stride, end, self.stride);
-            }
-        }
+        have += s;
+        by -= s;
     }
-}
-
-/// Consecutive bands one worker computes in a pass.
-#[derive(Default)]
-struct Strand {
-    spare: Vec<Changes>,
-    /// Changes of bands that others may still be reading.
-    late: Vec<(usize, Changes)>,
 }
 
 /// Up to `steps` propagation passes: a pixel takes over the
 /// blend of its upstream taps where that one's decayed score
-/// beats its own.
+/// beats its own. The buffer comes and goes [`padded`].
 ///
 /// All pixels of a pass see the previous pass. Where
 /// nothing changed upstream in the previous pass the blend
-/// is the one already compared then, so a tile is looked at
-/// only if one of the tiles it pulls from changed.
-fn propagate(t: &mut Transport, taps: &StretchTaps, tie: f64, steps: i32, workers: usize) {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    let (w, h) = (taps.w, taps.h);
-    let (cols, bands) = (w.div_ceil(TILE_W), h.div_ceil(TILE_H));
-    let reach = taps.reach();
-    let buf = Shared {
-        px: t.px.as_mut_ptr(),
-        score: t.score.as_mut_ptr(),
-        stride: t.stride,
-        len: t.score.len(),
+/// is the one already compared then, so only cells near
+/// a raised one are looked at.
+///
+/// A pass reads far more than the caches hold. So several
+/// passes sweep over the frame together, each one `reach`
+/// rows behind the one before: what it needs is computed
+/// then, and what it overwrites is no longer needed.
+fn propagate(
+    start: Vec<Aligned>,
+    taps: &StretchTaps,
+    tie: f64,
+    steps: i32,
+    workers: usize,
+) -> Vec<Aligned> {
+    /// Passes per sweep.
+    const SWEEP: usize = 16;
+    /// Cells of a row that go through a sweep together.
+    const BLOCK: usize = 128;
+    let (h, reach, steps) = (taps.h, taps.reach[1], steps.max(0) as usize);
+    let cells = taps.w.div_ceil(CELL);
+    let words = cells.div_ceil(64);
+    let blocks = cells.div_ceil(BLOCK);
+    let mut px = [start, Vec::new()];
+    px[1].reserve_exact(px[0].len());
+    // As if pass 0 had raised all: pass 1 writes all.
+    let mut raised = [!0, 0].map(|v| vec![v; words * h]);
+    let sides = Sides {
+        px: px.each_mut().map(|px| px.as_mut_ptr()),
+        raised: raised.each_mut().map(|r| r.as_mut_ptr()),
+        words,
     };
-    let flags =
-        |v: bool| -> Vec<AtomicBool> { (0..cols * bands).map(|_| AtomicBool::new(v)).collect() };
-    let (mut was, mut is) = (flags(true), flags(false));
-    let per = bands.div_ceil(workers.max(1) * 2).max(2 * reach + 1);
-    let strands: Vec<Mutex<Strand>> = (0..bands.div_ceil(per)).map(|_| Mutex::default()).collect();
-    for _ in 0..steps {
-        let (was_ref, is_ref) = (&was, &is);
+    // Every strand of rows is one worker's; at its ends each
+    // pass stops `reach` rows earlier than the one before.
+    // What is left out around them comes afterwards.
+    let strands = if workers > 1 { (2 * workers).min(h) } else { 1 };
+    let end = |n: usize| n * h / strands;
+    let fit = match strands {
+        1 => SWEEP,
+        _ => SWEEP.min((h / strands).div_ceil(2 * reach)),
+    };
+    let mut done = 0;
+    while done < steps {
+        let passes = fit.min(steps - done);
         let changed = AtomicBool::new(false);
-        for_each_row_range(strands.len(), workers, |range| {
-            for n in range {
-                let strand = &mut *strands[n].lock().expect("no worker panics");
-                let first = n * per;
-                let mut waiting: VecDeque<(usize, Changes)> = VecDeque::new();
-                for band in first..(first + per).min(bands) {
-                    let mut changes = strand.spare.pop().unwrap_or_default();
-                    for col in 0..cols {
-                        let tile = band * cols + col;
-                        let [c0, c1, r0, r1] = taps.from[tile].map(|v| v as usize);
-                        let fresh = (r0..=r1).any(|r| {
-                            was_ref[r * cols + c0..=r * cols + c1]
-                                .iter()
-                                .any(|f| f.load(Ordering::Relaxed))
-                        });
-                        let before = changes.at.len();
-                        if fresh {
-                            // SAFETY: what is read, up to `reach`
-                            // bands away, is written only after
-                            // its last reader (see below).
-                            unsafe { pull_tile(&buf, taps, tie, col, band, &mut changes) };
-                        }
-                        let any = changes.at.len() > before;
-                        is_ref[tile].store(any, Ordering::Relaxed);
-                        if any {
-                            changed.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    waiting.push_back((band, changes));
-                    while waiting.front().is_some_and(|(b, _)| b + reach <= band) {
-                        let (b, mut changes) = waiting.pop_front().expect("looked at");
-                        if b < first + reach {
-                            strand.late.push((b, changes));
-                        } else {
-                            // SAFETY: the bands that read this
-                            // one are all this worker's, and done.
-                            unsafe { buf.apply(b, &mut changes) };
-                            strand.spare.push(changes);
+        // The part of a column of blocks pass i works on.
+        let part = |block: usize, i: usize| {
+            let late = i * taps.reach[0];
+            let from = (block * BLOCK).saturating_sub(late);
+            let to = ((block + 1) * BLOCK).saturating_sub(late);
+            from..if block == blocks - 1 { cells } else { to }
+        };
+        let pull = |i: usize, y: usize, cells: std::ops::Range<usize>| {
+            // SAFETY: the texels in reach are as pass
+            // `done + i` needs them, and nobody reads these
+            // cells on the side it writes (see above).
+            let any = unsafe { pull_row(&sides, taps, tie, done + i, y, cells) };
+            if any && i == passes - 1 {
+                changed.store(true, Ordering::Relaxed);
+            }
+        };
+        for_each_row_range(strands, workers, |range| {
+            for (n, block) in range.flat_map(|n| (0..blocks).map(move |b| (n, b))) {
+                let (first, last) = (end(n), end(n + 1));
+                for front in first..last + reach * (passes - 1) {
+                    for i in 0..passes {
+                        let late = i * reach;
+                        let from = if n == 0 { 0 } else { first + late };
+                        let to = if n == strands - 1 { h } else { last - late };
+                        if (from + late..to + late).contains(&front) {
+                            pull(i, front - late, part(block, i));
                         }
                     }
                 }
-                strand.late.extend(waiting);
             }
         });
-        for_each_row_range(strands.len(), workers, |range| {
-            for n in range {
-                let strand = &mut *strands[n].lock().expect("no worker panics");
-                for (band, mut changes) in strand.late.drain(..) {
-                    // SAFETY: nobody reads any more, and every
-                    // band is in one strand.
-                    unsafe { buf.apply(band, &mut changes) };
-                    strand.spare.push(changes);
+        for_each_row_range(strands - 1, workers, |range| {
+            for (n, block) in range.flat_map(|n| (0..blocks).map(move |b| (n, b))) {
+                let middle = end(n + 1);
+                for i in 1..passes {
+                    for y in middle - i * reach..middle + i * reach {
+                        pull(i, y, part(block, i));
+                    }
                 }
             }
         });
-        std::mem::swap(&mut was, &mut is);
+        done += passes;
         if !changed.load(Ordering::Relaxed) {
             break;
         }
     }
+    let [even, odd] = px;
+    if done % 2 == 0 {
+        return even;
+    }
+    let mut odd = odd;
+    // SAFETY: the first pass wrote all of it.
+    unsafe { odd.set_len(even.len()) };
+    odd
 }
 
-/// The pixels of a tile that change in this pass.
+/// Pass n for some cells of row y. Returns whether it raised
+/// a pixel.
 ///
 /// # Safety
-/// The tiles it pulls from must not be written meanwhile.
-unsafe fn pull_tile(
-    buf: &Shared,
+/// The texels in reach must be on the side the pass reads as
+/// the pass before left them, and nobody may use the cells
+/// on the other side.
+unsafe fn pull_row(
+    sides: &Sides,
     taps: &StretchTaps,
     tie: f64,
-    col: usize,
-    band: usize,
-    changes: &mut Changes,
-) {
-    /// The pixels of a row whose score is beaten, as bits.
-    #[inline(always)]
-    unsafe fn raised(
-        buf: &Shared,
-        own: *const f64,
-        at: &[u32],
-        tx: &[f64],
-        ty: &[f64],
-        tie: f64,
-    ) -> u32 {
-        let mut bits = 0;
-        for i in 0..at.len() {
-            let p = buf.score.add(at[i] as usize);
-            let (tx, ty) = (tx[i], ty[i]);
-            let up = (*p * (1.0 - tx) + *p.add(1) * tx) * (1.0 - ty)
-                + (*p.add(buf.stride) * (1.0 - tx) + *p.add(buf.stride + 1) * tx) * ty;
-            bits |= ((up - tie > *own.add(i)) as u32) << i;
+    n: usize,
+    y: usize,
+    cells: std::ops::Range<usize>,
+) -> bool {
+    let (w, h) = (taps.w, taps.h);
+    let [far_cells, far_rows] = taps.reach;
+    let (from, to) = (n % 2, (n + 1) % 2);
+    // The cells that pull from a raised one, or more.
+    let first_word = cells.start.saturating_sub(far_cells) / 64;
+    let words = first_word..(cells.end + far_cells).div_ceil(64).min(sides.words);
+    let mut near = [0u64; 64];
+    let near = &mut near[..words.len()];
+    let mut any = 0;
+    for y in y.saturating_sub(far_rows)..(y + far_rows + 1).min(h) {
+        let before = sides.raised[from].add(y * sides.words + words.start);
+        for (i, to) in near.iter_mut().enumerate() {
+            *to |= *before.add(i);
+            any |= *to;
         }
-        bits
     }
-    /// The blend a raised pixel takes over.
-    #[inline(always)]
-    unsafe fn pulled(buf: &Shared, at: u32, tx: f64, ty: f64, tie: f64) -> [f64; 4] {
-        let p = buf.px.add(at as usize);
-        let (p00, p10) = (*p, *p.add(1));
-        let (p01, p11) = (*p.add(buf.stride), *p.add(buf.stride + 1));
-        let mut up = [0.0; 4];
-        for ch in 0..4 {
-            up[ch] = (p00[ch] * (1.0 - tx) + p10[ch] * tx) * (1.0 - ty)
-                + (p01[ch] * (1.0 - tx) + p11[ch] * tx) * ty;
-        }
-        up[3] -= tie;
-        up
+    if any != 0 {
+        widen(near, far_cells);
     }
+    let row = y * w..(y + 1) * w;
+    let first = y * (w + 1);
+    let pull = Pull {
+        px: sides.px[from],
+        stride: w + 1,
+        own: sides.px[from].add(first),
+        to: sides.px[to].add(first),
+        at: &taps.at[row.clone()],
+        tx: &taps.tx[row.clone()],
+        ty: &taps.ty[row],
+        tie,
+    };
     #[cfg(target_arch = "x86_64")]
     let simd = std::is_x86_feature_detected!("avx2");
-    let columns = col * TILE_W..((col + 1) * TILE_W).min(taps.w);
-    for y in band * TILE_H..((band + 1) * TILE_H).min(taps.h) {
-        let row = y * taps.w + columns.start..y * taps.w + columns.end;
-        let (at, tx, ty) = (&taps.at[row.clone()], &taps.tx[row.clone()], &taps.ty[row]);
-        let first = y * buf.stride + columns.start;
-        let own = buf.score.add(first);
-        #[cfg(target_arch = "x86_64")]
-        if simd {
-            avx2::pull_row(buf, first as u32, at, tx, ty, tie, changes);
+    any = 0;
+    for word in cells.start / 64..cells.end.div_ceil(64) {
+        // Of the word only the bits of `cells`.
+        let low = cells.start.saturating_sub(64 * word);
+        let high = 64 - (cells.end - 64 * word).min(64);
+        let ours = !0 << low & !0 >> high;
+        let near = near[word - words.start] & ours;
+        let out = &mut *sides.raised[to].add(y * sides.words + word);
+        *out &= !ours;
+        if near == 0 {
             continue;
         }
-        let mut bits = raised(buf, own, at, tx, ty, tie);
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            changes.at.push((first + i) as u32);
-            changes.px.push(pulled(buf, at[i], tx[i], ty[i], tie));
+        #[cfg(target_arch = "x86_64")]
+        if simd {
+            let bits = avx2::pull_cells(&pull, 64 * word, near);
+            *out |= bits;
+            any |= bits;
+            continue;
         }
+        let bits = pull.cells(64 * word, near);
+        *out |= bits;
+        any |= bits;
+    }
+    // The last column and row have a copy.
+    if cells.end * CELL >= w {
+        *pull.to.add(w) = *pull.to.add(w - 1);
+    }
+    if y == h - 1 {
+        let columns = cells.start * CELL..if cells.end * CELL >= w {
+            w + 1
+        } else {
+            cells.end * CELL
+        };
+        let last = pull.to.add(columns.start);
+        std::ptr::copy_nonoverlapping(last, last.add(w + 1), columns.len());
+    }
+    any != 0
+}
+
+/// A row to pull colours and scores for.
+struct Pull<'a> {
+    /// The side to read, and the row there and on the side
+    /// to write.
+    px: *const Aligned,
+    stride: usize,
+    own: *const Aligned,
+    to: *mut Aligned,
+    at: &'a [u32],
+    tx: &'a [f64],
+    ty: &'a [f64],
+    tie: f64,
+}
+
+impl Pull<'_> {
+    /// The columns of the cells from `first` on whose bits
+    /// are set. Bits past the row's end have none.
+    #[inline(always)]
+    fn columns(
+        &self,
+        first: usize,
+        mut bits: u64,
+    ) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> {
+        let w = self.at.len();
+        std::iter::from_fn(move || {
+            let bit = bits.trailing_zeros();
+            let x = (first + bit as usize) * CELL;
+            if bits == 0 || x >= w {
+                return None;
+            }
+            bits &= bits - 1;
+            Some((bit, x..(x + CELL).min(w)))
+        })
+    }
+
+    /// Writes the pixels of up to 64 cells; returns the
+    /// cells with a raised one.
+    ///
+    /// # Safety
+    /// See [`pull_row`].
+    unsafe fn cells(&self, first: usize, bits: u64) -> u64 {
+        let mut raised = 0;
+        for (bit, columns) in self.columns(first, bits) {
+            for x in columns {
+                let p = self.px.add(self.at[x] as usize);
+                let (p00, p10) = ((*p).0, (*p.add(1)).0);
+                let (p01, p11) = ((*p.add(self.stride)).0, (*p.add(self.stride + 1)).0);
+                let (tx, ty) = (self.tx[x], self.ty[x]);
+                let mut up = [0.0; 4];
+                for ch in 0..4 {
+                    up[ch] = (p00[ch] * (1.0 - tx) + p10[ch] * tx) * (1.0 - ty)
+                        + (p01[ch] * (1.0 - tx) + p11[ch] * tx) * ty;
+                }
+                up[3] -= self.tie;
+                let own = (*self.own.add(x)).0;
+                let beaten = up[3] > own[3];
+                *self.to.add(x) = Aligned(if beaten { up } else { own });
+                raised |= (beaten as u64) << bit;
+            }
+        }
+        raised
     }
 }
 
@@ -2756,8 +2813,8 @@ simd_rows! {
     /// P7d Composite: where the propagated score clears the
     /// gate, blend the (straight) stretch colour in and pull
     /// the alpha toward 1 — the original's blend, verbatim.
-    fn composite(s: &Settings, dv: &Derived, stretch_buf: &[[f64; 4]], advected: &mut [[f64; 4]]) {
-        for (a, st) in advected.iter_mut().zip(stretch_buf) {
+    fn composite(s: &Settings, dv: &Derived, stretch_buf: &[Aligned], advected: &mut [[f64; 4]]) {
+        for (a, Aligned(st)) in advected.iter_mut().zip(stretch_buf) {
             let k = if st[3] >= dv.gate_c { s.stretch } else { 0.0 };
             *a = [
                 lerp(a[0], st[0], k),
@@ -3621,87 +3678,85 @@ mod avx2 {
         }
     }
 
-    // -- Stretch
-
-    /// A row of `pull_tile`.
-    ///
-    /// # Safety
-    /// As for that.
+    /// The colours of `pick_row`: `dist` are the distances of
+    /// the samples along `r`, `weights` what they count.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn pull_row(
-        buf: &Shared,
-        first: u32,
-        at: &[u32],
-        tx: &[f64],
-        ty: &[f64],
-        tie: f64,
-        changes: &mut Changes,
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_colors(
+        src: &[[f64; 4]],
+        w: usize,
+        h: usize,
+        y: usize,
+        dist: [f64; 4],
+        r: [&[f64]; 2],
+        weights: &[[f64; 4]],
+        prio: &[f64],
+        out: &mut [Aligned],
     ) {
-        let mix = |a, b, u, t| _mm256_add_pd(_mm256_mul_pd(a, u), _mm256_mul_pd(b, t));
-        let one = pd(1.0);
-        let mut at4 = [0; 4];
-        let mut t4 = [[0.0; 4]; 2];
-        changes.at.reserve(at.len());
-        changes.px.reserve(at.len());
-        let mut count = changes.at.len();
-        let (at_out, px_out) = (changes.at.as_mut_ptr(), changes.px.as_mut_ptr());
-        for x in (0..at.len()).step_by(4) {
-            // Lanes past the end stand for the row's last pixel.
-            let n = (at.len() - x).min(4);
-            let (at, tx, ty) = if n == 4 {
-                (&at[x..x + 4], &tx[x..x + 4], &ty[x..x + 4])
+        /// `straight_of`, with some value for the alpha.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn straight(px: __m256d) -> __m256d {
+            let alpha = _mm256_permute4x64_pd::<0xff>(px);
+            if _mm256_cvtsd_f64(alpha) > 1e-4 {
+                _mm256_div_pd(px, alpha)
             } else {
-                for i in 0..4 {
-                    let i4 = x + i.min(n - 1);
-                    at4[i] = at[i4];
-                    t4[0][i] = tx[i4];
-                    t4[1][i] = ty[i4];
-                }
-                (&at4[..], &t4[0][..], &t4[1][..])
-            };
-            let (vx, vy) = (_mm256_loadu_pd(tx.as_ptr()), _mm256_loadu_pd(ty.as_ptr()));
-            let (ux, uy) = (_mm256_sub_pd(one, vx), _mm256_sub_pd(one, vy));
-            // Horizontal neighbours of the four pixels.
-            let line = |off: usize| {
-                let two = |i: usize| _mm_loadu_pd(buf.score.add(at[i] as usize + off));
-                let a = _mm256_set_m128d(two(2), two(0));
-                let b = _mm256_set_m128d(two(3), two(1));
-                mix(_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b), ux, vx)
-            };
-            let up = mix(line(0), line(buf.stride), uy, vy);
-            let own = buf.score.add(first as usize + x);
-            let own = if n == 4 {
-                _mm256_loadu_pd(own)
-            } else {
-                // Not past the row, others may write there.
-                let mut a = [f64::INFINITY; 4];
-                std::ptr::copy_nonoverlapping(own, a.as_mut_ptr(), n);
-                _mm256_loadu_pd(a.as_ptr())
-            };
-            let raised = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_sub_pd(up, pd(tie)), own);
-            let mut bits = _mm256_movemask_pd(raised) as u32;
-            while bits != 0 {
-                let i = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let p = buf.px.add(at[i] as usize);
-                let px = |off: usize| _mm256_loadu_pd(p.add(off).cast());
-                let (vx, vy) = (pd(tx[i]), pd(ty[i]));
-                let (ux, uy) = (_mm256_sub_pd(one, vx), _mm256_sub_pd(one, vy));
-                let up = mix(
-                    mix(px(0), px(1), ux, vx),
-                    mix(px(buf.stride), px(buf.stride + 1), ux, vx),
-                    uy,
-                    vy,
-                );
-                let up = _mm256_sub_pd(up, _mm256_setr_pd(0.0, 0.0, 0.0, tie));
-                // Reserved: at most one per pixel.
-                *at_out.add(count) = first + (x + i) as u32;
-                _mm256_storeu_pd(px_out.add(count).cast(), up);
-                count += 1;
+                px
             }
         }
-        changes.at.set_len(count);
-        changes.px.set_len(count);
+        for (x, out) in out.iter_mut().enumerate() {
+            let own = straight(rgba(&src[y * w + x]));
+            let mut acc = _mm256_mul_pd(own, pd(PICK_OWN));
+            let mut wsum = PICK_OWN;
+            for (wgt, dist) in weights[x].into_iter().zip(dist) {
+                if wgt > 0.0 {
+                    let q = (x as f64 - r[0][x] * dist, y as f64 - r[1][x] * dist);
+                    let c = straight(sample(src, w, h, q.0, q.1));
+                    acc = _mm256_add_pd(acc, _mm256_mul_pd(c, pd(wgt)));
+                    wsum += wgt;
+                }
+            }
+            let c = _mm256_div_pd(acc, pd(wsum));
+            let c = _mm256_blend_pd::<0b1000>(c, pd(prio[x]));
+            // SAFETY: four values.
+            unsafe { _mm256_storeu_pd(out.0.as_mut_ptr(), c) };
+        }
+    }
+
+    /// See [`Pull::cells`].
+    ///
+    /// # Safety
+    /// See [`super::pull_row`].
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pull_cells(p: &Pull, first: usize, bits: u64) -> u64 {
+        let one = pd(1.0);
+        let tie = _mm256_setr_pd(0.0, 0.0, 0.0, p.tie);
+        let mix = |a, b, u, t| _mm256_add_pd(_mm256_mul_pd(a, u), _mm256_mul_pd(b, t));
+        let mut raised = 0;
+        for (bit, columns) in p.columns(first, bits) {
+            let mut any = _mm256_setzero_pd();
+            for x in columns {
+                let from = p.px.add(*p.at.get_unchecked(x) as usize);
+                let px = |off: usize| _mm256_loadu_pd(from.add(off).cast());
+                let (tx, ty) = (pd(*p.tx.get_unchecked(x)), pd(*p.ty.get_unchecked(x)));
+                let (ux, uy) = (_mm256_sub_pd(one, tx), _mm256_sub_pd(one, ty));
+                let up = mix(
+                    mix(px(0), px(1), ux, tx),
+                    mix(px(p.stride), px(p.stride + 1), ux, tx),
+                    uy,
+                    ty,
+                );
+                let up = _mm256_sub_pd(up, tie);
+                let own = _mm256_loadu_pd(p.own.add(x).cast());
+                // The score's comparison for all of the pixel.
+                let beaten = _mm256_cmp_pd::<_CMP_GT_OQ>(up, own);
+                let beaten = _mm256_permute4x64_pd::<0xff>(beaten);
+                any = _mm256_or_pd(any, beaten);
+                _mm256_storeu_pd(p.to.add(x).cast(), _mm256_blendv_pd(own, up, beaten));
+            }
+            raised |= ((_mm256_movemask_pd(any) != 0) as u64) << bit;
+        }
+        raised
     }
 
     /// Eight copies of a constant.
@@ -4503,7 +4558,21 @@ mod avx2 {
     /// See [`super::advect_group`].
     #[target_feature(enable = "avx2")]
     fn advect_blocks(ctx: &AdvCtx, from: &Starts, blocks: &[Block; GROUPS], out: &mut [[f64; 4]]) {
-        let AdvCtx { s, dv, fs, w, .. } = *ctx;
+        let AdvCtx {
+            s,
+            dv,
+            fs,
+            src,
+            w,
+            h,
+            ..
+        } = *ctx;
+        let sample = |x, y| {
+            let mut px = [0.0; 4];
+            // SAFETY: four values.
+            unsafe { _mm256_storeu_pd(px.as_mut_ptr(), sample(src, w, h, x, y)) };
+            px
+        };
         let mut walks = [Walk::new(from, blocks[0], true); GROUPS];
         for (walk, block) in walks.iter_mut().zip(blocks) {
             *walk = Walk::new(from, *block, true);
@@ -4530,13 +4599,13 @@ mod avx2 {
             };
             let at = ends(&green);
             for (l, out) in out.iter_mut().enumerate() {
-                *out = sample(ctx, at.0[l], at.1[l]);
+                *out = sample(at.0[l], at.1[l]);
             }
             if s.chroma > 1e-4 {
                 let (red, blue) = (ends(&red), ends(&blue));
                 for (l, out) in out.iter_mut().enumerate() {
-                    out[0] = sample(ctx, red.0[l], red.1[l])[0];
-                    out[2] = sample(ctx, blue.0[l], blue.1[l])[2];
+                    out[0] = sample(red.0[l], red.1[l])[0];
+                    out[2] = sample(blue.0[l], blue.1[l])[2];
                 }
             }
             if s.shade.abs() > 1e-4 {
@@ -4580,30 +4649,31 @@ mod avx2 {
         }
     }
 
-    /// `sample_rgba` of the source.
+    /// `sample_rgba`
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn sample(ctx: &AdvCtx, x: f64, y: f64) -> [f64; 4] {
-        let AdvCtx { src, w, h, .. } = *ctx;
+    fn sample(src: &[[f64; 4]], w: usize, h: usize, x: f64, y: f64) -> __m256d {
         let cx = x.clamp(0.0, (w - 1) as f64);
         let cy = y.clamp(0.0, (h - 1) as f64);
         let (ix, iy) = (cx as usize, cy as usize);
         let (tx, ty) = (cx - ix as f64, cy - iy as f64);
         let right = (ix + 1).min(w - 1);
         let (upper, lower) = (iy * w, (iy + 1).min(h - 1) * w);
-        // SAFETY: a pixel is four f64.
-        let px = |i: usize| unsafe { _mm256_loadu_pd(src[i].as_ptr()) };
+        let px = |i: usize| rgba(&src[i]);
         let mix =
             |a, b, t: f64| _mm256_add_pd(_mm256_mul_pd(a, pd(1.0 - t)), _mm256_mul_pd(b, pd(t)));
-        let v = mix(
+        mix(
             mix(px(upper + ix), px(upper + right), tx),
             mix(px(lower + ix), px(lower + right), tx),
             ty,
-        );
-        let mut out = [0.0; 4];
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rgba(px: &[f64; 4]) -> __m256d {
         // SAFETY: four values.
-        unsafe { _mm256_storeu_pd(out.as_mut_ptr(), v) };
-        out
+        unsafe { _mm256_loadu_pd(px.as_ptr()) }
     }
 
     // -- Samples along the traces
@@ -5189,7 +5259,7 @@ fn render_full(s: &Settings, input: &Image, workers: usize) -> Vec<[f32; 4]> {
             let st = stretch(&dv, &fs, &comp, &prio, w, h, workers);
             for_each_row_chunk(&mut comp, w, workers, |y0, rows| {
                 for (y, row) in (y0..).zip(rows.chunks_exact_mut(w)) {
-                    composite(s, &dv, &st.px[y * st.stride..][..w], row);
+                    composite(s, &dv, &st[y * (w + 1)..][..w], row);
                 }
             });
         }
@@ -5737,10 +5807,11 @@ mod tests {
             let [conf, mc] = edges.confidence(&s, &dv, 1);
             let prio = priority(&s, &dv, &conf, &mc, w, h, 1);
             // Every pixel in every pass.
-            let mut cur = vec![[0.0; 4]; w * h];
+            let mut cur = vec![Aligned([0.0; 4]); w * h];
             for (y, row) in cur.chunks_exact_mut(w).enumerate() {
                 pick_row(&dv, &fs, &src, &prio[y * w..][..w], w, h, y, row);
             }
+            let mut cur: Vec<[f64; 4]> = cur.into_iter().map(|px| px.0).collect();
             for _ in 0..dv.st_steps {
                 let next = |i: usize| {
                     let (x, y) = ((i % w) as f64, (i / w) as f64);
@@ -5758,7 +5829,7 @@ mod tests {
             for workers in [1, 5] {
                 let t = stretch(&dv, &fs, &src, &prio, w, h, workers);
                 for (i, a) in cur.iter().enumerate() {
-                    let b = t.px[i / w * t.stride + i % w];
+                    let b = t[i / w * (w + 1) + i % w].0;
                     assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{i} of {w}x{h}");
                 }
             }
