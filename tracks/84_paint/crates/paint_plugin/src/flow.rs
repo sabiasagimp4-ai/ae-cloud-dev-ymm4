@@ -27,6 +27,7 @@ pub fn gradient_products(plane: &[f32], w: usize, h: usize, workers: usize) -> V
         new_rows(w * h, w, 16, workers, |y0, rows: &mut [Rgb]| {
             for (k, row) in rows.chunks_exact_mut(w).enumerate() {
                 let y = y0 + k;
+                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut done = 0;
                 #[cfg(target_arch = "x86_64")]
                 if y > 0 && y + 1 < h && w > 2 && std::arch::is_x86_feature_detected!("avx2") {

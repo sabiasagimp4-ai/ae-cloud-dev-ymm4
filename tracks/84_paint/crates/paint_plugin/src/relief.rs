@@ -232,6 +232,7 @@ pub fn shade(
         new_rows(w * h, w, 16, workers, |y0, chunk: &mut [Rgb]| {
             for (k, row) in chunk.chunks_mut(w).enumerate() {
                 let y = y0 + k;
+                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut done = 0;
                 #[cfg(target_arch = "x86_64")]
                 if w > 9 && y > 0 && y + 1 < h && std::arch::is_x86_feature_detected!("avx2") {

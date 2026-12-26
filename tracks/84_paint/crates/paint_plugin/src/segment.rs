@@ -386,6 +386,7 @@ fn colour_keys(src: &[Rgb], w: usize, h: usize, step: f32, blur: f32, workers: u
 /// Steps of up to 32 per channel; false if there are others.
 #[inline(always)]
 fn quantise(colours: &[f32], step: f32, out: &mut [u32]) -> bool {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     let mut fits = true;
     #[cfg(target_arch = "x86_64")]

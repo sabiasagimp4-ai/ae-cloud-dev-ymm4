@@ -4,6 +4,7 @@
 //! along y. Vector width, blocks, workers and what is asked for in which
 //! order change the speed only, never a bit of the result.
 
+#[cfg(target_arch = "x86_64")]
 use super::steps::Plan;
 use super::Rgb;
 use ae_plugin_kit::pool;
@@ -193,6 +194,7 @@ impl Bands {
                 std::array::from_fn(|k| &src[(b * SIDE + k).min(h - 1) * w..][..w]);
             // SAFETY: a band is one thread's, and gets written.
             let to = unsafe { to.part(b * 3 * w, 3 * w) };
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut done = 0;
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {

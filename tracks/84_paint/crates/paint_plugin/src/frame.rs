@@ -25,6 +25,7 @@ pub fn blend(from: Rgb, to: Rgb, mix: f32, alpha: f32) -> [f32; 4] {
 pub fn row_in(px: &[u8], out: &mut [Rgb], alpha: Option<&mut [f32]>) {
     let n = out.len();
     assert!(px.len() == 4 * n && alpha.as_ref().is_none_or(|a| a.len() == n));
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -46,6 +47,7 @@ pub fn row_in(px: &[u8], out: &mut [Rgb], alpha: Option<&mut [f32]>) {
 /// [`luma3`] of a row.
 pub fn lumas(row: &[Rgb], out: &mut [f32]) {
     assert!(row.len() == out.len());
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -61,6 +63,7 @@ pub fn lumas(row: &[Rgb], out: &mut [f32]) {
 /// [`pack`] of a row of colours.
 pub fn packs(colours: &[f32], out: &mut [u32]) {
     assert!(colours.len() == 3 * out.len());
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -77,6 +80,7 @@ pub fn packs(colours: &[f32], out: &mut [u32]) {
 /// multiples of 2^-31 from 0 to 1, as those of 8-bit material are: then up
 /// to 2^22 of them add up exactly, in any order.
 pub fn sums(px: &[Rgb]) -> ([f64; 3], bool) {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     let (mut sum, mut whole) = ([0.0f64; 3], true);
     #[cfg(target_arch = "x86_64")]
@@ -112,6 +116,7 @@ pub fn row_out(src: &[Rgb], paint: Paint, mix: f32, alpha: Option<&[f32]>, out: 
         Paint::Shaded(p) => p.len(),
     };
     assert!(out.len() == 4 * n && len == n && alpha.is_none_or(|a| a.len() == n));
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {

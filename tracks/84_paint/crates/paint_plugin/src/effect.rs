@@ -118,6 +118,7 @@ mod raster;
 mod relief;
 #[path = "segment.rs"]
 mod segment;
+#[cfg(target_arch = "x86_64")]
 #[path = "steps.rs"]
 mod steps;
 #[path = "windows.rs"]
