@@ -5,8 +5,7 @@
 //! four lanes through the scalar function. The slice functions work on every
 //! CPU; the `__m256d` ones need AVX2.
 
-use crate::elementary::{self as scalar, ATAN_C, EXPM1_C, EXP_N, EXP_T, LN1P_C};
-use crate::elementary::{LN2_HI, LN2_LO, LN_INVC, LN_K0, LN_LOGC, LN_N, LOG2_E};
+use crate::elementary as scalar;
 
 /// Whether the functions on vectors may be called.
 #[inline]
@@ -50,6 +49,10 @@ pub fn ln_slice(x: &mut [f64]) {
 #[cfg(target_arch = "x86_64")]
 pub mod avx2 {
     use super::*;
+    use crate::elementary::{
+        ATAN_C, EXPM1_C, EXP_N, EXP_T, LN1P_C, LN2_HI, LN2_LO, LN_INVC, LN_K0, LN_LOGC, LN_N,
+        LOG2_E,
+    };
     use std::arch::x86_64::*;
 
     const MAGIC: f64 = 6_755_399_441_055_744.0;
