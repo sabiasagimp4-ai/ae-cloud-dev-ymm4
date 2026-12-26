@@ -870,6 +870,10 @@ fn grow_lines(f: &mut Fields, s: &Settings, max_lines: usize) -> Lines {
             break;
         };
         let seed = [seed / f.fw, seed % f.fw];
+        for next in peaks.as_slice().iter().take(3).skip(1) {
+            let index = next.1 .0 as usize;
+            kernels::expect(f, [(index / f.fw) as f64, (index % f.fw) as f64]);
+        }
         let start = lines.points.len();
         lines.points.push(seed.map(|v| v as f64));
         kernels::grow(f, &rules, &mut dirty, &mut lines.points);
@@ -1175,6 +1179,12 @@ mod kernels {
         assert!(rows.len() % fw == 0 && x0 + n <= fw && n > 0);
         on_avx2!(avx2::peak(rows, fw, x0, n));
         plain::peak(rows, fw, x0, n)
+    }
+
+    /// Asks for the parts of the fields that a line from `seed` needs.
+    #[allow(unused_variables)]
+    pub fn expect(f: &Fields, seed: [f64; 2]) {
+        on_avx2!(avx2::expect(f, seed, [0.0; 2]));
     }
 
     /// Grows a line from the last one of `points`, the seed: at each step the
@@ -1701,6 +1711,32 @@ mod kernels {
             [_mm_cvtsd_f64(v), _mm_cvtsd_f64(_mm_unpackhi_pd(v, v))]
         }
 
+        /// Asks for the parts of the fields that a line needs which goes on
+        /// around `pos`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub fn expect(f: &Fields, pos: [f64; 2], way: [f64; 2]) {
+            let fetch =
+                |p: *const u8, stride: usize, rows: std::ops::Range<isize>, bytes: isize| {
+                    for y in rows {
+                        // A hint: the address need not be valid.
+                        let p = p.wrapping_offset(y * stride as isize);
+                        _mm_prefetch::<_MM_HINT_T0>(p.cast());
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_offset(bytes).cast());
+                    }
+                };
+            let at = |ahead: f64| {
+                let y = (pos[0] + ahead * way[0]) as isize;
+                (y * f.fw as isize + (pos[1] + ahead * way[1]) as isize) as isize
+            };
+            let near = f.near.as_ptr().wrapping_offset(at(4.0) - 5).cast();
+            fetch(near, 4 * f.fw, -5..7, 40);
+            let resid = f.resid.as_ptr().wrapping_offset(at(1.5) - 3).cast();
+            fetch(resid, 8 * f.fw, -3..5, 56);
+            let grain = f.grain.as_ptr().wrapping_offset(at(0.0)).cast();
+            fetch(grain, 16 * f.fw, 0..2, 16);
+        }
+
         #[target_feature(enable = "avx2")]
         pub fn grow(f: &mut Fields, rules: &Rules, dirty: &mut Dirty, points: &mut Vec<[f64; 2]>) {
             let mut pos = *points.last().expect("a seed");
@@ -1715,6 +1751,7 @@ mod kernels {
                 if !f.inside(new) {
                     break;
                 }
+                expect(f, [new[0] + STEP * way[0], new[1] + STEP * way[1]], way);
                 erase(f, rules, dirty, pos, new);
                 pos = new;
                 points.push(pos);
