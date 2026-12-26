@@ -247,6 +247,7 @@ impl Gpu {
     /// Unwraps `src` around `(cx, cy)` into `nt` angles by `nr` radii
     /// (`ae_plugin_kit::imaging::polar::to_polar`). `trig` holds the
     /// cosine and sine of every angle.
+    #[cfg_attr(feature = "probe", track_caller)]
     #[allow(clippy::too_many_arguments)]
     pub fn to_polar(
         &mut self,
@@ -274,6 +275,7 @@ impl Gpu {
     }
 
     /// One pass over the frame with a `@workgroup_size(16, 16)` shader.
+    #[cfg_attr(feature = "probe", track_caller)]
     pub fn pass(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -286,6 +288,7 @@ impl Gpu {
     }
 
     /// `dst = src * kernel` along one axis (odd kernel length, centred).
+    #[cfg_attr(feature = "probe", track_caller)]
     #[allow(clippy::too_many_arguments)]
     pub fn convolve(
         &mut self,
@@ -317,6 +320,7 @@ impl Gpu {
 
     /// Box mean of radius `r` (at most 512), cut at the frame edge:
     /// `src` -> `tmp` -> `dst` (`dst` may be `src`).
+    #[cfg_attr(feature = "probe", track_caller)]
     #[allow(clippy::too_many_arguments)]
     pub fn box_mean(
         &mut self,
@@ -341,6 +345,7 @@ impl Gpu {
     }
 
     /// Separable convolution, X then Y: `src` -> `tmp` -> `dst`.
+    #[cfg_attr(feature = "probe", track_caller)]
     #[allow(clippy::too_many_arguments)]
     pub fn blur(
         &mut self,

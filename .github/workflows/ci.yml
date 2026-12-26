@@ -154,3 +154,53 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 14
+
+  # A tool that times the GPU mode on a real GPU (the runners have none).
+  # Only when the workflow is started by hand.
+  gpubench:
+    name: GPU timing tool
+    if: github.event_name == 'workflow_dispatch'
+    needs: rust
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set the compiler flags
+        shell: pwsh
+        run: |
+          "RUSTFLAGS=-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=/build" >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/download-artifact@v4
+        with:
+          name: native
+          path: native
+      - name: Build the tool and the DLLs with probes
+        shell: bash
+        run: |
+          python -m pip install --quiet pillow
+          python -X utf8 tools/gpubench/pack.py gpubench
+          cargo build --release --target x86_64-pc-windows-msvc --manifest-path tools/gpubench/Cargo.toml
+          cp tools/gpubench/target/x86_64-pc-windows-msvc/release/gpubench.exe tools/gpubench/*.txt gpubench/
+          effects=$(cut -f2 gpubench/cases.txt | sort -u)
+          cargo build --release --locked --target x86_64-pc-windows-msvc --features ae_gpu/probe $(printf -- '-p %s_ffi ' $effects)
+          mkdir gpubench/old gpubench/old_probe
+          for e in $effects; do
+            cp "native/${e}_ffi.dll" gpubench/old/
+            cp "target/x86_64-pc-windows-msvc/release/${e}_ffi.dll" gpubench/old_probe/
+          done
+      # No GPU here: this only shows that everything loads and runs.
+      - name: Try it
+        shell: bash
+        run: |
+          gpubench/gpubench.exe --quick --no-wait --only 15,48
+          grep -a "^state" gpubench/results.txt
+          test "$(grep -ac "$(printf '\tok\t')" gpubench/results.txt)" = 2
+          rm gpubench/results.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpubench
+          path: gpubench
+          if-no-files-found: error
+          retention-days: 30

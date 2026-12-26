@@ -9,3 +9,8 @@ license.workspace = true
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 pollster = "1"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
+
+[features]
+# For tools/gpubench only, never in a shipped build: software adapters when
+# ONMK_GPU_SOFTWARE is set, and the time of every pass (ONMK_GPU_PROBE=file).
+probe = []

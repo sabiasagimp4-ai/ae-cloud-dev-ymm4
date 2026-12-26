@@ -40,6 +40,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod fx;
+#[cfg(feature = "probe")]
+mod probe;
 
 pub use bytemuck;
 pub use wgpu;
@@ -100,6 +102,11 @@ fn killed() -> bool {
     std::env::var_os(NO_GPU_ENV).is_some()
 }
 
+/// Whether a software adapter may serve (only in builds for measuring).
+fn software_allowed() -> bool {
+    cfg!(feature = "probe") && std::env::var_os("ONMK_GPU_SOFTWARE").is_some()
+}
+
 /// Appends one line to `%TEMP%\ae_gpu.log` (best effort; the file is
 /// restarted once it passes 1 MB).
 fn log(msg: &str) {
@@ -151,7 +158,7 @@ impl Engine {
                 self.recreations += 1;
             }
             match catch_unwind(Gpu::new).ok().flatten() {
-                Some(gpu) if gpu.adapter_type != wgpu::DeviceType::Cpu => {
+                Some(gpu) if gpu.adapter_type != wgpu::DeviceType::Cpu || software_allowed() => {
                     if self.created {
                         log(&format!("device re-created on {}", gpu.adapter_name));
                     }
@@ -209,7 +216,11 @@ pub fn run<T>(
     let gpu = engine.acquire()?;
     let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    #[cfg(feature = "probe")]
+    gpu.probe.start();
     let result = catch_unwind(AssertUnwindSafe(|| job(gpu)));
+    #[cfg(feature = "probe")]
+    gpu.report_probe(pixels);
     // Scopes pop in reverse order of their pushes.
     let validation = pollster::block_on(validation_scope.pop());
     let oom = pollster::block_on(oom_scope.pop());
@@ -390,6 +401,8 @@ pub struct Gpu {
     /// Set by this device's loss / uncaptured-error callbacks and by
     /// a readback timeout.
     bad: Arc<AtomicBool>,
+    #[cfg(feature = "probe")]
+    probe: probe::Probe,
 }
 
 /// Threads for a host-side copy of `bytes`: one per 4 MiB, at most 8
@@ -465,7 +478,10 @@ impl Gpu {
         limits.max_compute_workgroup_size_x = al.max_compute_workgroup_size_x;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ae_gpu"),
+            #[cfg(not(feature = "probe"))]
             required_features: wgpu::Features::empty(),
+            #[cfg(feature = "probe")]
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -484,6 +500,8 @@ impl Gpu {
             flag.store(true, Ordering::SeqCst);
         }));
         Some(Gpu {
+            #[cfg(feature = "probe")]
+            probe: probe::Probe::new(&device, &queue, &info),
             device,
             queue,
             adapter_type: info.device_type,
@@ -501,6 +519,8 @@ impl Gpu {
     /// Waits for the queue (at most [`POLL_TIMEOUT`]); a failure or a
     /// timeout marks the device bad.
     fn wait(&self) -> Option<()> {
+        #[cfg(feature = "probe")]
+        let _span = self.probe.span("wait");
         let r = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(POLL_TIMEOUT),
@@ -664,6 +684,7 @@ impl Gpu {
 
     /// Encode one dispatch of `source` with `buffers` bound at
     /// group 0, bindings 0.. in order.
+    #[cfg_attr(feature = "probe", track_caller)]
     pub fn dispatch(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -688,7 +709,10 @@ impl Gpu {
         });
         let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
+            #[cfg(not(feature = "probe"))]
             timestamp_writes: None,
+            #[cfg(feature = "probe")]
+            timestamp_writes: self.probe.pass(source),
         });
         cp.set_pipeline(&pipeline);
         cp.set_bind_group(0, &bg, &[]);

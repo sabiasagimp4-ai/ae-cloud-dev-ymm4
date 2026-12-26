@@ -1,0 +1,11 @@
+[package]
+name = "gpubench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Times the effects' GPU mode on the user's machine and compares the output of two builds. No dependencies."
+
+[workspace]
+
+[profile.release]
+panic = "unwind"
