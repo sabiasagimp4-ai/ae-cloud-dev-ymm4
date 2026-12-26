@@ -124,7 +124,7 @@ mod steps;
 mod windows;
 
 use axes::Framed;
-use blur::{blurred, Blur, SIDE};
+use blur::{blurred, Bands, Blur, SIDE};
 use flow::{Flow, Swirl};
 use raster::Strokes;
 #[cfg(test)]
@@ -890,14 +890,15 @@ fn paint98(
     let scale = image_scale(w, h);
     let mut canvas = Canvas::bare(w, h, workers);
     let ground = gaussian_kernel((radii[0] * scale) as f32);
-    canvas.ground(&Blur::new(src, w, h, ground), workers);
+    let src = Bands::new(src, w, h, workers);
+    canvas.ground(&Blur::new(&src, ground), workers);
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
     let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
     for &radius in radii {
         let rs = (radius * scale).max(2.0);
         // Only looked at where a stroke might start and along the strokes.
-        let ref_img = Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32));
+        let ref_img = Blur::new(&src, gaussian_kernel((rs * 0.6) as f32));
         let grad = |x: usize, y: usize| gray_gradient(&ref_img, &gray_kernel, w, h, x, y);
         let step = ((rs * 0.9) as i64).max(3) as usize;
         let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
@@ -1185,7 +1186,8 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
         drawn.quad(corners, pack(st.colour));
     }
     canvas.draw(drawn, workers);
-    let ground = Blur::new(src, w, h, gaussian_kernel((16.0 * scale) as f32));
+    let bands = Bands::new(src, w, h, workers);
+    let ground = Blur::new(&bands, gaussian_kernel((16.0 * scale) as f32));
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1382,7 +1384,8 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
         }
     }
     canvas.draw(drawn, workers);
-    let ground = Blur::new(src, w, h, gaussian_kernel((7.0 * scale) as f32));
+    let bands = Bands::new(src, w, h, workers);
+    let ground = Blur::new(&bands, gaussian_kernel((7.0 * scale) as f32));
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1415,8 +1418,9 @@ fn hays_essa_strokes(
     // their anchors.
     let sigma = if vangogh { 16.0 } else { 5.0 };
     let kernel = gaussian_kernel((sigma * scale) as f32);
-    let some = Blur::new(&grads, w, h, kernel);
     let all = vangogh.then(|| gauss_rgb(&grads, w, h, (sigma * scale) as f32, workers));
+    let some = (!vangogh).then(|| Bands::new(&grads, w, h, workers));
+    let some = some.as_ref().map(|bands| Blur::new(bands, kernel));
     // Swirl: rotate the field by a smoothed-noise angle
     // field (amplitude 0.85 rad at Swirl = 1).
     let noise = vangogh.then(|| {
@@ -1431,9 +1435,10 @@ fn hays_essa_strokes(
     let flow = Flow {
         w,
         h,
-        tensor: |x: usize, y: usize| match &all {
-            Some(all) => all[y * w + x],
-            None => some.point(x, y),
+        tensor: |x: usize, y: usize| match (&all, &some) {
+            (_, Some(some)) => some.point(x, y),
+            (Some(all), _) => all[y * w + x],
+            _ => unreachable!(),
         },
         swirl: noise.as_ref().map(|n| Swirl {
             field: &n.field,
@@ -1443,7 +1448,8 @@ fn hays_essa_strokes(
     };
     let mut canvas = Canvas::bare(w, h, workers);
     let mut drawn = Strokes::default();
-    let ref_img = Blur::new(src, w, h, gaussian_kernel((4.0 * scale) as f32));
+    let bands = Bands::new(src, w, h, workers);
+    let ref_img = Blur::new(&bands, gaussian_kernel((4.0 * scale) as f32));
     let mean = mean_colour(src, workers);
     let layers = if vangogh {
         &VANGOGH_LAYERS
@@ -1501,7 +1507,7 @@ fn hays_essa_strokes(
     }
     canvas.draw(drawn, workers);
     let ground_sigma = if vangogh { 13.0 } else { 11.0 };
-    let ground = Blur::new(src, w, h, gaussian_kernel((ground_sigma * scale) as f32));
+    let ground = Blur::new(&bands, gaussian_kernel((ground_sigma * scale) as f32));
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1574,7 +1580,8 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
     let grads = flow::gradient_products(&luma, w, h, workers);
     drop(luma);
     // Directions and colours are only read along the strokes.
-    let tensor = Blur::new(&grads, w, h, gaussian_kernel((6.0 * scale) as f32));
+    let tensor = Bands::new(&grads, w, h, workers);
+    let tensor = Blur::new(&tensor, gaussian_kernel((6.0 * scale) as f32));
     let flow = Flow {
         w,
         h,
@@ -1599,9 +1606,10 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
         .collect();
     sizes.sort_unstable_by(f64::total_cmp);
     sizes.dedup();
+    let bands = Bands::new(src, w, h, workers);
     let refs: Vec<Blur> = sizes
         .iter()
-        .map(|rs| Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32)))
+        .map(|rs| Blur::new(&bands, gaussian_kernel((rs * 0.6) as f32)))
         .collect();
     for level in 0..2 {
         let brush = |r: usize| COMP_BRUSH[cls[r] as usize][level] * scale * ss;

@@ -38,6 +38,8 @@ impl<T> Shared<T> {
 thread_local! {
     /// Working memory kept by every thread.
     static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// The end of a band and what lies beyond it.
+    static BAND: RefCell<Vec<Eight>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` with `n` floats of any content.
@@ -165,10 +167,99 @@ impl Cells {
     }
 }
 
+/// Eight numbers below each other.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Eight([f32; SIDE]);
+
+/// A picture in bands of eight rows: for every pixel along a band the eight
+/// first numbers below each other, then the second and the third ones. Along
+/// x that makes a filter's vectors aligned ones, whatever pixel they start at.
+pub struct Bands {
+    w: usize,
+    h: usize,
+    data: Vec<Eight>,
+}
+
+impl Bands {
+    pub fn new(src: &[Rgb], w: usize, h: usize, workers: usize) -> Self {
+        assert!(src.len() == w * h && w * h > 0);
+        let n = 3 * w * h.div_ceil(SIDE);
+        let mut data = Vec::with_capacity(n);
+        let to = Shared(data.as_mut_ptr());
+        each(h.div_ceil(SIDE), workers, |b| {
+            // Below the picture its last row again.
+            let rows: [&[Rgb]; SIDE] =
+                std::array::from_fn(|k| &src[(b * SIDE + k).min(h - 1) * w..][..w]);
+            // SAFETY: a band is one thread's, and gets written.
+            let to = unsafe { to.part(b * 3 * w, 3 * w) };
+            let mut done = 0;
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is present, `done` pixels are everywhere.
+                done = w / SIDE * SIDE;
+                unsafe { avx2::to_band(&rows, to, done) };
+            }
+            for x in done..w {
+                for c in 0..3 {
+                    to[3 * x + c] = Eight(rows.map(|row| row[x][c]));
+                }
+            }
+        });
+        // SAFETY: all bands were written.
+        unsafe { data.set_len(n) };
+        Self { w, h, data }
+    }
+
+    /// `kernel` along x for the pixels from `x` on of a band, as many as
+    /// there are in `out`; the ends of the rows are repeated.
+    #[inline(always)]
+    fn along_x(&self, band: usize, x: usize, kernel: &[f32], out: &mut [Eight]) {
+        let (r, n) = (kernel.len() / 2, out.len() / 3);
+        let len = n + 2 * r;
+        let shape = Shape {
+            across: 3 * SIDE * n,
+            rows: 1,
+            from: 0,
+            to: 0,
+        };
+        let band = &self.data[band * 3 * self.w..][..3 * self.w];
+        if x >= r && x - r + len <= self.w {
+            let src = numbers(&band[3 * (x - r)..]);
+            weigh(src, 3 * SIDE, kernel, numbers_mut(out), shape);
+            return;
+        }
+        BAND.with_borrow_mut(|line| {
+            line.clear();
+            line.reserve(3 * len);
+            let from = (x.max(r) - r).min(self.w - 1);
+            for _ in 0..r.saturating_sub(x) {
+                line.extend_from_slice(&band[..3]);
+            }
+            let inner = (self.w - from).min(len - line.len() / 3);
+            line.extend_from_slice(&band[3 * from..][..3 * inner]);
+            while line.len() < 3 * len {
+                line.extend_from_slice(&band[3 * (self.w - 1)..]);
+            }
+            weigh(numbers(line), 3 * SIDE, kernel, numbers_mut(out), shape);
+        });
+    }
+}
+
+fn numbers(v: &[Eight]) -> &[f32] {
+    // SAFETY: eight numbers each, and nothing else.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * SIDE) }
+}
+
+fn numbers_mut(v: &mut [Eight]) -> &mut [f32] {
+    // SAFETY: as above.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * SIDE) }
+}
+
 /// The blur of a picture, made cell by cell when needed. May be asked by
 /// several threads.
 pub struct Blur<'a> {
-    src: &'a [Rgb],
+    src: &'a Bands,
     w: usize,
     h: usize,
     kernel: Vec<f32>,
@@ -179,8 +270,9 @@ pub struct Blur<'a> {
 
 impl<'a> Blur<'a> {
     /// `kernel` has an odd length.
-    pub fn new(src: &'a [Rgb], w: usize, h: usize, kernel: Vec<f32>) -> Self {
-        assert!(src.len() == w * h && w * h > 0 && kernel.len() % 2 == 1);
+    pub fn new(src: &'a Bands, kernel: Vec<f32>) -> Self {
+        assert!(kernel.len() % 2 == 1);
+        let (w, h) = (src.w, src.h);
         Self {
             src,
             w,
@@ -195,47 +287,22 @@ impl<'a> Blur<'a> {
         self.kernel.len() / 2
     }
 
-    /// Copies the pixels from `x` on (before the picture if negative) of a
-    /// row, its ends repeated.
-    fn padded(&self, y: usize, x: isize, out: &mut [f32]) {
-        let row = &self.src[y * self.w..][..self.w];
-        let n = out.len() / 3;
-        let left = (-x).clamp(0, n as isize) as usize;
-        let from = x.max(0) as usize;
-        let inner = self.w.saturating_sub(from).min(n - left);
-        let (a, rest) = out.split_at_mut(3 * left);
-        let (b, c) = rest.split_at_mut(3 * inner);
-        a.chunks_exact_mut(3)
-            .for_each(|p| p.copy_from_slice(&row[0]));
-        b.copy_from_slice(row[from.min(self.w - inner)..][..inner].as_flattened());
-        c.chunks_exact_mut(3)
-            .for_each(|p| p.copy_from_slice(&row[self.w - 1]));
-    }
-
     /// Makes sure of the pass along x for a cell.
     #[inline(always)]
     fn half_cell(&self, strip: usize, cell: usize) {
         self.half.want(strip, cell, |out| {
-            let (r, y0) = (self.radius(), cell * SIDE);
-            let rows = SIDE.min(self.h - y0);
-            let x = (strip * SIDE) as isize - r as isize;
-            let len = SIDE + 2 * r;
-            let shape = |from| Shape {
-                across: ROW,
-                rows,
-                from,
-                to: ROW,
-            };
-            if x >= 0 && x as usize + len <= self.w {
-                let src = &self.src.as_flattened()[3 * (y0 * self.w + x as usize)..];
-                weigh(src, 3, &self.kernel, out, shape(3 * self.w));
-            } else {
-                with_scratch(3 * len * rows, |lines| {
-                    for (k, line) in lines.chunks_exact_mut(3 * len).enumerate() {
-                        self.padded(y0 + k, x, line);
-                    }
-                    weigh(lines, 3, &self.kernel, out, shape(3 * len));
-                });
+            let mut v = [Eight([0.0; SIDE]); ROW];
+            self.src.along_x(cell, strip * SIDE, &self.kernel, &mut v);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is present, and as many numbers in both.
+                unsafe { avx2::from_band(&v, out) };
+                return;
+            }
+            for (k, row) in out.chunks_exact_mut(ROW).enumerate() {
+                for (o, v) in row.iter_mut().zip(&v) {
+                    *o = v.0[k];
+                }
             }
         });
     }
@@ -381,12 +448,11 @@ impl<'a> Blur<'a> {
     pub fn point(&self, x: usize, y: usize) -> Rgb {
         assert!(x < self.w && y < self.h);
         let (r, len) = (self.radius(), self.kernel.len());
-        with_scratch(4 * len + 4 * 3 * (len + 1), |all| {
-            let (rows, lines) = all.split_at_mut(4 * len);
+        with_scratch(4 * len, |rows| {
             // The rows that are in the picture, along x.
             let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.h));
             let first = y0 + r - y;
-            self.along_x(x, y0..y1, &mut rows[4 * first..], 4, lines);
+            self.along_x(x, y0..y1, &mut rows[4 * first..], 4);
             for k in 0..first {
                 rows.copy_within(4 * first..4 * first + 4, 4 * k);
             }
@@ -407,47 +473,19 @@ impl<'a> Blur<'a> {
     }
 
     /// The pass along x at one column: three numbers and an idle one per
-    /// row, `to` apart. `lines` is room for 4 x 3 (kernel + 1) numbers.
-    fn along_x(
-        &self,
-        x: usize,
-        ys: std::ops::Range<usize>,
-        out: &mut [f32],
-        to: usize,
-        lines: &mut [f32],
-    ) {
-        let r = self.radius();
-        let x0 = x as isize - r as isize;
-        let shape = Shape {
-            across: 4,
-            rows: ys.len(),
-            from: 3 * self.w,
-            to,
-        };
-        // A number more than the pixel has is read, and not used.
-        if x0 >= 0 && x + r + 1 < self.w {
-            let src = &self.src.as_flattened()[3 * (ys.start * self.w + x0 as usize)..];
-            weigh(src, 3, &self.kernel, out, shape);
-            return;
-        }
-        let stride = 3 * (self.kernel.len() + 1);
-        for y in ys.clone().step_by(4) {
-            let rows = 4.min(ys.end - y);
-            for (k, line) in lines.chunks_exact_mut(stride).take(rows).enumerate() {
-                self.padded(y + k, x0, line);
+    /// row, `to` apart.
+    #[inline(always)]
+    fn along_x(&self, x: usize, ys: std::ops::Range<usize>, out: &mut [f32], to: usize) {
+        for band in ys.start / SIDE..ys.end.div_ceil(SIDE) {
+            let mut rows = [Eight([0.0; SIDE]); 3];
+            self.src.along_x(band, x, &self.kernel, &mut rows);
+            let [r, g, b] = &rows;
+            let first = (band * SIDE).max(ys.start);
+            for y in first..((band + 1) * SIDE).min(ys.end) {
+                let k = y % SIDE;
+                let at = (y - ys.start) * to;
+                out[at..at + 4].copy_from_slice(&[r.0[k], g.0[k], b.0[k], 0.0]);
             }
-            let shape = Shape {
-                from: stride,
-                rows,
-                ..shape
-            };
-            weigh(
-                lines,
-                3,
-                &self.kernel,
-                &mut out[(y - ys.start) * to..],
-                shape,
-            );
         }
     }
 
@@ -471,11 +509,9 @@ impl<'a> Blur<'a> {
             }
             // SAFETY: these rows are this thread's.
             let out = unsafe { to.part(y0 * n, count * n) };
-            with_scratch(4 * 3 * (self.kernel.len() + 1), |lines| {
-                for (i, &x) in xs.iter().enumerate() {
-                    self.along_x(x, y0..y0 + count, &mut out[4 * i..], n, lines);
-                }
-            });
+            for (i, &x) in xs.iter().enumerate() {
+                self.along_x(x, y0..y0 + count, &mut out[4 * i..], n);
+            }
         });
         let to = Shared(out.as_mut_ptr());
         each(ys.len(), workers, |j| {
@@ -591,11 +627,8 @@ impl<'a> Blur<'a> {
         self.along_y(strip, cell, &mut out, ROW);
         let n = SIDE.min(self.w - x);
         for (k, row) in out.chunks_exact(ROW).enumerate().take(self.h - y) {
-            let (row, _) = row.as_chunks::<3>();
             let mut px = [0; SIDE];
-            for (o, c) in px.iter_mut().zip(row) {
-                *o = super::pack(*c);
-            }
+            super::frame::packs(row, &mut px);
             put(x, y + k, &px[..n]);
         }
     }
@@ -668,7 +701,7 @@ pub unsafe fn blurred<const C: usize, T: Copy + Send>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::super::frame::avx2::{apart, whole};
-    use super::{with_scratch, Plan, Shape, ROW, SIDE};
+    use super::{with_scratch, Eight, Plan, Rgb, Shape, ROW, SIDE};
     use std::arch::x86_64::*;
 
     /// The steps of a strip after the pass along x, eight pixels at a time:
@@ -832,6 +865,66 @@ mod avx2 {
         let mut out = [0.0f32; 4];
         _mm_storeu_ps(out.as_mut_ptr(), acc);
         [out[0], out[1], out[2]]
+    }
+
+    /// Rows and columns exchanged.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn turned(v: [__m256; 8]) -> [__m256; 8] {
+        let lo = |a, b| _mm256_unpacklo_ps(a, b);
+        let hi = |a, b| _mm256_unpackhi_ps(a, b);
+        let (a, b, c, d) = (
+            lo(v[0], v[2]),
+            hi(v[0], v[2]),
+            lo(v[1], v[3]),
+            hi(v[1], v[3]),
+        );
+        let (e, f, g, h) = (
+            lo(v[4], v[6]),
+            hi(v[4], v[6]),
+            lo(v[5], v[7]),
+            hi(v[5], v[7]),
+        );
+        let near = [lo(a, c), hi(a, c), lo(b, d), hi(b, d)];
+        let far = [lo(e, g), hi(e, g), lo(f, h), hi(f, h)];
+        std::array::from_fn(|i| {
+            if i < 4 {
+                _mm256_permute2f128_ps::<0x20>(near[i], far[i])
+            } else {
+                _mm256_permute2f128_ps::<0x31>(near[i - 4], far[i - 4])
+            }
+        })
+    }
+
+    /// The first `n` pixels (whole eights) of eight rows.
+    ///
+    /// # Safety
+    /// Needs AVX2 and as many pixels in all of them.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn to_band(rows: &[&[Rgb]; SIDE], to: &mut [Eight], n: usize) {
+        for i in (0..3 * n).step_by(8) {
+            let v = std::array::from_fn(|k| unsafe {
+                _mm256_loadu_ps(rows[k].as_ptr().cast::<f32>().add(i))
+            });
+            for (k, v) in turned(v).into_iter().enumerate() {
+                _mm256_store_ps(to.as_mut_ptr().add(i + k).cast(), v);
+            }
+        }
+    }
+
+    /// A cell's rows of numbers.
+    ///
+    /// # Safety
+    /// Needs AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn from_band(v: &[Eight], out: &mut [f32]) {
+        assert!(v.len() == ROW && out.len() == SIDE * ROW);
+        for i in (0..ROW).step_by(8) {
+            let v = std::array::from_fn(|k| unsafe { _mm256_load_ps(v[i + k].0.as_ptr()) });
+            for (k, v) in turned(v).into_iter().enumerate() {
+                _mm256_storeu_ps(out.as_mut_ptr().add(k * ROW + i), v);
+            }
+        }
     }
 
     /// The kernel over the rows from `at[i]` numbers after `src` on.
