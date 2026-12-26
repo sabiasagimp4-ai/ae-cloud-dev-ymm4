@@ -363,10 +363,10 @@ index 0000000..6b64c26
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/blur.rs b/tracks/84_paint/crates/paint_plugin/src/blur.rs
 new file mode 100644
-index 0000000..648b95f
+index 0000000..c0b94d6
 --- /dev/null
 +++ b/tracks/84_paint/crates/paint_plugin/src/blur.rs
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,766 @@
 +//! Blurs with clamped edges, computed only as far as somebody looks.
 +//!
 +//! Every sample is `((0 + s0 k0) + s1 k1) + ...` in f32, first along x, then
@@ -408,6 +408,8 @@ index 0000000..648b95f
 +thread_local! {
 +    /// Working memory kept by every thread.
 +    static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
++    /// Where the numbers for a filter are.
++    static AT: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 +    /// The end of a band and what lies beyond it.
 +    static BAND: RefCell<Vec<Eight>> = const { RefCell::new(Vec::new()) };
 +}
@@ -448,9 +450,11 @@ index 0000000..648b95f
 +/// Pixels per cell in both directions.
 +pub const SIDE: usize = 8;
 +/// Numbers in a row of a cell.
-+const ROW: usize = 3 * SIDE;
-+/// Of a finished cell: colours, then lumas.
-+const DONE_ROW: usize = 4 * SIDE;
++pub const ROW: usize = 3 * SIDE;
++/// Lumas of a finished cell, row by row; its colours are after them.
++const LUMAS: usize = SIDE * SIDE;
++/// As many numbers for each of its rows.
++const DONE_ROW: usize = SIDE + ROW;
 +
 +/// Cells of a picture, `row` numbers in each of their rows; a cell is below
 +/// the previous one, a strip of them beside the previous one.
@@ -526,14 +530,15 @@ index 0000000..648b95f
 +/// Eight numbers below each other.
 +#[derive(Clone, Copy)]
 +#[repr(C, align(32))]
-+struct Eight([f32; SIDE]);
++pub struct Eight([f32; SIDE]);
 +
 +/// A picture in bands of eight rows: for every pixel along a band the eight
-+/// first numbers below each other, then the second and the third ones. Along
-+/// x that makes a filter's vectors aligned ones, whatever pixel they start at.
++/// first numbers below each other, after them the same of the second and of
++/// the third numbers. Along x that makes a filter's vectors aligned ones,
++/// whatever pixel they start at, and next to each other.
 +pub struct Bands {
-+    w: usize,
-+    h: usize,
++    pub w: usize,
++    pub h: usize,
 +    data: Vec<Eight>,
 +}
 +
@@ -546,45 +551,87 @@ index 0000000..648b95f
 +        each(h.div_ceil(SIDE), workers, |b| {
 +            // SAFETY: a band is one thread's, and gets written.
 +            let to = unsafe { to.part(b * 3 * w, 3 * w) };
-+            kernels::to_band(src.as_flattened(), 3 * w, b * SIDE, numbers_mut(to));
++            kernels::to_band(src.as_flattened(), w, b * SIDE, numbers_mut(to));
 +        });
 +        // SAFETY: all bands were written.
 +        unsafe { data.set_len(n) };
 +        Self { w, h, data }
 +    }
 +
++    pub fn band(&self, band: usize) -> &[Eight] {
++        &self.data[band * 3 * self.w..][..3 * self.w]
++    }
++
++    /// `kernel` along x at the pixel `x` of some bands, for the `V` colours
++    /// from `first` on: `V` times eight numbers a band.
++    #[inline(always)]
++    fn columns<const V: usize>(
++        &self,
++        bands: std::ops::Range<usize>,
++        x: usize,
++        first: usize,
++        kernel: &[f32],
++        out: &mut [f32],
++    ) {
++        let r = kernel.len() / 2;
++        assert!(out.len() >= bands.len() * V * SIDE && bands.end <= self.h.div_ceil(SIDE));
++        assert!(x < self.w && first + V <= 3);
++        let plane = self.w * SIDE;
++        let from = &numbers(&self.data)[bands.start * 3 * plane..bands.end * 3 * plane];
++        let at =
++            |k: usize| (first * plane + (x + k).saturating_sub(r).min(self.w - 1) * SIDE) as u64;
++        AT.with_borrow_mut(|places| {
++            places.clear();
++            places.extend((0..kernel.len()).map(at));
++            kernels::columns(from, plane, places, kernel, out, V);
++        });
++    }
++
 +    /// `kernel` along x for the pixels from `x` on of a band, as many as
-+    /// there are in `out`; the ends of the rows are repeated.
++    /// there are in `out`: for each the eight numbers of every colour. The
++    /// ends of the rows are repeated.
 +    #[inline(always)]
 +    fn along_x(&self, band: usize, x: usize, kernel: &[f32], out: &mut [Eight]) {
 +        let (r, n) = (kernel.len() / 2, out.len() / 3);
 +        let len = n + 2 * r;
-+        let shape = Shape {
-+            across: ROW,
-+            rows: n,
-+            from: ROW,
-+            to: ROW,
-+        };
-+        let band = &self.data[band * 3 * self.w..][..3 * self.w];
++        let band = self.band(band);
 +        if x >= r && x - r + len <= self.w {
-+            let src = numbers(&band[3 * (x - r)..]);
-+            weigh(src, ROW, kernel, numbers_mut(out), shape);
++            strip(
++                &numbers(band)[(x - r) * SIDE..],
++                self.w * SIDE,
++                kernel,
++                numbers_mut(out),
++            );
 +            return;
 +        }
 +        BAND.with_borrow_mut(|line| {
 +            line.clear();
-+            line.reserve(3 * len);
-+            let from = (x.max(r) - r).min(self.w - 1);
-+            for _ in 0..r.saturating_sub(x) {
-+                line.extend_from_slice(&band[..3]);
++            for plane in band.chunks_exact(self.w) {
++                let at = |k: usize| (x + k).saturating_sub(r).min(self.w - 1);
++                line.extend((0..len).map(|k| plane[at(k)]));
 +            }
-+            let inner = (self.w - from).min(len - line.len() / 3);
-+            line.extend_from_slice(&band[3 * from..][..3 * inner]);
-+            while line.len() < 3 * len {
-+                line.extend_from_slice(&band[3 * (self.w - 1)..]);
-+            }
-+            weigh(numbers(line), ROW, kernel, numbers_mut(out), shape);
++            strip(numbers(line), len * SIDE, kernel, numbers_mut(out));
 +        });
++    }
++}
++
++/// `out[8 (3 j + c) + i] = sum over k of src[c plane + 8 (j + k) + i] kernel[k]`.
++fn strip(src: &[f32], plane: usize, kernel: &[f32], out: &mut [f32]) {
++    let rows = out.len() / ROW;
++    let need = (rows + kernel.len() - 1) * SIDE;
++    assert!(rows > 0 && need <= plane && 2 * plane + need <= src.len());
++    if kernel.len() >= 8 {
++        kernels::strip(src, plane, kernel, &mut out[..rows * ROW]);
++        return;
++    }
++    for (c, src) in src.chunks(plane).enumerate().take(3) {
++        let shape = Shape {
++            across: SIDE,
++            rows,
++            from: SIDE,
++            to: ROW,
++        };
++        weigh(src, SIDE, kernel, &mut out[c * SIDE..], shape);
 +    }
 +}
 +
@@ -594,7 +641,7 @@ index 0000000..648b95f
 +    kernels::from_band(numbers(v), out);
 +}
 +
-+fn numbers(v: &[Eight]) -> &[f32] {
++pub fn numbers(v: &[Eight]) -> &[f32] {
 +    // SAFETY: eight numbers each, and nothing else.
 +    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * SIDE) }
 +}
@@ -610,7 +657,7 @@ index 0000000..648b95f
 +    src: &'a Bands,
 +    w: usize,
 +    h: usize,
-+    kernel: Vec<f32>,
++    pub kernel: Vec<f32>,
 +    /// After the pass along x.
 +    half: Cells,
 +    done: Cells,
@@ -631,7 +678,7 @@ index 0000000..648b95f
 +        }
 +    }
 +
-+    fn radius(&self) -> usize {
++    pub fn radius(&self) -> usize {
 +        self.kernel.len() / 2
 +    }
 +
@@ -646,7 +693,7 @@ index 0000000..648b95f
 +    }
 +
 +    /// Makes sure of the pass along x around the rows `y0..y1` of a strip.
-+    fn halves(&self, strip: usize, y0: usize, y1: usize) {
++    pub fn halves(&self, strip: usize, y0: usize, y1: usize) {
 +        let r = self.radius();
 +        for cell in y0.saturating_sub(r) / SIDE..=(y1 - 1 + r).min(self.h - 1) / SIDE {
 +            self.half_cell(strip, cell);
@@ -687,14 +734,18 @@ index 0000000..648b95f
 +    #[inline(always)]
 +    fn cell(&self, strip: usize, cell: usize) {
 +        self.done.want(strip, cell, |out| {
-+            self.along_y(strip, cell, out, DONE_ROW);
-+            for row in out.chunks_exact_mut(DONE_ROW) {
-+                let (p, l) = row.split_at_mut(ROW);
-+                for (l, p) in l.iter_mut().zip(p.chunks_exact(3)) {
-+                    *l = super::luma3([p[0], p[1], p[2]]);
-+                }
-+            }
++            let (lumas, colours) = out.split_at_mut(LUMAS);
++            self.along_y(strip, cell, colours, ROW);
++            // SAFETY: a colour is three numbers.
++            let colours = unsafe { std::slice::from_raw_parts(colours.as_ptr().cast(), LUMAS) };
++            super::frame::lumas(colours, lumas);
 +        });
++    }
++
++    /// Where the lumas of a pixel's cell are.
++    #[inline(always)]
++    fn lumas_at(&self, strip: usize, y: usize) -> *const f32 {
++        self.done.at(strip, y / SIDE * SIDE)
 +    }
 +
 +    /// The colour at a pixel; keeps its cell.
@@ -705,20 +756,44 @@ index 0000000..648b95f
 +        self.cell(strip, y / SIDE);
 +        // SAFETY: the cell is done.
 +        unsafe {
-+            self.done
-+                .at(strip, y)
-+                .add(x % SIDE * 3)
++            self.lumas_at(strip, y)
++                .add(LUMAS + y % SIDE * ROW + x % SIDE * 3)
 +                .cast::<Rgb>()
 +                .read()
 +        }
 +    }
 +
-+    /// The lumas of the 11 x 11 pixels around (x, y), the picture's edges
-+    /// repeated; the last number of each row is 0.
++    /// Fetches what [`Blur::at`] and [`Blur::around`] would read near a place,
++    /// if there is one: a stroke is mostly far from what was used last.
 +    #[inline(always)]
-+    pub fn lumas(&self, x: usize, y: usize) -> [[f32; 12]; 11] {
++    pub fn fetch(&self, x: f64, y: f64) {
++        #[cfg(target_arch = "x86_64")]
++        if x >= 5.0 && y >= 5.0 && x < (self.w - 1) as f64 - 5.0 && y < (self.h - 1) as f64 - 5.0 {
++            let (x, y) = (x as usize, y as usize);
++            for strip in (x - 5) / SIDE..=(x + 5) / SIDE {
++                let lumas = self.lumas_at(strip, y - 5);
++                let (first, last) = ((y - 5) % SIDE / 2, ((y - 5) % SIDE + 10) / 2);
++                for line in first..=last {
++                    // Lumas of two rows; the next cell's are after the
++                    // colours of this one.
++                    let at = line / 4 * SIDE * DONE_ROW + line % 4 * 16;
++                    // SAFETY: a hint, wherever it is.
++                    unsafe {
++                        std::arch::x86_64::_mm_prefetch::<3>(lumas.wrapping_add(at).cast());
++                    }
++                }
++            }
++        }
++        #[cfg(not(target_arch = "x86_64"))]
++        let _ = (x, y);
++    }
++
++    /// `kernel` over the lumas around the pixels right of (x, y), left of it,
++    /// below and above it, first along x, then along y. At an edge that is
++    /// the pixel itself, and the picture's edges are repeated.
++    #[inline(always)]
++    pub fn around(&self, x: usize, y: usize, kernel: &[f32; 9]) -> [f32; 4] {
 +        assert!(x < self.w && y < self.h);
-+        let mut out = [[0.0f32; 12]; 11];
 +        let strips = x.saturating_sub(5) / SIDE..=(x + 5).min(self.w - 1) / SIDE;
 +        let cells = y.saturating_sub(5) / SIDE..=(y + 5).min(self.h - 1) / SIDE;
 +        for strip in strips.clone() {
@@ -727,32 +802,50 @@ index 0000000..648b95f
 +            }
 +        }
 +        if x >= 5 && y >= 5 && x + 5 < self.w && y + 5 < self.h {
-+            let (x, first) = (x - 5, *strips.start());
-+            for (k, out) in out.iter_mut().enumerate() {
-+                let mut line = [0.0f32; 3 * SIDE];
-+                for (strip, line) in strips.clone().zip(line.chunks_exact_mut(SIDE)) {
-+                    // SAFETY: the cells are done.
-+                    let l = unsafe {
-+                        self.done
-+                            .at(strip, y - 5 + k)
-+                            .add(ROW)
-+                            .cast::<[f32; SIDE]>()
-+                    };
-+                    line.copy_from_slice(unsafe { &*l });
-+                }
-+                out[..11].copy_from_slice(&line[x - first * SIDE..][..11]);
-+            }
-+            return out;
++            let (first, last) = ((x - 5) / SIDE, (x + 5) / SIDE);
++            let up = (y - 5) / SIDE;
++            let n = ((y + 5) / SIDE - up + 1) * SIDE * DONE_ROW;
++            // The third strip may be the second one again, unused.
++            // SAFETY: the cells are done.
++            let strips = [first, first + 1, last]
++                .map(|s| unsafe { std::slice::from_raw_parts(self.done.at(s, up * SIDE), n) });
++            return kernels::around(strips, ((x - 5) % SIDE, (y - 5) % SIDE), kernel);
 +        }
-+        for (k, out) in out.iter_mut().enumerate() {
++        // The 11 x 11 lumas; the last number of each row is 0.
++        let mut lumas = [[0.0f32; 12]; 11];
++        for (k, out) in lumas.iter_mut().enumerate() {
 +            for (i, o) in out[..11].iter_mut().enumerate() {
 +                let x = (x + i).saturating_sub(5).min(self.w - 1);
 +                let y = (y + k).saturating_sub(5).min(self.h - 1);
 +                // SAFETY: the cells are done.
-+                *o = unsafe { *self.done.at(x / SIDE, y).add(ROW + x % SIDE) };
++                *o = unsafe { *self.lumas_at(x / SIDE, y).add(y % SIDE * SIDE + x % SIDE) };
 +            }
 +        }
-+        out
++        // Along x for the columns before, at and after x.
++        let mut rows = [[0.0f32; 4]; 11];
++        for (row, l) in rows.iter_mut().zip(&lumas) {
++            for (k, &kw) in kernel.iter().enumerate() {
++                for (a, v) in row.iter_mut().zip(&l[k..k + 4]) {
++                    *a += v * kw;
++                }
++            }
++        }
++        let (l, r) = (x.saturating_sub(1), (x + 1).min(self.w - 1));
++        let (up, dn) = (y.saturating_sub(1), (y + 1).min(self.h - 1));
++        // The columns and the first rows of the four neighbours.
++        let at = [
++            (r + 1 - x, 1),
++            (l + 1 - x, 1),
++            (1, dn + 1 - y),
++            (1, up + 1 - y),
++        ];
++        let mut near = [0.0f32; 4];
++        for (k, &kw) in kernel.iter().enumerate() {
++            for (a, (x, y)) in near.iter_mut().zip(at) {
++                *a += rows[y + k][x] * kw;
++            }
++        }
++        near
 +    }
 +
 +    /// The colour at a pixel, for a few pixels only: keeps nothing but the
@@ -807,17 +900,36 @@ index 0000000..648b95f
 +    /// row, `to` apart.
 +    #[inline(always)]
 +    fn along_x(&self, x: usize, ys: std::ops::Range<usize>, out: &mut [f32], to: usize) {
-+        for band in ys.start / SIDE..ys.end.div_ceil(SIDE) {
-+            let mut rows = [Eight([0.0; SIDE]); 3];
-+            self.src.along_x(band, x, &self.kernel, &mut rows);
-+            let [r, g, b] = &rows;
-+            let first = (band * SIDE).max(ys.start);
-+            for y in first..((band + 1) * SIDE).min(ys.end) {
-+                let k = y % SIDE;
-+                let at = (y - ys.start) * to;
-+                out[at..at + 4].copy_from_slice(&[r.0[k], g.0[k], b.0[k], 0.0]);
++        // Some bands side by side keep the adders busy.
++        const SOME: usize = 4;
++        let mut rows = [0.0f32; SOME * ROW];
++        let end = ys.end.div_ceil(SIDE);
++        for first in (ys.start / SIDE..end).step_by(SOME) {
++            let bands = first..(first + SOME).min(end);
++            self.src
++                .columns::<3>(bands.clone(), x, 0, &self.kernel, &mut rows);
++            for (band, rows) in bands.zip(rows.chunks_exact(ROW)) {
++                for y in (band * SIDE).max(ys.start)..((band + 1) * SIDE).min(ys.end) {
++                    let k = y % SIDE;
++                    let at = (y - ys.start) * to;
++                    out[at..at + 4].copy_from_slice(&[rows[k], rows[8 + k], rows[16 + k], 0.0]);
++                }
 +            }
 +        }
++    }
++
++    /// The pass along x of one colour at a column, for the rows of a range of
++    /// bands.
++    pub fn column(&self, x: usize, colour: usize, bands: std::ops::Range<usize>, out: &mut [f32]) {
++        self.src.columns::<1>(bands, x, colour, &self.kernel, out);
++    }
++
++    /// The rows of a cell's strip after the pass along x: where row 0 of the
++    /// pixel column `x` is, `ROW` numbers a row. Only the rows made sure of
++    /// by [`Blur::halves`] may be read.
++    pub fn half_at(&self, x: usize) -> *const f32 {
++        // SAFETY: inside the allocation.
++        unsafe { self.half.at(x / SIDE, 0).add(x % SIDE * 3) }
 +    }
 +
 +    /// The colours at `xs` by `ys`, row by row, keeping nothing: for grids
@@ -831,9 +943,9 @@ index 0000000..648b95f
 +        // The rows that any of `ys` looks at, along x.
 +        let mut rows = vec![0.0f32; n * self.h];
 +        let to = Shared(rows.as_mut_ptr());
-+        each(self.h.div_ceil(8), workers, |b| {
-+            let y0 = 8 * b;
-+            let count = 8.min(self.h - y0);
++        each(self.h.div_ceil(32), workers, |b| {
++            let y0 = 32 * b;
++            let count = 32.min(self.h - y0);
 +            let looked = ys.iter().any(|&y| y + r + 1 > y0 && y < y0 + count + r);
 +            if !looked {
 +                return;
@@ -945,7 +1057,7 @@ index 0000000..648b95f
 +    }
 +
 +    /// [`Blur::packed`] of one cell, by the kernel alone.
-+    fn exact(&self, strip: usize, cell: usize, put: &impl Fn(usize, usize, &[u32])) {
++    pub fn exact(&self, strip: usize, cell: usize, put: &impl Fn(usize, usize, &[u32])) {
 +        let (x, y) = (strip * SIDE, cell * SIDE);
 +        let mut out = [0.0f32; SIDE * ROW];
 +        self.along_y(strip, cell, &mut out, ROW);
@@ -1022,10 +1134,10 @@ index 0000000..648b95f
 +    out
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/effect.rs b/tracks/84_paint/crates/paint_plugin/src/effect.rs
-index 9b7fb39..c23c7ed 100644
+index 9b7fb39..1090763 100644
 --- a/tracks/84_paint/crates/paint_plugin/src/effect.rs
 +++ b/tracks/84_paint/crates/paint_plugin/src/effect.rs
-@@ -95,24 +95,42 @@
+@@ -95,24 +95,49 @@
  //! per-pixel independent, hence worker-count invariant.
  
  pub use ae_plugin_kit::geometry::Region;
@@ -1050,8 +1162,12 @@ index 9b7fb39..c23c7ed 100644
 +mod flow;
 +#[path = "frame.rs"]
 +mod frame;
++#[path = "ground.rs"]
++mod ground;
 +#[path = "kernels.rs"]
 +mod kernels;
++#[path = "queue.rs"]
++mod queue;
  #[path = "raster.rs"]
  mod raster;
 +#[path = "relief.rs"]
@@ -1060,14 +1176,17 @@ index 9b7fb39..c23c7ed 100644
  mod segment;
 -
 -use raster::{dist2_to_segment, Strokes};
++#[path = "smooth.rs"]
++mod smooth;
 +#[path = "steps.rs"]
 +mod steps;
 +#[path = "windows.rs"]
 +mod windows;
 +
 +use axes::Framed;
-+use blur::{blurred, Bands, Blur, SIDE};
++use blur::{blurred, Bands, Blur};
 +use flow::{Flow, Swirl};
++use ground::Ground;
 +use raster::Strokes;
  #[cfg(test)]
 -use segment::{edt_squared, segment, thin};
@@ -1075,7 +1194,7 @@ index 9b7fb39..c23c7ed 100644
  
  type Rgb = [f32; 3];
  
-@@ -484,38 +502,53 @@ fn unpremul(rgba: [f32; 4]) -> [f32; 4] {
+@@ -484,38 +509,53 @@ fn unpremul(rgba: [f32; 4]) -> [f32; 4] {
      [rgba[0] * k, rgba[1] * k, rgba[2] * k, a]
  }
  
@@ -1145,7 +1264,7 @@ index 9b7fb39..c23c7ed 100644
          count
      });
      let mut b = 0;
-@@ -527,7 +560,34 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
+@@ -527,7 +567,34 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
          rank -= n;
          b += 1;
      }
@@ -1181,7 +1300,7 @@ index 9b7fb39..c23c7ed 100644
      near.sort_unstable_by(f32::total_cmp);
      let lo = near[rank];
      let hi = if frac == 0.0 {
-@@ -535,11 +595,7 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
+@@ -535,11 +602,7 @@ fn percentile(values: &[f32], pct: f64, workers: usize) -> f32 {
      } else if rank + 1 < near.len() {
          near[rank + 1]
      } else {
@@ -1194,7 +1313,7 @@ index 9b7fb39..c23c7ed 100644
      };
      (lo as f64 * (1.0 - frac) + hi as f64 * frac) as f32
  }
-@@ -564,30 +620,44 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+@@ -564,30 +627,44 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
  /// Separable Gaussian blur of a single plane, edge-clamped
  /// (scipy's mode "nearest"). Sigma 0 is the identity.
  fn gauss_plane(plane: &[f32], w: usize, h: usize, sigma: f32, workers: usize) -> Vec<f32> {
@@ -1257,7 +1376,7 @@ index 9b7fb39..c23c7ed 100644
  }
  
  /// The blur of the image `get(pixel)`, as `put(blurred)` per pixel.
-@@ -611,24 +681,8 @@ fn gauss_map<const C: usize, T: Copy + Send>(
+@@ -611,24 +688,8 @@ fn gauss_map<const C: usize, T: Copy + Send>(
      unsafe { convolve_map(w, h, &kernel, workers, get, put) }
  }
  
@@ -1284,7 +1403,7 @@ index 9b7fb39..c23c7ed 100644
  #[inline(always)]
  fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2] {
      let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
-@@ -640,71 +694,57 @@ fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2
+@@ -640,71 +701,31 @@ fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2
      ]
  }
  
@@ -1364,49 +1483,25 @@ index 9b7fb39..c23c7ed 100644
          strokes.draw(&mut self.px, self.w, None, workers);
      }
 +
-+    /// For every strip of the ground's cells: whether something of them shows.
-+    fn shows(&self, workers: usize) -> Vec<Vec<bool>> {
-+        let h = self.px.len() / self.w;
-+        par_map(self.w.div_ceil(SIDE), workers, |strip| {
-+            let x = strip * SIDE;
-+            let row = |y: usize| &self.px[y * self.w + x..][..SIDE.min(self.w - x)];
-+            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
-+            (0..h)
-+                .step_by(SIDE)
-+                .map(|y| (y..(y + SIDE).min(h)).any(bare))
-+                .collect()
-+        })
-+    }
-+
-+    /// Puts the ground, a blurred picture, where nothing has been painted.
-+    fn ground(&mut self, blurred: &Blur, workers: usize) {
-+        let w = self.w;
-+        let shows = self.shows(workers);
-+        let wanted = |x: usize, y: usize| shows[x / SIDE][y / SIDE];
-+        let px = blur::Shared(self.px.as_mut_ptr());
-+        // SAFETY: every row of a cell comes once.
-+        let row = |x: usize, y: usize| unsafe { px.part(y * w + x, SIDE.min(w - x)) };
-+        blurred.packed(workers, wanted, |x, y, colours| {
-+            for (p, c) in row(x, y).iter_mut().zip(colours) {
-+                if *p == BARE {
-+                    *p = *c;
-+                }
-+            }
-+        });
++    /// Puts the ground where nothing has been painted.
++    fn ground(&mut self, ground: &Ground, workers: usize) {
++        ground.fill(&mut self.px, workers);
 +    }
  }
  
  // ---------------------------------------------------------------------------
-@@ -726,7 +766,7 @@ struct Stroke {
+@@ -726,8 +747,9 @@ struct Stroke {
  /// leaves the frame. Positions are f64, as in Python.
  #[allow(clippy::too_many_arguments)]
  fn trace_stroke(
 -    ref_img: &[Rgb],
 +    ref_img: impl Fn(usize, usize) -> Rgb,
      grad: impl Fn(usize, usize) -> [f32; 2],
++    fetch: impl Fn(f64, f64),
      w: usize,
      h: usize,
-@@ -748,7 +788,7 @@ fn trace_stroke(
+     x: usize,
+@@ -748,7 +770,7 @@ fn trace_stroke(
              break;
          }
          let (ix, iy) = (ix as usize, iy as usize);
@@ -1415,7 +1510,13 @@ index 9b7fb39..c23c7ed 100644
          let drift = (rp[0] - colour[0])
              .abs()
              .max((rp[1] - colour[1]).abs())
-@@ -788,6 +828,49 @@ fn trace_stroke(
+@@ -784,10 +806,33 @@ fn trace_stroke(
+         cx += dx * r;
+         cy += dy * r;
+         pts.push((cx, cy));
++        // The step after this one goes about the same way.
++        fetch(cx + dx * r, cy + dy * r);
+     }
      pts
  }
  
@@ -1430,31 +1531,9 @@ index 9b7fb39..c23c7ed 100644
 +    x: usize,
 +    y: usize,
 +) -> [f32; 2] {
-+    let lumas = img.lumas(x, y);
-+    // Along x for the columns before, at and after x.
-+    let mut rows = [[0.0f32; 4]; 11];
-+    for (row, l) in rows.iter_mut().zip(&lumas) {
-+        for (k, &kw) in kernel.iter().enumerate() {
-+            for (a, v) in row.iter_mut().zip(&l[k..k + 4]) {
-+                *a += v * kw;
-+            }
-+        }
-+    }
++    let near = img.around(x, y, kernel);
 +    let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
 +    let (up, dn) = (y.saturating_sub(1), (y + 1).min(h - 1));
-+    // The columns and the first rows of the four neighbours.
-+    let at = [
-+        (r + 1 - x, 1),
-+        (l + 1 - x, 1),
-+        (1, dn + 1 - y),
-+        (1, up + 1 - y),
-+    ];
-+    let mut near = [0.0f32; 4];
-+    for (k, &kw) in kernel.iter().enumerate() {
-+        for (a, (x, y)) in near.iter_mut().zip(at) {
-+            *a += rows[y + k][x] * kw;
-+        }
-+    }
 +    let half = |gap: usize| if gap == 2 { 0.5 } else { 1.0 };
 +    [
 +        (near[0] - near[1]) * half(r - l),
@@ -1465,30 +1544,38 @@ index 9b7fb39..c23c7ed 100644
  /// The shared engine of `fx_painterly` / `paint98`: layers
  /// of decreasing radius over a quantised ground; each layer
  /// seeds a jittered-free grid where |canvas − ref| exceeds
-@@ -807,26 +890,32 @@ fn paint98(
+@@ -807,26 +852,39 @@ fn paint98(
      workers: usize,
  ) -> (Canvas, Vec<Stroke>) {
      let scale = image_scale(w, h);
 -    let mut canvas = Canvas::blurred(w, h, src, (radii[0] * scale) as f32, workers);
 +    let mut canvas = Canvas::bare(w, h, workers);
 +    let ground = gaussian_kernel((radii[0] * scale) as f32);
-+    let src = Bands::new(src, w, h, workers);
-+    canvas.ground(&Blur::new(&src, ground), workers);
++    let bands = Bands::new(src, w, h, workers);
++    // Only looked at where a stroke might start and where it shows at the end.
++    let ground = Ground::new(src, &bands, ground);
      let mut rng = Rng::new(seed);
      let mut strokes: Vec<Stroke> = Vec::new();
+-    for &radius in radii {
 +    let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
-     for &radius in radii {
++    for (layer, &radius) in radii.iter().enumerate() {
++        // The first layer tells how much of the ground will show at the end.
++        // If that is most of it, it is made now and as a whole.
++        if layer == 1 && Ground::bare(&canvas.px, workers) > 0.9 {
++            canvas.ground(&ground, workers);
++        }
          let rs = (radius * scale).max(2.0);
 -        let ref_img = gauss_rgb(src, w, h, (rs * 0.6) as f32, workers);
 -        let gray = blurred_luma(&ref_img, w, h, 1.0, workers);
 -        let grad = |x: usize, y: usize| gradient_at(&gray, w, h, x, y);
 +        // Only looked at where a stroke might start and along the strokes.
-+        let ref_img = Blur::new(&src, gaussian_kernel((rs * 0.6) as f32));
++        let ref_img = Blur::new(&bands, gaussian_kernel((rs * 0.6) as f32));
 +        let grad = |x: usize, y: usize| gray_gradient(&ref_img, &gray_kernel, w, h, x, y);
          let step = ((rs * 0.9) as i64).max(3) as usize;
          let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
 +        let columns: Vec<usize> = (step / 2..w).step_by(step).collect();
 +        let refs = ref_img.grid(&columns, &rows, workers);
++        let painted = ground.grid(&canvas.px, (&columns, &rows), layer > 0, workers);
          let seeds = par_map(rows.len(), workers, |k| {
              let y = rows[k];
 -            let mut seeds: Vec<(usize, usize)> = Vec::new();
@@ -1496,9 +1583,9 @@ index 9b7fb39..c23c7ed 100644
 -                let c = canvas.px[y * w + x];
 -                let rp = ref_img[y * w + x];
 +            let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();
-+            let refs = &refs[k * columns.len()..];
-+            for (&x, &rp) in columns.iter().zip(refs) {
-+                let c = unpack(canvas.px[y * w + x]);
++            let refs = refs.iter().zip(&painted).skip(k * columns.len());
++            for (&x, (&rp, &px)) in columns.iter().zip(refs) {
++                let c = unpack(px);
                  let err =
                      ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                  if err as f64 > thresh {
@@ -1507,7 +1594,15 @@ index 9b7fb39..c23c7ed 100644
                  }
              }
              seeds
-@@ -843,10 +932,10 @@ fn paint98(
+@@ -835,7 +893,6 @@ fn paint98(
+         let order = rng.permutation(seeds.len());
+         // Only the seed points are ever asked whether they are painted.
+         let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
+-        let mut painted = vec![false; gw * gh];
+         let cells = |lo: f64, hi: f64, limit: usize, n: usize| {
+             let lo = lo.max(0.0) as usize;
+             let hi = hi.min(limit as f64) as usize;
+@@ -843,59 +900,48 @@ fn paint98(
              cell(lo)..cell(hi).max(cell(lo))
          };
          let mut drawn = Strokes::default();
@@ -1518,36 +1613,74 @@ index 9b7fb39..c23c7ed 100644
 +        let cell = |(x, y, _): (usize, usize, Rgb)| y / step * gw + x / step;
 +        let trace = |(x, y, colour): (usize, usize, Rgb)| {
 +            let at = |x, y| ref_img.at(x, y);
-+            let pts = trace_stroke(at, grad, w, h, x, y, rs, colour, max_steps, tol);
++            let fetch = |x, y| ref_img.fetch(x, y);
++            let pts = trace_stroke(at, grad, fetch, w, h, x, y, rs, colour, max_steps, tol);
              if pts.len() < 2 {
                  vec![(x as f64, y as f64), (x as f64 + rs, y as f64)]
              } else {
-@@ -858,7 +947,7 @@ fn paint98(
-         // few that an earlier one of them covers are dropped in order.
-         let mut order = order.into_iter().map(|i| seeds[i]).peekable();
-         while order.peek().is_some() {
+                 pts
+             }
+         };
+-        // A stroke is wanted only if no earlier one has covered its seed.
+-        // The next seeds that are still bare are traced side by side; the
+-        // few that an earlier one of them covers are dropped in order.
+-        let mut order = order.into_iter().map(|i| seeds[i]).peekable();
+-        while order.peek().is_some() {
 -            let batch: Vec<(usize, usize)> = order
-+            let batch: Vec<(usize, usize, Rgb)> = order
-                 .by_ref()
-                 .filter(|&s| !painted[cell(s)])
-                 .take(1024)
-@@ -872,12 +961,12 @@ fn paint98(
-             })
-             .into_iter()
-             .flatten();
+-                .by_ref()
+-                .filter(|&s| !painted[cell(s)])
+-                .take(1024)
+-                .collect();
+-            let mut traced = par_map(batch.len().div_ceil(32), workers, |b| {
+-                batch[b * 32..]
+-                    .iter()
+-                    .take(32)
+-                    .map(|&s| trace(s))
+-                    .collect::<Vec<_>>()
+-            })
+-            .into_iter()
+-            .flatten();
 -            for &(x, y) in &batch {
-+            for &s in &batch {
-                 let pts = traced.next().expect("one path per seed");
+-                let pts = traced.next().expect("one path per seed");
 -                if painted[cell((x, y))] {
-+                if painted[cell(s)] {
-                     continue;
+-                    continue;
++        // Mark a stroke's footprint so later seeds skip it.
++        let cover = |painted: &mut [bool], pts: &[(f64, f64)]| {
++            for &(px, py) in pts {
++                let across = cells(px - rs, px + rs, w, gw);
++                for row in cells(py - rs, py + rs, h, gh) {
++                    painted[row * gw..][across.clone()].fill(true);
                  }
 -                drawn.capsule(&pts, rs, quantize3(ref_img[y * w + x]), 0);
-+                drawn.capsule(&pts, rs, pack(s.2), 0);
-                 // Mark the stroke's footprint so later seeds skip it.
-                 for &(px, py) in &pts {
-                     let across = cells(px - rs, px + rs, w, gw);
-@@ -895,7 +984,7 @@ fn paint98(
+-                // Mark the stroke's footprint so later seeds skip it.
+-                for &(px, py) in &pts {
+-                    let across = cells(px - rs, px + rs, w, gw);
+-                    for row in cells(py - rs, py + rs, h, gh) {
+-                        painted[row * gw..][across.clone()].fill(true);
+-                    }
+-                }
+-                strokes.push(Stroke { pts, r: rs });
+             }
+-        }
++        };
++        let order: Vec<(usize, usize, Rgb)> = order.into_iter().map(|i| seeds[i]).collect();
++        queue::in_order(
++            order.len(),
++            gw * gh,
++            workers,
++            |i| cell(order[i]),
++            |i| trace(order[i]),
++            |marks, pts| cover(marks, pts),
++            |i, pts| {
++                drawn.capsule(&pts, rs, pack(order[i].2), 0);
++                strokes.push(Stroke { pts, r: rs });
++            },
++        );
+         canvas.draw(drawn, workers);
+     }
++    canvas.ground(&ground, workers);
+     (canvas, strokes)
+ }
  
  /// Mode::Painterly — Hertzmann 1998 at the settings the
  /// user approved (Detail divides the seed threshold).
@@ -1556,7 +1689,7 @@ index 9b7fb39..c23c7ed 100644
      let ss = s.stroke_scale as f64;
      let radii: Vec<f64> = PAINTERLY_RADII.iter().map(|r| r * ss).collect();
      let (canvas, _) = paint98(
-@@ -915,173 +1004,6 @@ fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> V
+@@ -915,173 +961,6 @@ fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> V
  // ---------------------------------------------------------------------------
  // Paint Texture (Hertzmann 2002)
  
@@ -1730,7 +1863,7 @@ index 9b7fb39..c23c7ed 100644
  /// Mode::PaintTexture — the 1998 painting re-struck as an
  /// impasto relief. The Relief parameter interpolates the
  /// prototype's two documented lightings: at 1 the default
-@@ -1111,27 +1033,22 @@ fn paint_texture(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize)
+@@ -1111,27 +990,22 @@ fn paint_texture(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize)
          1.1,
          workers,
      );
@@ -1771,7 +1904,7 @@ index 9b7fb39..c23c7ed 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -1147,21 +1064,6 @@ struct MomentStroke {
+@@ -1147,21 +1021,6 @@ struct MomentStroke {
      colour: Rgb,
  }
  
@@ -1793,7 +1926,7 @@ index 9b7fb39..c23c7ed 100644
  /// Fit one pass of moment strokes (the prototype's
  /// `_moment_strokes`): at each jittered grid point, form the
  /// colour-difference image of the window against the sampled
-@@ -1178,7 +1080,7 @@ fn moment_strokes(
+@@ -1178,7 +1037,7 @@ fn moment_strokes(
      seed: u64,
      workers: usize,
  ) -> Vec<MomentStroke> {
@@ -1802,7 +1935,7 @@ index 9b7fb39..c23c7ed 100644
      let d0f = d0 as f32;
      let mut rng = Rng::new(seed);
      let mut spots = Vec::new();
-@@ -1196,50 +1098,11 @@ fn moment_strokes(
+@@ -1196,50 +1055,11 @@ fn moment_strokes(
          }
          cy += spacing;
      }
@@ -1855,7 +1988,7 @@ index 9b7fb39..c23c7ed 100644
          if s0 < 1e-3 {
              return None;
          }
-@@ -1266,15 +1129,22 @@ fn moment_strokes(
+@@ -1266,15 +1086,22 @@ fn moment_strokes(
              colour: c,
          })
      };
@@ -1883,7 +2016,7 @@ index 9b7fb39..c23c7ed 100644
      let scale = image_scale(w, h);
      let ss = s.stroke_scale as f64;
      let src_blur = gauss_rgb(src, w, h, 1.2, workers);
-@@ -1299,7 +1169,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
+@@ -1299,7 +1126,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
              .partial_cmp(&(a.len * a.wid))
              .unwrap_or(std::cmp::Ordering::Equal)
      });
@@ -1892,7 +2025,7 @@ index 9b7fb39..c23c7ed 100644
      let mut drawn = Strokes::default();
      for st in &strokes {
          let (sin, cos) = ae_detmath::sin_cos(st.theta);
-@@ -1315,100 +1185,70 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
+@@ -1315,100 +1142,71 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
                  st.cy + a * hl * u.1 + b * hw * v.1,
              );
          }
@@ -1901,7 +2034,8 @@ index 9b7fb39..c23c7ed 100644
      }
      canvas.draw(drawn, workers);
 +    let bands = Bands::new(src, w, h, workers);
-+    let ground = Blur::new(&bands, gaussian_kernel((16.0 * scale) as f32));
++    let ground = gaussian_kernel((16.0 * scale) as f32);
++    let ground = Ground::new(src, &bands, ground);
 +    canvas.ground(&ground, workers);
      canvas.px
  }
@@ -2027,7 +2161,7 @@ index 9b7fb39..c23c7ed 100644
              for i in (0..path.len()).step_by(AV_CHUNK) {
                  let tok = &path[i..(i + AV_CHUNK + 1).min(path.len())];
                  if tok.len() < 2 {
-@@ -1416,9 +1256,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1416,9 +1214,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
                  }
                  let mean_dt: f64 = tok
                      .iter()
@@ -2038,7 +2172,7 @@ index 9b7fb39..c23c7ed 100644
                      .sum::<f64>()
                      / tok.len() as f64;
                  let width = (2.0 * mean_dt * AV_WIDTH_FACTOR * ss).clamp(2.5, 14.0);
-@@ -1436,7 +1274,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1436,7 +1232,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
      };
      // Large regions one after the other on every core, then the many
      // small ones side by side.
@@ -2047,7 +2181,7 @@ index 9b7fb39..c23c7ed 100644
      let mut preps = par_map(seg.n, workers, |r| if large(r) { None } else { prep(r, 1) });
      for r in (0..seg.n).filter(|&r| large(r)) {
          preps[r] = prep(r, workers);
-@@ -1452,114 +1290,11 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1452,114 +1248,11 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
  // ---------------------------------------------------------------------------
  // Hays & Essa 2004: tensor orientation field + field tracing
  
@@ -2163,7 +2297,7 @@ index 9b7fb39..c23c7ed 100644
  /// Jittered anchor grid (the prototype's `_anchors`): two
  /// RNG draws per anchor, x then y, in row-major order.
  fn anchors(w: usize, h: usize, spacing: i32, rng: &mut Rng, jitter: f64) -> Vec<(f64, f64)> {
-@@ -1593,24 +1328,12 @@ fn jitter_colour(c: Rgb, rng: &mut Rng, amt: f64) -> Rgb {
+@@ -1593,24 +1286,12 @@ fn jitter_colour(c: Rgb, rng: &mut Rng, amt: f64) -> Rgb {
  /// The frame's mean colour (the Hays & Essa colour
  /// equalisation target).
  fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
@@ -2189,7 +2323,7 @@ index 9b7fb39..c23c7ed 100644
      });
      let mut sum = [0.0f64; 3];
      if src.len() < 1 << 21 && sums.iter().all(|s| s.1) {
-@@ -1632,11 +1355,11 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
+@@ -1632,11 +1313,11 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
  
  /// Mode::Pointillism — two jittered dot layers over a
  /// blurred ground, with the preset's saturation lift.
@@ -2203,7 +2337,7 @@ index 9b7fb39..c23c7ed 100644
      let mut drawn = Strokes::default();
      let mean = mean_colour(src, workers);
      for (spacing, rad) in POINTILLISM_LAYERS {
-@@ -1659,10 +1382,13 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1659,10 +1340,14 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  0.045,
              );
              let rr = rad * eff * rng.uniform(0.8, 1.25);
@@ -2213,12 +2347,13 @@ index 9b7fb39..c23c7ed 100644
      }
      canvas.draw(drawn, workers);
 +    let bands = Bands::new(src, w, h, workers);
-+    let ground = Blur::new(&bands, gaussian_kernel((7.0 * scale) as f32));
++    let ground = gaussian_kernel((7.0 * scale) as f32);
++    let ground = Ground::new(src, &bands, ground);
 +    canvas.ground(&ground, workers);
      canvas.px
  }
  
-@@ -1675,19 +1401,28 @@ fn hays_essa_strokes(
+@@ -1675,19 +1360,28 @@ fn hays_essa_strokes(
      s: &Settings,
      vangogh: bool,
      workers: usize,
@@ -2255,7 +2390,7 @@ index 9b7fb39..c23c7ed 100644
      // Swirl: rotate the field by a smoothed-noise angle
      // field (amplitude 0.85 rad at Swirl = 1).
      let noise = vangogh.then(|| {
-@@ -1699,22 +1434,24 @@ fn hays_essa_strokes(
+@@ -1699,22 +1393,24 @@ fn hays_essa_strokes(
              workers,
          )
      });
@@ -2294,7 +2429,7 @@ index 9b7fb39..c23c7ed 100644
      let mean = mean_colour(src, workers);
      let layers = if vangogh {
          &VANGOGH_LAYERS
-@@ -1723,53 +1460,57 @@ fn hays_essa_strokes(
+@@ -1723,53 +1419,58 @@ fn hays_essa_strokes(
      };
      for &(spacing, len, wid, edge_only) in layers {
          let sp = ((spacing * eff) as i32).max(3);
@@ -2388,12 +2523,13 @@ index 9b7fb39..c23c7ed 100644
      }
      canvas.draw(drawn, workers);
 +    let ground_sigma = if vangogh { 13.0 } else { 11.0 };
-+    let ground = Blur::new(&bands, gaussian_kernel((ground_sigma * scale) as f32));
++    let ground = gaussian_kernel((ground_sigma * scale) as f32);
++    let ground = Ground::new(src, &bands, ground);
 +    canvas.ground(&ground, workers);
      canvas.px
  }
  
-@@ -1779,7 +1520,7 @@ fn hays_essa_strokes(
+@@ -1779,7 +1480,7 @@ fn hays_essa_strokes(
  /// Mode::Composition — hierarchical regions painted
  /// back-to-front with per-class brushes, strokes clipped to
  /// their region.
@@ -2402,7 +2538,7 @@ index 9b7fb39..c23c7ed 100644
      let scale = image_scale(w, h);
      let ss = s.stroke_scale as f64;
      let fine = segment::segment(
-@@ -1792,12 +1533,26 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1792,12 +1493,26 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
          workers,
      );
      let seg = segment::agglomerative(fine, src, COMP_MERGE_DIST, COMP_MAX_REGIONS, workers);
@@ -2433,7 +2569,7 @@ index 9b7fb39..c23c7ed 100644
              for px in &src[run.start as usize..run.end as usize] {
                  for c in 0..3 {
                      let d = px[c] as f64 - m[c] as f64;
-@@ -1805,26 +1560,15 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1805,26 +1520,15 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  }
              }
          }
@@ -2465,7 +2601,7 @@ index 9b7fb39..c23c7ed 100644
      // Paint order: class, then largest first (stable).
      let mut order: Vec<usize> = (0..seg.n).collect();
      order.sort_by(|&a, &b| {
-@@ -1834,13 +1578,23 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1834,13 +1538,23 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  .unwrap_or(std::cmp::Ordering::Equal)
          })
      });
@@ -2494,7 +2630,7 @@ index 9b7fb39..c23c7ed 100644
      let labels = seg.labels(workers);
      let thresh = COMP_ERR_THRESH / s.detail as f64;
      // Strokes only overwrite, so drawing through the region mask equals
-@@ -1854,9 +1608,10 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1854,9 +1568,10 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
          .collect();
      sizes.sort_unstable_by(f64::total_cmp);
      sizes.dedup();
@@ -2507,7 +2643,7 @@ index 9b7fb39..c23c7ed 100644
          .collect();
      for level in 0..2 {
          let brush = |r: usize| COMP_BRUSH[cls[r] as usize][level] * scale * ss;
-@@ -1866,7 +1621,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1866,7 +1581,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
              .iter()
              .filter(|&&r| seg.sizes[r] >= 8.0)
              .flat_map(|&r| {
@@ -2516,7 +2652,7 @@ index 9b7fb39..c23c7ed 100644
                  (y0 + grid(r) / 2..=y1)
                      .step_by(grid(r))
                      .map(move |y| (r, y))
-@@ -1874,7 +1629,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1874,7 +1589,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
              .collect();
          let strokes = par_map(rows.len(), workers, |k| {
              let (r, y) = rows[k];
@@ -2525,7 +2661,7 @@ index 9b7fb39..c23c7ed 100644
              let rs = brush(r);
              let ref_img = &refs[sizes.partition_point(|&v| v < rs)];
              let mut out = Vec::new();
-@@ -1882,8 +1637,8 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1882,8 +1597,8 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  if labels[y * w + x] != r as i32 {
                      continue;
                  }
@@ -2536,7 +2672,7 @@ index 9b7fb39..c23c7ed 100644
                  let err =
                      ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                  if err as f64 <= thresh {
-@@ -1891,11 +1646,11 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1891,11 +1606,11 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  }
                  let steps = ((2.2 * rs) / (rs * 0.55)) as i32;
                  let steps = steps.max(2) as usize;
@@ -2550,7 +2686,7 @@ index 9b7fb39..c23c7ed 100644
              }
              out
          });
-@@ -1940,12 +1695,21 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -1940,12 +1655,21 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
  
  /// A finished painting next to its (premultiplied) source.
  pub struct Painting {
@@ -2573,7 +2709,7 @@ index 9b7fb39..c23c7ed 100644
  impl Painting {
      /// Paints the straight image `get(pixel index)`.
      pub fn new(
-@@ -1955,7 +1719,6 @@ impl Painting {
+@@ -1955,7 +1679,6 @@ impl Painting {
          workers: usize,
          get: impl Fn(usize) -> [f32; 4] + Sync,
      ) -> Self {
@@ -2581,7 +2717,7 @@ index 9b7fb39..c23c7ed 100644
          // Clean and premultiply.
          let alpha = per_pixel(w * h, w, workers, |i| sanitize(get(i)[3], 0.0, 1.0, 0.0));
          let src: Vec<Rgb> = per_pixel(w * h, w, workers, |i| {
-@@ -1966,18 +1729,65 @@ impl Painting {
+@@ -1966,18 +1689,65 @@ impl Painting {
                  finite_or_zero(p[2]) * a,
              ]
          });
@@ -2656,7 +2792,7 @@ index 9b7fb39..c23c7ed 100644
              src,
              alpha,
              painted,
-@@ -1987,13 +1797,37 @@ impl Painting {
+@@ -1987,13 +1757,37 @@ impl Painting {
  
      /// One straight pixel: the mix blends in premultiplied space.
      pub fn pixel(&self, i: usize) -> [f32; 4] {
@@ -2701,7 +2837,7 @@ index 9b7fb39..c23c7ed 100644
      }
  }
  
-@@ -2094,14 +1928,20 @@ mod tests {
+@@ -2094,14 +1888,20 @@ mod tests {
          assert_eq!(s.seed, SEED_MAX);
      }
  
@@ -2727,7 +2863,7 @@ index 9b7fb39..c23c7ed 100644
      }
  
      #[test]
-@@ -2125,7 +1965,9 @@ mod tests {
+@@ -2125,7 +1925,9 @@ mod tests {
          let plane: Vec<f32> = (0..w * h)
              .map(|i| (i % w) as f32 + 10.0 * (i / w) as f32)
              .collect();
@@ -2738,7 +2874,7 @@ index 9b7fb39..c23c7ed 100644
          for y in 0..h {
              for x in 0..w {
                  assert_eq!(grad[y * w + x][0], 1.0, "gx at ({x},{y})");
-@@ -2140,79 +1982,9 @@ mod tests {
+@@ -2140,79 +1942,9 @@ mod tests {
          // to c b | a b c | b a.
          let want = [2, 1, 0, 1, 2, 1, 0];
          for (k, i) in (-2..=4).enumerate() {
@@ -2820,7 +2956,7 @@ index 9b7fb39..c23c7ed 100644
      }
  
      #[test]
-@@ -2372,7 +2144,18 @@ mod tests {
+@@ -2372,7 +2104,19 @@ mod tests {
              })
              .collect();
          let grad = |_: usize, _: usize| [1.0f32, 0.0];
@@ -2828,6 +2964,7 @@ index 9b7fb39..c23c7ed 100644
 +        let pts = trace_stroke(
 +            |x, y| ref_img[y * w + x],
 +            grad,
++            |_, _| {},
 +            w,
 +            h,
 +            20,
@@ -3179,12 +3316,337 @@ index 0000000..d446ffb
 +        o.copy_from_slice(&bgra.to_le_bytes());
 +    }
 +}
+diff --git a/tracks/84_paint/crates/paint_plugin/src/ground.rs b/tracks/84_paint/crates/paint_plugin/src/ground.rs
+new file mode 100644
+index 0000000..a2b22b2
+--- /dev/null
++++ b/tracks/84_paint/crates/paint_plugin/src/ground.rs
+@@ -0,0 +1,319 @@
++//! The ground of a painting: a blurred picture in steps of 1/255, made only
++//! where it shows.
++
++use super::blur::{each, Bands, Blur, Shared, ROW, SIDE};
++use super::smooth::{Open, Smooth};
++use super::{pack, Rgb, BARE};
++use ae_plugin_kit::parallel::par_map;
++use std::sync::OnceLock;
++
++pub struct Ground<'a> {
++    w: usize,
++    h: usize,
++    blur: Blur<'a>,
++    /// Made when it is worth it.
++    smooth: OnceLock<Option<Smooth>>,
++    from: (&'a [Rgb], &'a Bands),
++}
++
++impl<'a> Ground<'a> {
++    /// `bands` are of `src`.
++    pub fn new(src: &'a [Rgb], bands: &'a Bands, kernel: Vec<f32>) -> Self {
++        Self {
++            w: bands.w,
++            h: bands.h,
++            smooth: OnceLock::new(),
++            from: (src, bands),
++            blur: Blur::new(bands, kernel),
++        }
++    }
++
++    fn smooth(&self, workers: usize) -> Option<&Smooth> {
++        let (src, bands) = self.from;
++        self.smooth
++            .get_or_init(|| Smooth::new(src, bands, &self.blur.kernel, workers))
++            .as_ref()
++    }
++
++    /// The painted colours at `xs` by `ys`, row by row, or the ground's: by
++    /// the surface if it is worth to make it.
++    pub fn grid(
++        &self,
++        px: &[u32],
++        (xs, ys): (&[usize], &[usize]),
++        surface: bool,
++        workers: usize,
++    ) -> Vec<u32> {
++        let mut out: Vec<u32> = Vec::with_capacity(xs.len() * ys.len());
++        for &y in ys {
++            out.extend(xs.iter().map(|&x| px[y * self.w + x]));
++        }
++        if !out.contains(&BARE) {
++            return out;
++        }
++        if let Some(smooth) = surface.then(|| self.smooth(workers)).flatten() {
++            let n = xs.len();
++            let to = Shared(out.as_mut_ptr());
++            let open = par_map(ys.len(), workers, |j| {
++                // SAFETY: this row is this thread's.
++                let out = unsafe { to.part(j * n, n) };
++                let mut line = vec![0; self.w];
++                for (&x, &o) in xs.iter().zip(out.iter()) {
++                    line[x] = o;
++                }
++                let mut open = Vec::new();
++                smooth.fill(ys[j], &mut line, &mut open);
++                for (&x, o) in xs.iter().zip(out.iter_mut()) {
++                    *o = line[x];
++                }
++                open
++            })
++            .concat();
++            // SAFETY: every pixel comes once.
++            self.settle(open, workers, |x, y, c| unsafe {
++                if let (Ok(i), Ok(j)) = (xs.binary_search(&x), ys.binary_search(&y)) {
++                    to.part(j * n + i, 1)[0] = c;
++                }
++            });
++            return out;
++        }
++        let ground = self.blur.grid(xs, ys, workers);
++        for (o, c) in out.iter_mut().zip(ground) {
++            if *o == BARE {
++                *o = pack(c);
++            }
++        }
++        out
++    }
++
++    /// Which part of the picture nothing has been painted on.
++    pub fn bare(px: &[u32], workers: usize) -> f64 {
++        const PIECE: usize = 1 << 16;
++        let count = |k: usize| {
++            let some = px[k * PIECE..].iter().take(PIECE);
++            some.fold(0u32, |n, &p| n + (p == BARE) as u32) as f64
++        };
++        let parts = par_map(px.len().div_ceil(PIECE), workers, count);
++        parts.iter().sum::<f64>() / px.len() as f64
++    }
++
++    /// Puts the ground where nothing has been painted.
++    pub fn fill(&self, px: &mut [u32], workers: usize) {
++        let (w, h) = (self.w, self.h);
++        // For every strip of cells: whether something of them shows.
++        let shows = par_map(w.div_ceil(SIDE), workers, |strip| {
++            let x = strip * SIDE;
++            let row = |y: usize| &px[y * w + x..][..SIDE.min(w - x)];
++            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
++            (0..h)
++                .step_by(SIDE)
++                .map(|y| (y..(y + SIDE).min(h)).any(bare))
++                .collect::<Vec<bool>>()
++        });
++        // The surface costs about `SURFACE` weights in vectors a pixel at
++        // first and then something for every bare one; a few cells on their
++        // own cost less, and so do most of the picture's.
++        const SURFACE: usize = 15;
++        let surface = Self::bare(px, workers) < 0.5 && {
++            let reach = self.blur.radius().div_ceil(SIDE);
++            let cells: usize = shows
++                .iter()
++                .map(|shows| {
++                    let (mut sum, mut end) = (0, 0);
++                    for y in (0..shows.len()).filter(|&y| shows[y]) {
++                        let last = (y + reach + 1).min(shows.len());
++                        sum += 1 + last - end.max(y.saturating_sub(reach));
++                        end = last;
++                    }
++                    sum
++                })
++                .sum();
++            cells * 3 * SIDE * self.blur.kernel.len() > w * h * SURFACE
++        };
++        if let Some(smooth) = surface.then(|| self.smooth(workers)).flatten() {
++            const ROWS: usize = 16;
++            let to = Shared(px.as_mut_ptr());
++            let open = par_map(h.div_ceil(ROWS), workers, |b| {
++                let mut open = Vec::new();
++                for y in b * ROWS..(b * ROWS + ROWS).min(h) {
++                    // SAFETY: this row is this thread's.
++                    smooth.fill(y, unsafe { to.part(y * w, w) }, &mut open);
++                }
++                open
++            })
++            .concat();
++            // SAFETY: every pixel comes once.
++            self.settle(open, workers, |x, y, c| unsafe {
++                let px = &mut to.part(y * w + x, 1)[0];
++                if *px == BARE {
++                    *px = c;
++                }
++            });
++            return;
++        }
++        let to = Shared(px.as_mut_ptr());
++        self.blur.packed(
++            workers,
++            |x, y| shows[x / SIDE][y / SIDE],
++            |x, y, colours| {
++                // SAFETY: every row of a cell comes once.
++                let row = unsafe { to.part(y * w + x, SIDE.min(w - x)) };
++                for (p, c) in row.iter_mut().zip(colours) {
++                    if *p == BARE {
++                        *p = *c;
++                    }
++                }
++            },
++        );
++    }
++
++    /// Decides the pixels that are in doubt by the blur itself; `put(x, y,
++    /// steps)` may get others of their cells as well, every pixel once.
++    fn settle(&self, open: Vec<Open>, workers: usize, put: impl Fn(usize, usize, u32) + Sync) {
++        let strips = self.w.div_ceil(SIDE);
++        let strip = |o: &Open| o.x as usize / SIDE;
++        let mut first = vec![0usize; strips + 1];
++        for o in &open {
++            first[strip(o) + 1] += 1;
++        }
++        for s in 0..strips {
++            first[s + 1] += first[s];
++        }
++        let mut next = first.clone();
++        let mut sorted = open.clone();
++        for o in open {
++            let at = &mut next[strip(&o)];
++            sorted[*at] = o;
++            *at += 1;
++        }
++        let order: Vec<usize> = (0..strips).filter(|&s| first[s] < first[s + 1]).collect();
++        each(order.len(), workers, |k| {
++            let s = order[k];
++            self.settle_strip(s, &sorted[first[s]..first[s + 1]], &put);
++        });
++    }
++
++    fn settle_strip(&self, strip: usize, open: &[Open], put: &impl Fn(usize, usize, u32)) {
++        let (h, r) = (self.h, self.blur.radius());
++        // A whole cell costs as much as this many sums on their own.
++        const MANY: u32 = 18;
++        let mut count = vec![0u32; h.div_ceil(SIDE)];
++        for o in open {
++            count[o.y as usize / SIDE] += o.which.count_ones();
++        }
++        for (cell, &n) in count.iter().enumerate() {
++            if n >= MANY {
++                self.blur.exact(strip, cell, &|x, y, row: &[u32]| {
++                    for (k, &c) in row.iter().enumerate() {
++                        put(x + k, y, c);
++                    }
++                });
++            }
++        }
++        let mut few: Vec<Open> = open.to_vec();
++        few.retain(|o| count[o.y as usize / SIDE] < MANY);
++        few.sort_unstable_by_key(|o| (o.x, o.y));
++        // The bands of rows that the columns need after the pass along x.
++        let bands = |o: &Open| {
++            let y = o.y as usize;
++            y.saturating_sub(r) / SIDE..(y + r).min(h - 1) / SIDE + 1
++        };
++        let column = |o: &Open, c: usize| o.x as usize % SIDE * 3 + c;
++        let mut runs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
++        let mut all = vec![false; count.len()];
++        for c in 0..3 {
++            for o in few.iter().filter(|o| o.which >> c & 1 != 0) {
++                let (at, need) = (column(o, c), bands(o));
++                all[need.clone()].fill(true);
++                match runs.last_mut() {
++                    Some((last, run)) if *last == at && run.end >= need.start => run.end = need.end,
++                    _ => runs.push((at, need)),
++                }
++            }
++        }
++        // The columns on their own, or the strip as a whole.
++        let alone: usize = runs.iter().map(|r| r.1.len()).sum();
++        let whole = all.iter().filter(|&&v| v).count();
++        let mut columns = Vec::new();
++        let mut place = vec![usize::MAX; 3 * SIDE];
++        let single = alone < whole * 16;
++        if single {
++            let tall = count.len() * SIDE;
++            columns.reserve_exact(tall * 3 * SIDE);
++            for (at, _) in &runs {
++                if place[*at] == usize::MAX {
++                    place[*at] = columns.len();
++                    columns.resize(columns.len() + tall, 0.0f32);
++                }
++            }
++            // A few bands at a time, that most columns look at.
++            for first in (0..count.len()).step_by(16) {
++                for (at, run) in &runs {
++                    let run = run.start.max(first)..run.end.min(first + 16);
++                    if run.is_empty() {
++                        continue;
++                    }
++                    let out = &mut columns[place[*at] + run.start * SIDE..][..run.len() * SIDE];
++                    self.blur.column(strip * SIDE + at / 3, at % 3, run, out);
++                }
++            }
++        } else {
++            for o in &few {
++                self.blur.halves(strip, o.y as usize, o.y as usize + 1);
++            }
++        }
++        // Sums along y, some side by side.
++        let mut found: Vec<u32> = few.iter().map(|o| o.px).collect();
++        let sums: Vec<(usize, usize)> = (0..3)
++            .flat_map(|c| (0..few.len()).map(move |i| (i, c)))
++            .filter(|&(i, c)| few[i].which >> c & 1 != 0)
++            .collect();
++        for some in sums.chunks(8) {
++            let mut at: [(*const f32, usize, usize); 8] = [(std::ptr::null(), 0, 0); 8];
++            for (k, at) in at.iter_mut().enumerate() {
++                let (i, c) = some[k.min(some.len() - 1)];
++                let o = &few[i];
++                *at = if single {
++                    (columns[place[column(o, c)]..].as_ptr(), 1, o.y as usize)
++                } else {
++                    let row = self.blur.half_at(o.x as usize);
++                    (row.wrapping_add(c), ROW, o.y as usize)
++                };
++            }
++            // SAFETY: the rows around these pixels were made just now.
++            let v = unsafe { along_y(&at, &self.blur.kernel, h) };
++            for (&(i, c), v) in some.iter().zip(v) {
++                let step = pack([v, 0.0, 0.0]);
++                found[i] = found[i] & !(255 << (8 * c)) | step << (8 * c);
++            }
++        }
++        for (o, px) in few.iter().zip(found) {
++            put(o.x as usize, o.y as usize, px);
++        }
++    }
++}
++
++/// The kernel along y at eight places: where the column begins, from a row to
++/// the next, and the row.
++///
++/// # Safety
++/// The rows of the picture that the kernel covers can be read.
++unsafe fn along_y(at: &[(*const f32, usize, usize); 8], kernel: &[f32], h: usize) -> [f32; 8] {
++    let r = kernel.len() / 2;
++    let mut acc = [0.0f32; 8];
++    if at.iter().all(|a| a.2 >= r && a.2 + r < h) {
++        let from = at.map(|(p, step, y)| (p.add((y - r) * step), step));
++        for (k, kw) in kernel.iter().enumerate() {
++            for (a, (p, step)) in acc.iter_mut().zip(&from) {
++                *a += *p.add(k * step) * kw;
++            }
++        }
++        return acc;
++    }
++    for (k, kw) in kernel.iter().enumerate() {
++        for (a, &(p, step, y)) in acc.iter_mut().zip(at) {
++            *a += *p.add((y + k).saturating_sub(r).min(h - 1) * step) * kw;
++        }
++    }
++    acc
++}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/kernels.rs b/tracks/84_paint/crates/paint_plugin/src/kernels.rs
 new file mode 100644
-index 0000000..95aa4b6
+index 0000000..3bb9c00
 --- /dev/null
 +++ b/tracks/84_paint/crates/paint_plugin/src/kernels.rs
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,686 @@
 +//! The kernels in `blood/effects/84_paint/`.
 +
 +use super::frame::Paint;
@@ -3199,9 +3661,21 @@ index 0000000..95aa4b6
 +#[rustfmt::skip]
 +unsafe extern "C" {
 +    fn fx_weigh(src: *const f32, n: usize, step: u64, kernel: *const f32, nk: usize, out: *mut f32, no: usize, shape: *const usize, ns: usize) -> i32;
-+    fn fx_steps(rows: *const f32, n: usize, kernel: *const f32, nk: usize, plan: *const u64, np: usize, bounds: *const f32, nb: usize, near: *const f32, nn: usize, far: *const f32, nf: usize, spline: *const f32, ns: usize, lines: *mut f32, nl: usize, a: *mut f32, na: usize, b: *mut f32, nb: usize, px: *mut u32, npx: usize) -> i32;
++    fn fx_steps(rows: *const f32, n: usize, kernel: *const f32, nk: usize, plan: *const u64, np: usize, bounds: *const f32, nb: usize, near: *const f32, nn: usize, far: *const f32, nf: usize, spline: *const f32, ns: usize, lines: *mut f32, nl: usize, a: *mut f32, na: usize, b: *mut f32, nb: usize, steps: *mut u32, ns: usize, px: *mut u32, npx: usize) -> i32;
 +    fn fx_to_band(src: *const f32, n: usize, w: u64, y: u64, to: *mut f32, nt: usize) -> i32;
 +    fn fx_from_band(band: *const f32, n: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_strip(src: *const f32, n: usize, plane: u64, kernel: *const f32, nk: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_columns(src: *const f32, n: usize, plane: u64, at: *const u64, na: usize, kernel: *const f32, nk: usize, out: *mut f32, no: usize, colours: u64) -> i32;
++    fn fx_around(a: *const f32, na: usize, b: *const f32, nb: usize, c: *const f32, nc: usize, from: u64, row: u64, kernel: *const f32, nk: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_ends(v: *const f32, n: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_sums_x64(line: *const f32, n: usize, near: *const f64, nn: usize, shape: *const usize, ns: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_sums_x32(line: *const f32, n: usize, near: *const f32, nn: usize, shape: *const usize, ns: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_pairs(src: *const f32, n: usize, at: *const u64, na: usize, f: *const f64, nf: usize, out: *mut f64, no: usize) -> i32;
++    fn fx_pairs32(src: *const f32, n: usize, at: *const u64, na: usize, f: *const f32, nf: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_pairs64(src: *const f64, n: usize, at: *const u64, na: usize, f: *const f64, nf: usize, out: *mut f64, no: usize) -> i32;
++    fn fx_tails_x(row: *const f32, n: usize, r: u64, fall: *const f32, nf: usize, sums: *mut f32, ns: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_tails_y(rows: *const f32, n: usize, r: u64, fall: *const f32, nf: usize, sum: *mut f32, ns: usize, out: *mut f32, no: usize) -> i32;
++    fn fx_fill(rows: *const f64, n: usize, mix: *const f64, nm: usize, knots: *mut f32, nk: usize, sides: *const f32, ns: usize, tails: *const f32, nt: usize, down: *const f32, nd: usize, fine_which: *const u32, nfw: usize, fine: *const f32, nf: usize, coarse_which: *const u32, ncw: usize, coarse: *const f32, nc: usize, slack: *const f32, nl: usize, bare: u32, px: *mut u32, np: usize, open: *mut u32, no: usize) -> i32;
 +    fn fx_row_in(px: *const u8, n: usize, out: *mut f32, no: usize, alpha: *mut f32, na: usize) -> i32;
 +    fn fx_lumas(px: *const f32, n: usize, out: *mut f32, no: usize) -> i32;
 +    fn fx_packs(px: *const f32, n: usize, out: *mut u32, no: usize) -> i32;
@@ -3270,6 +3744,7 @@ index 0000000..95aa4b6
 +    let mut lines = vec![0.0f32; (h + 2 * margin) * ROW];
 +    let mut a = vec![0.0f32; (knots + 2 * reach) * ROW];
 +    let mut b = vec![0.0f32; knots * ROW];
++    let mut found = vec![0u32; h * ROW];
 +    unsafe {
 +        fx_steps(
 +            rows.as_ptr(),
@@ -3292,9 +3767,237 @@ index 0000000..95aa4b6
 +            a.len(),
 +            b.as_mut_ptr(),
 +            b.len(),
++            found.as_mut_ptr(),
++            found.len(),
 +            px.as_mut_ptr(),
 +            px.len(),
 +        );
++    }
++}
++
++pub fn strip(src: &[f32], plane: usize, kernel: &[f32], out: &mut [f32]) {
++    unsafe {
++        fx_strip(
++            src.as_ptr(),
++            src.len(),
++            plane as u64,
++            kernel.as_ptr(),
++            kernel.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn columns(
++    src: &[f32],
++    plane: usize,
++    at: &[u64],
++    kernel: &[f32],
++    out: &mut [f32],
++    colours: usize,
++) {
++    unsafe {
++        let bands = src.len() / (3 * plane);
++        let out = &mut out[..bands * colours * 8];
++        fx_columns(
++            src.as_ptr(),
++            src.len(),
++            plane as u64,
++            at.as_ptr(),
++            at.len(),
++            kernel.as_ptr(),
++            kernel.len(),
++            out.as_mut_ptr(),
++            out.len(),
++            colours as u64,
++        );
++    }
++}
++
++/// `at`: the first column and the first row in these cells.
++#[inline(always)]
++pub fn around([a, b, c]: [&[f32]; 3], at: (usize, usize), kernel: &[f32; 9]) -> [f32; 4] {
++    let mut out = [0.0f32; 4];
++    unsafe {
++        fx_around(
++            a.as_ptr(),
++            a.len(),
++            b.as_ptr(),
++            b.len(),
++            c.as_ptr(),
++            c.len(),
++            at.0 as u64,
++            at.1 as u64,
++            kernel.as_ptr(),
++            9,
++            out.as_mut_ptr(),
++            4,
++        );
++    }
++    out
++}
++
++pub fn ends(v: &[f32]) -> [f32; 2] {
++    let mut out = [0.0f32; 2];
++    unsafe {
++        fx_ends(v.as_ptr(), v.len(), out.as_mut_ptr(), 2);
++    }
++    out
++}
++
++/// `shape`: the first sum's pixel, pixels to the next one, sums, rows.
++pub fn sums_x64(line: &[f32], near: &[f64], shape: [usize; 4], out: &mut [f32]) {
++    unsafe {
++        fx_sums_x64(
++            line.as_ptr(),
++            line.len(),
++            near.as_ptr(),
++            near.len(),
++            shape.as_ptr(),
++            4,
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn sums_x32(line: &[f32], near: &[f32], shape: [usize; 4], out: &mut [f32]) {
++    unsafe {
++        fx_sums_x32(
++            line.as_ptr(),
++            line.len(),
++            near.as_ptr(),
++            near.len(),
++            shape.as_ptr(),
++            4,
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn pairs(src: &[f32], at: &[u64], f: &[f64], out: &mut [f64]) {
++    unsafe {
++        fx_pairs(
++            src.as_ptr(),
++            src.len(),
++            at.as_ptr(),
++            at.len(),
++            f.as_ptr(),
++            f.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn pairs32(src: &[f32], at: &[u64], f: &[f32], out: &mut [f32]) {
++    unsafe {
++        fx_pairs32(
++            src.as_ptr(),
++            src.len(),
++            at.as_ptr(),
++            at.len(),
++            f.as_ptr(),
++            f.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn pairs64(src: &[f64], at: &[u64], f: &[f64], out: &mut [f64]) {
++    unsafe {
++        fx_pairs64(
++            src.as_ptr(),
++            src.len(),
++            at.as_ptr(),
++            at.len(),
++            f.as_ptr(),
++            f.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn tails_x(rows: &[f32], r: usize, fall: [f32; 2], sums: &mut [f32], out: &mut [f32]) {
++    unsafe {
++        fx_tails_x(
++            rows.as_ptr(),
++            rows.len(),
++            r as u64,
++            fall.as_ptr(),
++            2,
++            sums.as_mut_ptr(),
++            sums.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++pub fn tails_y(rows: &[f32], r: usize, fall: [f32; 2], sums: &mut [f32], out: &mut [f32]) {
++    unsafe {
++        fx_tails_y(
++            rows.as_ptr(),
++            rows.len(),
++            r as u64,
++            fall.as_ptr(),
++            2,
++            sums.as_mut_ptr(),
++            sums.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++}
++
++/// Returns how many pixels are in `open`.
++#[allow(clippy::too_many_arguments)]
++pub fn fill(
++    (rows, mix): (&[f64], &[f64]),
++    knots: &mut [f32],
++    sides: &[f32],
++    (tails, down): (&[f32], &[f32]),
++    fine: (&[u32], &[f32]),
++    coarse: (&[u32], &[f32]),
++    slack: &[f32],
++    bare: u32,
++    px: &mut [u32],
++    open: &mut [u32],
++) -> usize {
++    unsafe {
++        fx_fill(
++            rows.as_ptr(),
++            rows.len(),
++            mix.as_ptr(),
++            mix.len(),
++            knots.as_mut_ptr(),
++            knots.len(),
++            sides.as_ptr(),
++            sides.len(),
++            tails.as_ptr(),
++            tails.len(),
++            down.as_ptr(),
++            down.len(),
++            fine.0.as_ptr(),
++            fine.0.len(),
++            fine.1.as_ptr(),
++            fine.1.len(),
++            coarse.0.as_ptr(),
++            coarse.0.len(),
++            coarse.1.as_ptr(),
++            coarse.1.len(),
++            slack.as_ptr(),
++            slack.len(),
++            bare,
++            px.as_mut_ptr(),
++            px.len(),
++            open.as_mut_ptr(),
++            open.len(),
++        ) as usize
 +    }
 +}
 +
@@ -3628,6 +4331,145 @@ index 0000000..95aa4b6
 +            out.as_mut_ptr().cast(),
 +            3 * out.len(),
 +        );
++    }
++}
+diff --git a/tracks/84_paint/crates/paint_plugin/src/queue.rs b/tracks/84_paint/crates/paint_plugin/src/queue.rs
+new file mode 100644
+index 0000000..dd2567f
+--- /dev/null
++++ b/tracks/84_paint/crates/paint_plugin/src/queue.rs
+@@ -0,0 +1,133 @@
++//! Work whose results decide whether later work is needed at all.
++
++use ae_plugin_kit::pool;
++use std::sync::Mutex;
++
++enum Item<T> {
++    /// Not begun.
++    Open,
++    /// A thread is at it.
++    Begun,
++    Made(T),
++}
++
++struct State<T, K> {
++    items: Vec<Item<T>>,
++    /// Everything before this one is settled.
++    settled: usize,
++    /// Everything before this one has been looked at.
++    seen: usize,
++    /// Marks of the kept items, and those of all that were made.
++    marks: Vec<bool>,
++    likely: Vec<bool>,
++    keep: K,
++}
++
++/// Goes through the items `0..n` in order: the ones whose `place` no kept
++/// item has marked yet are made and kept, and mark places in turn.
++///
++/// The next items without a mark are made side by side. One that lies on a
++/// mark of an unsettled item waits, as it is most likely not needed; an item
++/// that got a mark meanwhile is dropped.
++pub fn in_order<T: Send, K: FnMut(usize, T) + Send>(
++    n: usize,
++    places: usize,
++    workers: usize,
++    place: impl Fn(usize) -> usize + Sync,
++    make: impl Fn(usize) -> T + Sync,
++    mark: impl Fn(&mut [bool], &T) + Sync,
++    keep: K,
++) {
++    let state = Mutex::new(State {
++        items: (0..n).map(|_| Item::Open).collect(),
++        settled: 0,
++        seen: 0,
++        marks: vec![false; places],
++        likely: vec![false; places],
++        keep,
++    });
++    // The next item to make.
++    let next = |s: &mut State<T, K>| -> Option<usize> {
++        while s.settled < n {
++            let i = s.settled;
++            if !s.marks[place(i)] {
++                match std::mem::replace(&mut s.items[i], Item::Begun) {
++                    Item::Open => return Some(i),
++                    Item::Begun => break,
++                    Item::Made(v) => {
++                        mark(&mut s.marks, &v);
++                        (s.keep)(i, v);
++                    }
++                }
++            }
++            s.settled += 1;
++        }
++        s.seen = s.seen.max(s.settled);
++        while s.seen < n {
++            let i = s.seen;
++            s.seen += 1;
++            let at = place(i);
++            if matches!(s.items[i], Item::Open) && !s.marks[at] && !s.likely[at] {
++                s.items[i] = Item::Begun;
++                return Some(i);
++            }
++        }
++        // What is left is up to the threads that are still making something.
++        None
++    };
++    pool::run(workers.clamp(1, n.max(1)), &|_| {
++        let mut todo = next(&mut state.lock().expect("no panics"));
++        while let Some(i) = todo {
++            let v = make(i);
++            let s = &mut *state.lock().expect("no panics");
++            mark(&mut s.likely, &v);
++            s.items[i] = Item::Made(v);
++            todo = next(s);
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn as_one_after_the_other() {
++        let mut rng = ae_detmath::SplitMix64::new(8);
++        for (n, places) in [(0, 1), (1, 1), (40, 9), (700, 300), (3000, 500)] {
++            let at: Vec<usize> = (0..n)
++                .map(|_| (rng.next_f64() * places as f64) as usize)
++                .collect();
++            let covers: Vec<Vec<usize>> = (0..n)
++                .map(|_| {
++                    let from = (rng.next_f64() * places as f64) as usize;
++                    (from..(from + 7).min(places)).collect()
++                })
++                .collect();
++            let mut marks = vec![false; places];
++            let mut want = Vec::new();
++            for i in 0..n {
++                if !marks[at[i]] {
++                    covers[i].iter().for_each(|&p| marks[p] = true);
++                    want.push(i);
++                }
++            }
++            for workers in [1, 2, 5] {
++                let mut kept = Vec::new();
++                in_order(
++                    n,
++                    places,
++                    workers,
++                    |i| at[i],
++                    |i| covers[i].clone(),
++                    |marks, v| v.iter().for_each(|&p| marks[p] = true),
++                    |i, v| {
++                        assert_eq!(v, covers[i]);
++                        kept.push(i);
++                    },
++                );
++                assert_eq!(kept, want);
++            }
++        }
 +    }
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/raster.rs b/tracks/84_paint/crates/paint_plugin/src/raster.rs
@@ -5495,6 +6337,582 @@ index 20ce23f..3290526 100644
 -    }
 -    paths
 -}
+diff --git a/tracks/84_paint/crates/paint_plugin/src/smooth.rs b/tracks/84_paint/crates/paint_plugin/src/smooth.rs
+new file mode 100644
+index 0000000..e53e6d4
+--- /dev/null
++++ b/tracks/84_paint/crates/paint_plugin/src/smooth.rs
+@@ -0,0 +1,570 @@
++//! What a wide Gaussian blur gives, nearly, at a small part of its work, and
++//! how far that can be off.
++//!
++//! Along one direction the kernel is a smooth function cut off after four
++//! sigma. Continued beyond its ends by exponentials it is, up to about 3e-7,
++//! a quintic spline through weighted sums a quarter of a sigma apart, and
++//! the exponentials are a running sum each. In both directions together the
++//! blur is the spline surface less the exponentials of one direction with
++//! the kernel of the other, for which a coarser spline is good enough.
++//!
++//! The blur itself is a long chain of rounded additions, and mostly it is
++//! that rounding that keeps a step of 1/255 in doubt.
++
++use super::blur::{each, numbers, Bands, Eight, Shared, SIDE};
++use super::{kernels, BARE};
++use std::cell::RefCell;
++
++/// Unit of rounding.
++const U: f64 = 1.0 / (1u64 << 24) as f64;
++
++/// The central B-spline of a degree.
++fn bump(t: f64, degree: usize) -> f64 {
++    let (mut sum, mut of) = (0.0, 1.0f64);
++    for k in 0..=degree + 1 {
++        let u = t + (degree + 1) as f64 / 2.0 - k as f64;
++        if u > 0.0 {
++            sum += of * u.powi(degree as i32);
++        }
++        of *= -((degree + 1 - k) as f64) / (k + 1) as f64;
++    }
++    sum / (1..=degree).map(|k| k as f64).product::<f64>()
++}
++
++/// A symmetric kernel as a spline of a `degree` through weighted sums.
++struct Fit {
++    degree: usize,
++    /// Rows from one sum to the next.
++    every: usize,
++    /// Weights of the rows at a distance from a sum's own one.
++    near: Vec<f64>,
++    /// Weights of the sums at a distance from a knot, for its value.
++    far: Vec<f64>,
++    /// For every row between two knots the weights of the knots around it.
++    spline: Vec<Vec<f64>>,
++    /// The largest sum of differences to the kernel over the rows.
++    error: f64,
++}
++
++impl Fit {
++    /// `want`: the kernel from its centre on.
++    fn new(want: &[f64], every: usize, degree: usize) -> Option<Self> {
++        let d = every as i64;
++        let half = (degree as i64 + 1) / 2;
++        let near: Vec<f64> = (0..half * d)
++            .map(|i| bump(i as f64 / d as f64, degree) / d as f64)
++            .collect();
++        // Knots around a row: from `1 - half` to `half` after the one above.
++        let spline: Vec<Vec<f64>> = (0..d)
++            .map(|p| {
++                (1 - half..=half)
++                    .map(|m| bump(p as f64 / d as f64 - m as f64, degree))
++                    .collect()
++            })
++            .collect();
++        let reach = (want.len() - 1).div_ceil(every);
++        let ext = ((reach as i64 + 2 * half) * d) as usize;
++        let want = |i: usize| want.get(i.abs_diff(ext)).copied().unwrap_or(0.0);
++        // The share of every far weight in the weight at offset `i - ext`
++        // for the row `p`: only a few are not 0, from `first` on.
++        let share = |p: usize, i: usize, out: &mut Vec<f64>| -> i64 {
++            let at = i as i64 - ext as i64 + p as i64;
++            // Sums that look at this row, knots that look at them.
++            let low = (at - half * d).div_euclid(d) + 1;
++            let first = low - half;
++            out.clear();
++            out.resize((4 * half) as usize, 0.0);
++            for m in low..low + 2 * half {
++                let Some(n) = near.get((at - m * d).unsigned_abs() as usize) else {
++                    continue;
++                };
++                for (b, s) in spline[p].iter().enumerate() {
++                    out[(m - (b as i64 + 1 - half) - first) as usize] += n * s;
++                }
++            }
++            first
++        };
++        // Least squares; the weights at both sides are the same.
++        let n = reach + 1;
++        let mut normal = vec![vec![0.0f64; n + 1]; n];
++        let mut row = Vec::new();
++        let mut some: Vec<(usize, f64)> = Vec::new();
++        for p in (0..every).step_by((every / 4).max(1)) {
++            for i in 0..=2 * ext {
++                let first = share(p, i, &mut row);
++                some.clear();
++                for (k, &a) in row.iter().enumerate() {
++                    let j = (first + k as i64).unsigned_abs() as usize;
++                    if j > reach || a == 0.0 {
++                        continue;
++                    }
++                    match some.iter_mut().find(|s| s.0 == j) {
++                        Some(s) => s.1 += a,
++                        None => some.push((j, a)),
++                    }
++                }
++                for &(j, a) in &some {
++                    for &(k, b) in &some {
++                        normal[j][k] += a * b;
++                    }
++                    normal[j][n] += a * want(i);
++                }
++            }
++        }
++        let far = solve(normal)?;
++        let mut error = 0.0f64;
++        for p in 0..every {
++            let mut sum = 0.0;
++            for i in 0..=2 * ext {
++                let first = share(p, i, &mut row);
++                let v: f64 = row
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(k, a)| {
++                        Some(a * far.get((first + k as i64).unsigned_abs() as usize)?)
++                    })
++                    .sum();
++                sum += (v - want(i)).abs();
++            }
++            error = error.max(sum);
++        }
++        error.is_finite().then_some(Self {
++            degree,
++            every,
++            near,
++            far,
++            spline,
++            error,
++        })
++    }
++
++    /// Knots before the first row.
++    fn before(&self) -> usize {
++        self.degree / 2
++    }
++
++    /// Knots whose value is needed for `n` rows.
++    fn knots(&self, n: usize) -> usize {
++        (n - 1) / self.every + self.degree + 1
++    }
++
++    /// Sums before the first row; that one and the last sum see nothing but
++    /// the row at the edge.
++    fn sums_before(&self) -> usize {
++        self.degree.div_ceil(2)
++    }
++
++    fn sums(&self, n: usize) -> usize {
++        (n - 1) / self.every + 2 * self.sums_before() + 2
++    }
++
++    /// The row that the sum `m` is around.
++    fn centre(&self, m: usize) -> i64 {
++        (m as i64 - self.sums_before() as i64) * self.every as i64
++    }
++
++    /// `add(weight, one sum, the other)` for the value of a knot.
++    #[inline(always)]
++    fn around(&self, knot: usize, sums: usize, mut add: impl FnMut(f64, usize, usize)) {
++        let at = (knot + self.sums_before() - self.before()) as i64;
++        let clamped = |m: i64| m.clamp(0, sums as i64 - 1) as usize;
++        for (j, &f) in self.far.iter().enumerate() {
++            let f = if j == 0 { 0.5 * f } else { f };
++            add(f, clamped(at - j as i64), clamped(at + j as i64));
++        }
++    }
++}
++
++/// Solves the system `m[..][..n] x = m[..][n]`.
++fn solve(mut m: Vec<Vec<f64>>) -> Option<Vec<f64>> {
++    let n = m.len();
++    for i in 0..n {
++        let pivot = (i..n).max_by(|&a, &b| m[a][i].abs().total_cmp(&m[b][i].abs()))?;
++        m.swap(i, pivot);
++        if !(m[i][i].abs() > 0.0) {
++            return None;
++        }
++        let (above, below) = m.split_at_mut(i + 1);
++        let top = &above[i];
++        for row in below {
++            let f = row[i] / top[i];
++            if f != 0.0 {
++                for (a, b) in row.iter_mut().zip(top).skip(i) {
++                    *a -= f * b;
++                }
++            }
++        }
++    }
++    let mut x = vec![0.0; n];
++    for i in (0..n).rev() {
++        let sum: f64 = (i + 1..n).map(|j| m[i][j] * x[j]).sum();
++        x[i] = (m[i][n] - sum) / m[i][i];
++    }
++    Some(x)
++}
++
++/// How far a value of the blur can be from the surface: rounding depends on
++/// the size of the partial sums, thus on the value itself.
++struct Slack {
++    /// Lines `a + b v`, none of which is below the sum over the kernel of
++    /// the smaller one of `v` and what the weights so far add up to.
++    lines: [[f32; 2]; 3],
++    /// What does not depend on the value.
++    base: f32,
++}
++
++/// What to do for a kernel.
++struct Plan {
++    fine: Fit,
++    coarse: Fit,
++    /// The first weight beyond the kernel's end, and from one to the next.
++    end: f64,
++    fall: f64,
++    radius: usize,
++    slack: Slack,
++}
++
++impl Plan {
++    /// For a symmetric kernel of positive weights that is a Gaussian up to
++    /// four sigma, and numbers from 0 to `most`; none if it is too short.
++    fn new(kernel: &[f32], most: f32) -> Option<Self> {
++        let r = kernel.len() / 2;
++        // Finer is more exact and more work.
++        let every = if r < 110 { r / 12 } else { r / 14 };
++        if every < 2 || !(most >= 0.0 && most.is_finite()) {
++            return None;
++        }
++        let fall = kernel[0] as f64 / kernel[1] as f64;
++        let end = kernel[0] as f64 * fall;
++        if !(fall > 0.0 && fall < 1.0) {
++            return None;
++        }
++        // Everything after that is less than 2e-9.
++        let more = r * 7 / 10;
++        let mut want: Vec<f64> = kernel[r..].iter().map(|&k| k as f64).collect();
++        let coarse = Fit::new(&want, 2 * every, 3)?;
++        want.extend((0..more).map(|t| end * fall.powi(t as i32)));
++        let fine = Fit::new(&want, every, 5)?;
++        let tail = 2.0 * end / (1.0 - fall);
++        let one = fine.error + tail * fall.powi(more as i32);
++        let both = 2.0 * one * (1.0 + tail) + one * one + tail * (tail + 2.0 * coarse.error);
++        // Partial sums of the weights, for numbers of `most`.
++        let mut sum = 0.0;
++        let sums: Vec<f64> = kernel
++            .iter()
++            .map(|&k| {
++                sum += k as f64 * 1.0001;
++                sum * most as f64
++            })
++            .collect();
++        let line = |v: f64| {
++            let v = v * most as f64;
++            let above = sums.iter().filter(|&&s| s > v).count() as f64;
++            let at: f64 = sums.iter().map(|&s| s.min(v)).sum();
++            [(at - above * v) * U * 1.001, above * U * 1.001].map(|v| v as f32)
++        };
++        Some(Self {
++            slack: Slack {
++                lines: [0.1, 0.35, 0.7].map(line),
++                base: ((both * 1.001 + 3.0 * U) * most as f64) as f32 + 1e-30,
++            },
++            fine,
++            coarse,
++            end,
++            fall,
++            radius: r,
++        })
++    }
++}
++
++/// A pixel that is not decided: the steps found so far, and a bit for every
++/// colour that is in doubt.
++#[derive(Clone, Copy)]
++pub struct Open {
++    pub x: u32,
++    pub y: u32,
++    pub px: u32,
++    pub which: u8,
++}
++
++/// The surface near the blur of a picture.
++pub struct Smooth {
++    w: usize,
++    plan: Plan,
++    /// Values of the fine knots, for every knot along y those along x: first
++    /// all reds, then the greens and the blues, as everywhere here.
++    knots: Vec<f64>,
++    /// The exponentials along x: rows at the coarse knots along y.
++    along_x: Vec<f32>,
++    /// The exponentials along y: for every row the coarse knots along x.
++    along_y: Vec<f32>,
++    fine: Eighths,
++    coarse: Eighths,
++    /// The lines, the base and the rounding of [`Slack`].
++    slack: [f32; 8],
++}
++
++/// Numbers that a vector may read beyond the last one.
++const OVER: usize = 8;
++
++thread_local! {
++    static LINE: RefCell<Vec<Eight>> = const { RefCell::new(Vec::new()) };
++    static ROWS: RefCell<(Vec<f32>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
++}
++
++/// The weights of a fit's sums and knots as f32, half of the first one for
++/// two of the same.
++fn halved(v: &[f64]) -> Vec<f64> {
++    let mut v = v.to_vec();
++    v[0] *= 0.5;
++    v
++}
++
++fn single(v: &[f64]) -> Vec<f32> {
++    v.iter().map(|&v| v as f32).collect()
++}
++
++impl Smooth {
++    /// None if the kernel is too short, or if there are negative or infinite
++    /// numbers. `bands` are of `src`.
++    pub fn new(src: &[super::Rgb], bands: &Bands, kernel: &[f32], workers: usize) -> Option<Self> {
++        if kernel.len() / 2 < 32 {
++            return None;
++        }
++        let all = ae_plugin_kit::parallel::par_map(bands.h.div_ceil(SIDE), workers, |b| {
++            kernels::ends(numbers(bands.band(b)))
++        });
++        let lo = all.iter().fold(0.0f32, |a, v| a.min(v[0]));
++        let hi = all.iter().fold(0.0f32, |a, v| a.max(v[1]));
++        if !(lo >= 0.0 && hi.is_finite()) {
++            return None;
++        }
++        let plan = Plan::new(kernel, hi)?;
++        Some(Self::of(src.as_flattened(), bands, plan, workers))
++    }
++
++    fn of(src: &[f32], bands: &Bands, plan: Plan, workers: usize) -> Self {
++        let (w, h) = (bands.w, bands.h);
++        let (fine, coarse) = (&plan.fine, &plan.coarse);
++        let (near, near32) = (halved(&fine.near), single(&halved(&coarse.near)));
++        let (far, far32) = (halved(&fine.far), single(&halved(&coarse.far)));
++        // Sums along x.
++        let (across, wide) = (3 * fine.sums(w), 3 * coarse.sums(w));
++        let mut sums = vec![0.0f32; across * h];
++        let mut rough = vec![0.0f32; wide * h];
++        let (to, to_rough) = (Shared(sums.as_mut_ptr()), Shared(rough.as_mut_ptr()));
++        let whole32 = single(&coarse.near);
++        each(h.div_ceil(SIDE), workers, |b| {
++            let y = b * SIDE;
++            let rows = SIDE.min(h - y);
++            // SAFETY: these rows are this thread's.
++            let (sums, rough) = unsafe {
++                (
++                    to.part(y * across, rows * across),
++                    to_rough.part(y * wide, rows * wide),
++                )
++            };
++            around(bands.band(b), fine, |line, at| {
++                kernels::sums_x64(line, &fine.near, [at, fine.every, across / 3, rows], sums)
++            });
++            around(bands.band(b), coarse, |line, at| {
++                kernels::sums_x32(line, &whole32, [at, coarse.every, wide / 3, rows], rough)
++            });
++        });
++        // Where the rows around the sum `m` along y are.
++        let rows = |fit: &Fit, m: usize, n: usize| -> Vec<u64> {
++            let at = fit.centre(m);
++            let row = |y: i64| y.clamp(0, h as i64 - 1) as u64 * n as u64;
++            (0..fit.near.len() as i64)
++                .flat_map(|i| [row(at - i), row(at + i)])
++                .collect()
++        };
++        // Where the rows of sums around the knot `m` are.
++        let near_knot = |fit: &Fit, m: usize, down: usize, n: usize| -> Vec<u64> {
++            let mut at = Vec::new();
++            fit.around(m, down, |_, i, j| {
++                at.extend([(i * n) as u64, (j * n) as u64])
++            });
++            at
++        };
++        // The surface's knots: sums along y, then the values.
++        let (kx, ky) = (3 * fine.knots(w), fine.knots(h));
++        let down = fine.sums(h);
++        let mut both = vec![0.0f64; kx * down];
++        let to = Shared(both.as_mut_ptr());
++        each(down, workers, |m| {
++            let mut row = vec![0.0f64; across];
++            kernels::pairs(&sums, &rows(fine, m, across), &near, &mut row);
++            // SAFETY: this row is this thread's.
++            let out = unsafe { to.part(m * kx, kx) };
++            values(&row, fine, out, |line, at, out| {
++                kernels::pairs64(line, at, &far, out)
++            });
++        });
++        let mut knots = vec![0.0f64; kx * ky];
++        let to = Shared(knots.as_mut_ptr());
++        each(ky.div_ceil(8), workers, |b| {
++            for m in 8 * b..(8 * b + 8).min(ky) {
++                // SAFETY: this row is this thread's.
++                let out = unsafe { to.part(m * kx, kx) };
++                kernels::pairs64(&both, &near_knot(fine, m, down, kx), &far, out);
++            }
++        });
++        // The exponentials along x.
++        let n = 3 * w;
++        let down = coarse.sums(h);
++        let mut lines = vec![0.0f32; n * down];
++        let to = Shared(lines.as_mut_ptr());
++        const TILE: usize = 384;
++        each(n.div_ceil(TILE), workers, |t| {
++            let from = t * TILE;
++            let count = TILE.min(n - from);
++            for m in 0..down {
++                // SAFETY: this part is this thread's.
++                let out = unsafe { to.part(m * n + from, count) };
++                kernels::pairs32(&src[from..], &rows(coarse, m, n), &near32, out);
++            }
++        });
++        let fall = [plan.end as f32, plan.fall as f32];
++        let ky = coarse.knots(h);
++        let mut along_x = vec![0.0f32; n * ky + OVER];
++        let to = Shared(along_x.as_mut_ptr());
++        each(ky, workers, |m| {
++            let mut row = vec![0.0f32; n];
++            kernels::pairs32(&lines, &near_knot(coarse, m, down, n), &far32, &mut row);
++            // SAFETY: this row is this thread's.
++            let out = unsafe { to.part(m * n, n) };
++            kernels::tails_x(&row, plan.radius, fall, &mut vec![0.0f32; 4 * w], out);
++        });
++        // And those along y.
++        let kx = 3 * coarse.knots(w);
++        let mut rows = vec![0.0f32; kx * h];
++        let to = Shared(rows.as_mut_ptr());
++        each(h.div_ceil(32), workers, |b| {
++            for y in 32 * b..(32 * b + 32).min(h) {
++                // SAFETY: this row is this thread's.
++                let out = unsafe { to.part(y * kx, kx) };
++                values(&rough[y * wide..][..wide], coarse, out, |line, at, out| {
++                    kernels::pairs32(line, at, &far32, out)
++                });
++            }
++        });
++        let mut along_y = vec![0.0f32; kx * h + OVER];
++        let out = &mut along_y[..kx * h];
++        kernels::tails_y(&rows, plan.radius, fall, &mut vec![0.0f32; kx], out);
++        let s = &plan.slack;
++        let mut slack = [0.0; 8];
++        slack[..6].copy_from_slice(s.lines.as_flattened());
++        slack[6] = s.base;
++        slack[7] = (16.0 * U) as f32;
++        Self {
++            w,
++            fine: Eighths::new(&plan.fine),
++            coarse: Eighths::new(&plan.coarse),
++            plan,
++            knots,
++            along_x,
++            along_y,
++            slack,
++        }
++    }
++
++    /// Puts the blur's steps into the [`BARE`] pixels of row `y`; those that
++    /// are in doubt stay bare and are added to `open`.
++    pub fn fill(&self, y: usize, px: &mut [u32], open: &mut Vec<Open>) {
++        let w = self.w;
++        assert!(px.len() == w);
++        let (fine, coarse) = (&self.plan.fine, &self.plan.coarse);
++        let (d, e) = (fine.every, coarse.every);
++        let (kx, ex) = (3 * fine.knots(w), 3 * coarse.knots(w));
++        ROWS.with_borrow_mut(|(knots, found)| {
++            knots.resize(kx + OVER, 0.0);
++            found.resize(3 * w, 0);
++            let n = kernels::fill(
++                (&self.knots[y / d * kx..][..6 * kx], &fine.spline[y % d]),
++                knots,
++                &self.along_y[y * ex..][..ex + OVER],
++                (
++                    &self.along_x[y / e * 3 * w..][..12 * w + OVER],
++                    &single(&coarse.spline[y % e]),
++                ),
++                (&self.fine.which, &self.fine.weights),
++                (&self.coarse.which, &self.coarse.weights),
++                &self.slack,
++                BARE,
++                px,
++                found,
++            );
++            open.extend(found[..3 * n].chunks_exact(3).map(|o| Open {
++                x: o[0],
++                y: y as u32,
++                px: o[1],
++                which: o[2] as u8,
++            }));
++        });
++    }
++}
++
++/// How eight pixels are made of the knots around them, for every place that
++/// the first one may have between knots.
++struct Eighths {
++    /// The knot of every pixel, counted from that of the first one.
++    which: Vec<u32>,
++    /// Eight weights for each of the knots from there on.
++    weights: Vec<f32>,
++}
++
++impl Eighths {
++    fn new(fit: &Fit) -> Self {
++        let d = fit.every;
++        let mut out = Self {
++            which: Vec::new(),
++            weights: Vec::new(),
++        };
++        for p in 0..d {
++            out.which.extend((p..p + 8).map(|k| (k / d) as u32));
++            for b in 0..fit.degree + 1 {
++                out.weights
++                    .extend((p..p + 8).map(|k| fit.spline[k % d][b] as f32));
++            }
++        }
++        out
++    }
++}
++
++/// Calls `f` with a band whose edges are repeated as often as a sum may look
++/// at them, and with the place of the first sum's pixel in it.
++fn around(band: &[Eight], fit: &Fit, f: impl FnOnce(&[f32], usize)) {
++    let w = band.len() / 3;
++    let pad = (-fit.centre(0)) as usize + fit.near.len();
++    let over = fit.centre(fit.sums(w) - 1) as usize + fit.near.len() - (w - 1);
++    LINE.with_borrow_mut(|line| {
++        line.clear();
++        line.reserve(3 * (pad + w + over));
++        for band in band.chunks_exact(w) {
++            line.resize(line.len() + pad, band[0]);
++            line.extend_from_slice(band);
++            line.resize(line.len() + over, band[w - 1]);
++        }
++        f(numbers(line), pad - (-fit.centre(0)) as usize);
++    });
++}
++
++/// The values of the knots along x from the sums there, for every colour:
++/// `weigh(row, where the two sums of every weight are, out)`.
++fn values<T: Copy>(sums: &[T], fit: &Fit, out: &mut [T], weigh: impl Fn(&[T], &[u64], &mut [T])) {
++    // The first knot is one after the first sum, the last one two before the
++    // last.
++    debug_assert!(fit.sums_before() == fit.before() + 1);
++    let first = fit.far.len();
++    let at: Vec<u64> = (0..first)
++        .flat_map(|j| [(first - j) as u64, (first + j) as u64])
++        .collect();
++    let (count, n) = (sums.len() / 3, out.len() / 3);
++    for (sums, out) in sums.chunks_exact(count).zip(out.chunks_exact_mut(n)) {
++        let mut line = vec![sums[0]; first - 1];
++        line.extend_from_slice(sums);
++        line.resize(line.len() + first - 1, sums[count - 1]);
++        weigh(&line, &at, out);
++    }
++}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/steps.rs b/tracks/84_paint/crates/paint_plugin/src/steps.rs
 new file mode 100644
 index 0000000..295d89a

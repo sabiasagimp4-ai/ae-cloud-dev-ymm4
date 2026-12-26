@@ -1,0 +1,423 @@
+namespace paint
+
+// The surface near a wide blur, see `smooth.rs`: sums a few pixels apart along
+// both directions, the values of the knots from them, the exponentials beyond
+// the kernel's ends, and the steps of 1/255 that all of this decides.
+
+/// The smallest and the largest number, both with 0; the second one is
+/// infinite if there is something that is not a number.
+@export("fx_ends") pub fn ends(v: [f32], mut out: [f32]) -> i32 {
+    let (lo, hi, odd) = (f8(0.0), f8(0.0), w8(0))
+    for i in 0..v.len() / 8 {
+        let v = load(v, 8 * i)
+        lo = std.simd.f32x8.select(v < lo, v, lo)
+        hi = std.simd.f32x8.select(v > hi, v, hi)
+        odd = odd | std.simd.u32x8.select(v == v, w8(0), w8(1))
+    }
+    out[0] = -(f8(0.0) - lo).reduce_max()
+    out[1] = if odd.reduce_max() != 0 { std.f32.from_bits(0x7f800000) } else { hi.reduce_max() }
+    0
+}
+
+/// The four lower or upper ones as f64.
+@inline(always) fn half(v: [f32; 8], at: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([v[at].to_f64(), v[at + 1].to_f64(), v[at + 2].to_f64(), v[at + 3].to_f64()])
+}
+
+@inline(always) fn joined(l: simd<f64, 4>, h: simd<f64, 4>) -> simd<f32, 8> {
+    let (l, h) = (l.to_array(), h.to_array())
+    std.simd.f32x8.from_array([
+        l[0].to_f32(), l[1].to_f32(), l[2].to_f32(), l[3].to_f32(),
+        h[0].to_f32(), h[1].to_f32(), h[2].to_f32(), h[3].to_f32(),
+    ])
+}
+
+/// The vector at number `at` in each of three planes, weighed with those on
+/// either side.
+@inline(always) @overflow(wrap) fn middle64(line: [f32], at: u64, plane: u64, near: [f64]) -> [simd<f32, 8>; 3] {
+    let acc = [d4(0.0); 6]
+    let first = d4(near[0])
+    for c in 0..3 {
+        let v = load(line, at + c * plane).to_array()
+        acc[2 * c] = half(v, 0) * first
+        acc[2 * c + 1] = half(v, 4) * first
+    }
+    for i in 1..near.len() {
+        let n = d4(near[i])
+        for c in 0..3 {
+            let v = (load(line, at + c * plane - 8 * i) + load(line, at + c * plane + 8 * i)).to_array()
+            acc[2 * c] = acc[2 * c] + half(v, 0) * n
+            acc[2 * c + 1] = acc[2 * c + 1] + half(v, 4) * n
+        }
+    }
+    [joined(acc[0], acc[1]), joined(acc[2], acc[3]), joined(acc[4], acc[5])]
+}
+
+@inline(always) @overflow(wrap) fn middle32(line: [f32], at: u64, plane: u64, near: [f32]) -> [simd<f32, 8>; 3] {
+    let first = f8(near[0])
+    let acc = [load(line, at) * first, load(line, at + plane) * first, load(line, at + 2 * plane) * first]
+    for i in 1..near.len() {
+        let n = f8(near[i])
+        for c in 0..3 {
+            let v = load(line, at + c * plane - 8 * i) + load(line, at + c * plane + 8 * i)
+            acc[c] = acc[c] + v * n
+        }
+    }
+    acc
+}
+
+/// Eight sums' vectors into the rows of a band.
+@inline(always) @overflow(wrap) fn put_sums(some: [[simd<f32, 8>; 8]; 3], count: u64, rows: u64, first: u64, mut out: [f32]) {
+    let n = std.num.min(count - first, 8)
+    for c in 0..3 {
+        let v = turned(some[c])
+        for k in 0..rows {
+            let to = (3 * k + c) * count + first
+            if n == 8 {
+                v[k].store_slice(mut out, to)
+            } else {
+                let a = v[k].to_array()
+                for i in 0..n { out[to + i] = a[i] }
+            }
+        }
+    }
+}
+
+/// The sums along x of a band's rows, in f64. `line`: the band with its ends
+/// repeated. `shape`: the first sum's pixel in there, pixels from one to the
+/// next, sums, rows.
+@export("fx_sums_x64") @overflow(wrap) pub fn sums_x64(line: [f32], near: [f64], shape: [u64], mut out: [f32]) -> i32 {
+    let (at, every, count, rows) = (shape[0], shape[1], shape[2], shape[3])
+    let plane = line.len() / 3
+    let first: u64 = 0
+    while first < count {
+        let some = [[f8(0.0); 8]; 3]
+        for k in 0..std.num.min(count - first, 8) {
+            let v = middle64(line, 8 * (at + (first + k) * every), plane, near)
+            for c in 0..3 { some[c][k] = v[c] }
+        }
+        put_sums(some, count, rows, first, mut out)
+        first = first + 8
+    }
+    0
+}
+
+/// The same in f32.
+@export("fx_sums_x32") @overflow(wrap) pub fn sums_x32(line: [f32], near: [f32], shape: [u64], mut out: [f32]) -> i32 {
+    let (at, every, count, rows) = (shape[0], shape[1], shape[2], shape[3])
+    let plane = line.len() / 3
+    let first: u64 = 0
+    while first < count {
+        let some = [[f8(0.0); 8]; 3]
+        for k in 0..std.num.min(count - first, 8) {
+            let v = middle32(line, 8 * (at + (first + k) * every), plane, near)
+            for c in 0..3 { some[c][k] = v[c] }
+        }
+        put_sums(some, count, rows, first, mut out)
+        first = first + 8
+    }
+    0
+}
+
+/// `out[x] = sum over k of (src[at[2 k] + x] + src[at[2 k + 1] + x]) f[k]`.
+@export("fx_pairs32") @overflow(wrap) pub fn pairs32(src: [f32], at: [u64], f: [f32], mut out: [f32]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 64 <= n {
+        let acc = [f8(0.0); 8]
+        for k in 0..f.len() {
+            let w = f8(f[k])
+            let (a, b) = (at[2 * k] + x, at[2 * k + 1] + x)
+            let (a, b) = (src[a..(a + 64)], src[b..(b + 64)])
+            for i in 0..8 { acc[i] = acc[i] + (load(a, 8 * i) + load(b, 8 * i)) * w }
+        }
+        for i in 0..8 { acc[i].store_slice(mut out, x + 8 * i) }
+        x = x + 64
+    }
+    while x + 8 <= n {
+        let acc = f8(0.0)
+        for k in 0..f.len() { acc = acc + (load(src, at[2 * k] + x) + load(src, at[2 * k + 1] + x)) * f8(f[k]) }
+        acc.store_slice(mut out, x)
+        x = x + 8
+    }
+    while x < n {
+        let acc: f32 = 0.0
+        for k in 0..f.len() { acc = acc + (src[at[2 * k] + x] + src[at[2 * k + 1] + x]) * f[k] }
+        out[x] = acc
+        x = x + 1
+    }
+    0
+}
+
+/// The same in f64.
+@export("fx_pairs64") @overflow(wrap) pub fn pairs64(src: [f64], at: [u64], f: [f64], mut out: [f64]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        let acc = [d4(0.0); 8]
+        for k in 0..f.len() {
+            let w = d4(f[k])
+            let (a, b) = (at[2 * k] + x, at[2 * k + 1] + x)
+            let (a, b) = (src[a..(a + 32)], src[b..(b + 32)])
+            for i in 0..8 {
+                acc[i] = acc[i] + (std.simd.f64x4.load_slice(a, 4 * i) + std.simd.f64x4.load_slice(b, 4 * i)) * w
+            }
+        }
+        for i in 0..8 { acc[i].store_slice(mut out, x + 4 * i) }
+        x = x + 32
+    }
+    while x < n {
+        let acc: f64 = 0.0
+        for k in 0..f.len() { acc = acc + (src[at[2 * k] + x] + src[at[2 * k + 1] + x]) * f[k] }
+        out[x] = acc
+        x = x + 1
+    }
+    0
+}
+
+/// The same, where only the products and what follows are in f64.
+@export("fx_pairs") @overflow(wrap) pub fn pairs(src: [f32], at: [u64], f: [f64], mut out: [f64]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        let acc = [d4(0.0); 8]
+        for k in 0..f.len() {
+            let w = d4(f[k])
+            let (a, b) = (at[2 * k] + x, at[2 * k + 1] + x)
+            let (a, b) = (src[a..(a + 32)], src[b..(b + 32)])
+            for i in 0..4 {
+                let v = (load(a, 8 * i) + load(b, 8 * i)).to_array()
+                acc[2 * i] = acc[2 * i] + half(v, 0) * w
+                acc[2 * i + 1] = acc[2 * i + 1] + half(v, 4) * w
+            }
+        }
+        for i in 0..8 { acc[i].store_slice(mut out, x + 4 * i) }
+        x = x + 32
+    }
+    while x < n {
+        let acc: f64 = 0.0
+        for k in 0..f.len() { acc = acc + (src[at[2 * k] + x] + src[at[2 * k + 1] + x]).to_f64() * f[k] }
+        out[x] = acc
+        x = x + 1
+    }
+    0
+}
+
+@inline(always) fn pixel(row: [f32], x: u64) -> simd<f32, 4> {
+    let p = row[(3 * x)..(3 * x + 3)]
+    std.simd.f32x4.from_array([p[0], p[1], p[2], 0.0])
+}
+
+/// The exponentials on both sides beyond the kernel's ends, along a row of
+/// three numbers a pixel; `out` gets the reds, the greens and the blues.
+/// `fall`: the first weight beyond an end, and from one to the next.
+/// `sums`: four numbers a pixel to work with.
+@export("fx_tails_x") @overflow(wrap) pub fn tails_x(row: [f32], r: u64, fall: [f32], mut sums: [f32], mut out: [f32]) -> i32 {
+    let w = row.len() / 3
+    let (end, step) = (std.simd.f32x4.splat(fall[0]), std.simd.f32x4.splat(fall[1]))
+    // Everything beyond an edge is like the pixel there.
+    let still = std.simd.f32x4.splat(1.0 / (1.0 - fall[1]))
+    let a = pixel(row, 0) * still
+    for x in 0..w {
+        if x > r { a = a * step + pixel(row, x - r - 1) }
+        a.store_slice(mut sums, 4 * x)
+    }
+    let b = pixel(row, w - 1) * still
+    let x = w
+    while x > 0 {
+        x = x - 1
+        if x + r + 1 < w { b = b * step + pixel(row, x + r + 1) }
+        let v = ((std.simd.f32x4.load_slice(sums, 4 * x) + b) * end).to_array()
+        out[x] = v[0]
+        out[w + x] = v[1]
+        out[2 * w + x] = v[2]
+    }
+    0
+}
+
+/// The same along y of rows of `sum.len()` numbers.
+@export("fx_tails_y") @overflow(wrap) pub fn tails_y(rows: [f32], r: u64, fall: [f32], mut sum: [f32], mut out: [f32]) -> i32 {
+    let n = sum.len()
+    let h = rows.len() / n
+    let still = 1.0 / (1.0 - fall[1])
+    let whole = n / 8 * 8
+    for i in 0..n { sum[i] = rows[i] * still }
+    for y in 0..h {
+        if y > r { decay(mut sum, rows[((y - r - 1) * n)..((y - r) * n)], fall[1]) }
+        let i: u64 = 0
+        while i < whole {
+            load(sum, i).store_slice(mut out, y * n + i)
+            i = i + 8
+        }
+        while i < n {
+            out[y * n + i] = sum[i]
+            i = i + 1
+        }
+    }
+    for i in 0..n { sum[i] = rows[(h - 1) * n + i] * still }
+    let y = h
+    let end = f8(fall[0])
+    while y > 0 {
+        y = y - 1
+        if y + r + 1 < h { decay(mut sum, rows[((y + r + 1) * n)..((y + r + 2) * n)], fall[1]) }
+        let i: u64 = 0
+        while i < whole {
+            ((load(out, y * n + i) + load(sum, i)) * end).store_slice(mut out, y * n + i)
+            i = i + 8
+        }
+        while i < n {
+            out[y * n + i] = (out[y * n + i] + sum[i]) * fall[0]
+            i = i + 1
+        }
+    }
+    0
+}
+
+/// `sum = sum fall + row`.
+@inline(always) @overflow(wrap) fn decay(mut sum: [f32], row: [f32], fall: f32) {
+    let n = row.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        (load(sum, i) * f8(fall) + load(row, i)).store_slice(mut sum, i)
+        i = i + 8
+    }
+    while i < n {
+        sum[i] = sum[i] * fall + row[i]
+        i = i + 1
+    }
+}
+
+/// The knots of eight pixels: the one at `at` for the first pixels, the next
+/// ones from where `which` counts them on. There are mostly two of them.
+@inline(always) @overflow(wrap) fn picked(knots: [f32], at: u64, which: simd<u32, 8>, last: u64) -> simd<f32, 8> {
+    let v = f8(knots[at])
+    let v = std.simd.f32x8.select(which == w8(0), v, f8(knots[at + 1]))
+    for q in 2..(last + 1) { v = std.simd.f32x8.select(which == w8(q.to_u32()), f8(knots[at + q]), v) }
+    v
+}
+
+/// The power of two in every number.
+@inline(always) fn powers(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([power(a[0]), power(a[1]), power(a[2]), power(a[3]), power(a[4]), power(a[5]), power(a[6]), power(a[7])])
+}
+@inline(always) fn power(v: f32) -> f32 { std.f32.from_bits(v.to_bits() & 0x7f800000) }
+
+@inline(always) fn least(v: simd<f32, 8>, l: [simd<f32, 8>; 6]) -> simd<f32, 8> {
+    let (a, b, c) = (l[0] + l[1] * v, l[2] + l[3] * v, l[4] + l[5] * v)
+    let a = std.simd.f32x8.select(a < b, a, b)
+    std.simd.f32x8.select(a < c, a, c)
+}
+
+/// The steps of a row's bare pixels. Those in doubt stay bare and go to
+/// `open` by three numbers: place, steps found, a bit for every colour in
+/// doubt. Returns how many there are.
+///
+/// `rows`: six rows of the fine knots, `mix`: their weights; `knots`: room for
+/// one of them and eight numbers more; `sides`: the row of exponentials along
+/// y; `tails`: four rows of those along x, `down`: their weights; both with
+/// eight numbers more. `which` and the weights `fine` and `coarse` are eight
+/// for every place between knots that a first pixel may have. `slack`: three
+/// lines, the base and the rounding.
+@export("fx_fill") @overflow(wrap) pub fn fill(
+    rows: [f64], mix: [f64], mut knots: [f32], sides: [f32], tails: [f32], down: [f32],
+    fine_which: [u32], fine: [f32], coarse_which: [u32], coarse: [f32], slack: [f32],
+    bare: u32, mut px: [u32], mut open: [u32]
+) -> i32 {
+    let w = px.len()
+    let kx = rows.len() / 6
+    let ex = (sides.len() - 8) / 3
+    let (d, e) = (fine_which.len() / 8, coarse_which.len() / 8)
+    between(rows, mix, kx, mut knots)
+    let down = [f8(down[0]), f8(down[1]), f8(down[2]), f8(down[3])]
+    let lines = [f8(slack[0]), f8(slack[1]), f8(slack[2]), f8(slack[3]), f8(slack[4]), f8(slack[5])]
+    let (base, round) = (f8(slack[6]), f8(slack[7]))
+    let count: u64 = 0
+    let x: u64 = 0
+    while x < w {
+        let n = std.num.min(w - x, 8)
+        let old = w8(bare - 1)
+        if n == 8 {
+            old = std.simd.u32x8.load_slice(px, x)
+        } else {
+            let some: [u32; 8] = [bare - 1; 8]
+            for k in 0..n { some[k] = px[x + k] }
+            old = std.simd.u32x8.from_array(some)
+        }
+        let todo = old == w8(bare)
+        if todo.bitmask() == 0 {
+            x = x + 8
+            continue
+        }
+        let (p, q) = (x % d, x % e)
+        let six = fine[(48 * p)..(48 * p + 48)]
+        let four = coarse[(32 * q)..(32 * q + 32)]
+        let near = std.simd.u32x8.load_slice(fine_which, 8 * p)
+        let far = std.simd.u32x8.load_slice(coarse_which, 8 * q)
+        let (last, end) = ((p + 7) / d, (q + 7) / e)
+        let found = w8(0)
+        let doubt: [u32; 3] = [0; 3]
+        for c in 0..3 {
+            let knot = c * (kx / 3) + x / d
+            let part = [f8(0.0); 6]
+            for b in 0..6 { part[b] = picked(knots, knot + b, near, last) * load(six, 8 * b) }
+            let knot = c * ex + x / e
+            let (less, tail) = ([f8(0.0); 4], [f8(0.0); 4])
+            for b in 0..4 {
+                less[b] = picked(sides, knot + b, far, end) * load(four, 8 * b)
+                tail[b] = load(tails, (3 * b + c) * w + x) * down[b]
+            }
+            let v = ((part[0] + part[1]) + part[2]) + ((part[3] + part[4]) + part[5])
+            let t = (less[0] + less[1]) + (less[2] + less[3])
+            let u = (tail[0] + tail[1]) + (tail[2] + tail[3])
+            let v = v - (t + u)
+            let v = std.simd.f32x8.select(v > f8(0.0), v, f8(0.0))
+            let high = v * f8(1.001) + base
+            let slack = least(high, lines) + least(powers(high), lines)
+            let slack = (slack + base) + high * round
+            let (lo, hi) = (steps8(v - slack), steps8(v + slack))
+            doubt[c] = (lo == hi).bitmask() ^ 255
+            found = found | (lo << w8(8 * c.to_u32()))
+        }
+        let left = todo.bitmask()
+        let any = doubt[0] | doubt[1] | doubt[2]
+        if any & left == 0 && n == 8 {
+            std.simd.u32x8.select(todo, found, old).store_slice(mut px, x)
+            x = x + 8
+            continue
+        }
+        let found = found.to_array()
+        for k in 0..n {
+            let bit = k.to_u32()
+            if left >> bit & 1 == 0 { continue }
+            if any >> bit & 1 == 0 {
+                px[x + k] = found[k]
+                continue
+            }
+            open[3 * count] = (x + k).to_u32()
+            open[3 * count + 1] = found[k]
+            open[3 * count + 2] = (doubt[0] >> bit & 1) | (doubt[1] >> bit & 1) << 1 | (doubt[2] >> bit & 1) << 2
+            count = count + 1
+        }
+        x = x + 8
+    }
+    count.to_i32()
+}
+
+/// The row between the knots of six rows of `n`.
+@inline(always) @overflow(wrap) fn between(rows: [f64], mix: [f64], n: u64, mut out: [f32]) {
+    let w = [d4(mix[0]), d4(mix[1]), d4(mix[2]), d4(mix[3]), d4(mix[4]), d4(mix[5])]
+    let x: u64 = 0
+    while x + 4 <= n {
+        let p = [d4(0.0); 6]
+        for b in 0..6 { p[b] = std.simd.f64x4.load_slice(rows, b * n + x) * w[b] }
+        narrow4(((p[0] + p[1]) + p[2]) + ((p[3] + p[4]) + p[5])).store_slice(mut out, x)
+        x = x + 4
+    }
+    while x < n {
+        let p: [f64; 6] = [0.0; 6]
+        for b in 0..6 { p[b] = rows[b * n + x] * mix[b] }
+        out[x] = (((p[0] + p[1]) + p[2]) + ((p[3] + p[4]) + p[5])).to_f32()
+        x = x + 1
+    }
+}

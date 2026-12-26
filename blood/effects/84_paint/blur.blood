@@ -22,38 +22,144 @@ namespace paint
     for j in 0..R { for i in 0..V { acc[j * V + i].store_slice(mut out, into + j * to + 8 * i) } }
 }
 
-/// `R` rows of three vectors where the next row starts a line (`ROW` numbers)
-/// further on: every line is read once for all of them. The strips along y
-/// and, turned into bands of eight rows, the passes along x are like that.
-@inline(always) @overflow(wrap) fn lines(src: [f32], at: u64, kernel: [f32], mut out: [f32], into: u64, to: u64, R: u64) {
+/// `R` rows of three vectors, each made of the lines `step` numbers apart from
+/// its own on: every line is read once for all of them. The vectors of a line
+/// are `gap` numbers apart. The strips along y are like that and, in bands of
+/// eight rows, the passes along x.
+@inline(always) @overflow(wrap) fn lines(src: [f32], at: u64, step: u64, gap: u64, kernel: [f32], mut out: [f32], into: u64, to: u64, R: u64) {
     let n = kernel.len()
     let acc = [f8(0.0); 9]
     // The first lines are not for all rows, nor are the last ones.
     for m in 0..(R - 1) {
         for j in 0..(m + 1) {
-            for i in 0..3 { acc[3 * j + i] = acc[3 * j + i] + load(src, at + m * ROW + 8 * i) * f8(kernel[m - j]) }
+            for i in 0..3 { acc[3 * j + i] = acc[3 * j + i] + load(src, at + m * step + gap * i) * f8(kernel[m - j]) }
         }
     }
-    let base = at + (R - 1) * ROW
+    let base = at + (R - 1) * step
     for m in 0..(n + 1 - R) {
         // One look at the lengths for each of these.
-        let line = src[base..(base + ROW)]
+        let line = src[base..(base + 2 * gap + 8)]
         let some = kernel[m..(m + R)]
-        let (a, b, c) = (load(line, 0), load(line, 8), load(line, 16))
+        let (a, b, c) = (load(line, 0), load(line, gap), load(line, 2 * gap))
         for j in 0..R {
             let w = f8(some[R - 1 - j])
             acc[3 * j] = acc[3 * j] + a * w
             acc[3 * j + 1] = acc[3 * j + 1] + b * w
             acc[3 * j + 2] = acc[3 * j + 2] + c * w
         }
-        base = base + ROW
+        base = base + step
     }
     for m in n..(n + R - 1) {
         for j in (m + 1 - n)..R {
-            for i in 0..3 { acc[3 * j + i] = acc[3 * j + i] + load(src, at + m * ROW + 8 * i) * f8(kernel[m - j]) }
+            for i in 0..3 { acc[3 * j + i] = acc[3 * j + i] + load(src, at + m * step + gap * i) * f8(kernel[m - j]) }
         }
     }
     for j in 0..R { for i in 0..3 { acc[3 * j + i].store_slice(mut out, into + j * to + 8 * i) } }
+}
+
+/// All rows of [`lines`].
+@inline(always) @overflow(wrap) fn all_lines(src: [f32], at: u64, step: u64, gap: u64, kernel: [f32], mut out: [f32], into: u64, to: u64, rows: u64) {
+    let j: u64 = 0
+    while j < rows {
+        let (s, o) = (at + j * step, into + j * to)
+        let left = rows - j
+        if left == 1 {
+            lines(src, s, step, gap, kernel, mut out, o, to, 1)
+            j = j + 1
+        } else if left == 2 || left == 4 {
+            lines(src, s, step, gap, kernel, mut out, o, to, 2)
+            j = j + 2
+        } else {
+            lines(src, s, step, gap, kernel, mut out, o, to, 3)
+            j = j + 3
+        }
+    }
+}
+
+/// `out[8 (3 j + c) + i] = sum over k of src[c plane + 8 (j + k) + i] kernel[k]`
+/// for `c` below 3, `i` below 8 and as many `j` as fill `out`; eight weights
+/// or more.
+@export("fx_strip") pub fn strip(src: [f32], plane: u64, kernel: [f32], mut out: [f32]) -> i32 {
+    let rows = out.len() / ROW
+    all_lines(src, 0, 8, plane, kernel, mut out, 0, ROW, rows)
+    0
+}
+
+/// The kernel over the vectors at the places `at` in `V` of the three planes
+/// of `plane` numbers that every band has, for `R` bands.
+@inline(always) @overflow(wrap) fn some_columns(src: [f32], from: u64, plane: u64, at: [u64], kernel: [f32], mut out: [f32], into: u64, V: u64, R: u64) {
+    let acc = [f8(0.0); 12]
+    for k in 0..kernel.len() {
+        let w = f8(kernel[k])
+        // One look at the length for all bands.
+        let all = src[(from + at[k])..]
+        if all.len() < (3 * (R - 1) + V - 1) * plane + 8 { break }
+        for j in 0..R {
+            for i in 0..V { acc[j * V + i] = acc[j * V + i] + load(all, (3 * j + i) * plane) * w }
+        }
+    }
+    for i in 0..(R * V) { acc[i].store_slice(mut out, into + 8 * i) }
+}
+
+@inline(always) @overflow(wrap) fn all_columns(src: [f32], plane: u64, at: [u64], kernel: [f32], mut out: [f32], V: u64) {
+    let n = out.len() / (8 * V)
+    let j: u64 = 0
+    while j < n {
+        let (from, into, left) = (3 * j * plane, 8 * V * j, n - j)
+        if V == 1 && left >= 8 {
+            some_columns(src, from, plane, at, kernel, mut out, into, V, 8)
+            j = j + 8
+        } else if left >= 4 {
+            some_columns(src, from, plane, at, kernel, mut out, into, V, 4)
+            j = j + 4
+        } else if left >= 2 {
+            some_columns(src, from, plane, at, kernel, mut out, into, V, 2)
+            j = j + 2
+        } else {
+            some_columns(src, from, plane, at, kernel, mut out, into, V, 1)
+            j = j + 1
+        }
+    }
+}
+
+/// The pass along x at one column of as many bands as fill `out`: for all
+/// three colours, or for that one which `src` starts with.
+@export("fx_columns") pub fn columns(src: [f32], plane: u64, at: [u64], kernel: [f32], mut out: [f32], colours: u64) -> i32 {
+    if colours == 3 {
+        all_columns(src, plane, at, kernel, mut out, 3)
+    } else {
+        all_columns(src, plane, at, kernel, mut out, 1)
+    }
+    0
+}
+
+/// `kernel` over the 11 x 11 lumas around a pixel, for the pixels right of it,
+/// left of it, below and above it. The lumas are in three strips of cells, 64
+/// of every 256 numbers, the first one in row `row` of the cells at `from`.
+@export("fx_around") @overflow(wrap) pub fn around(a: [f32], b: [f32], c: [f32], from: u64, row: u64, kernel: [f32], mut out: [f32]) -> i32 {
+    let lumas: [f32; 264] = [0.0; 264]
+    for k in 0..11 {
+        let y = row + k
+        let at = y / 8 * 256 + y % 8 * 8
+        load(a, at).store_slice(mut lumas, 24 * k)
+        load(b, at).store_slice(mut lumas, 24 * k + 8)
+        load(c, at).store_slice(mut lumas, 24 * k + 16)
+    }
+    // Along x for the columns before, at and after the pixel.
+    let zero = std.simd.f32x4.splat(0.0)
+    let rows = [zero; 11]
+    for k in 0..9 {
+        let w = std.simd.f32x4.splat(kernel[k])
+        let some = lumas[(from + k)..(from + k + 244)]
+        for j in 0..11 { rows[j] = rows[j] + std.simd.f32x4.load_slice(some, 24 * j) * w }
+    }
+    let near = zero
+    for k in 0..9 {
+        let (up, here, down) = (rows[k].to_array(), rows[k + 1].to_array(), rows[k + 2].to_array())
+        near = near + std.simd.f32x4.from_array([here[2], here[0], down[1], up[1]]) * std.simd.f32x4.splat(kernel[k])
+    }
+    near.store_slice(mut out, 0)
+    0
 }
 
 /// Four numbers in each of eight rows.
@@ -85,21 +191,11 @@ namespace paint
 }
 
 @overflow(wrap) fn weigh_at(src: [f32], at: u64, step: u64, kernel: [f32], mut out: [f32], into: u64, across: u64, rows: u64, from: u64, to: u64) {
-    let j: u64 = 0
-    while across == ROW && from == ROW && step == ROW && kernel.len() >= 8 && j < rows {
-        let (s, o) = (at + j * ROW, into + j * to)
-        let left = rows - j
-        if left == 1 {
-            lines(src, s, kernel, mut out, o, to, 1)
-            j = j + 1
-        } else if left == 2 || left == 4 {
-            lines(src, s, kernel, mut out, o, to, 2)
-            j = j + 2
-        } else {
-            lines(src, s, kernel, mut out, o, to, 3)
-            j = j + 3
-        }
+    if across == ROW && from == ROW && step == ROW && kernel.len() >= 8 {
+        all_lines(src, at, ROW, 8, kernel, mut out, into, to, rows)
+        return
     }
+    let j: u64 = 0
     while across == 4 && j + 8 <= rows {
         fours(src, at + j * from, step, kernel, mut out, into + j * to, from, to)
         j = j + 8
@@ -171,23 +267,29 @@ namespace paint
     std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
 }
 
-/// The rows `y .. y + 8` of a picture with `w` numbers in a row (below its
-/// end the last one again) as a band: the first number of all eight rows, the
-/// second one, and so on. A filter along x then reads whole aligned vectors.
+/// The rows `y .. y + 8` of a picture with `w` pixels in a row (below its end
+/// the last one again) as a band: the red of the first pixel in all eight
+/// rows, that of the second one and so on, then the greens and the blues. A
+/// filter along x then reads whole aligned vectors, one after the other.
 @export("fx_to_band") @overflow(wrap) pub fn to_band(src: [f32], w: u64, y: u64, mut to: [f32]) -> i32 {
-    let last = src.len() / w - 1
+    let last = src.len() / (3 * w) - 1
     let rows: [u64; 8] = [0; 8]
-    for k in 0..8 { rows[k] = std.num.min(y + k, last) * w }
+    for k in 0..8 { rows[k] = std.num.min(y + k, last) * 3 * w }
     let x: u64 = 0
     while x + 8 <= w {
-        let v = [f8(0.0); 8]
-        for k in 0..8 { v[k] = load(src, rows[k] + x) }
-        let v = turned(v)
-        for k in 0..8 { v[k].store_slice(mut to, 8 * (x + k)) }
+        for g in 0..3 {
+            let v = [f8(0.0); 8]
+            for k in 0..8 { v[k] = load(src, rows[k] + 3 * x + 8 * g) }
+            let v = turned(v)
+            for k in 0..8 {
+                let i = 8 * g + k
+                v[k].store_slice(mut to, 8 * (i % 3 * w + x + i / 3))
+            }
+        }
         x = x + 8
     }
     while x < w {
-        for k in 0..8 { to[8 * x + k] = src[rows[k] + x] }
+        for c in 0..3 { for k in 0..8 { to[8 * (c * w + x) + k] = src[rows[k] + 3 * x + c] } }
         x = x + 1
     }
     0
@@ -207,6 +309,18 @@ namespace paint
 /// Numbers in a row of a strip: eight pixels.
 const ROW: u64 = 24
 
+/// The steps of the kernel's sums over the rows from `from + open[i]` on; there
+/// may be less than eight that count.
+@inline(never) @overflow(wrap) fn settle(src: [f32], from: u64, kernel: [f32], open: [u64; 8], n: u64, mut out: [u32]) {
+    let acc = [f8(0.0); 8]
+    for k in 0..kernel.len() {
+        let w = f8(kernel[k])
+        let line = src[(from + k * ROW)..]
+        for i in 0..8 { acc[i] = acc[i] + load(line, open[i]) * w }
+    }
+    for i in 0..n { steps8(acc[i]).store_slice(mut out, open[i]) }
+}
+
 /// The colours of a strip after the pass along x, blurred along y with a wide
 /// kernel and packed. Only the steps of 1/255 are asked for, so an
 /// approximation with a known bound tells nearly all of them: the kernel as a
@@ -216,10 +330,10 @@ const ROW: u64 = 24
 /// `rows` is a strip, of which the rows from `plan[3]` on are asked for, as
 /// many as fill `px`. `plan`: every, margin, reach, first; `bounds`: end, bound, drift; `lines`, `a`
 /// and `b`: working memory for the rows with their margins and two passes of
-/// sums.
+/// sums; `steps`: three vectors a row.
 @export("fx_steps") @overflow(wrap) pub fn steps(
     rows: [f32], kernel: [f32], plan: [u64], bounds: [f32], near: [f32], far: [f32], spline: [f32],
-    mut lines: [f32], mut a: [f32], mut b: [f32], mut px: [u32]
+    mut lines: [f32], mut a: [f32], mut b: [f32], mut steps: [u32], mut px: [u32]
 ) -> i32 {
     let (h, end_row) = (px.len() / 8, rows.len() / ROW - 1)
     let (d, margin, reach, first) = (plan[0], plan[1], plan[2], plan[3])
@@ -255,11 +369,13 @@ const ROW: u64 = 24
     }
     let end = f8(bounds[0])
     let from = (margin - r) * ROW
+    // Vectors in doubt, weighed eight together.
+    let open: [u64; 8] = [0; 8]
+    let n: u64 = 0
     for y in 0..h {
         let knot = y / d * ROW
         let s = 4 * (y % d)
         let (w0, w1, w2, w3) = (f8(spline[s]), f8(spline[s + 1]), f8(spline[s + 2]), f8(spline[s + 3]))
-        let found = [w8(0); 3]
         for i in 0..3 {
             sum[i] = sum[i] + load(lines, (y + margin + r) * ROW + 8 * i)
             let at = knot + 8 * i
@@ -269,13 +385,23 @@ const ROW: u64 = 24
             let (lo, hi) = (steps8(v - slack), steps8(v + slack))
             // Not a number is in doubt, too.
             let sure = std.simd.u32x8.select(v == v, lo ^ hi, w8(1)) | std.simd.u32x8.select(slack == slack, w8(0), w8(1))
-            found[i] = lo
+            lo.store_slice(mut steps, y * ROW + 8 * i)
             if (sure == w8(0)).bitmask() != 255 {
-                block(lines, from + y * ROW + 8 * i, ROW, kernel, mut a, 0, 0, 0, 1, 1)
-                found[i] = steps8(load(a, 0))
+                open[n] = y * ROW + 8 * i
+                n = n + 1
+                if n == 8 {
+                    settle(lines, from, kernel, open, n, mut steps)
+                    n = 0
+                }
             }
         }
-        let (p, q, s) = (found[0].to_array(), found[1].to_array(), found[2].to_array())
+    }
+    if n > 0 { settle(lines, from, kernel, open, n, mut steps) }
+    for y in 0..h {
+        let line = steps[(y * ROW)..(y * ROW + ROW)]
+        let p = std.simd.u32x8.load_slice(line, 0).to_array()
+        let q = std.simd.u32x8.load_slice(line, 8).to_array()
+        let s = std.simd.u32x8.load_slice(line, 16).to_array()
         let red = std.simd.u32x8.from_array([p[0], p[3], p[6], q[1], q[4], q[7], s[2], s[5]])
         let green = std.simd.u32x8.from_array([p[1], p[4], p[7], q[2], q[5], s[0], s[3], s[6]])
         let blue = std.simd.u32x8.from_array([p[2], p[5], q[0], q[3], q[6], s[1], s[4], s[7]])
