@@ -112,6 +112,8 @@ mod blur;
 mod flow;
 #[path = "frame.rs"]
 mod frame;
+#[path = "queue.rs"]
+mod queue;
 #[path = "raster.rs"]
 mod raster;
 #[path = "relief.rs"]
@@ -923,7 +925,6 @@ fn paint98(
         let order = rng.permutation(seeds.len());
         // Only the seed points are ever asked whether they are painted.
         let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
-        let mut painted = vec![false; gw * gh];
         let cells = |lo: f64, hi: f64, limit: usize, n: usize| {
             let lo = lo.max(0.0) as usize;
             let hi = hi.min(limit as f64) as usize;
@@ -941,41 +942,28 @@ fn paint98(
                 pts
             }
         };
-        // A stroke is wanted only if no earlier one has covered its seed.
-        // The next seeds that are still bare are traced side by side; the
-        // few that an earlier one of them covers are dropped in order.
-        let mut order = order.into_iter().map(|i| seeds[i]).peekable();
-        while order.peek().is_some() {
-            let batch: Vec<(usize, usize, Rgb)> = order
-                .by_ref()
-                .filter(|&s| !painted[cell(s)])
-                .take(1024)
-                .collect();
-            let mut traced = par_map(batch.len().div_ceil(32), workers, |b| {
-                batch[b * 32..]
-                    .iter()
-                    .take(32)
-                    .map(|&s| trace(s))
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .flatten();
-            for &s in &batch {
-                let pts = traced.next().expect("one path per seed");
-                if painted[cell(s)] {
-                    continue;
+        // Mark a stroke's footprint so later seeds skip it.
+        let cover = |painted: &mut [bool], pts: &[(f64, f64)]| {
+            for &(px, py) in pts {
+                let across = cells(px - rs, px + rs, w, gw);
+                for row in cells(py - rs, py + rs, h, gh) {
+                    painted[row * gw..][across.clone()].fill(true);
                 }
-                drawn.capsule(&pts, rs, pack(s.2), 0);
-                // Mark the stroke's footprint so later seeds skip it.
-                for &(px, py) in &pts {
-                    let across = cells(px - rs, px + rs, w, gw);
-                    for row in cells(py - rs, py + rs, h, gh) {
-                        painted[row * gw..][across.clone()].fill(true);
-                    }
-                }
-                strokes.push(Stroke { pts, r: rs });
             }
-        }
+        };
+        let order: Vec<(usize, usize, Rgb)> = order.into_iter().map(|i| seeds[i]).collect();
+        queue::in_order(
+            order.len(),
+            gw * gh,
+            workers,
+            |i| cell(order[i]),
+            |i| trace(order[i]),
+            |marks, pts| cover(marks, pts),
+            |i, pts| {
+                drawn.capsule(&pts, rs, pack(order[i].2), 0);
+                strokes.push(Stroke { pts, r: rs });
+            },
+        );
         canvas.draw(drawn, workers);
     }
     (canvas, strokes)
