@@ -2679,6 +2679,8 @@ unsafe fn pull_row(
     // The cells that pull from a raised one, or more.
     let first_word = cells.start.saturating_sub(far_cells) / 64;
     let words = first_word..(cells.end + far_cells).div_ceil(64).min(sides.words);
+    // At most a block, what a sweep shifts it (the passes
+    // together pull from 4000 pixels away), and the reach.
     let mut near = [0u64; 64];
     let near = &mut near[..words.len()];
     let mut any = 0;
