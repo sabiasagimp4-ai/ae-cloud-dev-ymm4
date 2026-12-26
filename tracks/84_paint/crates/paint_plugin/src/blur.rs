@@ -94,8 +94,10 @@ fn weigh(src: &[f32], step: usize, kernel: &[f32], out: &mut [f32], s: Shape) {
 pub const SIDE: usize = 8;
 /// Numbers in a row of a cell.
 pub const ROW: usize = 3 * SIDE;
-/// Of a finished cell: colours, then lumas.
-const DONE_ROW: usize = 4 * SIDE;
+/// Lumas of a finished cell, row by row; its colours are after them.
+const LUMAS: usize = SIDE * SIDE;
+/// As many numbers for each of its rows.
+const DONE_ROW: usize = SIDE + ROW;
 
 /// Cells of a picture, `row` numbers in each of their rows; a cell is below
 /// the previous one, a strip of them beside the previous one.
@@ -426,14 +428,18 @@ impl<'a> Blur<'a> {
     #[inline(always)]
     fn cell(&self, strip: usize, cell: usize) {
         self.done.want(strip, cell, |out| {
-            self.along_y(strip, cell, out, DONE_ROW);
-            for row in out.chunks_exact_mut(DONE_ROW) {
-                let (p, l) = row.split_at_mut(ROW);
-                for (l, p) in l.iter_mut().zip(p.chunks_exact(3)) {
-                    *l = super::luma3([p[0], p[1], p[2]]);
-                }
-            }
+            let (lumas, colours) = out.split_at_mut(LUMAS);
+            self.along_y(strip, cell, colours, ROW);
+            // SAFETY: a colour is three numbers.
+            let colours = unsafe { std::slice::from_raw_parts(colours.as_ptr().cast(), LUMAS) };
+            super::frame::lumas(colours, lumas);
         });
+    }
+
+    /// Where the lumas of a pixel's cell are.
+    #[inline(always)]
+    fn lumas_at(&self, strip: usize, y: usize) -> *const f32 {
+        self.done.at(strip, y / SIDE * SIDE)
     }
 
     /// The colour at a pixel; keeps its cell.
@@ -444,20 +450,44 @@ impl<'a> Blur<'a> {
         self.cell(strip, y / SIDE);
         // SAFETY: the cell is done.
         unsafe {
-            self.done
-                .at(strip, y)
-                .add(x % SIDE * 3)
+            self.lumas_at(strip, y)
+                .add(LUMAS + y % SIDE * ROW + x % SIDE * 3)
                 .cast::<Rgb>()
                 .read()
         }
     }
 
-    /// The lumas of the 11 x 11 pixels around (x, y), the picture's edges
-    /// repeated; the last number of each row is 0.
+    /// Fetches what [`Blur::at`] and [`Blur::around`] would read near a place,
+    /// if there is one: a stroke is mostly far from what was used last.
     #[inline(always)]
-    pub fn lumas(&self, x: usize, y: usize) -> [[f32; 12]; 11] {
+    pub fn fetch(&self, x: f64, y: f64) {
+        #[cfg(target_arch = "x86_64")]
+        if x >= 5.0 && y >= 5.0 && x < (self.w - 1) as f64 - 5.0 && y < (self.h - 1) as f64 - 5.0 {
+            let (x, y) = (x as usize, y as usize);
+            for strip in (x - 5) / SIDE..=(x + 5) / SIDE {
+                let lumas = self.lumas_at(strip, y - 5);
+                let (first, last) = ((y - 5) % SIDE / 2, ((y - 5) % SIDE + 10) / 2);
+                for line in first..=last {
+                    // Lumas of two rows; the next cell's are after the
+                    // colours of this one.
+                    let at = line / 4 * SIDE * DONE_ROW + line % 4 * 16;
+                    // SAFETY: a hint, wherever it is.
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch::<3>(lumas.wrapping_add(at).cast());
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (x, y);
+    }
+
+    /// `kernel` over the lumas around the pixels right of (x, y), left of it,
+    /// below and above it, first along x, then along y. At an edge that is
+    /// the pixel itself, and the picture's edges are repeated.
+    #[inline(always)]
+    pub fn around(&self, x: usize, y: usize, kernel: &[f32; 9]) -> [f32; 4] {
         assert!(x < self.w && y < self.h);
-        let mut out = [[0.0f32; 12]; 11];
         let strips = x.saturating_sub(5) / SIDE..=(x + 5).min(self.w - 1) / SIDE;
         let cells = y.saturating_sub(5) / SIDE..=(y + 5).min(self.h - 1) / SIDE;
         for strip in strips.clone() {
@@ -465,33 +495,59 @@ impl<'a> Blur<'a> {
                 self.cell(strip, cell);
             }
         }
-        if x >= 5 && y >= 5 && x + 5 < self.w && y + 5 < self.h {
-            let (x, first) = (x - 5, *strips.start());
-            for (k, out) in out.iter_mut().enumerate() {
-                let mut line = [0.0f32; 3 * SIDE];
-                for (strip, line) in strips.clone().zip(line.chunks_exact_mut(SIDE)) {
-                    // SAFETY: the cells are done.
-                    let l = unsafe {
-                        self.done
-                            .at(strip, y - 5 + k)
-                            .add(ROW)
-                            .cast::<[f32; SIDE]>()
-                    };
-                    line.copy_from_slice(unsafe { &*l });
-                }
-                out[..11].copy_from_slice(&line[x - first * SIDE..][..11]);
-            }
-            return out;
+        #[cfg(target_arch = "x86_64")]
+        if x >= 5
+            && y >= 5
+            && x + 5 < self.w
+            && y + 5 < self.h
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            let first = (x - 5) / SIDE;
+            // The third strip may be the second one again, unused.
+            let strips = [first, first + 1, (x + 5) / SIDE];
+            let rows = std::array::from_fn(|k| {
+                let y = y - 5 + k;
+                // SAFETY: the cells are done.
+                strips.map(|s| unsafe { self.lumas_at(s, y).add(y % SIDE * SIDE) })
+            });
+            // SAFETY: AVX2 is present, and there are eight lumas each.
+            return unsafe { avx2::around(&rows, (x - 5) % SIDE, kernel) };
         }
-        for (k, out) in out.iter_mut().enumerate() {
+        // The 11 x 11 lumas; the last number of each row is 0.
+        let mut lumas = [[0.0f32; 12]; 11];
+        for (k, out) in lumas.iter_mut().enumerate() {
             for (i, o) in out[..11].iter_mut().enumerate() {
                 let x = (x + i).saturating_sub(5).min(self.w - 1);
                 let y = (y + k).saturating_sub(5).min(self.h - 1);
                 // SAFETY: the cells are done.
-                *o = unsafe { *self.done.at(x / SIDE, y).add(ROW + x % SIDE) };
+                *o = unsafe { *self.lumas_at(x / SIDE, y).add(y % SIDE * SIDE + x % SIDE) };
             }
         }
-        out
+        // Along x for the columns before, at and after x.
+        let mut rows = [[0.0f32; 4]; 11];
+        for (row, l) in rows.iter_mut().zip(&lumas) {
+            for (k, &kw) in kernel.iter().enumerate() {
+                for (a, v) in row.iter_mut().zip(&l[k..k + 4]) {
+                    *a += v * kw;
+                }
+            }
+        }
+        let (l, r) = (x.saturating_sub(1), (x + 1).min(self.w - 1));
+        let (up, dn) = (y.saturating_sub(1), (y + 1).min(self.h - 1));
+        // The columns and the first rows of the four neighbours.
+        let at = [
+            (r + 1 - x, 1),
+            (l + 1 - x, 1),
+            (1, dn + 1 - y),
+            (1, up + 1 - y),
+        ];
+        let mut near = [0.0f32; 4];
+        for (k, &kw) in kernel.iter().enumerate() {
+            for (a, (x, y)) in near.iter_mut().zip(at) {
+                *a += rows[y + k][x] * kw;
+            }
+        }
+        near
     }
 
     /// The colour at a pixel, for a few pixels only: keeps nothing but the
@@ -830,6 +886,63 @@ mod avx2 {
                 }
             };
         }
+    }
+
+    /// The sums of [`super::Blur::around`] inside the picture: `rows` are the
+    /// eleven rows' lumas in three strips, the first one of them at `from`.
+    ///
+    /// # Safety
+    /// Needs AVX2 and eight numbers at each place.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn around(rows: &[[*const f32; 3]; 11], from: usize, kernel: &[f32; 9]) -> [f32; 4] {
+        // The lumas 0..8 and 4..12 of every row, so that four from any one
+        // on are read from where they were written at once.
+        let mut lumas = [[_mm256_setzero_ps(); 2]; 12];
+        let turn = _mm256_add_epi32(
+            _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+            _mm256_set1_epi32(from as i32),
+        );
+        let next = _mm256_castsi256_ps(_mm256_cmpgt_epi32(turn, _mm256_set1_epi32(7)));
+        for (row, out) in rows.iter().zip(&mut lumas) {
+            // The permutation looks at the lowest three bits only.
+            let [a, b, c] =
+                row.map(|p| unsafe { _mm256_permutevar8x32_ps(_mm256_loadu_ps(p), turn) });
+            let (low, high) = (_mm256_blendv_ps(a, b, next), _mm256_blendv_ps(b, c, next));
+            *out = [low, _mm256_permute2f128_ps::<0x21>(low, high)];
+        }
+        let lumas = lumas.as_ptr().cast::<f32>();
+        // Along x for the columns before, at and after x, two rows at a time;
+        // the last one is nobody's.
+        let mut acc = [_mm256_setzero_ps(); 6];
+        for (k, kw) in kernel.iter().enumerate() {
+            let kw = _mm256_broadcast_ss(kw);
+            let at = lumas.add(if k < 5 { k } else { k + 4 });
+            for (j, a) in acc.iter_mut().enumerate() {
+                let v = _mm256_castps128_ps256(_mm_loadu_ps(at.add(32 * j)));
+                let v = _mm256_insertf128_ps::<1>(v, _mm_loadu_ps(at.add(32 * j + 16)));
+                *a = _mm256_add_ps(*a, _mm256_mul_ps(v, kw));
+            }
+        }
+        let rows: [__m128; 12] = std::array::from_fn(|j| {
+            if j % 2 == 0 {
+                _mm256_castps256_ps128(acc[j / 2])
+            } else {
+                _mm256_extractf128_ps::<1>(acc[j / 2])
+            }
+        });
+        let mut near = _mm_setzero_ps();
+        for (k, kw) in kernel.iter().enumerate() {
+            // Right and left from the middle row, the middle ones of the
+            // rows below and above.
+            let sides = _mm_shuffle_ps::<0b00_00_00_10>(rows[k + 1], rows[k + 1]);
+            let ends = _mm_unpacklo_ps(rows[k + 2], rows[k]);
+            let v = _mm_shuffle_ps::<0b11_10_01_00>(sides, ends);
+            near = _mm_add_ps(near, _mm_mul_ps(v, _mm_broadcast_ss(kw)));
+        }
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), near);
+        out
     }
 
     /// Rows and columns exchanged.

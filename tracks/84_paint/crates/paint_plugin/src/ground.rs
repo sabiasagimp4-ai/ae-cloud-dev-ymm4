@@ -6,27 +6,42 @@ use super::blur::{each, Bands, Blur, Shared, ROW, SIDE};
 use super::smooth::{Open, Smooth};
 use super::{pack, Rgb, BARE};
 use ae_plugin_kit::parallel::par_map;
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
 
 pub struct Ground<'a> {
     w: usize,
     h: usize,
     blur: Blur<'a>,
+    /// Made when it is worth it.
     #[cfg(target_arch = "x86_64")]
-    smooth: Option<Smooth>,
+    smooth: OnceLock<Option<Smooth>>,
+    #[cfg(target_arch = "x86_64")]
+    from: (&'a [Rgb], &'a Bands),
 }
 
 impl<'a> Ground<'a> {
     /// `bands` are of `src`.
-    pub fn new(src: &[Rgb], bands: &'a Bands, kernel: Vec<f32>, workers: usize) -> Self {
+    pub fn new(src: &'a [Rgb], bands: &'a Bands, kernel: Vec<f32>) -> Self {
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (src, workers);
+        let _ = src;
         Self {
             w: bands.w,
             h: bands.h,
             #[cfg(target_arch = "x86_64")]
-            smooth: Smooth::new(src, bands, &kernel, workers),
+            smooth: OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            from: (src, bands),
             blur: Blur::new(bands, kernel),
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn smooth(&self, workers: usize) -> Option<&Smooth> {
+        let (src, bands) = self.from;
+        self.smooth
+            .get_or_init(|| Smooth::new(src, bands, &self.blur.kernel, workers))
+            .as_ref()
     }
 
     /// The painted colours at `xs` by `ys`, row by row, or the ground's.
@@ -39,7 +54,7 @@ impl<'a> Ground<'a> {
             return out;
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(smooth) = &self.smooth {
+        if let Some(smooth) = self.smooth(workers) {
             let n = xs.len();
             let to = Shared(out.as_mut_ptr());
             let open = par_map(ys.len(), workers, |j| {
@@ -77,8 +92,40 @@ impl<'a> Ground<'a> {
     /// Puts the ground where nothing has been painted.
     pub fn fill(&self, px: &mut [u32], workers: usize) {
         let (w, h) = (self.w, self.h);
+        // For every strip of cells: whether something of them shows.
+        let shows = par_map(w.div_ceil(SIDE), workers, |strip| {
+            let x = strip * SIDE;
+            let row = |y: usize| &px[y * w + x..][..SIDE.min(w - x)];
+            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
+            (0..h)
+                .step_by(SIDE)
+                .map(|y| (y..(y + SIDE).min(h)).any(bare))
+                .collect::<Vec<bool>>()
+        });
+        // Cells on their own cost their sums along y and those along x for the
+        // rows around them; the surface costs about `SURFACE` weights in
+        // vectors a pixel at first, and little afterwards.
         #[cfg(target_arch = "x86_64")]
-        if let Some(smooth) = &self.smooth {
+        const SURFACE: usize = 15;
+        #[cfg(target_arch = "x86_64")]
+        let few = {
+            let reach = self.blur.radius().div_ceil(SIDE);
+            let cells: usize = shows
+                .iter()
+                .map(|shows| {
+                    let (mut sum, mut end) = (0, 0);
+                    for y in (0..shows.len()).filter(|&y| shows[y]) {
+                        let last = (y + reach + 1).min(shows.len());
+                        sum += 1 + last - end.max(y.saturating_sub(reach));
+                        end = last;
+                    }
+                    sum
+                })
+                .sum();
+            cells * 3 * SIDE * self.blur.kernel.len() < w * h * SURFACE
+        };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(smooth) = (!few).then(|| self.smooth(workers)).flatten() {
             const ROWS: usize = 16;
             let to = Shared(px.as_mut_ptr());
             let open = par_map(h.div_ceil(ROWS), workers, |b| {
@@ -99,16 +146,6 @@ impl<'a> Ground<'a> {
             });
             return;
         }
-        // For every strip of cells: whether something of them shows.
-        let shows = par_map(w.div_ceil(SIDE), workers, |strip| {
-            let x = strip * SIDE;
-            let row = |y: usize| &px[y * w + x..][..SIDE.min(w - x)];
-            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
-            (0..h)
-                .step_by(SIDE)
-                .map(|y| (y..(y + SIDE).min(h)).any(bare))
-                .collect::<Vec<bool>>()
-        });
         let to = Shared(px.as_mut_ptr());
         self.blur.packed(
             workers,

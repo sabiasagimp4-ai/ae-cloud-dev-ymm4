@@ -747,6 +747,7 @@ struct Stroke {
 fn trace_stroke(
     ref_img: impl Fn(usize, usize) -> Rgb,
     grad: impl Fn(usize, usize) -> [f32; 2],
+    fetch: impl Fn(f64, f64),
     w: usize,
     h: usize,
     x: usize,
@@ -803,6 +804,8 @@ fn trace_stroke(
         cx += dx * r;
         cy += dy * r;
         pts.push((cx, cy));
+        // The step after this one goes about the same way.
+        fetch(cx + dx * r, cy + dy * r);
     }
     pts
 }
@@ -818,31 +821,9 @@ fn gray_gradient(
     x: usize,
     y: usize,
 ) -> [f32; 2] {
-    let lumas = img.lumas(x, y);
-    // Along x for the columns before, at and after x.
-    let mut rows = [[0.0f32; 4]; 11];
-    for (row, l) in rows.iter_mut().zip(&lumas) {
-        for (k, &kw) in kernel.iter().enumerate() {
-            for (a, v) in row.iter_mut().zip(&l[k..k + 4]) {
-                *a += v * kw;
-            }
-        }
-    }
+    let near = img.around(x, y, kernel);
     let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
     let (up, dn) = (y.saturating_sub(1), (y + 1).min(h - 1));
-    // The columns and the first rows of the four neighbours.
-    let at = [
-        (r + 1 - x, 1),
-        (l + 1 - x, 1),
-        (1, dn + 1 - y),
-        (1, up + 1 - y),
-    ];
-    let mut near = [0.0f32; 4];
-    for (k, &kw) in kernel.iter().enumerate() {
-        for (a, (x, y)) in near.iter_mut().zip(at) {
-            *a += rows[y + k][x] * kw;
-        }
-    }
     let half = |gap: usize| if gap == 2 { 0.5 } else { 1.0 };
     [
         (near[0] - near[1]) * half(r - l),
@@ -873,7 +854,7 @@ fn paint98(
     let ground = gaussian_kernel((radii[0] * scale) as f32);
     let bands = Bands::new(src, w, h, workers);
     // Only looked at where a stroke might start and where it shows at the end.
-    let ground = Ground::new(src, &bands, ground, workers);
+    let ground = Ground::new(src, &bands, ground);
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
     let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
@@ -915,7 +896,8 @@ fn paint98(
         let cell = |(x, y, _): (usize, usize, Rgb)| y / step * gw + x / step;
         let trace = |(x, y, colour): (usize, usize, Rgb)| {
             let at = |x, y| ref_img.at(x, y);
-            let pts = trace_stroke(at, grad, w, h, x, y, rs, colour, max_steps, tol);
+            let fetch = |x, y| ref_img.fetch(x, y);
+            let pts = trace_stroke(at, grad, fetch, w, h, x, y, rs, colour, max_steps, tol);
             if pts.len() < 2 {
                 vec![(x as f64, y as f64), (x as f64 + rs, y as f64)]
             } else {
@@ -1158,7 +1140,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
     canvas.draw(drawn, workers);
     let bands = Bands::new(src, w, h, workers);
     let ground = gaussian_kernel((16.0 * scale) as f32);
-    let ground = Ground::new(src, &bands, ground, workers);
+    let ground = Ground::new(src, &bands, ground);
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1357,7 +1339,7 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
     canvas.draw(drawn, workers);
     let bands = Bands::new(src, w, h, workers);
     let ground = gaussian_kernel((7.0 * scale) as f32);
-    let ground = Ground::new(src, &bands, ground, workers);
+    let ground = Ground::new(src, &bands, ground);
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -1480,7 +1462,7 @@ fn hays_essa_strokes(
     canvas.draw(drawn, workers);
     let ground_sigma = if vangogh { 13.0 } else { 11.0 };
     let ground = gaussian_kernel((ground_sigma * scale) as f32);
-    let ground = Ground::new(src, &bands, ground, workers);
+    let ground = Ground::new(src, &bands, ground);
     canvas.ground(&ground, workers);
     canvas.px
 }
@@ -2118,6 +2100,7 @@ mod tests {
         let pts = trace_stroke(
             |x, y| ref_img[y * w + x],
             grad,
+            |_, _| {},
             w,
             h,
             20,
