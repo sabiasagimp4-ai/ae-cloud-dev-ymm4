@@ -1,0 +1,4 @@
+Package {
+    name: "sa_svdrank"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

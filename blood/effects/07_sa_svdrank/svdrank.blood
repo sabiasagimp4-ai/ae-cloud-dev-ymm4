@@ -1,0 +1,310 @@
+namespace sa_svdrank
+
+// The linear algebra of Track 07 with several rows or vectors in registers
+// at once. A dot product has one fixed order (four lanes over the columns,
+// a fixed reduction, the remainder last), so a single one waits for its own
+// additions; twelve of them next to each other keep both multiply-add ports
+// busy. Sums of scaled vectors take eight vectors per pass over the target.
+
+const FLT_MAX: f32 = 340282346638528859811704183484516925440.0
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn at(v: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, i) }
+
+@inline(always) fn total(v: simd<f64, 4>) -> f64 {
+    let a = v.to_array()
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+/// Columns per panel: four rows and three vectors of it fit the L1 cache.
+const PANEL: u64 = 512
+
+/// Columns x0 .. x1 (a multiple of 4 apart) of the lanes of a_i . v_j for
+/// four rows `a` and the vectors j0 .. j0 + 3: 48 numbers of `lanes`.
+@inline(always) fn dots_4x3(a: [f64], vs: [f64], cols: u64, j0: u64, x0: u64, x1: u64, mut lanes: [f64]) {
+    let acc: [[simd<f64, 4>; 3]; 4] = [[s4(0.0); 3]; 4]
+    let n = x1 - x0
+    let v = [vs[j0 * cols + x0..j0 * cols + x1], vs[(j0 + 1) * cols + x0..(j0 + 1) * cols + x1], vs[(j0 + 2) * cols + x0..(j0 + 2) * cols + x1]]
+    let r = [a[x0..x1], a[cols + x0..cols + x1], a[2 * cols + x0..2 * cols + x1], a[3 * cols + x0..3 * cols + x1]]
+    if x0 > 0 {
+        for i in 0..4 {
+            for j in 0..3 { acc[i][j] = std.simd.f64x4.load_slice(lanes, 48 * (j0 / 3) + 12 * i + 4 * j) }
+        }
+    }
+    let x: u64 = 0
+    while x + 4 <= n {
+        let w = [at(v[0], x), at(v[1], x), at(v[2], x)]
+        for i in 0..4 {
+            let q = at(r[i], x)
+            for j in 0..3 { acc[i][j] = acc[i][j] + q * w[j] }
+        }
+        x += 4
+    }
+    for i in 0..4 {
+        for j in 0..3 { acc[i][j].store_slice(mut lanes, 48 * (j0 / 3) + 12 * i + 4 * j) }
+    }
+}
+
+/// Four rows of twelve columns: the sum over the vectors of c[4 * j + i]
+/// times the vector. `pack` holds the twelve columns of one vector after the
+/// other.
+@inline(always) fn sums_4x12(pack: [f64], c: [f64], k: u64, cols: u64, x: u64, mut out: [f64]) {
+    let acc: [[simd<f64, 4>; 3]; 4] = [[s4(0.0); 3]; 4]
+    let p = pack[0..12 * k]
+    let q = c[0..4 * k]
+    for j in 0..k {
+        let v = [at(p, 12 * j), at(p, 12 * j + 4), at(p, 12 * j + 8)]
+        for i in 0..4 {
+            let w = s4(q[4 * j + i])
+            for t in 0..3 { acc[i][t] = acc[i][t] + w * v[t] }
+        }
+    }
+    for i in 0..4 {
+        for t in 0..3 { acc[i][t].store_slice(mut out, i * cols + x + 4 * t) }
+    }
+}
+
+@inline(always) fn dot(a: [f64], ao: u64, b: [f64], bo: u64, n: u64) -> f64 {
+    let acc = s4(0.0)
+    let x: u64 = 0
+    while x + 4 <= n {
+        acc = acc + at(a, ao + x) * at(b, bo + x)
+        x += 4
+    }
+    let s = total(acc)
+    while x < n {
+        s += a[ao + x] * b[bo + x]
+        x += 1
+    }
+    s
+}
+
+/// y += sum of k[j] * x_j, in the order of j; the x_j are rows of `xs`.
+@inline(always) fn axpys(mut y: [f64], yo: u64, k: [f64], ko: u64, step: u64, xs: [f64], cols: u64, count: u64) {
+    let j: u64 = 0
+    while j + 8 <= count {
+        let q = j * cols
+        let w: [simd<f64, 4>; 8] = [s4(0.0); 8]
+        for t in 0..8 { w[t] = s4(k[ko + (j + t) * step]) }
+        let x: u64 = 0
+        while x + 4 <= cols {
+            let v = std.simd.f64x4.load_slice(y, yo + x)
+            for t in 0..8 { v = v + w[t] * at(xs, q + t * cols + x) }
+            v.store_slice(mut y, yo + x)
+            x += 4
+        }
+        while x < cols {
+            let v = y[yo + x]
+            for t in 0..8 { v += k[ko + (j + t) * step] * xs[q + t * cols + x] }
+            y[yo + x] = v
+            x += 1
+        }
+        j += 8
+    }
+    while j < count {
+        let w = s4(k[ko + j * step])
+        let x: u64 = 0
+        while x + 4 <= cols {
+            (std.simd.f64x4.load_slice(y, yo + x) + w * at(xs, j * cols + x)).store_slice(mut y, yo + x)
+            x += 4
+        }
+        while x < cols {
+            y[yo + x] += k[ko + j * step] * xs[j * cols + x]
+            x += 1
+        }
+        j += 1
+    }
+}
+
+/// The whole groups of twelve columns of `vs`: 12 numbers of each vector
+/// next to each other, group after group.
+@export("fx_pack") pub fn pack(vs: [f64], cols: u64, mut out: [f64]) -> i32 {
+    let k = vs.len() / cols
+    for g in 0..cols / 12 {
+        for j in 0..k {
+            for t in 0..12 { out[12 * (g * k + j) + t] = vs[j * cols + 12 * g + t] }
+        }
+    }
+    0
+}
+
+/// Rows `a` projected onto the unit vectors `vs` (both `cols` wide): row i of
+/// `out`, zeroed by the caller, becomes the sum of (a_i . v_j) v_j. `pack` is
+/// made by `fx_pack`, `c` holds 20 numbers per vector.
+@export("fx_project_rows") pub fn project_rows(a: [f64], vs: [f64], pack: [f64], cols: u64, mut c: [f64], mut out: [f64]) -> i32 {
+    let rows = a.len() / cols
+    let k = vs.len() / cols
+    let lanes = 4 * k
+    let whole = cols / 4 * 4
+    let i: u64 = 0
+    while i + 4 <= rows {
+        let four = a[i * cols..(i + 4) * cols]
+        let x: u64 = 0
+        while x < whole {
+            let x1 = std.num.min(x + PANEL, whole)
+            let j: u64 = 0
+            while j + 3 <= k {
+                dots_4x3(four, vs, cols, j, x, x1, mut c[lanes..])
+                j += 3
+            }
+            x = x1
+        }
+        let j: u64 = 0
+        while j + 3 <= k {
+            for t in 0..4 {
+                for d in 0..3 {
+                    let o = lanes + 16 * j + 12 * t + 4 * d
+                    let s = (c[o] + c[o + 1]) + (c[o + 2] + c[o + 3])
+                    for q in whole..cols { s += four[t * cols + q] * vs[(j + d) * cols + q] }
+                    c[4 * (j + d) + t] = s
+                }
+            }
+            j += 3
+        }
+        while j < k {
+            for t in 0..4 { c[4 * j + t] = dot(four, t * cols, vs, j * cols, cols) }
+            j += 1
+        }
+        for g in 0..cols / 12 {
+            sums_4x12(pack[12 * g * k..12 * (g + 1) * k], c, k, cols, 12 * g, mut out[i * cols..(i + 4) * cols])
+        }
+        for q in cols / 12 * 12..cols {
+            for t in 0..4 {
+                let s: f64 = 0.0
+                for j in 0..k { s += c[4 * j + t] * vs[j * cols + q] }
+                out[(i + t) * cols + q] = s
+            }
+        }
+        i += 4
+    }
+    while i < rows {
+        for j in 0..k { c[4 * j] = dot(a, i * cols, vs, j * cols, cols) }
+        axpys(mut out, i * cols, c, 0, 4, vs, cols, k)
+        i += 1
+    }
+    0
+}
+
+/// y (zeroed by the caller) = sum of u[r] * row r of `d`.
+@export("fx_combine") pub fn combine(d: [f64], u: [f64], mut y: [f64]) -> i32 {
+    axpys(mut y, 0, u, 0, 1, d, y.len(), u.len())
+    0
+}
+
+/// The parallel pass of the tridiagonalisation on whole rows (`m` wide,
+/// matrix rows `r0 ..`): the rank-2 update with `v` and `w`, then
+/// p[r - r0] = beta * row[n1..] . next[n1..]. Column n1 - 1 is not read
+/// again and stays as it is.
+@export("fx_update_dot") pub fn update_dot(mut rows: [f64], v: [f64], w: [f64], next: [f64], r0: u64, n1: u64, beta: f64, mut p: [f64]) -> i32 {
+    let m = v.len()
+    let count = p.len()
+    let i: u64 = 0
+    while i < count {
+        let g = std.num.min(count - i, 4)
+        let vr: [simd<f64, 4>; 4] = [s4(0.0); 4]
+        let wr: [simd<f64, 4>; 4] = [s4(0.0); 4]
+        for t in 0..g {
+            vr[t] = s4(v[r0 + i + t])
+            wr[t] = s4(w[r0 + i + t])
+        }
+        let acc: [simd<f64, 4>; 4] = [s4(0.0); 4]
+        let x = n1
+        if g == 4 {
+            while x + 4 <= m {
+                let vx = at(v, x)
+                let wx = at(w, x)
+                let nx = at(next, x)
+                for t in 0..4 {
+                    let o = (i + t) * m + x
+                    let r = std.simd.f64x4.load_slice(rows, o) - (vr[t] * wx + wr[t] * vx)
+                    r.store_slice(mut rows, o)
+                    acc[t] = acc[t] + r * nx
+                }
+                x += 4
+            }
+        } else {
+            while x + 4 <= m {
+                for t in 0..g {
+                    let o = (i + t) * m + x
+                    let r = std.simd.f64x4.load_slice(rows, o) - (vr[t] * at(w, x) + wr[t] * at(v, x))
+                    r.store_slice(mut rows, o)
+                    acc[t] = acc[t] + r * at(next, x)
+                }
+                x += 4
+            }
+        }
+        for t in 0..g {
+            let s = total(acc[t])
+            for k in x..m {
+                let o = (i + t) * m + k
+                let r = rows[o] - (v[r0 + i + t] * w[k] + w[r0 + i + t] * v[k])
+                rows[o] = r
+                s += r * next[k]
+            }
+            p[i + t] = beta * s
+        }
+        i += g
+    }
+    0
+}
+
+@inline(always) fn finite(x: f32) -> f32 { if x.abs() <= FLT_MAX { x } else { 0.0 } }
+
+@inline(always) fn unit(x: f32) -> f32 {
+    if x.abs() <= FLT_MAX { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } } else { 0.0 }
+}
+
+/// Channel `c` (3: alpha) of the pixels, premultiplied.
+@export("fx_premul") pub fn premul(src: [f32], c: u64, mut out: [f64]) -> i32 {
+    let n = out.len()
+    let p = src[0..4 * n]
+    if c == 3 {
+        for x in 0..n { out[x] = unit(p[4 * x + 3]).to_f64() }
+    } else {
+        for x in 0..n { out[x] = finite(p[4 * x + c]).to_f64() * unit(p[4 * x + 3]).to_f64() }
+    }
+    0
+}
+
+@inline(always) fn sel(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+/// Component `c` of four pixels, made finite.
+@inline(always) fn lane4(s: [f32], x: u64, c: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([finite(s[4 * x + c]).to_f64(), finite(s[4 * x + 4 + c]).to_f64(),
+                               finite(s[4 * x + 8 + c]).to_f64(), finite(s[4 * x + 12 + c]).to_f64()])
+}
+
+/// View = Result of a row: the approximations of the premultiplied channels
+/// (`k0` .. `k2` with the column means `m0` .. `m2`), alpha kept. `par`: the
+/// ranges of the straight channels (3 low, 3 high), the mix and the
+/// transparency limit. The slices are padded to a multiple of four pixels.
+@export("fx_result_row") pub fn result_row(src: [f32], k0: [f64], k1: [f64], k2: [f64], m0: [f64], m1: [f64], m2: [f64], par: [f64], mut out: [f32]) -> i32 {
+    let n = k0.len()
+    let m = s4(par[6])
+    let one = s4(1.0)
+    let zero = s4(0.0)
+    let x: u64 = 0
+    while x + 4 <= n {
+        let v3 = lane4(src, x, 3)
+        let p3 = sel(v3 < zero, zero, sel(v3 > one, one, v3))
+        let a = p3 + (p3 - p3) * m
+        let on = a > s4(par[7])
+        let inv = one / a
+        let r: [[f64; 4]; 4] = [[0.0; 4]; 4]
+        for c in 0..3 {
+            let k = if c == 0 { at(k0, x) + at(m0, x) } else if c == 1 { at(k1, x) + at(m1, x) } else { at(k2, x) + at(m2, x) }
+            let p = lane4(src, x, c) * p3
+            let q = (p + (k - p) * m) * inv
+            let lo = s4(par[c])
+            let hi = s4(par[3 + c])
+            r[c] = sel(on, sel(q < lo, lo, sel(q > hi, hi, q)), zero).to_array()
+        }
+        r[3] = sel(on, a, zero).to_array()
+        for i in 0..4 {
+            let px = std.simd.f32x4.from_array([r[0][i].to_f32(), r[1][i].to_f32(), r[2][i].to_f32(), r[3][i].to_f32()])
+            px.store_slice(mut out, 4 * (x + i))
+        }
+        x += 4
+    }
+    0
+}

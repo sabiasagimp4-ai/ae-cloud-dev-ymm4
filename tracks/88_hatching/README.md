@@ -122,3 +122,21 @@ Windows x64 の Rust DLL をクロスビルドし、.NET 10 で Release ビル�
 ## 未確認
 
 After Effects 本体と YMM4 本体での表示・動作は未検証。
+
+<!-- speed:begin -->
+## 速度（書き直し前と後）
+
+1920×1080 の写真（`docs/images/original.jpg`）1 枚を BGRA8 で処理した時間（ms、中央値）。
+BGRA8 と内部形式の変換を含む DLL 呼び出し全体の時間で、Intel Xeon 2.3 GHz（Linux の仮想マシン）の 4 スレッドで計測。
+倍率は「旧 Rust ÷ 新 Rust」。出力は全パターンで旧版とバイト単位で同じ（BGRA8 と RGBA32F の計 7 入力で確認）。
+
+| パターン | 旧 Rust | Blood | 新 Rust | 倍率 |
+|---|--:|--:|--:|--:|
+| 既定値 | 153.63 | 30.58 | 14.56 | **10.55×** |
+| Mode=ColourPrint | 415.57 | 67.97 | 40.44 | **10.28×** |
+| Scale=0.25 | 324.97 | 65.02 | 26.00 | **12.50×** |
+| Scale=4 | 131.59 | 25.13 | 8.31 | **15.83×** |
+| Misregistration=8 | 148.21 | 28.66 | 14.28 | **10.38×** |
+| ColourPrint,Misregistration=8 | 408.87 | 63.92 | 40.87 | **10.00×** |
+| ColourPrint,Scale=4 | 363.50 | 49.49 | 23.74 | **15.31×** |
+<!-- speed:end -->

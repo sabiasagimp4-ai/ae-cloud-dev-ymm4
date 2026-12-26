@@ -34,12 +34,13 @@
 // Channel loops index several arrays at once.
 #![allow(clippy::needless_range_loop)]
 
+use ae_l0::l0::{smooth_planes_f32, Sample};
 use ae_l0::Schedule;
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 pub use ae_plugin_kit::geometry::Region;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{workers_for, DEFAULT_MIN_ELEMENTS};
+use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MIN_ELEMENTS};
 
 /// Largest lambda (per channel, after Lambda Scale).
 pub const MAX_LAMBDA: f32 = 1.0;
@@ -141,84 +142,114 @@ pub fn render_with_workers(
     let region = region.clipped(w, h);
     let lambdas: [f64; 3] = std::array::from_fn(|c| s.lambda(c));
     if region.is_empty() || lambdas.iter().all(|&l| l == 0.0) {
-        let mut out = input.crop(region);
-        for p in &mut out.pixels {
-            *p = p.map(finite_or_zero);
-        }
-        return out;
-    }
-
-    let schedule = Schedule::default();
-    let alphas: Vec<f64> = input.pixels.iter().map(|&p| alpha(p)).collect();
-    let opaque = alphas.iter().all(|&a| a == 1.0);
-    // Per channel: the smoothed premultiplied value and, unless the layer is
-    // opaque, alpha smoothed together with it (shared edges).
-    // The channels are independent solves: run them concurrently,
-    // splitting the workers (every solve is worker-count independent).
-    let active = lambdas.iter().filter(|&&l| l != 0.0).count().max(1);
-    let per = (workers / active).max(1);
-    let solve = |c: usize| -> Option<(Vec<f64>, Vec<f64>)> {
-        let lambda = lambdas[c];
-        if lambda == 0.0 {
-            return None;
-        }
-        let premul: Vec<f64> = input
-            .pixels
-            .iter()
-            .zip(&alphas)
-            .map(|(p, &a)| value(p[c]) * a)
-            .collect();
-        Some(if opaque {
-            (
-                ae_l0::smooth_with_workers(&premul, w, h, lambda, schedule, per),
-                Vec::new(),
-            )
-        } else {
-            let mut both =
-                ae_l0::smooth_planes_with_workers(&[&premul, &alphas], w, h, lambda, schedule, per);
-            let smoothed_alpha = both.pop().expect("two planes");
-            (both.pop().expect("two planes"), smoothed_alpha)
-        })
-    };
-    let planes: [Option<(Vec<f64>, Vec<f64>)>; 3] = if workers > 1 && active > 1 {
-        std::thread::scope(|scope| {
-            let solve = &solve;
-            let handles: Vec<_> = (0..3).map(|c| scope.spawn(move || solve(c))).collect();
-            let mut it = ae_plugin_kit::scoped::join_all(handles).into_iter();
-            std::array::from_fn(|_| it.next().unwrap())
-        })
-    } else {
-        std::array::from_fn(solve)
-    };
-
-    let mut out = Vec::with_capacity(region.width * region.height);
-    for oy in 0..region.height {
-        for ox in 0..region.width {
-            let i = region.input_index(w, ox, oy);
-            let p = input.pixels[i];
-            let a = alphas[i];
-            let mut q = [0.0f32; 4];
-            for c in 0..3 {
-                q[c] = match &planes[c] {
-                    None => finite_or_zero(p[c]),
-                    Some(_) if a <= TRANSPARENT_EPSILON as f64 => 0.0,
-                    Some((plane, smoothed_alpha)) => {
-                        let sa = if opaque { 1.0 } else { smoothed_alpha[i] };
-                        if sa > TRANSPARENT_EPSILON as f64 {
-                            finite_or_zero((plane[i] / sa) as f32)
-                        } else {
-                            // alpha smoothed away under a visible pixel:
-                            // keep its own value
-                            value(p[c]) as f32
-                        }
-                    }
-                };
+        let rows = |first: usize, out: &mut [[f32; 4]]| {
+            for (r, out) in out.chunks_exact_mut(region.width).enumerate() {
+                let at = region.input_index(w, 0, first + r);
+                for (q, p) in out.iter_mut().zip(&input.pixels[at..]) {
+                    *q = p.map(finite_or_zero);
+                }
             }
-            q[3] = finite_or_zero(p[3]);
-            out.push(q);
+        };
+        let len = region.width * region.height;
+        // SAFETY: `rows` writes every pixel and reads none.
+        let out = unsafe { new_rows(len, region.width.max(1), ROWS, workers, rows) };
+        return Image::new(region.width, region.height, out);
+    }
+
+    let opaque = input.pixels.iter().all(|&p| alpha(p) == 1.0);
+    // The channels are independent solves, one after the other, each on all
+    // workers.
+    let solve = |c: usize| -> Option<Smoothed> {
+        let lambda = lambdas[c];
+        (lambda != 0.0).then(|| {
+            if opaque {
+                let plane = plane_of(input, workers, |p| value(p[c]) as f32);
+                Smoothed::new(&[&plane], w, h, lambda, workers)
+            } else {
+                // f32 cannot hold the products.
+                let premul = plane_of(input, workers, |p| value(p[c]) * alpha(p));
+                let alphas = plane_of(input, workers, alpha);
+                Smoothed::new(&[&premul, &alphas], w, h, lambda, workers)
+            }
+        })
+    };
+    let planes: [Option<Smoothed>; 3] = std::array::from_fn(solve);
+
+    let rows = |first: usize, out: &mut [[f32; 4]]| {
+        for (r, out) in out.chunks_exact_mut(region.width).enumerate() {
+            let at = region.input_index(w, 0, first + r);
+            for (ox, q) in out.iter_mut().enumerate() {
+                let i = at + ox;
+                let p = input.pixels[i];
+                let transparent = alpha(p) <= TRANSPARENT_EPSILON as f64;
+                let channel = |c: usize| match &planes[c] {
+                    None => finite_or_zero(p[c]),
+                    Some(_) if transparent => 0.0,
+                    // alpha smoothed away under a visible pixel: keep its own
+                    // value
+                    Some(plane) => plane.straight(i).unwrap_or(value(p[c]) as f32),
+                };
+                *q = [channel(0), channel(1), channel(2), finite_or_zero(p[3])];
+            }
+        }
+    };
+    let len = region.width * region.height;
+    // SAFETY: `rows` writes every pixel and reads none.
+    let out = unsafe { new_rows(len, region.width, ROWS, workers, rows) };
+    Image::new(region.width, region.height, out)
+}
+
+/// Rows per parallel item of the per-pixel passes.
+const ROWS: usize = 16;
+
+/// `f` of every pixel of the image.
+fn plane_of<T: Copy + Send>(
+    input: &Image,
+    workers: usize,
+    f: impl Fn([f32; 4]) -> T + Sync,
+) -> Vec<T> {
+    let w = input.width;
+    let rows = |first: usize, out: &mut [T]| {
+        let from = &input.pixels[first * w..first * w + out.len()];
+        for (out, &p) in out.iter_mut().zip(from) {
+            *out = f(p);
+        }
+    };
+    // SAFETY: `rows` writes every element (floats) and reads none.
+    unsafe { new_rows(input.pixels.len(), w, ROWS, workers, rows) }
+}
+
+/// The smoothed premultiplied channel and, unless the layer is opaque, alpha
+/// smoothed together with it (shared edges).
+struct Smoothed {
+    premul: Vec<f32>,
+    alpha: Option<Vec<f32>>,
+}
+
+impl Smoothed {
+    fn new<P: Sample>(planes: &[&[P]], w: usize, h: usize, lambda: f64, workers: usize) -> Self {
+        let schedule = Schedule::default();
+        let mut planes = smooth_planes_f32(planes, w, h, lambda, schedule, workers)
+            .expect("Settings::lambda keeps the schedule running")
+            .into_iter();
+        Self {
+            premul: planes.next().expect("the channel"),
+            alpha: planes.next(),
         }
     }
-    Image::new(region.width, region.height, out)
+
+    /// The straight value of pixel `i`, unless its alpha was smoothed away.
+    #[inline]
+    fn straight(&self, i: usize) -> Option<f32> {
+        match &self.alpha {
+            None => Some(finite_or_zero(self.premul[i])),
+            Some(alpha) => {
+                let a = f64::from(alpha[i]);
+                (a > TRANSPARENT_EPSILON as f64)
+                    .then(|| finite_or_zero((f64::from(self.premul[i]) / a) as f32))
+            }
+        }
+    }
 }
 
 /// BT.709 luma of a straight pixel (used by the preview and the tests).

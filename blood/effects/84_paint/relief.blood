@@ -1,0 +1,142 @@
+namespace paint
+
+// Paint Texture: the heights that a stroke leaves, and the light on them.
+
+const RAMP: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+/// A stroke of radius `r` along the points into the rows of heights from
+/// `first` on. The brush has a nested profile (widest = faintest) and a disc
+/// at both ends, modulated by the noise brought from `span` to 0.8..1.2; the
+/// new height is profile * scale + 0.45 * the one below. `near`, all infinite
+/// before and after, and `level` have room for a row and a vector.
+@export("fx_strike") @overflow(wrap) pub fn strike(points: [f64], r: f64, w: u64, first: u64, mut rows: [f32], noise: [f32], span: [f32], mut near: [f32], mut level: [f32]) -> i32 {
+    let ramp = std.simd.f32x8.load_slice(RAMP, 0)
+    let inf: f32 = 1.0 / 0.0
+    let segments = points.len() / 2 - 1
+    let reach = r + 1.0
+    let scale = f8((0.55 + 0.05 * r).to_f32())
+    let end_r = r * 0.95
+    let halves: [f64; 4] = [half_of(2.0 * r), half_of(1.45 * r), half_of(0.95 * r), half_of(0.45 * r)]
+    let values: [f32; 4] = [80.0 / 255.0, 140.0 / 255.0, 195.0 / 255.0, 255.0 / 255.0]
+    // Squared distances. Single precision tells on which side of a brush edge
+    // nearly every pixel is; the few in doubt are measured again.
+    let edges: [f32; 4] = [0.0; 4]
+    for e in 0..4 { edges[e] = (halves[e] * halves[e]).to_f32() }
+    let doubt = 0.001 * (reach * reach).to_f32()
+    for row in 0..rows.len() / w {
+        let y = first + row
+        let py = y.to_f64()
+        let (lo, hi) = (w, 0u64)
+        for s in 0..segments {
+            let (ax, ay, bx, by) = (points[2 * s], points[2 * s + 1], points[2 * s + 2], points[2 * s + 3])
+            if py < min(ay, by) - reach || py > max(ay, by) + reach { continue }
+            let x0 = max(min(ax, bx) - reach, 0.0).to_u64()
+            let x1 = std.num.min(max(max(ax, bx) + reach, 0.0).to_u64() + 1, w)
+            if x0 >= x1 { continue }
+            lo = std.num.min(lo, x0)
+            hi = std.num.max(hi, x1)
+            // Relative to a, so that nothing large is squared.
+            let (dx, dy) = ((bx - ax).to_f32(), (by - ay).to_f32())
+            let (ox, oy) = ((x0.to_f64() - ax).to_f32(), (py - ay).to_f32())
+            let len2 = dx * dx + dy * dy
+            let inv: f32 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+            let (dxv, dyv, oyv, across) = (f8(dx), f8(dy), f8(oy), f8(oy * dy))
+            for g in 0..(x1 - x0 + 7) / 8 {
+                let at = x0 + 8 * g
+                let k = f8((8 * g).to_f32()) + ramp
+                let qx = f8(ox) + k
+                let t = unit((qx * dxv + across) * f8(inv))
+                let (ex, ey) = (qx - t * dxv, oyv - t * dyv)
+                // Beyond the segment's columns nothing may change.
+                let d = std.simd.f32x8.select(k < f8((x1 - x0).to_f32()), ex * ex + ey * ey, f8(inf))
+                let old = load(near, at)
+                std.simd.f32x8.select(d < old, d, old).store_slice(mut near, at)
+            }
+        }
+        if lo >= hi { continue }
+        let groups = (hi - lo + 7) / 8
+        for g in 0..groups {
+            let d = load(near, lo + 8 * g)
+            let (v, close) = (f8(0.0), f8(0.0) > f8(0.0))
+            for e in 0..4 {
+                close = close | ((d - f8(edges[e])).abs() < f8(doubt))
+                v = std.simd.f32x8.select(d <= f8(edges[e]), f8(values[e]), v)
+            }
+            v.store_slice(mut level, lo + 8 * g)
+            let bits = close.bitmask()
+            while bits != 0 {
+                let x = lo + 8 * g + bits.trailing_zeros().to_u64()
+                bits = bits & (bits - 1)
+                let d = 1.0 / 0.0
+                for s in 0..segments {
+                    let q = points[(2 * s)..(2 * s + 4)]
+                    d = min(d, dist2(x.to_f64(), py, q[0], q[1], q[2], q[3]))
+                }
+                let d = d.sqrt()
+                let v: f32 = 0.0
+                for e in 0..4 { if d <= halves[e] { v = values[e] } }
+                level[x] = v
+            }
+        }
+        for g in 0..groups { f8(inf).store_slice(mut near, lo + 8 * g) }
+        for e in 0..2 {
+            let at = 2 * e * segments
+            let (ex, dy) = (points[at], py - points[at + 1])
+            let left = end_r * end_r - dy * dy
+            if left < 0.0 { continue }
+            // The columns that can be inside, and one more on both sides.
+            let half = left.sqrt() + 2.0
+            let a = std.num.max(std.num.min(max(ex - half, 0.0).to_u64(), hi), lo)
+            let b = std.num.min(max(ex + half, 0.0).to_u64(), hi)
+            for x in a..b {
+                let dx = x.to_f64() - ex
+                if dx * dx + dy * dy <= end_r * end_r { level[x] = values[2] }
+            }
+        }
+        let range = span[1] - span[0] + 1.0e-9
+        let line = row * w
+        let x = lo
+        while x + 8 <= hi {
+            let g = f8(0.8) + f8(0.4) * (load(noise, y * w + x) - f8(span[0])) / f8(range)
+            let prof = load(level, x) * g
+            let old = load(rows, line + x)
+            std.simd.f32x8.select(prof > f8(0.01), prof * scale + f8(0.45) * old, old).store_slice(mut rows, line + x)
+            x += 8
+        }
+        while x < hi {
+            let prof = level[x] * (0.8 + 0.4 * (noise[y * w + x] - span[0]) / range)
+            if prof > 0.01 { rows[line + x] = prof * (0.55 + 0.05 * r).to_f32() + 0.45 * rows[line + x] }
+            x += 1
+        }
+    }
+    0
+}
+
+/// Half of a brush's width, a whole number.
+@inline(always) fn half_of(width: f64) -> f64 { max(floor(width), 1.0) / 2.0 }
+
+/// The colours of a row's pixels from the second one on (a multiple of 8),
+/// lit by a fixed light. `at`: the first of them; `light`: strength, ambient,
+/// diffuse, specular; `dirs`: towards the light, and halfway to the viewer.
+@export("fx_shade") @overflow(wrap) pub fn shade(colour: [u32], heights: [f32], w: u64, at: u64, light: [f32], dirs: [f32], mut out: [f32]) -> i32 {
+    let (half, strength, one) = (f8(0.5), f8(light[0]), f8(1.0))
+    for g in 0..out.len() / 24 {
+        let i = at + 8 * g
+        let gx = (load(heights, i + 1) - load(heights, i - 1)) * half
+        let gy = (load(heights, i + w) - load(heights, i - w)) * half
+        let (nx, ny) = (gx.neg() * strength, gy.neg() * strength)
+        let nl = (nx * nx + ny * ny + one).sqrt()
+        let (nx, ny, nz) = (nx / nl, ny / nl, one / nl)
+        let diff = unit(nx * f8(dirs[0]) + ny * f8(dirs[1]) + nz * f8(dirs[2]))
+        let ndh = unit(nx * f8(dirs[3]) + ny * f8(dirs[4]) + nz * f8(dirs[5]))
+        let p2 = ndh * ndh
+        let p4 = p2 * p2
+        let p8 = p4 * p4
+        let p16 = p8 * p8
+        let gloss = f8(light[3]) * (p16 * p8 * p2)
+        let shade = f8(light[1]) + f8(light[2]) * diff
+        let c = std.simd.u32x8.load_slice(colour, i)
+        together(unit(part(c, 0) * shade + gloss), unit(part(c, 1) * shade + gloss), unit(part(c, 2) * shade + gloss), mut out, 24 * g)
+    }
+    0
+}

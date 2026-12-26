@@ -1,0 +1,470 @@
+namespace voronize
+
+// The nearest site and the nearest cell edge for boxes of pixels, and the
+// places where neighbouring pixels differ (for Corner Smooth).
+
+const NONE: f32 = 1e30
+// Farther away than any site, but still good for products.
+const FAR: f32 = 1e9
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+@inline(always) fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(m, a, b)
+}
+@inline(always) fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// The larger distance of the sites `s` to `a..=b`.
+@inline(always) fn far(s: simd<f32, 8>, a: f32, b: f32) -> simd<f32, 8> {
+    (s - s8(a)).abs().max((s - s8(b)).abs())
+}
+
+/// The distance of the sites `s` to `a..=b`, 0 inside.
+@inline(always) fn gap(s: simd<f32, 8>, a: f32, b: f32) -> simd<f32, 8> {
+    (s8(a) - s).max(s - s8(b)).max(s8(0.0))
+}
+
+/// Rounded down; for values far below 2^23.
+@inline(always) fn floor(v: f32) -> i32 {
+    let t = v.to_i32()
+    if t.to_f32() > v { t - 1 } else { t }
+}
+
+/// Bins `from..=to` as a place in the grid: the first one and the end.
+@inline(always) fn start(from: i32, first: i32) -> u64 { std.num.max(from - first, 0).to_u64() }
+@inline(always) fn end(to: i32, first: i32, n: u64) -> u64 {
+    std.num.min(std.num.max(to - first + 1, 0).to_u64(), n)
+}
+
+/// Pixels with their nearest sites: at (px, py), the site (mx, my) from
+/// there, at (nx, ny).
+struct Place {
+    px: simd<f32, 8>
+    py: simd<f32, 8>
+    mx: simd<f32, 8>
+    my: simd<f32, 8>
+    nx: simd<f32, 8>
+    ny: simd<f32, 8>
+    cx: simd<f32, 8>
+    cy: simd<f32, 8>
+}
+
+/// Of the edge between the nearest site and the one at (x, y): the distance,
+/// still to be divided by a length, and that length squared.
+@inline(always) fn edge(metric: bool, p: Place, x: f32, y: f32) -> (simd<f32, 8>, simd<f32, 8>) {
+    let half = s8(0.5)
+    if metric {
+        let vx = s8(x) - p.nx
+        let vy = s8(y) - p.ny
+        let over = vx * (p.px - half * (p.nx + s8(x))) + vy * (p.py - half * (p.ny + s8(y)))
+        let qx = vx / p.cx
+        let qy = vy / p.cy
+        (over.abs(), qx * qx + qy * qy)
+    } else {
+        let rx = s8(x) - p.px
+        let ry = s8(y) - p.py
+        let ex = rx - p.mx
+        let ey = ry - p.my
+        ((p.mx + rx) * half * ex + (p.my + ry) * half * ey, ex * ex + ey * ey)
+    }
+}
+
+/// The sites m and k = eight of the list, and a box from (x0, y0) of the size
+/// (w, h): how far all of the box is on m's side of the edge between the two.
+/// Both `edge` values, the distance as its smallest one in the box, and the
+/// squared distance of the sites in search units.
+@inline(always) fn bound(
+    metric: bool, mx: f32, my: f32, kx: simd<f32, 8>, ky: simd<f32, 8>, x0: f32, y0: f32, w: f32, h: f32, ix: f32, iy: f32,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let half = s8(0.5)
+    let zero = s8(0.0)
+    let ex = kx - s8(mx)
+    let ey = ky - s8(my)
+    let ox = ex * (half * (kx - s8(x0) + s8(mx - x0))) - (ex * s8(w)).max(zero)
+    let oy = ey * (half * (ky - s8(y0) + s8(my - y0))) - (ey * s8(h)).max(zero)
+    let apart = ex * ex + ey * ey
+    if metric {
+        let qx = ex * s8(ix)
+        let qy = ey * s8(iy)
+        (ox + oy, qx * qx + qy * qy, apart)
+    } else {
+        (ox + oy, apart, apart)
+    }
+}
+
+/// Searches for a strip of whole rows, eight pixels wide boxes at a time.
+///
+/// The sites (`sx`, `sy`, infinite: none) lie in a grid of `dims` = first
+/// column, first row, columns, rows, bins per block side, row stride; `close`
+/// marks those almost on another one. `nums` = bin size, cell width and height
+/// (0 unless normalized), up to which distance in pixels an edge matters.
+/// Columns and rows of the strip have a coordinate, a bin and a block number.
+///
+/// Per box `status`: 0 searched, 1 all pixels have the site of the first one and
+/// no edge matters (only if `flat`; nothing else is written), 2 left to the
+/// caller. Per pixel the nearest site, the one across the nearest edge, the
+/// distance to it, the squared distance to the site; per box and row a bit for
+/// each pixel with an edge nearer than the limit.
+@export("fx_search_strip") @overflow(wrap) pub fn search_strip(
+    sx: [f32], sy: [f32], close: [u8], dims: [i32], nums: [f32], flat: u32,
+    cx: [f32], cbin: [i32], cblock: [f32], cy: [f32], rbin: [i32], rblock: [f32],
+    mut all_x: [f32], mut all_y: [f32], mut all_bx: [f32], mut all_by: [f32], mut all_id: [u32], mut near_id: [u32], mut edge_id: [u32],
+    mut site: [u32], mut other: [u32], mut border: [f32], mut near2: [f32], mut edges: [u8], mut status: [u8],
+) -> i32 {
+    let n = status.len() * 8
+    let tall = cy.len()
+    if nums[1] > 0.0 {
+        for b in 0..status.len() {
+            status[b] = one_box(true, b, n, tall, sx, sy, close, dims, nums, flat, cx, cbin, cblock, cy, rbin, rblock, mut all_x, mut all_y, mut all_bx, mut all_by, mut all_id, mut near_id, mut edge_id, mut site, mut other, mut border, mut near2, mut edges)
+        }
+    } else {
+        for b in 0..status.len() {
+            status[b] = one_box(false, b, n, tall, sx, sy, close, dims, nums, flat, cx, cbin, cblock, cy, rbin, rblock, mut all_x, mut all_y, mut all_bx, mut all_by, mut all_id, mut near_id, mut edge_id, mut site, mut other, mut border, mut near2, mut edges)
+        }
+    }
+    0
+}
+
+@inline(always) @overflow(wrap) fn one_box(
+    metric: bool, b: u64, n: u64, tall: u64,
+    sx: [f32], sy: [f32], close: [u8], dims: [i32], nums: [f32], flat: u32,
+    cx: [f32], cbin: [i32], cblock: [f32], cy: [f32], rbin: [i32], rblock: [f32],
+    mut all_x: [f32], mut all_y: [f32], mut all_bx: [f32], mut all_by: [f32], mut all_id: [u32], mut near_id: [u32], mut edge_id: [u32],
+    mut site: [u32], mut other: [u32], mut border: [f32], mut near2: [f32], mut edges: [u8],
+) -> u8 {
+    let first_x = dims[0]
+    let first_y = dims[1]
+    let cols = dims[2].to_u64()
+    let rows = dims[3].to_u64()
+    let block = dims[4]
+    let k = block.to_u64()
+    let stride = dims[5].to_u64()
+    let bin = nums[0]
+    let limit = nums[3]
+    let x = 8 * b
+    let x0 = cx[x]
+    let x1 = cx[x + 7]
+    let y0 = cy[0]
+    let y1 = cy[tall - 1]
+    // A site that has all of the box within the smallest radius: the nearest
+    // site of any pixel is not farther than that.
+    let grow: i32 = 1
+    let radius2 = std.f32.INFINITY
+    while true {
+        let c0 = start(cbin[x] - grow, first_x)
+        let c1 = end(cbin[x + 7] + grow, first_x, cols)
+        let r0 = start(rbin[0] - grow, first_y)
+        let r1 = end(rbin[tall - 1] + grow, first_y, rows)
+        let least = s8(std.f32.INFINITY)
+        for r in r0..r1 {
+            let c = c0
+            while c < c1 {
+                let dx = far(load(sx, r * stride + c), x0, x1)
+                let dy = far(load(sy, r * stride + c), y0, y1)
+                least = least.min(dx * dx + dy * dy)
+                c += 8
+            }
+        }
+        let l = least.to_array()
+        for i in 0..8 { radius2 = lo(radius2, l[i]) }
+        if radius2 < std.f32.INFINITY { break }
+        if c0 == 0 && c1 == cols && r0 == 0 && r1 == rows { return 2 }
+        grow = 2 * grow
+    }
+    // An edge with a site at distance R is at least (R - radius) / 2 away
+    // (times the smaller side of a cell). The margins cover the rounding.
+    let radius = radius2.sqrt()
+    let reach = radius * 1.0001
+    if limit > 0.0 {
+        let small: f32 = if metric { lo(nums[1], nums[2]) } else { 1.0 }
+        let size = hi(x0.abs(), x1.abs()) + hi(y0.abs(), y1.abs())
+        reach = reach + 2.0 * (limit * 1.05 + 0.05) / small + 0.02 * bin + size * 1e-6
+    }
+    let reach_to = s8(reach * reach)
+    // Pixels see the 5x5 blocks around their own. The columns start with a block.
+    let bx0 = cblock[x].to_i32()
+    let bx1 = cblock[x + 7].to_i32()
+    let by0 = rblock[0].to_i32()
+    let by1 = rblock[tall - 1].to_i32()
+    let c0 = start(std.num.max(floor((x0 - reach) / bin - 0.02), (bx0 - 2) * block), first_x) / k * k
+    let c1 = end(std.num.min(floor((x1 + reach) / bin + 0.02), (bx1 + 3) * block - 1), first_x, cols)
+    let r0 = start(std.num.max(floor((y0 - reach) / bin - 0.02), (by0 - 2) * block), first_y)
+    let r1 = end(std.num.min(floor((y1 + reach) / bin + 0.02), (by1 + 3) * block - 1), first_y, rows)
+    if c1 <= c0 || r1 <= r0 || c1 - c0 > 56 { return 2 }
+    // Room for a whole eight past the last one.
+    let cap = near_id.len() - 8
+    let count: u64 = 0
+    let touching: u8 = 0
+    let first_bx = first_x / block
+    let first_by = first_y / block
+    let least_bx: i32 = 0x7fffffff
+    let most_bx: i32 = -0x7fffffff
+    let least_by: i32 = 0x7fffffff
+    let most_by: i32 = -0x7fffffff
+    // Row by row which sites are within reach, then block by block, the bins of
+    // each by rows: the order in which ties are decided.
+    let r = r0
+    while r < r1 {
+        let q = r / k
+        let r2 = std.num.min((q + 1) * k, r1)
+        let hits: [u64; 4] = [0; 4]
+        let any: u64 = 0
+        for i in r..r2 {
+            let h: u64 = 0
+            let c = c0
+            while c < c1 {
+                let dx = gap(load(sx, i * stride + c), x0, x1)
+                let dy = gap(load(sy, i * stride + c), y0, y1)
+                let d2 = dx * dx + dy * dy
+                h = h | ((d2 <= reach_to).bitmask().to_u64() << (c - c0))
+                c += 8
+            }
+            h = h & ((1u64 << (c1 - c0)) - 1)
+            hits[(i - r) & 3] = h
+            any = any | h
+        }
+        if any != 0 {
+            let by = first_by + q.to_i32()
+            least_by = std.num.min(least_by, by)
+            most_by = std.num.max(most_by, by)
+        }
+        while any != 0 {
+            let at = any.trailing_zeros() / k * k
+            let mask = ((1u64 << k) - 1) << at
+            any = any & ~mask
+            let bx = first_bx + ((c0 + at) / k).to_i32()
+            least_bx = std.num.min(least_bx, bx)
+            most_bx = std.num.max(most_bx, bx)
+            for i in r..r2 {
+                let h = hits[(i - r) & 3] & mask
+                while h != 0 {
+                    let c = h.trailing_zeros()
+                    h = h & (h - 1)
+                    if count >= cap { return 2 }
+                    let id = i * stride + c0 + c
+                    touching = touching | close[id]
+                    all_x[count] = sx[id]
+                    all_y[count] = sy[id]
+                    all_bx[count] = bx.to_f32()
+                    all_by[count] = (first_by + q.to_i32()).to_f32()
+                    all_id[count] = id.to_u32()
+                    count += 1
+                }
+            }
+        }
+        r = r2
+    }
+    if touching != 0 || count == 0 { return 2 }
+    for i in count..count + 8 {
+        all_x[i] = FAR
+        all_y[i] = FAR
+    }
+    // The site with the smallest farthest pixel, and those it does not beat
+    // for all of the box: these can be nearest.
+    let w = x1 - x0
+    let h = y1 - y0
+    let ix: f32 = if metric { 1.0 / nums[1] } else { 1.0 }
+    let iy: f32 = if metric { 1.0 / nums[2] } else { 1.0 }
+    let m: u64 = 0
+    let least = std.f32.INFINITY
+    let i: u64 = 0
+    while i < count {
+        let dx = far(load(all_x, i), x0, x1)
+        let dy = far(load(all_y, i), y0, y1)
+        let d = dx * dx + dy * dy
+        if (d < s8(least)).any() {
+            let l = d.to_array()
+            for e in 0..8 {
+                if l[e] < least {
+                    least = l[e]
+                    m = i + e
+                }
+            }
+        }
+        i += 8
+    }
+    let near_count: u64 = 0
+    i = 0
+    while i < count {
+        let (over, len2, apart) = bound(metric, all_x[m], all_y[m], load(all_x, i), load(all_y, i), x0, y0, w, h, ix, iy)
+        let maybe = !(over > s8(1e-4 * least) + s8(1e-5) * apart)
+        let bits = maybe.bitmask().to_u64()
+        while bits != 0 {
+            near_id[near_count] = (i + bits.trailing_zeros()).to_u32()
+            near_count += 1
+            bits = bits & (bits - 1)
+        }
+        i += 8
+    }
+    if near_count == 0 { return 2 }
+    // The sites whose edge with one of those comes nearer than the limit.
+    let edge_count: u64 = 0
+    if limit > 0.0 {
+        let to = limit * 1.01 + 0.01
+        let room = s8(to * to)
+        i = 0
+        while i < count {
+            let maybe = s8(0.0) > s8(0.0)
+            for j in 0..near_count {
+                let q = near_id[j].to_u64()
+                let (over, len2, apart) = bound(metric, all_x[q], all_y[q], load(all_x, i), load(all_y, i), x0, y0, w, h, ix, iy)
+                maybe = maybe | (!((over >= s8(0.0)) & (over * over >= room * len2)) & (apart > s8(0.0)))
+            }
+            let bits = maybe.bitmask().to_u64()
+            while bits != 0 {
+                edge_id[edge_count] = (i + bits.trailing_zeros()).to_u32()
+                edge_count += 1
+                bits = bits & (bits - 1)
+            }
+            i += 8
+        }
+    }
+    if near_count == 1 && edge_count == 0 && flat != 0 {
+        site[x] = all_id[near_id[0].to_u64()]
+        return 1
+    }
+    let partly = bx1 - least_bx > 2 || most_bx - bx0 > 2 || by1 - least_by > 2 || most_by - by0 > 2
+    let lx = all_x[0..count]
+    let ly = all_y[0..count]
+    let lbx = all_bx[0..count]
+    let lby = all_by[0..count]
+    let li = all_id[0..count]
+    let ln = near_id[0..near_count]
+    let le = edge_id[0..edge_count]
+    let px = load(cx, x)
+    let blocks = load(cblock, x)
+    let zero = s8(0.0)
+    let room = s8(limit * limit * 1.001)
+    for y in 0..tall {
+        let to = y * n + x
+        let py = cy[y]
+        let best = s8(NONE)
+        let own = zero
+        let mx = zero
+        let my = zero
+        let nx = zero
+        let ny = zero
+        for j in 0..near_count {
+            let i = ln[j].to_u64()
+            let dx = s8(lx[i]) - px
+            let dy = ly[i] - py
+            let d = dx * dx + s8(dy * dy)
+            let less = d < best
+            best = pick(less, d, best)
+            own = pick(less, s8(ln[j].to_f32()), own)
+            mx = pick(less, dx, mx)
+            my = pick(less, s8(dy), my)
+            if metric {
+                nx = pick(less, s8(lx[i]), nx)
+                ny = pick(less, s8(ly[i]), ny)
+            }
+        }
+        best.store_slice(mut near2, to)
+        let o = own.to_array()
+        for i in 0..8 { site[to + i] = li[o[i].to_u64()] }
+        edges[y * n / 8 + b] = 0
+        if edge_count == 0 { continue }
+        let p = Place { px: px, py: s8(py), mx: mx, my: my, nx: nx, ny: ny, cx: s8(nums[1]), cy: s8(nums[2]) }
+        // Is any edge closer than the limit? Without roots and divisions, and
+        // with more room than their rounding needs.
+        let clear = zero <= zero
+        for j in 0..edge_count {
+            let i = le[j].to_u64()
+            let (over, len2) = edge(metric, p, lx[i], ly[i])
+            clear = clear & (over >= zero) & (len2 * room <= over * over)
+        }
+        if clear.all() { continue }
+        let least = s8(NONE)
+        let across = own
+        for j in 0..edge_count {
+            let i = le[j].to_u64()
+            if partly && (lby[i] - rblock[y]).abs() > 2.0 { continue }
+            let (over, len2) = edge(metric, p, lx[i], ly[i])
+            let id = s8(i.to_f32())
+            let d = over / len2.sqrt()
+            let skip = if metric { len2 == zero } else { len2 < s8(1e-8) }
+            let less = (d < least) & !(id == own) & !skip
+            if partly { less = less & ((s8(lbx[i]) - blocks).abs() <= s8(2.0)) }
+            least = pick(less, d, least)
+            across = pick(less, id, across)
+        }
+        least.store_slice(mut border, to)
+        let a = across.to_array()
+        for i in 0..8 { other[to + i] = li[a[i].to_u64()] }
+        edges[y * n / 8 + b] = (least < s8(limit)).bitmask().to_u8()
+    }
+    0
+}
+
+/// Two pixels of four values that differ by more than Corner Smooth allows.
+@inline(always) fn differ(a: [f32], p: u64, b: [f32], q: u64) -> bool {
+    let d = (a[p] - b[q]).abs() + (a[p + 1] - b[q + 1]).abs() + (a[p + 2] - b[q + 2]).abs() + (a[p + 3] - b[q + 3]).abs()
+    d > 0.04
+}
+
+@inline(always) fn differ8(a: [f32], p: u64, b: [f32], q: u64) -> u32 {
+    let x = a[p..p + 32]
+    let y = b[q..q + 32]
+    let d0 = (load(x, 0) - load(y, 0)).abs().to_array()
+    let d1 = (load(x, 8) - load(y, 8)).abs().to_array()
+    let d2 = (load(x, 16) - load(y, 16)).abs().to_array()
+    let d3 = (load(x, 24) - load(y, 24)).abs().to_array()
+    let r = std.simd.f32x8.from_array([d0[0], d0[4], d1[0], d1[4], d2[0], d2[4], d3[0], d3[4]])
+    let g = std.simd.f32x8.from_array([d0[1], d0[5], d1[1], d1[5], d2[1], d2[5], d3[1], d3[5]])
+    let v = std.simd.f32x8.from_array([d0[2], d0[6], d1[2], d1[6], d2[2], d2[6], d3[2], d3[6]])
+    let w = std.simd.f32x8.from_array([d0[3], d0[7], d1[3], d1[7], d2[3], d2[7], d3[3], d3[7]])
+    (r + g + v + w > s8(0.04)).bitmask()
+}
+
+/// Per pixel of the row at `at` (of `out.len()` pixels, in pixels): 1 if it
+/// differs from the next one in memory, + 2 if from the one below. On the first
+/// pixel + 4 if not all of the row is opaque.
+@export("fx_steps_row") pub fn steps_row(px: [f32], at: u64, mut out: [u8]) -> i32 {
+    let w = out.len()
+    let row = px[4 * at..]
+    let last = row.len() < 8 * w
+    let one = s8(1.0)
+    let opaque = one == one
+    let x: u64 = 0
+    while x + 9 <= w {
+        let right = differ8(row, 4 * x, row, 4 * x + 4)
+        let down: u32 = if last { 0 } else { differ8(row, 4 * x, row, 4 * (x + w)) }
+        for i in 0..4 { opaque = opaque & (load(row, 4 * x + 8 * i) == one) }
+        for i in 0..8 {
+            let s = i.to_u32()
+            out[x + i] = (((right >> s) & 1) | (((down >> s) & 1) << 1)).to_u8()
+        }
+        x += 8
+    }
+    let clear = opaque.bitmask() & 0x88 != 0x88
+    while x < w {
+        let flags: u8 = 0
+        if row[4 * x + 3] != 1.0 { clear = true }
+        if 4 * x + 8 <= row.len() && differ(row, 4 * x, row, 4 * x + 4) { flags = 1 }
+        if !last && differ(row, 4 * x, row, 4 * (x + w)) { flags = flags | 2 }
+        out[x] = flags
+        x += 1
+    }
+    if clear { out[0] = out[0] | 4 }
+    0
+}
+
+/// The corners of a row, from the flags of `fx_steps_row` for it and for the
+/// one above: 1 where a pixel differs from the one to its right and either from
+/// the one above or from the one below, but not from the one to its left.
+/// Returns how many there are; the row's ends are none.
+@export("fx_corners_row") pub fn corners_row(own: [u8], up: [u8], mut out: [u8]) -> i32 {
+    let w = out.len()
+    let a = own[0..w]
+    let u = up[0..w]
+    let found: u32 = 0
+    out[0] = 0
+    out[w - 1] = 0
+    for x in 1..w - 1 {
+        let c = a[x] & ~a[x - 1] & ((a[x] ^ u[x]) >> 1) & 1
+        out[x] = c
+        found += c.to_u32()
+    }
+    found.to_i32()
+}

@@ -55,6 +55,5 @@ pub mod simd;
 pub mod sobel;
 pub mod world;
 
-
 pub use cleanup::{with_checkouts, with_render_cleanup, CheckinHost, CheckoutTracker};
 pub use world::{checked_world_access, Depth, WorldAccessError, WorldLayout};

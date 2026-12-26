@@ -51,7 +51,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use ae_plugin_kit::host_pixels::{decode_bgra8, decode_rgba32f, encode_bgra8, encode_rgba32f};
-use effect::Settings;
+use effect::{Settings, Source};
 
 /// ABI version returned by [`onmk_abi_version`]. Bump on any breaking
 /// change to the exported signatures or the format/status constants.
@@ -269,6 +269,15 @@ unsafe fn process_inner(
     };
     let in_len = in_stride * (h - 1) + row_bytes;
     let out_len = out_stride * (h - 1) + row_bytes;
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    let apart = from + in_len <= to || to + out_len <= from;
+    let in_place = from == to && in_stride == out_stride;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && (apart || in_place) {
+        let settings = settings_from(params, params_len);
+        // SAFETY: as the caller guarantees; the frames are apart or the same.
+        unsafe { render_bgra8(settings, in_ptr, in_stride, out_ptr, out_stride, w, h) };
+        return ONMK_OK;
+    }
     // SAFETY: lengths and strides validated above; the caller
     // guarantees the buffers are at least this large (see the ABI
     // contract).
@@ -298,6 +307,42 @@ unsafe fn process_inner(
         }
     }
     ONMK_OK
+}
+
+/// A BGRA8 frame without float images around the effect: the rows are
+/// converted where they are needed.
+///
+/// # Safety
+/// The buffers must hold `h` rows of `w * 4` bytes at their strides, be
+/// readable and writable, and either not overlap or be the same.
+unsafe fn render_bgra8(
+    settings: Settings,
+    in_ptr: *const u8,
+    in_stride: usize,
+    out_ptr: *mut u8,
+    out_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    let workers = effect::default_workers(w, h);
+    // The addresses, for the worker threads.
+    let (from, to) = (in_ptr as usize, out_ptr as usize);
+    // SAFETY: inside the buffer, which nobody writes to until `draw` is done.
+    let row =
+        |y: usize| unsafe { slice::from_raw_parts((from as *const u8).add(y * in_stride), w * 4) };
+    let drawing = effect::draw(settings, Source::Bytes(&row), w, h, workers);
+    ae_plugin_kit::parallel::for_each_row_range(h, workers, |rows| {
+        for y in rows {
+            // SAFETY: rows of the buffers; the output row belongs to this
+            // thread, and it is the input row itself or apart from the input.
+            let row = unsafe {
+                let row = (to as *mut u8).add(y * out_stride);
+                std::ptr::copy((from as *const u8).add(y * in_stride), row, w * 4);
+                slice::from_raw_parts_mut(row, w * 4)
+            };
+            drawing.paint_row_bgra8(y, row);
+        }
+    });
 }
 
 #[cfg(test)]

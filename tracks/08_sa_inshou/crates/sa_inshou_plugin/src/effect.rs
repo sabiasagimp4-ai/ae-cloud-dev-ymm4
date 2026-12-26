@@ -53,14 +53,27 @@
 // `!(x > y)` is deliberate (NaN goes to the safe branch).
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 
-use ae_detmath::{mix64, sin_cos, to_radians, unit, Lattice1};
+use ae_detmath::{mix64, sin_cos, to_radians, unit};
 use ae_kuwahara::kuwahara::blend;
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 pub use ae_plugin_kit::geometry::{Downsample, Region};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{for_each_row_chunk, par_map, workers_for};
+use ae_plugin_kit::parallel::{par_map, workers_for};
 use ae_plugin_kit::pixels::Rgba;
+use std::cell::RefCell;
+
+// This file is also compiled by path into the preview and the FFI.
+#[cfg(target_arch = "x86_64")]
+#[path = "strokes.rs"]
+mod strokes;
+#[path = "sums.rs"]
+mod sums;
+#[path = "tiles.rs"]
+mod tiles;
+
+use sums::{fix, Sum, Sums, ALPHA, GRADIENT, LUMA2, LUMA2_ONE, ONE, TENSOR, TENSOR_ONE};
+use tiles::{Tile, TILE};
 
 pub const MIN_SIZE: f32 = 2.0;
 pub const MAX_SIZE: f32 = 200.0;
@@ -312,11 +325,14 @@ fn cell_hash(seed: u64, layer: usize, i: i64, j: i64) -> u64 {
 /// One brush stroke (positions in full-resolution layer pixels).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stroke {
-    /// Stacking key: layer, then a hash; the cell and index break ties.
+    /// Stacking key: layer, then a hash; the cell (row first) and index break
+    /// ties.
     pub layer: u8,
     pub order: u32,
     pub cell: (i64, i64),
     pub index: u8,
+    /// First and last column and row it can touch (rendered layer pixels).
+    pub area: [i32; 4],
     pub cx: f64,
     pub cy: f64,
     /// Unit direction along the stroke (image axes, y down).
@@ -329,134 +345,46 @@ pub struct Stroke {
     /// Premultiplied colour sampled for the stroke (before the split): where
     /// the picture under the stroke is far from it, the stroke stops.
     pub sampled: Rgba,
+    /// Strength of the texture.
+    pub texture: f64,
     /// Texture seed (bristle streaks and edge wobble).
     pub grain: u64,
 }
 
-impl Stroke {
-    fn key(&self) -> (u8, u32, i64, i64, u8) {
-        (self.layer, self.order, self.cell.1, self.cell.0, self.index)
-    }
-}
-
-/// The input as the painter sees it: premultiplied pixels, luma gradients,
+/// The input as the painter sees it: premultiplied pixels, sums over windows,
 /// and where the buffer sits in layer coordinates (rendered pixels).
-/// Fixed-point unit of the summed-area table.
-const SAT_ONE: f64 = 65536.0;
-/// Fixed-point units of the gradient products (gradients clamped to
-/// +-`GRAD_CLAMP` per rendered pixel) and of the squared luma.
-const SAT_SQ: f64 = 4_294_967_296.0;
-const GRAD_CLAMP: f32 = 2.0;
-const SAT_L2: f64 = 16_777_216.0;
-
-struct Canvas<'a> {
+struct Canvas {
     w: usize,
     h: usize,
     ox: i64,
     oy: i64,
-    pre: &'a [Rgba],
-    /// Second table of the structure tensor's gradient products
-    /// (gx gx, gx gy, gy gy, at `SAT_SQ`) and the squared luma (at
-    /// `SAT_L2`), for the stroke direction and the Kuwahara colour.
-    sat2: Vec<[i64; 4]>,
-    /// Summed-area table ((w + 1) x (h + 1)) of the premultiplied colour and
-    /// the gradient magnitude, in fixed point: integer sums are exact, so a
-    /// window's sum does not depend on where the buffer starts.
-    sat: Vec<[i64; 5]>,
+    pre: Vec<Rgba>,
+    sums: Sums,
 }
 
-impl<'a> Canvas<'a> {
-    fn new(w: usize, h: usize, origin: (i32, i32), pre: &'a [Rgba], workers: usize) -> Self {
-        let mut luma = vec![0.0f32; w * h];
-        for_each_row_chunk(&mut luma, w.max(1), workers, |y0, chunk| {
-            let src = &pre[y0 * w..y0 * w + chunk.len()];
-            for (l, p) in chunk.iter_mut().zip(src) {
-                *l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-            }
-        });
-        let mut g = vec![(0.0f32, 0.0f32); w * h];
-        for_each_row_chunk(&mut g, w.max(1), workers, |y0, chunk| {
-            for (r, row) in chunk.chunks_mut(w).enumerate() {
-                let y = y0 + r;
-                let (yu, yd) = (y.saturating_sub(1), (y + 1).min(h - 1));
-                for x in 0..w {
-                    let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                    let gx = (luma[y * w + xr] - luma[y * w + xl]) * 0.5;
-                    let gy = (luma[yd * w + x] - luma[yu * w + x]) * 0.5;
-                    row[x] = (gx, gy);
-                }
-            }
-        });
-        let sat = build_sat(w, h, workers, |i| {
-            let q = pre[i];
-            let (gx, gy) = g[i];
-            [
-                fix(q[0]),
-                fix(q[1]),
-                fix(q[2]),
-                fix((gx * gx + gy * gy).sqrt()),
-                fix(q[3]),
-            ]
-        });
-        let fix_at = |v: f64, unit: f64| -> i64 {
-            if v.is_finite() {
-                (v * unit).round() as i64
-            } else {
-                0
-            }
-        };
-        let sat2 = build_sat(w, h, workers, |i| {
-            let (gx, gy) = g[i];
-            let gx = if gx.is_finite() {
-                gx.clamp(-GRAD_CLAMP, GRAD_CLAMP)
-            } else {
-                0.0
-            } as f64;
-            let gy = if gy.is_finite() {
-                gy.clamp(-GRAD_CLAMP, GRAD_CLAMP)
-            } else {
-                0.0
-            } as f64;
-            let l = if luma[i].is_finite() {
-                luma[i].clamp(-64.0, 64.0)
-            } else {
-                0.0
-            } as f64;
-            [
-                fix_at(gx * gx, SAT_SQ),
-                fix_at(gx * gy, SAT_SQ),
-                fix_at(gy * gy, SAT_SQ),
-                fix_at(l * l, SAT_L2),
-            ]
-        });
+impl Canvas {
+    /// `row(y, pixels)` writes a premultiplied row.
+    fn new(
+        w: usize,
+        h: usize,
+        origin: (i32, i32),
+        workers: usize,
+        row: impl Fn(usize, &mut [Rgba]) + Sync,
+    ) -> Self {
+        let (sums, pre) = Sums::new(w, h, workers, row);
         Self {
             w,
             h,
             ox: origin.0 as i64,
             oy: origin.1 as i64,
             pre,
-            sat,
-            sat2,
+            sums,
         }
-    }
-
-    /// Mean of the summed features over the layer pixels within (rx, ry) of
-    /// (lx, ly), cut to the buffer (only at the layer's real edges).
-    fn box_mean(&self, lx: i64, ly: i64, rx: i64, ry: i64) -> [f64; 5] {
-        let x0 = (lx - rx - self.ox).clamp(0, self.w as i64) as usize;
-        let x1 = (lx + rx + 1 - self.ox).clamp(0, self.w as i64) as usize;
-        let y0 = (ly - ry - self.oy).clamp(0, self.h as i64) as usize;
-        let y1 = (ly + ry + 1 - self.oy).clamp(0, self.h as i64) as usize;
-        let n = ((x1 - x0) * (y1 - y0)) as f64;
-        if n == 0.0 {
-            return [0.0; 5];
-        }
-        let t = rect_sum(&self.sat, self.w + 1, (x0, x1), (y0, y1));
-        std::array::from_fn(|k| t[k] as f64 / (SAT_ONE * n))
     }
 
     /// The layer pixel (lx, ly) moved into the buffer (which only happens at
     /// the layer's real edges).
+    #[inline(always)]
     fn clamp_px(&self, lx: i64, ly: i64) -> (i64, i64) {
         (
             lx.clamp(self.ox, self.ox + self.w as i64 - 1),
@@ -464,18 +392,35 @@ impl<'a> Canvas<'a> {
         )
     }
 
-    /// Sums of both tables over the layer pixels `[x0, x1] x [y0, y1]`
-    /// (inclusive) cut to the buffer, and their pixel count.
-    fn rect(&self, (x0, x1): (i64, i64), (y0, y1): (i64, i64)) -> ([i64; 5], [i64; 4], f64) {
+    /// Sums over the layer pixels `[x0, x1] x [y0, y1]` (inclusive) cut to the
+    /// buffer (which only happens at the layer's real edges), and their pixel
+    /// count.
+    #[inline(always)]
+    fn rect(&self, (x0, x1): (i64, i64), (y0, y1): (i64, i64)) -> (Sum, f64) {
         let cx = |v: i64| (v - self.ox).clamp(0, self.w as i64) as usize;
         let cy = |v: i64| (v - self.oy).clamp(0, self.h as i64) as usize;
         let (a0, a1, b0, b1) = (cx(x0), cx(x1 + 1), cy(y0), cy(y1 + 1));
         let n = ((a1 - a0) * (b1 - b0)) as f64;
-        (
-            rect_sum(&self.sat, self.w + 1, (a0, a1), (b0, b1)),
-            rect_sum(&self.sat2, self.w + 1, (a0, a1), (b0, b1)),
-            n,
-        )
+        (self.sums.rect((a0, a1), (b0, b1)), n)
+    }
+
+    /// Mean colour (straight: premultiplied sums / alpha) and gradient
+    /// magnitude within (rx, ry) of (lx, ly).
+    #[inline(always)]
+    fn around(&self, lx: i64, ly: i64, rx: i64, ry: i64) -> ([f64; 3], f64) {
+        let (t, n) = self.rect((lx - rx, lx + rx), (ly - ry, ly + ry));
+        if n == 0.0 {
+            return ([0.0; 3], 0.0);
+        }
+        let m = |k: usize| t[k] as f64 / (ONE * n);
+        let a = m(ALPHA);
+        // Straight, so the edge of a cut-out does not count as a change.
+        let colour = if a > 1e-4 {
+            [m(0) / a, m(1) / a, m(2) / a]
+        } else {
+            [0.0; 3]
+        };
+        (colour, m(GRADIENT))
     }
 
     /// Buffer index of the layer pixel `(lx, ly)` (rendered pixels), clamped
@@ -488,135 +433,32 @@ impl<'a> Canvas<'a> {
     }
 }
 
-/// A value in the first table's fixed point.
-#[inline]
-fn fix(v: f32) -> i64 {
-    if v.is_finite() {
-        (v.clamp(-64.0, 64.0) as f64 * SAT_ONE).round() as i64
-    } else {
-        0
-    }
-}
-
-/// Sum of a summed-area table (row length `stride`) over the buffer pixels
-/// `[x0, x1) x [y0, y1)`. Wrapping arithmetic: the window's sum is exact
-/// even if the table's running totals overflow.
-#[inline]
-fn rect_sum<const N: usize>(
-    sat: &[[i64; N]],
-    stride: usize,
-    (x0, x1): (usize, usize),
-    (y0, y1): (usize, usize),
-) -> [i64; N] {
-    let s = |x: usize, y: usize| sat[y * stride + x];
-    let (a, b, c, d) = (s(x1, y1), s(x0, y1), s(x1, y0), s(x0, y0));
-    std::array::from_fn(|k| {
-        a[k].wrapping_sub(b[k])
-            .wrapping_sub(c[k])
-            .wrapping_add(d[k])
-    })
-}
-
-/// Summed-area table ((w + 1) x (h + 1)) of `f(pixel index)` over a w x h
-/// buffer, built by up to `workers` threads: row prefix sums and column sums
-/// within bands of rows, then each band's carry from the bands above. The
-/// sums are integers, so the table is the same for every split.
-fn build_sat<const N: usize>(
-    w: usize,
-    h: usize,
-    workers: usize,
-    f: impl Fn(usize) -> [i64; N] + Sync,
-) -> Vec<[i64; N]> {
-    let stride = w + 1;
-    let mut sat = vec![[0i64; N]; stride * (h + 1)];
-    if w == 0 || h == 0 {
-        return sat;
-    }
-    let bands = workers.clamp(1, h);
-    let per = h.div_ceil(bands);
-    let body = &mut sat[stride..];
-    let f = &f;
-    ae_plugin_kit::scoped::scope(|scope| {
-        for (b, band) in body.chunks_mut(per * stride).enumerate() {
-            scope.spawn(move || {
-                for r in 0..band.len() / stride {
-                    let y = b * per + r;
-                    let (above, cur) = band.split_at_mut(r * stride);
-                    let row = &mut cur[..stride];
-                    let mut acc = [0i64; N];
-                    for x in 0..w {
-                        let v = f(y * w + x);
-                        for k in 0..N {
-                            acc[k] = acc[k].wrapping_add(v[k]);
-                        }
-                        row[x + 1] = acc;
-                    }
-                    if r > 0 {
-                        let up = &above[(r - 1) * stride..];
-                        for x in 1..stride {
-                            for k in 0..N {
-                                row[x][k] = row[x][k].wrapping_add(up[x][k]);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    // Carry of each band: the sum of the last rows of the bands above.
-    let nb = h.div_ceil(per);
-    let mut carry = vec![vec![[0i64; N]; stride]; nb];
-    for b in 1..nb {
-        let last = (b * per).min(h); // last row of band b - 1 (1-based)
-        let (prev, cur) = carry.split_at_mut(b);
-        for x in 0..stride {
-            for k in 0..N {
-                cur[0][x][k] = prev[b - 1][x][k].wrapping_add(sat[last * stride + x][k]);
-            }
-        }
-    }
-    let body = &mut sat[stride..];
-    let carry = &carry;
-    ae_plugin_kit::scoped::scope(|scope| {
-        for (b, band) in body.chunks_mut(per * stride).enumerate().skip(1) {
-            scope.spawn(move || {
-                for row in band.chunks_mut(stride) {
-                    for x in 1..stride {
-                        for k in 0..N {
-                            row[x][k] = row[x][k].wrapping_add(carry[b][x][k]);
-                        }
-                    }
-                }
-            });
-        }
-    });
-    sat
-}
-
 /// Rendered layer pixel containing the full-resolution point `(fx, fy)`.
-#[inline]
+#[inline(always)]
 fn pixel_of(p: &Plan, fx: f64, fy: f64) -> (i64, i64) {
     ((fx * p.sx).floor() as i64, (fy * p.sy).floor() as i64)
 }
 
 /// Window half-size (rendered pixels) for a full-resolution radius.
+#[inline(always)]
 fn window(radius: f64, s: f64) -> i64 {
     (radius * s).ceil().max(0.0) as i64
 }
 
 /// Structure tensor around a point: the mean (Jxx, Jxy, Jyy) over the
 /// window, in full-resolution gradient units.
+#[inline(always)]
 fn tensor(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> (f64, f64, f64) {
     let (px, py) = pixel_of(p, fx, fy);
     let (px, py) = c.clamp_px(px, py);
     let rt = p.tensor_radius(layer);
     let (rx, ry) = (window(rt, p.sx), window(rt, p.sy));
-    let (_, t, n) = c.rect((px - rx, px + rx), (py - ry, py + ry));
-    let m = |v: i64| v as f64 / (SAT_SQ * n);
+    let (t, n) = c.rect((px - rx, px + rx), (py - ry, py + ry));
+    let m = |v: i64| v as f64 / (TENSOR_ONE * n);
     (
-        m(t[0]) * p.sx * p.sx,
-        m(t[1]) * p.sx * p.sy,
-        m(t[2]) * p.sy * p.sy,
+        m(t[TENSOR]) * p.sx * p.sx,
+        m(t[TENSOR + 1]) * p.sx * p.sy,
+        m(t[TENSOR + 2]) * p.sy * p.sy,
     )
 }
 
@@ -624,6 +466,7 @@ fn tensor(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> (f64, f64, f6
 /// by `flatten` with a Kuwahara colour of its surroundings (the four
 /// quadrants around the centre, weighted towards the most uniform one), so
 /// strokes take the colour of the flat area they sit in and thin lines melt.
+#[inline(always)]
 fn sample_color(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> Rgba {
     let (px, py) = pixel_of(p, fx, fy);
     let centre = c.pre[c.index(px, py)];
@@ -644,17 +487,16 @@ fn sample_color(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> Rgba {
             (px, px + rx)
         };
         let ys = if k < 2 { (py - ry, py) } else { (py, py + ry) };
-        let (t, t2, n) = c.rect(xs, ys);
+        let (t, n) = c.rect(xs, ys);
         // The mean as the centre plus the integer difference of the sums
         // from n centres: a flat area gives exactly the centre colour.
         let ni = n as i64;
-        let sums = [t[0], t[1], t[2], t[4]];
         let m: [f64; 4] = std::array::from_fn(|ch| {
-            let d = sums[ch].wrapping_sub(ni.wrapping_mul(fix(centre[ch])));
-            centre[ch] as f64 + d as f64 / (SAT_ONE * n)
+            let d = t[ch].wrapping_sub(ni.wrapping_mul(fix(centre[ch])));
+            centre[ch] as f64 + d as f64 / (ONE * n)
         });
         let l = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
-        let v = (t2[3] as f64 / (SAT_L2 * n) - l * l).max(0.0);
+        let v = (t[LUMA2] as f64 / (LUMA2_ONE * n) - l * l).max(0.0);
         means[k] = m;
         vars[k] = if v.is_finite() { v } else { 0.0 };
     }
@@ -668,6 +510,7 @@ fn sample_color(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> Rgba {
 const FLAT_ENERGY: f64 = 0.004;
 
 /// Stroke direction from the tensor, the fixed angle and the jitter.
+#[inline(always)]
 fn direction(p: &Plan, t: (f64, f64, f64), jitter: f64) -> (f64, f64) {
     let (xx, xy, yy) = t;
     let a = xx - yy;
@@ -715,6 +558,7 @@ const U2: [f32; 3] = [0.0, 0.707_106_77, -0.707_106_77];
 /// numbers: the colour's chroma direction turned by `turn` (radians), scaled
 /// by `split` and the local `amount` (capped at `HUE_KEEP` of the chroma),
 /// plus `light` along grey.
+#[inline(always)]
 fn split_vector(p: &Plan, s: [f32; 3], turn: f64, light: f64, amount: f64) -> [f64; 3] {
     let q1 = (s[0] * U1[0] + s[1] * U1[1] + s[2] * U1[2]) as f64;
     let q2 = (s[1] * U2[1] + s[2] * U2[2]) as f64;
@@ -770,6 +614,7 @@ pub const SHADOW_FLOOR: f64 = 0.04;
 
 /// Scale of the colour split for a luma: 1 from `SHADOW_START` up, down to
 /// `SHADOW_FLOOR` at black along a smoothstep.
+#[inline(always)]
 pub fn shadow_fade(y: f64) -> f64 {
     let t = if y.is_finite() {
         (y / SHADOW_START).clamp(0.0, 1.0)
@@ -789,6 +634,7 @@ pub const HIGHLIGHT_FLOOR: f64 = 0.12;
 
 /// Scale of the colour split for a luma: 1 up to `HIGHLIGHT_START`, down to
 /// `HIGHLIGHT_FLOOR` at white (and above) along a smoothstep.
+#[inline(always)]
 pub fn highlight_fade(y: f64) -> f64 {
     let t = if y.is_finite() {
         ((y - HIGHLIGHT_START) / (1.0 - HIGHLIGHT_START)).clamp(0.0, 1.0)
@@ -799,6 +645,7 @@ pub fn highlight_fade(y: f64) -> f64 {
 }
 
 /// Largest t in [0, 1] keeping both s + t d and s - t d inside [lo, hi].
+#[inline(always)]
 fn symmetric_limit(s: [f32; 3], d: [f64; 3]) -> f64 {
     let hi = s.iter().fold(1.0f32, |m, &v| m.max(v)) as f64;
     let lo = s.iter().fold(0.0f32, |m, &v| m.min(v)) as f64;
@@ -814,6 +661,7 @@ fn symmetric_limit(s: [f32; 3], d: [f64; 3]) -> f64 {
 }
 
 /// Paint of one stroke of a pair: its sampled colour plus or minus the split.
+#[inline(always)]
 fn paint(p: &Plan, sampled: Rgba, sign: f64, turn: f64, light: f64, amount: f64) -> Rgba {
     let a = sampled[3];
     if !(a > TRANSPARENT_EPSILON) || (p.split == 0.0 && p.lightness == 0.0) {
@@ -877,46 +725,82 @@ pub const ATTN_MIN: f64 = 0.06;
 pub const ATTN_MAX: f64 = 1.7;
 
 /// Smooth value noise in [0, 1] (bilinear over hashed lattice points with a
-/// smoothstep), anchored to layer coordinates.
-fn value_noise(seed: u64, x: f64, y: f64) -> f64 {
-    if !(x.is_finite() && y.is_finite()) {
-        return 0.5;
+/// smoothstep), anchored to layer coordinates. Neighbouring strokes mostly ask
+/// within the same four points, so those are kept.
+struct ValueNoise {
+    seed: u64,
+    cell: (i64, i64),
+    corners: [f64; 4],
+}
+
+impl ValueNoise {
+    fn new(seed: u64) -> Self {
+        let mut n = Self {
+            seed,
+            cell: (0, 0),
+            corners: [0.0; 4],
+        };
+        n.look_up(0, 0);
+        n
     }
-    let (fx, fy) = (x.floor(), y.floor());
-    let (i, j) = (fx as i64, fy as i64);
-    let s = |t: f64| t * t * (3.0 - 2.0 * t);
-    let (u, v) = (s(x - fx), s(y - fy));
-    let n = |a: i64, b: i64| unit(cell_hash(seed, 7, a, b), 0);
-    let top = n(i, j) + u * (n(i + 1, j) - n(i, j));
-    let bot = n(i, j + 1) + u * (n(i + 1, j + 1) - n(i, j + 1));
-    top + v * (bot - top)
+
+    #[inline(never)]
+    fn look_up(&mut self, i: i64, j: i64) {
+        let n = |a: i64, b: i64| unit(cell_hash(self.seed, 7, a, b), 0);
+        self.corners = [n(i, j), n(i + 1, j), n(i, j + 1), n(i + 1, j + 1)];
+        self.cell = (i, j);
+    }
+
+    #[inline(always)]
+    fn at(&mut self, x: f64, y: f64) -> f64 {
+        if !(x.is_finite() && y.is_finite()) {
+            return 0.5;
+        }
+        let (fx, fy) = (x.floor(), y.floor());
+        let (i, j) = (fx as i64, fy as i64);
+        if (i, j) != self.cell {
+            self.look_up(i, j);
+        }
+        let s = |t: f64| t * t * (3.0 - 2.0 * t);
+        let (u, v) = (s(x - fx), s(y - fy));
+        let [a, b, c, d] = self.corners;
+        let top = a + u * (b - a);
+        let bot = c + u * (d - c);
+        top + v * (bot - top)
+    }
+}
+
+/// The noises of a picture.
+struct Noises {
+    /// Patches of stronger and weaker split, coarse and fine.
+    patch: [ValueNoise; 2],
+    /// Drift of the stroke angle.
+    drift: ValueNoise,
+}
+
+impl Noises {
+    fn new(p: &Plan) -> Self {
+        Self {
+            patch: [p.seed, p.seed ^ 0x5bd1_e995].map(ValueNoise::new),
+            drift: ValueNoise::new(p.seed ^ 0x2545_f491),
+        }
+    }
 }
 
 /// How much a spot draws the eye, in [0, 1]: its colour against the
 /// surround (centre-surround contrast) plus how much detail is around it.
 /// Only pixels within `attention_radius` are read, so it stays local and a
 /// partial render gets the same value.
+#[inline(always)]
 fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
     let (px, py) = pixel_of(p, x, y);
     let mean = |r: f64| {
         let rx = (r * p.sx).round().max(1.0) as i64;
         let ry = (r * p.sy).round().max(1.0) as i64;
-        c.box_mean(px, py, rx, ry)
+        c.around(px, py, rx, ry)
     };
-    // Straight colour of a window (premultiplied sums / alpha), so the edge
-    // of a cut-out does not count as a colour change.
-    let straight = |m: [f64; 5]| -> [f64; 3] {
-        if m[4] > 1e-4 {
-            [m[0] / m[4], m[1] / m[4], m[2] / m[4]]
-        } else {
-            [0.0; 3]
-        }
-    };
-    let centre = straight(mean(ATTN_CENTRE));
-    let (s0, s1) = (
-        straight(mean(ATTN_SURROUND[0])),
-        straight(mean(ATTN_SURROUND[1])),
-    );
+    let (centre, _) = mean(ATTN_CENTRE);
+    let ((s0, _), (s1, _)) = (mean(ATTN_SURROUND[0]), mean(ATTN_SURROUND[1]));
     let dc = (0..3)
         .map(|k| {
             let d = centre[k] - 0.5 * (s0[k] + s1[k]);
@@ -926,8 +810,14 @@ fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
         .sqrt();
     // Gradients are per rendered pixel; per full-resolution pixel they are
     // smaller by the scale.
-    let g = 0.5 * (mean(ATTN_DETAIL[0])[3] + mean(ATTN_DETAIL[1])[3]);
+    let g = 0.5 * (mean(ATTN_DETAIL[0]).1 + mean(ATTN_DETAIL[1]).1);
     let de = g * p.sx.min(p.sy);
+    draw(dc, de)
+}
+
+/// What a colour contrast and a mean gradient add up to, in [0, 1].
+#[inline(always)]
+fn draw(dc: f64, de: f64) -> f64 {
     let a = dc / ATTN_COLOUR + de / ATTN_EDGES;
     if !a.is_finite() {
         return 0.0;
@@ -938,22 +828,31 @@ fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
     a2 / (1.0 + a2)
 }
 
-/// Multiplier of the split for a pair at (x, y) (layer coordinates) whose
-/// strokes see the mean squared gradient `energy`: from `ATTN_MIN` where
+/// Multiplier of the split for a pair at (x, y) (layer coordinates) that draws
+/// the eye by `attention`, and whose strokes see the mean squared gradient
+/// `energy`: from `ATTN_MIN` where
 /// nothing draws the eye up to `ATTN_MAX`, varied a little by patches of
 /// noise, and less on the lines themselves.
-fn split_amount(c: &Canvas, p: &Plan, x: f64, y: f64, energy: f64) -> f64 {
+#[inline(always)]
+fn split_amount(
+    p: &Plan,
+    noise: &mut [ValueNoise; 2],
+    (x, y): (f64, f64),
+    energy: f64,
+    attention: f64,
+) -> f64 {
     let size = p.width(0) * PATCH_SCALE;
-    let n = 0.65 * value_noise(p.seed, x / size, y / size)
-        + 0.35 * value_noise(p.seed ^ 0x5bd1_e995, x / size * 2.7, y / size * 2.7);
+    let n =
+        0.65 * noise[0].at(x / size, y / size) + 0.35 * noise[1].at(x / size * 2.7, y / size * 2.7);
     let patch = 0.75 + 0.5 * n;
-    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * attention(c, p, x, y);
+    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * attention;
     let r = energy.max(0.0) / (EDGE_ENERGY * EDGE_ENERGY);
     let edge = EDGE_FLOOR + (1.0 - EDGE_FLOOR) / (1.0 + r);
     (base * patch * edge).clamp(0.0, 2.0)
 }
 
 /// Probability that a detail cell is painted, from its gradient energy.
+#[inline(always)]
 fn detail_probability(p: &Plan, t: (f64, f64, f64)) -> f64 {
     let e = (t.0 + t.2).max(0.0).sqrt();
     // Detail 100 %: almost any structure; 1 %: only the strongest edges.
@@ -961,29 +860,56 @@ fn detail_probability(p: &Plan, t: (f64, f64, f64)) -> f64 {
     ((e - t0) / (0.5 * t0 + 0.004)).clamp(0.0, 1.0)
 }
 
-/// The strokes of the cells `i0..i1` x `j0..j1` of a layer (in cell order).
+/// The strokes of the cells `i0..i1` of the row `j` of a layer (in cell order)
+/// whose box touches the layer pixels `near` = (x0, y0, x1, y1) (inclusive).
+#[inline(always)]
 fn cell_strokes(
     c: &Canvas,
     p: &Plan,
+    noises: &mut Noises,
     layer: usize,
-    (i0, i1): (i64, i64),
-    j: i64,
+    ((i0, i1), j): ((i64, i64), i64),
+    near: [i32; 4],
     out: &mut Vec<Stroke>,
 ) {
     let g = p.cell(layer);
     let w = p.width(layer);
+    // A slow drift of the angle across the picture, so flat areas are not
+    // hatched in one direction everywhere. It scales with the jitter (0 keeps
+    // the angle exact).
+    let ds = p.width(0) * DRIFT_SCALE;
+    let drift_amp = DRIFT * (p.jitter / to_radians(DEFAULT_JITTER as f64)).min(1.0);
     for i in i0..i1 {
         let h = cell_hash(p.seed, layer, i, j);
         let keep = unit(h, 0);
-        if layer == 0 {
-            if !(keep < p.density) {
-                continue;
-            }
-        } else {
-            if !(keep < p.density) {
-                continue;
-            }
-            let t = tensor(c, p, layer, (i as f64 + 0.5) * g, (j as f64 + 0.5) * g);
+        if !(keep < p.density) {
+            continue;
+        }
+        // Where the pair's strokes are and what they can touch.
+        let geo: [_; STROKES_PER_CELL] = std::array::from_fn(|k| {
+            let base = 8 + 8 * k as u64;
+            let cx = (i as f64 + unit(h, base)) * g;
+            let cy = (j as f64 + unit(h, base + 1)) * g;
+            let scale = 1.0 + SIZE_VARIATION * (2.0 * unit(h, base + 2) - 1.0);
+            let radius = 0.5 * w * scale;
+            let half = (0.5 * w * scale * p.length - radius).max(0.0);
+            let e = half + radius * (1.0 + EDGE_WOBBLE) + p.aa;
+            let area = [
+                floor_i32((cx - e) * p.sx),
+                floor_i32((cy - e) * p.sy),
+                floor_i32((cx + e) * p.sx),
+                floor_i32((cy + e) * p.sy),
+            ];
+            (cx, cy, half, radius, area)
+        });
+        let touches =
+            |a: [i32; 4]| a[0] <= near[2] && a[1] <= near[3] && a[2] >= near[0] && a[3] >= near[1];
+        if !geo.iter().any(|q| touches(q.4)) {
+            continue;
+        }
+        let centre = ((i as f64 + 0.5) * g, (j as f64 + 0.5) * g);
+        if layer > 0 {
+            let t = tensor(c, p, layer, centre.0, centre.1);
             if !(unit(h, 1) < detail_probability(p, t)) {
                 continue;
             }
@@ -994,85 +920,76 @@ fn cell_strokes(
         let turn = turn_sign * (TURN_MIN + (TURN_MAX - TURN_MIN) * unit(h, 3));
         let light = 2.0 * unit(h, 4) - 1.0;
         let first = if unit(h, 5) < 0.5 { 1.0 } else { -1.0 };
-        let mut geo = [(0.0, 0.0, 1.0, 0.0, (0.0, 0.0, 0.0)); STROKES_PER_CELL];
-        for (k, gk) in geo.iter_mut().enumerate() {
-            let base = 8 + 8 * k as u64;
-            let cx = (i as f64 + unit(h, base)) * g;
-            let cy = (j as f64 + unit(h, base + 1)) * g;
-            let scale = 1.0 + SIZE_VARIATION * (2.0 * unit(h, base + 2) - 1.0);
-            // A slow drift of the angle across the picture, so flat areas
-            // are not hatched in one direction everywhere.
-            let ds = p.width(0) * DRIFT_SCALE;
-            // It scales with the jitter (0 keeps the angle exact).
-            let drift_amp = DRIFT * (p.jitter / to_radians(DEFAULT_JITTER as f64)).min(1.0);
-            let drift =
-                drift_amp * (2.0 * value_noise(p.seed ^ 0x2545_f491, cx / ds, cy / ds) - 1.0);
-            let jitter = p.jitter * (2.0 * unit(h, base + 3) - 1.0) + drift;
-            *gk = (cx, cy, scale, jitter, tensor(c, p, layer, cx, cy));
-        }
+        let tensors: [_; STROKES_PER_CELL] =
+            std::array::from_fn(|k| tensor(c, p, layer, geo[k].0, geo[k].1));
         // How strongly this pair is split: patches of stronger and weaker
         // split across the picture, and less along lines and fine structure.
         let energy =
-            geo.iter().map(|q| (q.4 .0 + q.4 .2).max(0.0)).sum::<f64>() / STROKES_PER_CELL as f64;
-        let amount = split_amount(c, p, (i as f64 + 0.5) * g, (j as f64 + 0.5) * g, energy);
-        for (k, &(cx, cy, scale, jitter, t)) in geo.iter().enumerate() {
+            tensors.iter().map(|t| (t.0 + t.2).max(0.0)).sum::<f64>() / STROKES_PER_CELL as f64;
+        let seen = attention(c, p, centre.0, centre.1);
+        let amount = split_amount(p, &mut noises.patch, centre, energy, seen);
+        for (k, &(cx, cy, half, radius, area)) in geo.iter().enumerate() {
+            if !touches(area) {
+                continue;
+            }
             let base = 8 + 8 * k as u64;
-            let dir = direction(p, t, jitter);
-            let radius = 0.5 * w * scale;
-            let half = (0.5 * w * scale * p.length - radius).max(0.0);
+            let drift = drift_amp * (2.0 * noises.drift.at(cx / ds, cy / ds) - 1.0);
+            let jitter = p.jitter * (2.0 * unit(h, base + 3) - 1.0) + drift;
             let sign = if k == 0 { first } else { -first };
             let sampled = sample_color(c, p, layer, cx, cy);
+            let paint = paint(p, sampled, sign, turn, light * amount, amount);
             out.push(Stroke {
                 layer: layer as u8,
                 order: (mix64(h ^ (base + 4)) >> 32) as u32,
                 cell: (i, j),
                 index: k as u8,
+                area,
                 cx,
                 cy,
-                dir,
+                dir: direction(p, tensors[k], jitter),
                 half,
                 radius,
-                paint: paint(p, sampled, sign, turn, light * amount, amount),
+                paint,
                 sampled,
+                texture: texture(p, &paint),
                 grain: mix64(h ^ (base + 5)),
             });
         }
     }
 }
 
-/// Every stroke that can touch the full-resolution rectangle
-/// `[x0, x1) x [y0, y1)`, sorted in stacking order.
-fn strokes_for(
-    c: &Canvas,
-    p: &Plan,
-    (x0, x1): (f64, f64),
-    (y0, y1): (f64, f64),
-    workers: usize,
-) -> Vec<Stroke> {
-    let reach = p.reach();
-    let mut all = Vec::new();
-    for layer in 0..p.layers() {
-        let g = p.cell(layer);
-        let i0 = ((x0 - reach) / g).floor() as i64;
-        let i1 = ((x1 + reach) / g).floor() as i64 + 1;
-        let j0 = ((y0 - reach) / g).floor() as i64;
-        let j1 = ((y1 + reach) / g).floor() as i64 + 1;
-        let rows = (j1 - j0).max(0) as usize;
-        let parts = par_map(rows, workers, |r| {
-            let mut v = Vec::new();
-            cell_strokes(c, p, layer, (i0, i1), j0 + r as i64, &mut v);
-            v
-        });
-        all.extend(parts.into_iter().flatten());
+/// `v.floor()` as an integer; far off values saturate.
+#[inline(always)]
+fn floor_i32(v: f64) -> i32 {
+    let t = v as i32;
+    if t as f64 > v {
+        t.saturating_sub(1)
+    } else {
+        t
     }
-    // Sort (key, index) pairs, not the strokes themselves (keys are unique).
-    let mut keys: Vec<_> = all
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.key(), i as u32))
-        .collect();
+}
+
+/// Cells of a layer whose strokes can touch `[v0, v1)` along one axis.
+fn cells(p: &Plan, layer: usize, v0: f64, v1: f64) -> (i64, i64) {
+    let (reach, g) = (p.reach(), p.cell(layer));
+    (
+        ((v0 - reach) / g).floor() as i64,
+        ((v1 + reach) / g).floor() as i64 + 1,
+    )
+}
+
+/// Appends the indices of `strokes` (one layer, in cell order) in stacking
+/// order: the hash decides, equal ones keep the cell order.
+fn stack(strokes: &[Stroke], first: usize, keys: &mut Vec<u64>, order: &mut Vec<u32>) {
+    keys.clear();
+    keys.extend(
+        strokes
+            .iter()
+            .zip(first as u64..)
+            .map(|(s, i)| (s.order as u64) << 32 | i),
+    );
     keys.sort_unstable();
-    keys.into_iter().map(|(_, i)| all[i as usize]).collect()
+    order.extend(keys.iter().map(|&k| k as u32));
 }
 
 // ------------------------------------------------------------- render
@@ -1099,7 +1016,7 @@ pub fn render_region_at(
     origin: (i32, i32),
 ) -> Image {
     let r = region.clipped(input.width, input.height);
-    let workers = workers_for(input.width * input.height, 65_536, MAX_WORKERS);
+    let workers = workers(input.width * input.height);
     render_with_workers(settings, input, r, origin, workers)
 }
 
@@ -1119,62 +1036,199 @@ pub fn render_with_workers(
     if r.is_empty() {
         return Image::transparent(r.width, r.height);
     }
-    let p = Plan::new(&settings);
     let (w, h) = (input.width, input.height);
-    let mut pre: Vec<Rgba> = vec![[0.0; 4]; w * h];
-    for_each_row_chunk(&mut pre, w, workers, |y0, chunk| {
-        let src = &input.pixels[y0 * w..y0 * w + chunk.len()];
-        for (o, q) in chunk.iter_mut().zip(src) {
-            let a = finite_or_zero(q[3]).clamp(0.0, 1.0);
-            *o = [
-                finite_or_zero(q[0]) * a,
-                finite_or_zero(q[1]) * a,
-                finite_or_zero(q[2]) * a,
-                a,
-            ];
-        }
-    });
-    let canvas = Canvas::new(w, h, origin, &pre, workers);
-    // Ground: the input itself. Strokes rebuild each flat colour area
-    // ("island") inside its own boundary, so what they leave uncovered (the
-    // boundaries, line art, anti-aliased edges) stays exactly as drawn.
-    let mut out: Vec<Rgba> = vec![[0.0; 4]; r.width * r.height];
-    for_each_row_chunk(&mut out, r.width, workers, |y0, chunk| {
-        for (row, line) in chunk.chunks_mut(r.width).enumerate() {
-            let start = r.input_index(w, 0, y0 + row);
-            line.copy_from_slice(&pre[start..start + r.width]);
-        }
+    let mut pixels = Vec::with_capacity(r.width * r.height);
+    let to = Shared(pixels.as_mut_ptr());
+    render_rows(
+        settings,
+        (w, h),
+        r,
+        origin,
+        workers,
+        |y, row| row.copy_from_slice(&input.pixels[y * w..(y + 1) * w]),
+        // SAFETY: every pixel of the region is written once, inside the
+        // allocation.
+        |x, y, px| unsafe {
+            std::ptr::copy_nonoverlapping(px.as_ptr(), to.at(y * r.width + x), px.len());
+        },
+    );
+    // SAFETY: all rows were written.
+    unsafe { pixels.set_len(r.width * r.height) };
+    Image::new(r.width, r.height, pixels)
+}
+
+/// A buffer that several threads write to in different places.
+pub struct Shared<T>(pub *mut T);
+
+// SAFETY: a plain address; whoever writes through it answers for that.
+unsafe impl<T: Send> Send for Shared<T> {}
+unsafe impl<T: Send> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    /// # Safety
+    /// `i` must be inside the buffer.
+    #[inline(always)]
+    pub unsafe fn at(&self, i: usize) -> *mut T {
+        self.0.add(i)
+    }
+}
+
+/// Threads for a frame of `pixels` pixels.
+pub fn workers(pixels: usize) -> usize {
+    workers_for(pixels, 65_536, MAX_WORKERS)
+}
+
+/// Paints the region `r` (not empty) of a `w x h` picture whose straight rows
+/// `read(y, pixels)` writes. Then pieces of rows of the straight result go to
+/// `write(x, y, pixels)` (region coordinates), every pixel once, from several
+/// threads; `read` is not called any more by then.
+pub fn render_rows(
+    settings: Settings,
+    (w, h): (usize, usize),
+    r: Region,
+    origin: (i32, i32),
+    workers: usize,
+    read: impl Fn(usize, &mut [Rgba]) + Sync,
+    write: impl Fn(usize, usize, &[Rgba]) + Sync,
+) {
+    let p = Plan::new(&settings);
+    let canvas = Canvas::new(w, h, origin, workers, |y, row| {
+        read(y, row);
+        premultiply(row);
     });
     // The region in layer coordinates (rendered, then full-resolution).
-    let lx0 = origin.0 as i64 + r.x as i64;
-    let ly0 = origin.1 as i64 + r.y as i64;
-    let strokes = strokes_for(
-        &canvas,
-        &p,
-        (lx0 as f64 / p.sx, (lx0 + r.width as i64) as f64 / p.sx),
-        (ly0 as f64 / p.sy, (ly0 + r.height as i64) as f64 / p.sy),
-        workers,
-    );
-    paint_strokes(&p, &canvas, &strokes, &mut out, r, (lx0, ly0), workers);
-    keep_lines(&p, &canvas, &mut out, r, (lx0, ly0), workers);
-    // Mix (premultiplied) and divide.
-    let mix = p.mix;
-    let mut pixels = vec![[0.0f32; 4]; r.width * r.height];
-    for_each_row_chunk(&mut pixels, r.width, workers, |y0, chunk| {
-        for (row, line) in chunk.chunks_mut(r.width).enumerate() {
-            let y = y0 + row;
-            for x in 0..r.width {
-                let src = pre[r.input_index(w, x, y)];
-                let o = out[y * r.width + x];
-                let mut m = [0.0f32; 4];
-                for k in 0..4 {
-                    m[k] = src[k] + mix * (o[k] - src[k]);
-                }
-                line[x] = unpremultiply(m);
-            }
+    let (lx0, ly0) = (origin.0 as i64 + r.x as i64, origin.1 as i64 + r.y as i64);
+    let job = Job {
+        p: &p,
+        canvas: &canvas,
+        r,
+        at: (lx0, ly0),
+        cells: std::array::from_fn(|layer| {
+            let x = (lx0 as f64 / p.sx, (lx0 + r.width as i64) as f64 / p.sx);
+            let y = (ly0 as f64 / p.sy, (ly0 + r.height as i64) as f64 / p.sy);
+            [cells(&p, layer, x.0, x.1), cells(&p, layer, y.0, y.1)]
+        }),
+    };
+    // Every tile makes its own strokes, paints them and is finished.
+    let across = r.width.div_ceil(TILE);
+    par_map(across * r.height.div_ceil(TILE), workers, |i| {
+        thread_local! {
+            static WORK: RefCell<Work> = RefCell::new(Work::default());
         }
+        WORK.with_borrow_mut(|work| job.tile((i % across * TILE, i / across * TILE), work, &write));
     });
-    Image::new(r.width, r.height, pixels)
+}
+
+/// Straight pixels cleaned and multiplied with their alpha.
+fn premultiply(row: &mut [Rgba]) {
+    for q in row {
+        let a = finite_or_zero(q[3]).clamp(0.0, 1.0);
+        *q = [
+            finite_or_zero(q[0]) * a,
+            finite_or_zero(q[1]) * a,
+            finite_or_zero(q[2]) * a,
+            a,
+        ];
+    }
+}
+
+/// Buffers a thread keeps from tile to tile.
+#[derive(Default)]
+struct Work {
+    tile: Tile,
+    strokes: Vec<Stroke>,
+    keys: Vec<u64>,
+    order: Vec<u32>,
+}
+
+/// What all tiles share.
+struct Job<'a> {
+    p: &'a Plan,
+    canvas: &'a Canvas,
+    r: Region,
+    /// Layer pixel of the region's top left.
+    at: (i64, i64),
+    /// Columns and rows of cells of each layer that the region needs.
+    cells: [[(i64, i64); 2]; 2],
+}
+
+impl Job<'_> {
+    /// The tile whose top left is the region's pixel `(x0, y0)`.
+    fn tile(
+        &self,
+        (x0, y0): (usize, usize),
+        work: &mut Work,
+        write: &impl Fn(usize, usize, &[Rgba]),
+    ) {
+        let (p, r, canvas) = (self.p, self.r, self.canvas);
+        let size = (TILE.min(r.width - x0), TILE.min(r.height - y0));
+        let at = (self.at.0 + x0 as i64, self.at.1 + y0 as i64);
+        work.strokes.clear();
+        work.order.clear();
+        for layer in 0..p.layers() {
+            let first = work.strokes.len();
+            self.strokes(layer, at, size, &mut work.strokes);
+            stack(
+                &work.strokes[first..],
+                first,
+                &mut work.keys,
+                &mut work.order,
+            );
+        }
+        let tile = &mut work.tile;
+        tile.start(at, size, |y| {
+            &canvas.pre[r.input_index(canvas.w, x0, y0 + y)..][..size.0]
+        });
+        tile.paint(p, &work.strokes, &work.order);
+        tile.keep_lines(p, canvas);
+        let mut row = [[0.0f32; 4]; TILE];
+        for y in 0..size.1 {
+            tile.finish(y, p.mix, &mut row);
+            write(x0, y0 + y, &row[..size.0]);
+        }
+    }
+
+    /// The strokes of a layer that touch the tile at the layer pixel `at`.
+    fn strokes(&self, layer: usize, at: (i64, i64), size: (usize, usize), out: &mut Vec<Stroke>) {
+        let p = self.p;
+        let end = (at.0 + size.0 as i64, at.1 + size.1 as i64);
+        let near = [at.0, at.1, end.0 - 1, end.1 - 1].map(|v| v as i32);
+        // One cell more for rounding, but none that the region does not need.
+        let cut = |(a, b): (i64, i64), (lo, hi): (i64, i64)| ((a - 1).max(lo), (b + 1).min(hi));
+        let [xs, ys] = self.cells[layer];
+        let xs = cut(cells(p, layer, at.0 as f64 / p.sx, end.0 as f64 / p.sx), xs);
+        let ys = cut(cells(p, layer, at.1 as f64 / p.sy, end.1 as f64 / p.sy), ys);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let mut maker = strokes::Maker::new(self.canvas, p, layer, near);
+            // SAFETY: AVX2 is present.
+            unsafe {
+                for j in ys.0..ys.1 {
+                    maker.row(xs, j, out);
+                }
+                maker.end(out);
+            }
+            return;
+        }
+        let mut noises = Noises::new(p);
+        for j in ys.0..ys.1 {
+            cell_strokes(self.canvas, p, &mut noises, layer, (xs, j), near, out);
+        }
+    }
+}
+
+/// Strength of the texture on a stroke. Bristle shading only darkens or
+/// lightens the paint by a factor, which on white reads as grey scratches: it
+/// fades out in the highlights like the colour split.
+#[inline]
+fn texture(p: &Plan, paint: &Rgba) -> f64 {
+    let pa = paint[3];
+    if pa > TRANSPARENT_EPSILON {
+        let y = (0.2126 * paint[0] + 0.7152 * paint[1] + 0.0722 * paint[2]) / pa;
+        p.texture * highlight_fade(y as f64)
+    } else {
+        p.texture
+    }
 }
 
 /// Smoothstep from 0 at `lo` to 1 at `hi`.
@@ -1187,311 +1241,11 @@ fn smoothstep(lo: f64, hi: f64, v: f64) -> f64 {
     }
 }
 
-/// Puts the input's thin dark lines back over the strokes: a pixel clearly
-/// darker than the mean of the small window around it is part of a line
-/// (line art, lashes, hair strands), which strokes would break up.
-fn keep_lines(
-    p: &Plan,
-    canvas: &Canvas,
-    out: &mut [Rgba],
-    r: Region,
-    origin: (i64, i64),
-    workers: usize,
-) {
-    let rx = (LINE_RADIUS * p.sx).round().max(1.0) as i64;
-    let ry = (LINE_RADIUS * p.sy).round().max(1.0) as i64;
-    let l = |q: [f64; 3]| 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
-    for_each_row_chunk(out, r.width, workers, |y0, chunk| {
-        for (row, line) in chunk.chunks_mut(r.width).enumerate() {
-            let ly = origin.1 + (y0 + row) as i64;
-            for (x, o) in line.iter_mut().enumerate() {
-                let lx = origin.0 + x as i64;
-                let q = canvas.pre[canvas.index(lx, ly)];
-                if !(q[3] > TRANSPARENT_EPSILON) {
-                    continue;
-                }
-                let m = canvas.box_mean(lx, ly, rx, ry);
-                // Compare straight lumas (alpha only weighs the window).
-                let around = if m[4] > 1e-4 {
-                    l([m[0] / m[4], m[1] / m[4], m[2] / m[4]])
-                } else {
-                    continue;
-                };
-                let here = l([q[0] as f64, q[1] as f64, q[2] as f64]) / q[3] as f64;
-                let k = smoothstep(LINE_LO, LINE_HI, around - here) as f32 * LINE_KEEP;
-                if k > 0.0 {
-                    for c in 0..4 {
-                        o[c] += k * (q[c] - o[c]);
-                    }
-                }
-            }
-        }
-    });
-}
-
-fn unpremultiply(p: Rgba) -> Rgba {
-    let a = p[3].clamp(0.0, 1.0);
-    if !(a > TRANSPARENT_EPSILON) {
-        return [0.0; 4];
-    }
-    let f = |v: f32| finite_or_zero(v / a);
-    [f(p[0]), f(p[1]), f(p[2]), a]
-}
-
 /// Squared colour distances safely inside `BOUND_LO` and outside
 /// `BOUND_HI`: there the boundary factor is exactly 1 or 0 without a sqrt.
 const BOUND_LO2: f64 = 0.0035;
 const BOUND_HI2: f64 = 0.0197;
 const _: () = assert!(BOUND_LO2 < BOUND_LO * BOUND_LO && BOUND_HI2 > BOUND_HI * BOUND_HI);
-
-/// Side of the square tiles the painting is split into (rendered pixels).
-const TILE: usize = 128;
-
-/// Columns `[a, b]` (rendered, inclusive) of row offset `fy` (full-resolution,
-/// from the stroke's centre) that can lie within `|across| <= rr` and
-/// `|along| <= ll` of a stroke with direction `dir`, widened by a pixel.
-fn row_span(p: &Plan, s: &Stroke, fy: f64, rr: f64, ll: f64, (bx0, bx1): (i64, i64)) -> (i64, i64) {
-    // a * fx in [lo, hi] -> fx interval.
-    let solve = |a: f64, lo: f64, hi: f64| -> Option<(f64, f64)> {
-        if a.abs() < 1e-9 {
-            // |a fx| < 1e-6 over any stroke's box.
-            if lo <= 1e-6 && -1e-6 <= hi {
-                Some((f64::NEG_INFINITY, f64::INFINITY))
-            } else {
-                None
-            }
-        } else {
-            let (u, v) = (lo / a, hi / a);
-            Some((u.min(v), u.max(v)))
-        }
-    };
-    let (d0, d1) = s.dir;
-    // across = fy d0 - fx d1; along = fx d0 + fy d1.
-    let Some(c1) = solve(d1, fy * d0 - rr, fy * d0 + rr) else {
-        return (1, 0);
-    };
-    let Some(c2) = solve(d0, -ll - fy * d1, ll - fy * d1) else {
-        return (1, 0);
-    };
-    let (lo, hi) = (c1.0.max(c2.0), c1.1.min(c2.1));
-    if !(lo <= hi) {
-        return if lo.is_nan() || hi.is_nan() {
-            (bx0, bx1)
-        } else {
-            (1, 0)
-        };
-    }
-    // fx = (lx + 0.5) / sx - cx  ->  lx = (fx + cx) sx - 0.5.
-    let to_px = |fx: f64| (fx + s.cx) * p.sx - 0.5;
-    let a = to_px(lo);
-    let b = to_px(hi);
-    let a = if a.is_finite() {
-        (a.floor() as i64 - 1).max(bx0)
-    } else {
-        bx0
-    };
-    let b = if b.is_finite() {
-        (b.ceil() as i64 + 1).min(bx1)
-    } else {
-        bx1
-    };
-    (a, b)
-}
-
-/// Paints the sorted strokes into `out` (the region, premultiplied), whose
-/// top-left pixel is the layer pixel `origin` (rendered pixels). The region
-/// is split into tiles painted in parallel; every pixel applies its strokes
-/// in list order, so the result does not depend on the split.
-fn paint_strokes(
-    p: &Plan,
-    canvas: &Canvas,
-    strokes: &[Stroke],
-    out: &mut [Rgba],
-    r: Region,
-    origin: (i64, i64),
-    workers: usize,
-) {
-    // Bounding boxes in rendered layer pixels (inclusive).
-    let boxes: Vec<(i64, i64, i64, i64)> = strokes
-        .iter()
-        .map(|s| {
-            let e = s.half + s.radius * (1.0 + EDGE_WOBBLE) + p.aa;
-            (
-                ((s.cx - e) * p.sx).floor() as i64,
-                ((s.cy - e) * p.sy).floor() as i64,
-                ((s.cx + e) * p.sx).floor() as i64,
-                ((s.cy + e) * p.sy).floor() as i64,
-            )
-        })
-        .collect();
-    // Strokes of each tile, in list order.
-    let (tw, th) = (r.width.div_ceil(TILE), r.height.div_ceil(TILE));
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); tw * th];
-    let (rx1, ry1) = (
-        origin.0 + r.width as i64 - 1,
-        origin.1 + r.height as i64 - 1,
-    );
-    for (i, b) in boxes.iter().enumerate() {
-        if b.2 < origin.0 || b.0 > rx1 || b.3 < origin.1 || b.1 > ry1 {
-            continue;
-        }
-        let t = |v: i64, o: i64, n: usize| ((v - o).max(0) as usize / TILE).min(n - 1);
-        for ty in t(b.1, origin.1, th)..=t(b.3, origin.1, th) {
-            for tx in t(b.0, origin.0, tw)..=t(b.2, origin.0, tw) {
-                bins[ty * tw + tx].push(i as u32);
-            }
-        }
-    }
-    let src: &[Rgba] = out;
-    let tiles = par_map(tw * th, workers, |ti| {
-        let (tx, ty) = (ti % tw, ti / tw);
-        let (x0, y0) = (tx * TILE, ty * TILE);
-        let (wt, ht) = (TILE.min(r.width - x0), TILE.min(r.height - y0));
-        let mut buf = Vec::with_capacity(wt * ht);
-        for y in 0..ht {
-            let row = (y0 + y) * r.width + x0;
-            buf.extend_from_slice(&src[row..row + wt]);
-        }
-        let rect = (
-            origin.0 + x0 as i64,
-            origin.1 + y0 as i64,
-            origin.0 + (x0 + wt) as i64 - 1,
-            origin.1 + (y0 + ht) as i64 - 1,
-        );
-        for &i in &bins[ti] {
-            paint_one(
-                p,
-                canvas,
-                &strokes[i as usize],
-                boxes[i as usize],
-                &mut buf,
-                wt,
-                rect,
-            );
-        }
-        buf
-    });
-    for (ti, buf) in tiles.into_iter().enumerate() {
-        let (tx, ty) = (ti % tw, ti / tw);
-        let (x0, y0) = (tx * TILE, ty * TILE);
-        let wt = TILE.min(r.width - x0);
-        for (y, line) in buf.chunks(wt).enumerate() {
-            let row = (y0 + y) * r.width + x0;
-            out[row..row + wt].copy_from_slice(line);
-        }
-    }
-}
-
-/// Paints one stroke into the tile `buf` (`wt` pixels wide) covering the
-/// layer pixels `rect` = (x0, y0, x1, y1) (inclusive).
-fn paint_one(
-    p: &Plan,
-    canvas: &Canvas,
-    s: &Stroke,
-    b: (i64, i64, i64, i64),
-    buf: &mut [Rgba],
-    wt: usize,
-    rect: (i64, i64, i64, i64),
-) {
-    let (inv_x, inv_y) = (1.0 / p.sx, 1.0 / p.sy);
-    // Rendered pixels per full-resolution pixel.
-    let aa_px = 1.0 / p.aa;
-    // Bristle shading only darkens or lightens the paint by a factor, which
-    // on white reads as grey scratches: fade it out in the highlights like
-    // the colour split.
-    let pa = s.paint[3];
-    let tex = if pa > TRANSPARENT_EPSILON {
-        let y = (0.2126 * s.paint[0] + 0.7152 * s.paint[1] + 0.0722 * s.paint[2]) / pa;
-        p.texture * highlight_fade(y as f64)
-    } else {
-        p.texture
-    };
-    let (ya, yb) = (b.1.max(rect.1), b.3.min(rect.3));
-    let (xa, xb) = (b.0.max(rect.0), b.2.min(rect.2));
-    if ya > yb || xa > xb {
-        return;
-    }
-    // The widest the edge can get: the taper is largest at the smallest
-    // `u` the box reaches, the wobble at most 1 + tex EDGE_WOBBLE. A pixel
-    // further than that (plus the anti-aliasing) gets k = 0.
-    let len = s.half + s.radius;
-    let e = s.half + s.radius * (1.0 + EDGE_WOBBLE) + p.aa;
-    // |along| <= sqrt(2) (e + aa / 2) anywhere in the box.
-    let u_min = -1.5 * (e + p.aa) / len;
-    let taper_max = 1.0 + tex * 0.125 * (-u_min - 1.0).max(0.0);
-    let wob_max = 1.0 + tex * EDGE_WOBBLE;
-    let rr = s.radius * taper_max * wob_max + p.aa;
-    let ll = s.half + rr;
-    let (lat_w, lat_s) = if tex > 0.0 {
-        (
-            Lattice1::new(s.grain, 0, -ll / len * 3.0, ll / len * 3.0),
-            Lattice1::new(
-                s.grain,
-                1,
-                -rr / s.radius * 3.5 + 4.0,
-                rr / s.radius * 3.5 + 4.0,
-            ),
-        )
-    } else {
-        (Lattice1::new(0, 0, 1.0, 0.0), Lattice1::new(0, 0, 1.0, 0.0))
-    };
-    for ly in ya..=yb {
-        let fy = (ly as f64 + 0.5) * inv_y - s.cy;
-        let (sa, sb) = row_span(p, s, fy, rr, ll, (xa, xb));
-        let row = ((ly - rect.1) as usize) * wt;
-        for lx in sa..=sb {
-            let fx = (lx as f64 + 0.5) * inv_x - s.cx;
-            let along = fx * s.dir.0 + fy * s.dir.1;
-            let across = fy * s.dir.0 - fx * s.dir.1;
-            let t = along.clamp(-s.half, s.half);
-            let da = along - t;
-            let dist = (da * da + across * across).sqrt();
-            // Position along the stroke in -1..1 (round ends included).
-            let u = along / (s.half + s.radius);
-            let taper = if tex > 0.0 {
-                1.0 - tex * 0.25 * (u + 1.0) * 0.5
-            } else {
-                1.0
-            };
-            // radius <= s.radius taper+ wob_max, so beyond this k is 0.
-            if !(dist <= s.radius * taper.max(0.0) * wob_max + p.aa) {
-                continue;
-            }
-            // Island boundary: a stroke stops where the picture is far from
-            // its sampled colour.
-            let q = canvas.pre[canvas.index(lx, ly)];
-            let d2: f32 = (0..4).map(|c| (q[c] - s.sampled[c]).powi(2)).sum();
-            let d2f = d2 as f64;
-            let bound = if d2f < BOUND_LO2 {
-                1.0f32
-            } else if d2f > BOUND_HI2 {
-                continue;
-            } else {
-                1.0 - smoothstep(BOUND_LO, BOUND_HI, d2.sqrt() as f64) as f32
-            };
-            let (radius, shade) = if tex > 0.0 {
-                // Taper towards the end, a wobbly edge, bristle streaks.
-                let wobble = 1.0 + tex * 2.0 * EDGE_WOBBLE * (lat_w.value(u * 3.0) - 0.5);
-                let streak = lat_s.value(across / s.radius * 3.5 + 4.0);
-                (s.radius * taper * wobble, 1.0 + tex * 0.35 * (streak - 0.5))
-            } else {
-                (s.radius, 1.0)
-            };
-            let mut k = ((radius - dist) * aa_px + 0.5).clamp(0.0, 1.0) as f32;
-            if k > 0.0 {
-                k *= bound;
-            }
-            if k > 0.0 {
-                let o = &mut buf[row + (lx - rect.0) as usize];
-                let sh = shade as f32;
-                for c in 0..3 {
-                    o[c] += k * (s.paint[c] * sh - o[c]);
-                }
-                o[3] += k * (s.paint[3] - o[3]);
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1529,6 +1283,28 @@ mod tests {
             .map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]])
             .collect();
         (Plan::new(s), pre)
+    }
+
+    fn canvas_of(w: usize, h: usize, pre: &[Rgba]) -> Canvas {
+        Canvas::new(w, h, (0, 0), 1, |y, row| {
+            row.copy_from_slice(&pre[y * w..(y + 1) * w])
+        })
+    }
+
+    /// Every stroke of the cells that can touch the rectangle, stacked.
+    fn strokes_for(c: &Canvas, p: &Plan, x: (f64, f64), y: (f64, f64)) -> Vec<Stroke> {
+        let (mut all, mut order) = (Vec::new(), Vec::new());
+        for layer in 0..p.layers() {
+            let first = all.len();
+            let (xs, ys) = (cells(p, layer, x.0, x.1), cells(p, layer, y.0, y.1));
+            let anywhere = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+            for j in ys.0..ys.1 {
+                let mut noises = Noises::new(p);
+                cell_strokes(c, p, &mut noises, layer, (xs, j), anywhere, &mut all);
+            }
+            stack(&all[first..], first, &mut Vec::new(), &mut order);
+        }
+        order.iter().map(|&i| all[i as usize]).collect()
     }
 
     #[test]
@@ -1579,8 +1355,8 @@ mod tests {
             let img = flat(80, 60, c);
             let s = Settings::default();
             let (p, pre) = plan_canvas(&s, &img);
-            let canvas = Canvas::new(80, 60, (0, 0), &pre, 1);
-            let strokes = strokes_for(&canvas, &p, (0.0, 80.0), (0.0, 60.0), 1);
+            let canvas = canvas_of(80, 60, &pre);
+            let strokes = strokes_for(&canvas, &p, (0.0, 80.0), (0.0, 60.0));
             let mut pairs = std::collections::HashMap::new();
             for st in &strokes {
                 pairs
@@ -1751,8 +1527,8 @@ mod tests {
                 ..Settings::default()
             };
             let (p, pre) = plan_canvas(&s, &img);
-            let canvas = Canvas::new(120, 90, (0, 0), &pre, 1);
-            let strokes = strokes_for(&canvas, &p, (0.0, 120.0), (0.0, 90.0), 1);
+            let canvas = canvas_of(120, 90, &pre);
+            let strokes = strokes_for(&canvas, &p, (0.0, 120.0), (0.0, 90.0));
             assert!(strokes.iter().all(|s| s.layer == 0), "detail 0: base only");
             let (n, cells) = cells_in(&p, &strokes);
             assert_eq!(n % STROKES_PER_CELL, 0);
@@ -1790,8 +1566,8 @@ mod tests {
         // Flat: none.
         let img = flat(100, 80, [0.2, 0.7, 0.3, 1.0]);
         let (p, pre) = plan_canvas(&s, &img);
-        let canvas = Canvas::new(100, 80, (0, 0), &pre, 1);
-        let strokes = strokes_for(&canvas, &p, (0.0, 100.0), (0.0, 80.0), 1);
+        let canvas = canvas_of(100, 80, &pre);
+        let strokes = strokes_for(&canvas, &p, (0.0, 100.0), (0.0, 80.0));
         assert!(strokes.iter().all(|s| s.layer == 0));
         // A hard vertical edge at x = 50: detail strokes, all near the edge.
         let mut px = vec![[0.1f32, 0.1, 0.1, 1.0]; 100 * 80];
@@ -1802,8 +1578,8 @@ mod tests {
         }
         let img = Image::new(100, 80, px);
         let (p, pre) = plan_canvas(&s, &img);
-        let canvas = Canvas::new(100, 80, (0, 0), &pre, 1);
-        let strokes = strokes_for(&canvas, &p, (0.0, 100.0), (0.0, 80.0), 1);
+        let canvas = canvas_of(100, 80, &pre);
+        let strokes = strokes_for(&canvas, &p, (0.0, 100.0), (0.0, 80.0));
         let detail: Vec<_> = strokes.iter().filter(|s| s.layer == 1).collect();
         assert!(detail.len() > 20, "{}", detail.len());
         let g = p.cell(1);
@@ -1834,8 +1610,8 @@ mod tests {
         let img = Image::new(w, h, px);
         let mean_abs_dy = |s: Settings| {
             let (p, pre) = plan_canvas(&s, &img);
-            let canvas = Canvas::new(w, h, (0, 0), &pre, 1);
-            let strokes = strokes_for(&canvas, &p, (20.0, 100.0), (20.0, 100.0), 1);
+            let canvas = canvas_of(w, h, &pre);
+            let strokes = strokes_for(&canvas, &p, (20.0, 100.0), (20.0, 100.0));
             let v: Vec<f64> = strokes
                 .iter()
                 .filter(|s| s.layer == 0)
@@ -1993,27 +1769,47 @@ mod tests {
         }
     }
 
+    /// Strokes hidden by others are left out: that must not show, not even in
+    /// the last bit, however dark or faint the picture is.
     #[test]
-    fn summed_area_table_is_the_same_for_every_split() {
-        let (w, h) = (37, 23);
-        let f = |i: usize| [(i as i64 * 7919) % 1000 - 500, i as i64];
-        let one = build_sat(w, h, 1, f);
-        for workers in [2, 3, 4, 7, 23, 40] {
-            assert!(one == build_sat(w, h, workers, f), "workers {workers}");
-        }
-        // Serial reference.
-        let mut want = vec![[0i64; 2]; (w + 1) * (h + 1)];
-        for y in 0..h {
-            for x in 0..w {
-                for k in 0..2 {
-                    want[(y + 1) * (w + 1) + x + 1][k] = f(y * w + x)[k]
-                        + want[y * (w + 1) + x + 1][k]
-                        + want[(y + 1) * (w + 1) + x][k]
-                        - want[y * (w + 1) + x][k];
+    fn hidden_strokes_do_not_change_the_result() {
+        let mut random = 1u32;
+        let mut noise = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 8) as f32 / 16_777_216.0
+        };
+        for (w, h) in [(24, 79), (61, 40)] {
+            // Colours from -0.2 to 1.4 under an alpha that is even in blocks.
+            let alphas: Vec<f32> = (0..200).map(|_| noise() * noise() * noise()).collect();
+            let pixels = (0..w * h)
+                .map(|i| {
+                    let a = alphas[i / w / 8 * 16 + i % w / 8];
+                    let mut c = || noise() * 1.6 - 0.2;
+                    [c(), c(), c(), a]
+                })
+                .collect();
+            let (p, pre) = plan_canvas(&Settings::default(), &Image::new(w, h, pixels));
+            let c = canvas_of(w, h, &pre);
+            let all = strokes_for(&c, &p, (0.0, w as f64), (0.0, h as f64));
+            let order: Vec<u32> = (0..all.len() as u32).collect();
+            let painted = |one_by_one: bool| {
+                let mut tile = Tile::default();
+                tile.start((0, 0), (w, h), |y| &pre[y * w..][..w]);
+                if one_by_one {
+                    all.iter().for_each(|s| tile.paint_one(&p, s));
+                } else {
+                    tile.paint(&p, &all, &order);
                 }
-            }
+                (0..h)
+                    .map(|y| {
+                        let mut row = [[0.0; 4]; TILE];
+                        tile.finish(y, 1.0, &mut row);
+                        row[..w].iter().map(|p| p.map(f32::to_bits)).collect()
+                    })
+                    .collect::<Vec<Vec<_>>>()
+            };
+            assert!(painted(true) == painted(false), "{w}x{h}");
         }
-        assert!(one == want);
     }
 
     #[test]

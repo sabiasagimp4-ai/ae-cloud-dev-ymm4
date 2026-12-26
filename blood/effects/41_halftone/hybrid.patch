@@ -1,0 +1,142 @@
+diff --git a/tracks/41_halftone/crates/halftone_ffi/src/lib.rs b/tracks/41_halftone/crates/halftone_ffi/src/lib.rs
+index 3820a6f..a707d28 100644
+--- a/tracks/41_halftone/crates/halftone_ffi/src/lib.rs
++++ b/tracks/41_halftone/crates/halftone_ffi/src/lib.rs
+@@ -257,6 +257,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: as for the input; the two do not overlap.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::blood_rows(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/41_halftone/crates/halftone_plugin/src/effect.rs b/tracks/41_halftone/crates/halftone_plugin/src/effect.rs
+index f2f9414..1a75a99 100644
+--- a/tracks/41_halftone/crates/halftone_plugin/src/effect.rs
++++ b/tracks/41_halftone/crates/halftone_plugin/src/effect.rs
+@@ -542,6 +542,118 @@ fn render_inner(
+     Image::new(w, h, out)
+ }
+ 
++// blood/effects/41_halftone/halftone.blood
++#[link(name = "blood_halftone")]
++extern "C" {
++    fn fx_halftone_row(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        shape: i32, rgb: bool, first: f64, py: f64, inv: f64, grid: *const f64, grid_len: usize,
++        soft: f64, amount: f32, colors: *const f32, colors_len: usize,
++        rad: *const f64, rad_len: usize, edges: *const f64, edges_len: usize,
++    ) -> i32;
++    fn fx_halftone_quick(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        shape: i32, rgb: bool, grey: bool, mixed: bool, grid: *const f64, grid_len: usize, py: f64,
++        look: *const f32, look_len: usize, start: *const f32, start_len: usize, redo: *mut u32, redo_len: usize,
++    ) -> i32;
++}
++
++pub fn blood_rows(s: Settings, src: &[u8], src_stride: usize, dst: &mut [u8], stride: usize, w: usize, h: usize) {
++    let s = s.sanitized();
++    let scr = s.screens();
++    let grid: Vec<f64> = scr.iter().flat_map(|c| [c.cs, c.sn]).collect();
++    let r = &scr[0].rad;
++    let rad: Vec<f64> = (0..=LUT).flat_map(|i| [r[i], r[(i + 1).min(LUT)] - r[i]]).collect();
++    let soft = scr[0].soft;
++    let edge = |value: f32| {
++            let area = 1.0 - (value as f64).clamp(0.0, 1.0);
++            if area <= 0.0 || area >= 1.0 {
++                return [if area <= 0.0 { f64::NEG_INFINITY } else { f64::INFINITY }, 1.0];
++            }
++            let t = match s.shape {
++                Shape::Line => area * 0.5,
++                Shape::Cross => (1.0 - (1.0 - area).sqrt()) * 0.5,
++                Shape::Square => area.sqrt() * 0.5,
++                Shape::Dot => scr[0].radius(area),
++            };
++            [t - soft, (t + soft) - (t - soft)]
++        };
++    let edges: Vec<f64> = (0..256).flat_map(|c| edge(c as f32 / 255.0)).collect();
++    let rgb = s.channel == Channel::Rgb;
++    // The quick kernel: edges at least 1e-5 cells wide.
++    let half = soft.max(5e-6);
++    let slope = match s.shape {
++        _ if rgb => 0.3,
++        Shape::Line | Shape::Cross => 1.0,
++        Shape::Square => 15.0,
++        Shape::Dot => (0..LUT).map(|i| (r[i + 1] - r[i]) * LUT as f64).fold(0.0, f64::max),
++    };
++    let margin = (4e-7 + slope * 3e-7) / (2.0 * half) + 3e-7;
++    let start_of = |value: f32| (edge(value)[0] + (soft - half)).clamp(-1e6, 1e6) as f32;
++    let mut look = vec![
++        (0.5 / half) as f32,
++        (0.5 + margin) as f32,
++        (255.0 * 1.5 * margin + 3e-4) as f32,
++        s.amount,
++        half as f32,
++        start_of(1.0f32 * 0.2126 + 1.0f32 * 0.7152 + 1.0f32 * 0.0722),
++        start_of(0.0),
++    ];
++    look.extend(s.ink);
++    look.extend((0..3).map(|k| s.paper[k] - s.ink[k]));
++    let start: Vec<f32> = if rgb {
++        (0..258).map(|c| start_of(c.min(255) as f32 / 255.0)).collect()
++    } else {
++        (0..258).map(|i| rad[i.min(129)] as f32).collect()
++    };
++    let mut grid7 = grid.clone();
++    grid7.push(scr[0].inv_cell);
++    let mixed = s.amount < 1.0;
++    let same = |c: [f32; 3]| c[0] == c[1] && c[0] == c[2];
++    let grey = !rgb && !mixed && same(s.ink) && same(s.paper);
++    let in_range = s.ink.iter().chain(&s.paper).all(|c| (0.0..=1.0).contains(c));
++    let quick = w / 8 * 32;
++    let colors = [s.ink, s.paper].concat();
++    let workers = (w * h / 65_536).clamp(1, std::thread::available_parallelism().map_or(1, usize::from));
++    ae_plugin_kit::parallel::par_rows(dst, stride, 16, workers, |y0, rows| {
++        for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
++            let (src, row) = (&src[y * src_stride..][..w * 4], &mut row[..w * 4]);
++            let py = y as f64 + 0.5;
++            let mut redo = vec![0u32; w / 8 + 1];
++            // SAFETY: lengths as passed.
++            unsafe {
++                let mut count = 0;
++                if in_range {
++                    count = fx_halftone_quick(
++                        src.as_ptr(), quick, row.as_mut_ptr(), quick, s.shape as i32, rgb, grey, mixed,
++                        grid7.as_ptr(), 7, py, look.as_ptr(), look.len(), start.as_ptr(), start.len(),
++                        redo.as_mut_ptr(), redo.len(),
++                    ) as usize;
++                } else {
++                    for x in (0..quick / 4).step_by(8) {
++                        redo[count] = x as u32;
++                        count += 1;
++                    }
++                }
++                if quick < w * 4 {
++                    redo[count] = quick as u32 / 4;
++                    count += 1;
++                }
++                for &x in &redo[..count] {
++                    let x = x as usize;
++                    let len = (w - x).min(8) * 4;
++                    fx_halftone_row(
++                        src[4 * x..].as_ptr(), len, row[4 * x..].as_mut_ptr(), len,
++                        s.shape as i32, rgb, x as f64 + 0.5, py, scr[0].inv_cell,
++                        grid.as_ptr(), 6, soft, s.amount, colors.as_ptr(), 6,
++                        rad.as_ptr(), rad.len(), edges.as_ptr(), edges.len(),
++                    );
++                }
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

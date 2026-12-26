@@ -1,0 +1,1108 @@
+diff --git a/tracks/66_subdiv/crates/subdiv_ffi/src/lib.rs b/tracks/66_subdiv/crates/subdiv_ffi/src/lib.rs
+index eb7ab52..981f4e9 100644
+--- a/tracks/66_subdiv/crates/subdiv_ffi/src/lib.rs
++++ b/tracks/66_subdiv/crates/subdiv_ffi/src/lib.rs
+@@ -281,6 +281,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let (from, to) = (in_ptr as usize, out_ptr as usize);
++    let apart = from + in_len <= to || to + out_len <= from;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: same guarantee as the input buffer, which it does not touch.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, (w, h));
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/66_subdiv/crates/subdiv_plugin/src/effect.rs b/tracks/66_subdiv/crates/subdiv_plugin/src/effect.rs
+index 1a1f013..4486711 100644
+--- a/tracks/66_subdiv/crates/subdiv_plugin/src/effect.rs
++++ b/tracks/66_subdiv/crates/subdiv_plugin/src/effect.rs
+@@ -54,11 +54,15 @@
+ //! cross-check in the track README.
+ 
+ pub use ae_plugin_kit::geometry::Rect;
++use ae_plugin_kit::host_pixels;
+ pub use ae_plugin_kit::image::Image;
+ use ae_plugin_kit::image::{finite_or_zero, sanitize};
++#[cfg(target_arch = "x86_64")]
++use ae_plugin_kit::parallel::for_each_row_range;
+ use ae_plugin_kit::parallel::{
+-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
++    for_each_row_chunk, new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+ };
++use ae_plugin_kit::simd::with_avx2;
+ 
+ /// Min Cell valid minimum at full resolution
+ /// (SA_SD_CELL_MIN). The preview-resolution scaling in
+@@ -298,16 +302,19 @@ impl Settings {
+ // ---------------------------------------------------------------------------
+ // Scalar helpers (the original's SaMath.h, in f64)
+ 
++#[inline(always)]
+ fn clamp01(v: f64) -> f64 {
+     v.clamp(0.0, 1.0)
+ }
+ 
++#[inline(always)]
+ fn lerp(a: f64, b: f64, t: f64) -> f64 {
+     a + (b - a) * t
+ }
+ 
+ /// Smoothstep with the edges pre-ordered by the caller
+ /// (e0 < e1); a zero-width edge is a step at e0.
++#[inline(always)]
+ fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+     let d = e1 - e0;
+     if d == 0.0 {
+@@ -527,7 +534,7 @@ pub fn pyramid_total(cw0: usize, ch0: usize, depth: i32) -> usize {
+ 
+ /// Build the pyramid for the output rect `out_layer`
+ /// (layer coordinates, [left, top, right, bottom)) from
+-/// the decoded input planes. The origin is a root
++/// the decoded input. The origin is a root
+ /// boundary and the extent is a whole number of roots,
+ /// which is what the descent's shift-by-level indexing
+ /// requires and what makes a tile build the same tree as
+@@ -537,8 +544,7 @@ pub fn pyramid_total(cw0: usize, ch0: usize, depth: i32) -> usize {
+ /// checked-out source.
+ #[allow(clippy::too_many_arguments)]
+ fn build_pyramid(
+-    premul: &[[f64; 4]],
+-    straight: &[[f64; 4]],
++    straight: impl Fn(usize) -> [f64; 4] + Sync,
+     iw: i32,
+     ih: i32,
+     input_origin: (i32, i32),
+@@ -592,12 +598,13 @@ fn build_pyramid(
+                             continue;
+                         }
+                         let idx = srow + bx as usize;
+-                        let p = premul[idx];
++                        let c = straight(idx);
++                        let p = premultiplied(c);
+                         r += p[0];
+                         g += p[1];
+                         b += p[2];
+                         a += p[3];
+-                        let v = detail_value(straight[idx], s.from);
++                        let v = detail_value(c, s.from);
+                         q += v;
+                         q2 += v * v;
+                     }
+@@ -684,6 +691,7 @@ pub fn border_cover(d: f64, s: &Settings) -> f64 {
+ /// Finite values first (NaN is 0); alpha clipped to
+ /// 0..1, colour kept raw (HDR survives, as in the
+ /// original).
++#[inline(always)]
+ fn clean(p: [f32; 4]) -> [f32; 4] {
+     [
+         finite_or_zero(p[0]),
+@@ -698,16 +706,21 @@ fn clean(p: [f32; 4]) -> [f32; 4] {
+ /// alpha is exact in f64 for f32 inputs, so the Amount
+ /// blend at 0 returns the pixel bit for bit through
+ /// [`encode`].
++#[inline(always)]
+ fn decode_premul(p: [f32; 4]) -> [f64; 4] {
+-    let c = clean(p);
+-    let a = c[3] as f64;
+-    [c[0] as f64 * a, c[1] as f64 * a, c[2] as f64 * a, a]
++    premultiplied(decode_straight(p))
++}
++
++#[inline(always)]
++fn premultiplied(c: [f64; 4]) -> [f64; 4] {
++    [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+ }
+ 
+ /// One input pixel as the detail channel sees it:
+ /// STRAIGHT colour, in f64 — the original un-premultiplies
+ /// before reading the detail value, so a soft matte edge
+ /// does not look like a hard luminance edge.
++#[inline(always)]
+ fn decode_straight(p: [f32; 4]) -> [f64; 4] {
+     let c = clean(p);
+     [c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64]
+@@ -719,6 +732,7 @@ fn decode_straight(p: [f32; 4]) -> [f64; 4] {
+ /// reads as zero — nothing downstream can see it,
+ /// because it is multiplied by the alpha again on the
+ /// way out.
++#[inline(always)]
+ fn unpremul(rgba: &mut [f64; 4]) {
+     let a = rgba[3];
+     if a == 1.0 {
+@@ -740,6 +754,7 @@ fn unpremul(rgba: &mut [f64; 4]) {
+ /// the kit's straight form. At alpha 0 the colour is
+ /// zero by construction (every contribution was
+ /// premultiplied), so the pixel is transparent black.
++#[inline(always)]
+ fn encode(p: [f64; 4]) -> [f32; 4] {
+     if p[3] > 0.0 {
+         [
+@@ -831,16 +846,6 @@ fn render_rect_inner(
+     }
+     let (iw, ih) = (input.width as i32, input.height as i32);
+ 
+-    /* Decode the whole checkout (the halo included — the
+-    pyramid reads all of it): premultiplied for the colour
+-    sums, straight for the detail channel. */
+-    let mut premul = vec![[0.0f64; 4]; input.width * input.height];
+-    let mut straight = vec![[0.0f64; 4]; input.width * input.height];
+-    for (i, p) in input.pixels.iter().enumerate() {
+-        premul[i] = decode_premul(*p);
+-        straight[i] = decode_straight(*p);
+-    }
+-
+     let out_layer = Rect::new(
+         output_origin.0,
+         output_origin.1,
+@@ -848,8 +853,7 @@ fn render_rect_inner(
+         output_origin.1 + out_h as i32,
+     );
+     let pyr = build_pyramid(
+-        &premul,
+-        &straight,
++        |i| decode_straight(input.pixels[i]),
+         iw,
+         ih,
+         input_origin,
+@@ -862,87 +866,747 @@ fn render_rect_inner(
+     let border_rgb = s.border_rgb;
+     let amount = s.amount;
+ 
+-    let mut out = vec![[0.0f32; 4]; out_w * out_h];
+-    for_each_row_chunk(&mut out, out_w, workers, |y0, chunk| {
+-        for (dy, row) in chunk.chunks_mut(out_w).enumerate() {
+-            let y = y0 + dy;
+-            let ly = output_origin.1 as f64 + y as f64 + 0.5;
+-            let by = output_origin.1 as i64 + y as i64 - ioy;
+-            for (dx, cell_out) in row.iter_mut().enumerate() {
+-                let x = dx;
+-                let lx = output_origin.0 as f64 + x as f64 + 0.5;
+-                let bx = output_origin.0 as i64 + x as i64 - iox;
+-
+-                /* The original pixel, premultiplied; empty
+-                outside the checked-out input. */
+-                let orig = if bx >= 0 && by >= 0 && bx < iw as i64 && by < ih as i64 {
+-                    premul[by as usize * iw as usize + bx as usize]
+-                } else {
+-                    [0.0; 4]
+-                };
++    // SAFETY: every pixel of every row is written.
++    let out = unsafe {
++        new_rows(out_w * out_h, out_w, 16, workers, |y0, chunk| {
++            with_avx2(|| {
++                for (dy, row) in chunk.chunks_mut(out_w).enumerate() {
++                    let y = y0 + dy;
++                    let ly = output_origin.1 as f64 + y as f64 + 0.5;
++                    let by = output_origin.1 as i64 + y as i64 - ioy;
++                    for (dx, cell_out) in row.iter_mut().enumerate() {
++                        let x = dx;
++                        let lx = output_origin.0 as f64 + x as f64 + 0.5;
++                        let bx = output_origin.0 as i64 + x as i64 - iox;
++
++                        /* The original pixel, premultiplied; empty
++                        outside the checked-out input. */
++                        let orig = if bx >= 0 && by >= 0 && bx < iw as i64 && by < ih as i64 {
++                            decode_premul(input.pixels[by as usize * iw as usize + bx as usize])
++                        } else {
++                            [0.0; 4]
++                        };
+ 
+-                let res = match pyr.leaf(&s, lx, ly) {
+-                    None => orig,
+-                    Some((node, _level, nx, ny, nsz)) => {
+-                        let d = edge_dist(lx, ly, nx, ny, nsz);
+-                        let shape = shape_cover(d, &s);
+-                        let bcov = border_cover(d, &s);
+-
+-                        /* Composited on STRAIGHT colour and
+-                        premultiplied again on the way out:
+-                        mixing a straight border colour into a
+-                        premultiplied fill would darken the
+-                        border wherever the leaf is
+-                        semi-transparent. */
+-                        let mut fill = [node.r, node.g, node.b, node.a];
+-                        unpremul(&mut fill);
+-
+-                        let (rgb, outa) = match s.output {
+-                            OutputMode::Outlined => (
+-                                [
+-                                    lerp(fill[0], border_rgb[0], bcov),
+-                                    lerp(fill[1], border_rgb[1], bcov),
+-                                    lerp(fill[2], border_rgb[2], bcov),
+-                                ],
+-                                fill[3] * shape,
+-                            ),
+-                            OutputMode::Wireframe => (border_rgb, bcov * fill[3] * shape),
+-                            OutputMode::SourceWithGrid => {
+-                                /* The picture itself with the
+-                                grid drawn over it: the leaf's
+-                                colour is not used, only its
+-                                shape. */
+-                                let mut base = orig;
+-                                unpremul(&mut base);
+-                                (
+-                                    [
+-                                        lerp(base[0], border_rgb[0], bcov),
+-                                        lerp(base[1], border_rgb[1], bcov),
+-                                        lerp(base[2], border_rgb[2], bcov),
+-                                    ],
+-                                    base[3] * shape,
+-                                )
++                        let res = match pyr.leaf(&s, lx, ly) {
++                            None => orig,
++                            Some((node, _level, nx, ny, nsz)) => {
++                                let d = edge_dist(lx, ly, nx, ny, nsz);
++                                let shape = shape_cover(d, &s);
++                                let bcov = border_cover(d, &s);
++
++                                /* Composited on STRAIGHT colour and
++                                premultiplied again on the way out:
++                                mixing a straight border colour into a
++                                premultiplied fill would darken the
++                                border wherever the leaf is
++                                semi-transparent. */
++                                let mut fill = [node.r, node.g, node.b, node.a];
++                                unpremul(&mut fill);
++
++                                let (rgb, outa) = match s.output {
++                                    OutputMode::Outlined => (
++                                        [
++                                            lerp(fill[0], border_rgb[0], bcov),
++                                            lerp(fill[1], border_rgb[1], bcov),
++                                            lerp(fill[2], border_rgb[2], bcov),
++                                        ],
++                                        fill[3] * shape,
++                                    ),
++                                    OutputMode::Wireframe => (border_rgb, bcov * fill[3] * shape),
++                                    OutputMode::SourceWithGrid => {
++                                        /* The picture itself with the
++                                        grid drawn over it: the leaf's
++                                        colour is not used, only its
++                                        shape. */
++                                        let mut base = orig;
++                                        unpremul(&mut base);
++                                        (
++                                            [
++                                                lerp(base[0], border_rgb[0], bcov),
++                                                lerp(base[1], border_rgb[1], bcov),
++                                                lerp(base[2], border_rgb[2], bcov),
++                                            ],
++                                            base[3] * shape,
++                                        )
++                                    }
++                                    OutputMode::Flat => {
++                                        ([fill[0], fill[1], fill[2]], fill[3] * shape)
++                                    }
++                                };
++
++                                [rgb[0] * outa, rgb[1] * outa, rgb[2] * outa, outa]
+                             }
+-                            OutputMode::Flat => ([fill[0], fill[1], fill[2]], fill[3] * shape),
+                         };
+ 
+-                        [rgb[0] * outa, rgb[1] * outa, rgb[2] * outa, outa]
++                        /* Both sides of this blend are premultiplied,
++                        which is the only form a straight lerp of two
++                        RGBA pixels is correct in. */
++                        *cell_out = encode([
++                            lerp(orig[0], res[0], amount),
++                            lerp(orig[1], res[1], amount),
++                            lerp(orig[2], res[2], amount),
++                            lerp(orig[3], res[3], amount),
++                        ]);
+                     }
+-                };
++                }
++            })
++        })
++    };
++    Image::new(out_w, out_h, out)
++}
+ 
+-                /* Both sides of this blend are premultiplied,
+-                which is the only form a straight lerp of two
+-                RGBA pixels is correct in. */
+-                *cell_out = encode([
+-                    lerp(orig[0], res[0], amount),
+-                    lerp(orig[1], res[1], amount),
+-                    lerp(orig[2], res[2], amount),
+-                    lerp(orig[3], res[3], amount),
+-                ]);
++// ---------------------------------------------------------------------------
++// 8-bit frames
++
++/// [`render`] from a premultiplied BGRA8 frame straight into another one, the
++/// bytes that decoding, rendering and encoding give. (Only for hosts with such
++/// frames; the After Effects build has none.)
++///
++/// The roots are independent, so each is a job of its own: its pyramid is
++/// small enough to stay in the cache, and its leaves are drawn as squares
++/// instead of being looked up by every pixel.
++#[allow(dead_code)]
++pub fn render_bgra8(
++    settings: Settings,
++    src: &[u8],
++    src_stride: usize,
++    dst: &mut [u8],
++    dst_stride: usize,
++    (w, h): (usize, usize),
++) {
++    #[cfg(target_arch = "x86_64")]
++    if std::is_x86_feature_detected!("avx2") {
++        let job = Job::new(settings.sanitized(), w, h);
++        assert!(src.len() >= src_stride * (h - 1) + w * 4 && src_stride >= w * 4);
++        assert!(dst.len() >= dst_stride * (h - 1) + w * 4 && dst_stride >= w * 4);
++        let out = Out(dst.as_mut_ptr());
++        let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++        let across = w.div_ceil(job.root);
++        let roots = across * h.div_ceil(job.root);
++        for_each_row_range(roots, workers, |range| {
++            let out = &out;
++            let mut tile = Tile::new(&job);
++            for k in range {
++                let at = (k % across * job.root, k / across * job.root);
++                // SAFETY: AVX2 is present, both frames are w x h (checked
++                // above) and no two roots share a pixel.
++                unsafe { avx2::root(&job, &mut tile, src, src_stride, out.0, dst_stride, at) };
++            }
++        });
++        return;
++    }
++    let img = host_pixels::decode_bgra8(src, src_stride, w, h);
++    host_pixels::encode_bgra8(&render(settings, &img), dst, dst_stride);
++}
++
++/// The output frame, whose roots are written by different threads.
++#[cfg(target_arch = "x86_64")]
++struct Out(*mut u8);
++// SAFETY: every pixel is written by one thread only.
++#[cfg(target_arch = "x86_64")]
++unsafe impl Sync for Out {}
++
++/// What all roots of a frame share.
++#[cfg(target_arch = "x86_64")]
++struct Job {
++    s: Settings,
++    w: usize,
++    h: usize,
++    cell: usize,
++    depth: usize,
++    /// Root side in pixels.
++    root: usize,
++    /// Square and border coverage of the pixels that are 0, 1, .. pixels away
++    /// from the edge of their leaf; all further ones are like the last.
++    rings: Vec<(f64, f64)>,
++    /// Source With Grid over an opaque original: a colour byte of the result
++    /// only depends on that byte of the original and on the ring. Per ring
++    /// blue, green and red, in place in the pixel.
++    grid: Vec<[[u32; 256]; 3]>,
++}
++
++/// More than there can be rings (Gap and Border Width at their maxima).
++#[cfg(target_arch = "x86_64")]
++const MAX_RINGS: usize = 100;
++
++#[cfg(target_arch = "x86_64")]
++impl Job {
++    fn new(s: Settings, w: usize, h: usize) -> Self {
++        let depth = effective_depth(s.min_cell, s.depth);
++        let mut rings = Vec::new();
++        for k in 0..MAX_RINGS {
++            // The distance of a pixel centre from the edge.
++            let d = k as f64 + 0.5;
++            let ring = (shape_cover(d, &s), border_cover(d, &s));
++            rings.push(ring);
++            if ring == (1.0, 0.0) {
++                break;
+             }
+         }
+-    });
+-    Image::new(out_w, out_h, out)
++        let mut job = Self {
++            s,
++            w,
++            h,
++            cell: s.min_cell as usize,
++            depth: depth as usize,
++            root: (s.min_cell as usize) << depth,
++            rings,
++            grid: Vec::new(),
++        };
++        if s.output == OutputMode::SourceWithGrid && s.amount > 0.0 {
++            job.grid = job.rings.iter().map(|r| job.grid_table(*r)).collect();
++        }
++        job
++    }
++
++    /// The per-pixel formula of [`render_rect_inner`] for every byte.
++    fn grid_table(&self, (shape, cover): (f64, f64)) -> [[u32; 256]; 3] {
++        let border = self.s.border_rgb;
++        let mut table = [[0; 256]; 3];
++        for k in 0..=255u8 {
++            let orig = decode_premul(host_pixels::from_bgra8([k, k, k, 255]));
++            let rgb: [f64; 3] = std::array::from_fn(|c| lerp(orig[c], border[c], cover));
++            let a = orig[3] * shape;
++            let res = [rgb[0] * a, rgb[1] * a, rgb[2] * a, a];
++            let px = std::array::from_fn(|c| lerp(orig[c], res[c], self.s.amount));
++            let px = host_pixels::to_bgra8(encode(px));
++            for c in 0..3 {
++                // Alpha is the same everywhere; it goes with blue.
++                let a = if c == 0 { px[3] } else { 0 };
++                table[c][k as usize] = (px[c] as u32) << (8 * c) | (a as u32) << 24;
++            }
++        }
++        table
++    }
++}
++
++/// The pyramid of one root, finest level first.
++#[cfg(target_arch = "x86_64")]
++struct Tile {
++    /// Mean premultiplied colour, in memory order (BGRA).
++    colour: Vec<std::arch::x86_64::__m256d>,
++    /// The two moments of the detail channel.
++    moments: Vec<std::arch::x86_64::__m128d>,
++    /// Where each level starts.
++    levels: Vec<usize>,
++    /// Blue, green and red summed down the columns of a row of cells.
++    sums: Vec<f64>,
++    /// Detail value and its square for one row of pixels.
++    line: Vec<f64>,
++}
++
++#[cfg(target_arch = "x86_64")]
++impl Tile {
++    fn new(job: &Job) -> Self {
++        use std::arch::x86_64::{_mm256_setzero_pd, _mm_setzero_pd};
++        let n = 1usize << job.depth;
++        let levels: Vec<usize> = (0..=job.depth as i32 + 1)
++            .map(|l| level_offset(n, n, l))
++            .collect();
++        let total = levels[job.depth + 1];
++        // SAFETY: only made on CPUs with AVX2.
++        let (colour, moments) = unsafe { (_mm256_setzero_pd(), _mm_setzero_pd()) };
++        Self {
++            colour: vec![colour; total],
++            moments: vec![moments; total],
++            levels,
++            sums: vec![0.0; 3 * (job.root + 3)],
++            line: vec![0.0; 2 * job.root + 16],
++        }
++    }
++}
++
++/// The byte pixel that `res` gives at Amount 1 over every possible original, if
++/// there is one.
++///
++/// The blend `orig + (res - orig)` is `res` up to two roundings, which depend
++/// on the original. Every step from there to the byte is monotonic, so when
++/// both ends of the interval give the same byte, so does everything between.
++#[cfg(any(test, target_arch = "x86_64"))]
++#[inline(always)]
++fn solid(res: [f64; 4]) -> Option<[u8; 4]> {
++    if res == [0.0; 4] {
++        // orig + (0 - orig) is exactly 0.
++        return Some([0; 4]);
++    }
++    // The original is within 0..=1: |error| <= (2 |res| + 1) * 2^-53 and a bit,
++    // no more than half of this.
++    let slack = |v: f64| (v.abs() + 1.0) * (1.0 / (1u64 << 51) as f64);
++    let (a0, a1) = (res[3] - slack(res[3]), res[3] + slack(res[3]));
++    if a0 <= 0.0 {
++        return None;
++    }
++    let (f0, f1) = (a0 as f32, a1 as f32);
++    let mut out = [0; 4];
++    out[3] = host_pixels::to_u8(f0);
++    let mut same = out[3] == host_pixels::to_u8(f1);
++    for c in 0..3 {
++        let (lo, hi) = (res[c] - slack(res[c]), res[c] + slack(res[c]));
++        // A negative value is lowest at the smallest divisor and the largest
++        // factor.
++        let lo = (lo / if lo < 0.0 { a0 } else { a1 }) as f32;
++        let hi = (hi / if hi < 0.0 { a1 } else { a0 }) as f32;
++        out[c] = host_pixels::to_u8(lo * if lo < 0.0 { f1 } else { f0 });
++        same &= out[c] == host_pixels::to_u8(hi * if hi < 0.0 { f0 } else { f1 });
++    }
++    same.then_some(out)
++}
++
++/// `c / 255 == c * UNIT[0] + c * UNIT[1]` in f32 for every byte `c`: the first
++/// product is exact, so there is one rounding, as in the division.
++#[cfg(any(test, target_arch = "x86_64"))]
++const UNIT: [f32; 2] = [0.003_921_509, 5.983839e-8];
++
++#[link(name = "blood_subdiv")]
++extern "C" {
++    fn fx_subdiv_cells(src: *const u8, src_len: usize, stride: u64, w: u64, rows: u64, cell: u64,
++        from: u64, sums: *mut f64, sums_len: usize, line: *mut f64, line_len: usize,
++        colour: *mut f64, colour_len: usize, moments: *mut f64, moments_len: usize) -> i32;
++    fn fx_subdiv_halve(n: u64, colour: *const f64, colour_len: usize, moments: *const f64,
++        moments_len: usize, colour_up: *mut f64, colour_up_len: usize, moments_up: *mut f64,
++        moments_up_len: usize) -> i32;
++    fn fx_subdiv_leaf(rings: *const u32, rings_len: usize, size: u64, w: u64, h: u64,
++        dst: *mut u8, dst_len: usize, stride: u64) -> i32;
++}
++
++/// The cells, the pyramid and the plain leaves are `subdiv.blood`.
++#[cfg(target_arch = "x86_64")]
++mod avx2 {
++    use super::{DetailFrom, Job, Node, OutputMode, Tile, MAX_RINGS, UNIT};
++    use std::arch::x86_64::*;
++
++    #[inline(always)]
++    unsafe fn halves(v: __m256) -> [__m256d; 2] {
++        [
++            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
++            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
++        ]
++    }
++
++    const ALPHA: u64 = 0xff00_0000_ff00_0000;
++
++    /// Two BGRA8 pixels as straight and as premultiplied f64.
++    #[inline(always)]
++    unsafe fn two(px: u64) -> [(__m256d, __m256d); 2] {
++        let c = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(px as i64)));
++        let c = _mm256_add_ps(
++            _mm256_mul_ps(c, _mm256_set1_ps(UNIT[0])),
++            _mm256_mul_ps(c, _mm256_set1_ps(UNIT[1])),
++        );
++        if px & ALPHA == ALPHA {
++            return halves(c).map(|p| (p, p));
++        }
++        let a = _mm256_permute_ps::<0xff>(c);
++        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
++        let s = _mm256_and_ps(_mm256_div_ps(c, a), some);
++        let (s, a) = (halves(_mm256_blend_ps::<0x88>(s, c)), halves(a));
++        let premul = |i: usize| _mm256_blend_pd::<8>(_mm256_mul_pd(s[i], a[i]), s[i]);
++        [(s[0], premul(0)), (s[1], premul(1))]
++    }
++
++    #[inline(always)]
++    unsafe fn pixel(at: *const u8) -> (__m256d, __m256d) {
++        let px = at.cast::<u32>().read_unaligned() as u64;
++        // An opaque neighbour, so that this pixel decides the branch.
++        two(px | 0xff00_0000 << 32)[0]
++    }
++
++    /// [`super::detail_value`] of a straight pixel, with its square.
++    #[inline(always)]
++    unsafe fn detail<const FROM: u8>(p: __m256d) -> __m128d {
++        let one = _mm_set_sd(1.0);
++        let (bg, ra) = (_mm256_castpd256_pd128(p), _mm256_extractf128_pd::<1>(p));
++        let v = match FROM {
++            0 => {
++                let bg = _mm_mul_pd(bg, _mm_setr_pd(0.0722, 0.7152));
++                let r = _mm_mul_sd(ra, _mm_set_sd(0.2126));
++                let v = _mm_add_sd(_mm_add_sd(r, _mm_unpackhi_pd(bg, bg)), bg);
++                _mm_min_sd(v, one)
++            }
++            1 => {
++                let g = _mm_unpackhi_pd(bg, bg);
++                let max = _mm_max_sd(_mm_max_sd(ra, g), bg);
++                let min = _mm_min_sd(_mm_min_sd(ra, g), bg);
++                let v = _mm_min_sd(_mm_div_sd(_mm_sub_sd(max, min), max), one);
++                _mm_and_pd(v, _mm_cmpgt_sd(max, _mm_set_sd(1e-6)))
++            }
++            _ => _mm_unpackhi_pd(ra, ra),
++        };
++        _mm_unpacklo_pd(v, _mm_mul_sd(v, v))
++    }
++
++    /// # Safety
++    /// AVX2; `src` and `dst` are frames of `job.w` x `job.h` pixels and nobody
++    /// else uses the root at `at` in `dst`.
++    #[target_feature(enable = "avx2")]
++    pub unsafe fn root(
++        job: &Job,
++        tile: &mut Tile,
++        src: &[u8],
++        src_stride: usize,
++        dst: *mut u8,
++        dst_stride: usize,
++        at: (usize, usize),
++    ) {
++        let f = Frames {
++            src: src.as_ptr(),
++            src_stride,
++            dst,
++            dst_stride,
++        };
++        if job.s.amount == 0.0 {
++            // Only the original is left, and that survives the round trip.
++            let n = job.root.min(job.w - at.0);
++            for y in at.1..(at.1 + job.root).min(job.h) {
++                let (from, to) = f.at(at.0, y);
++                original(from, to, n);
++            }
++            return;
++        }
++        match job.s.from {
++            DetailFrom::Luminance => cells::<0>(job, tile, &f, at),
++            DetailFrom::Saturation => cells::<1>(job, tile, &f, at),
++            DetailFrom::Alpha => cells::<2>(job, tile, &f, at),
++        }
++        for l in 1..=job.depth {
++            let n = 1usize << (job.depth - l);
++            let (below, above) = tile.colour.split_at_mut(tile.levels[l]);
++            let below = &below[tile.levels[l - 1]..][..4 * n * n];
++            let (below2, above2) = tile.moments.split_at_mut(tile.levels[l]);
++            let below2 = &below2[tile.levels[l - 1]..][..4 * n * n];
++            super::fx_subdiv_halve(n as u64, below.as_ptr().cast(), 4 * below.len(),
++                below2.as_ptr().cast(), 2 * below2.len(), above.as_mut_ptr().cast(),
++                4 * above.len(), above2.as_mut_ptr().cast(), 2 * above2.len());
++        }
++        split(job, tile, &f, at, job.depth, 0, 0);
++    }
++
++    /// The finest level: sums in reading order over the part of each cell that
++    /// lies on the frame, divided by the whole area.
++    #[target_feature(enable = "avx2")]
++    unsafe fn cells<const FROM: u8>(job: &Job, tile: &mut Tile, f: &Frames, at: (usize, usize)) {
++        let n = 1usize << job.depth;
++        let cell = job.cell;
++        let inv = _mm256_set1_pd(1.0 / (cell * cell) as f64);
++        for j in 0..n {
++            let colour = &mut tile.colour[j * n..][..n];
++            let moments = &mut tile.moments[j * n..][..n];
++            let y0 = at.1 + j * cell;
++            let rows = y0..(y0 + cell).min(job.h);
++            let w = (n * cell).min(job.w - at.0);
++            if rows.is_empty() {
++                colour.fill(_mm256_setzero_pd());
++                moments.fill(_mm_setzero_pd());
++                continue;
++            }
++            let ys = rows.clone();
++            if w >= 4 && ys.into_iter().all(|y| opaque(f.at(at.0, y).0, w)) {
++                let row = f.at(at.0, y0).0;
++                let rows = rows.len();
++                super::fx_subdiv_cells(row, (rows - 1) * f.src_stride + 4 * w, f.src_stride as u64,
++                    w as u64, rows as u64, cell as u64, FROM as u64,
++                    tile.sums.as_mut_ptr(), 3 * (w + 3), tile.line.as_mut_ptr(), w + 3,
++                    colour.as_mut_ptr().cast(), 4 * n, moments.as_mut_ptr().cast(), 2 * n);
++                continue;
++            } else {
++                colour.fill(_mm256_setzero_pd());
++                moments.fill(_mm_setzero_pd());
++                for y in rows {
++                    let row = f.src.add(y * f.src_stride);
++                    for (i, (c, m)) in colour.iter_mut().zip(&mut *moments).enumerate() {
++                        let mut x = at.0 + i * cell;
++                        let end = (x + cell).min(job.w);
++                        let (mut sum, mut both) = (*c, *m);
++                        while x + 2 <= end {
++                            for (s, p) in two(row.add(x * 4).cast::<u64>().read_unaligned()) {
++                                sum = _mm256_add_pd(sum, p);
++                                both = _mm_add_pd(both, detail::<FROM>(s));
++                            }
++                            x += 2;
++                        }
++                        if x < end {
++                            let (s, p) = pixel(row.add(x * 4));
++                            sum = _mm256_add_pd(sum, p);
++                            both = _mm_add_pd(both, detail::<FROM>(s));
++                        }
++                        (*c, *m) = (sum, both);
++                    }
++                }
++            }
++            for (c, m) in colour.iter_mut().zip(moments) {
++                *c = _mm256_mul_pd(*c, inv);
++                *m = _mm_mul_pd(*m, _mm256_castpd256_pd128(inv));
++            }
++        }
++    }
++
++    #[target_feature(enable = "avx2")]
++    unsafe fn opaque(row: *const u8, n: usize) -> bool {
++        std::slice::from_raw_parts(row, n * 4)
++            .chunks_exact(4)
++            .fold(255, |m, p| m & p[3])
++            == 255
++    }
++
++    struct Frames {
++        src: *const u8,
++        src_stride: usize,
++        dst: *mut u8,
++        dst_stride: usize,
++    }
++
++    impl Frames {
++        /// The pixel (x, y) in both frames.
++        #[inline(always)]
++        unsafe fn at(&self, x: usize, y: usize) -> (*const u8, *mut u8) {
++            (
++                self.src.add(y * self.src_stride + x * 4),
++                self.dst.add(y * self.dst_stride + x * 4),
++            )
++        }
++    }
++
++    /// Node (i, j) of level `l`: drawn if it is uniform enough, else its quarters.
++    #[target_feature(enable = "avx2")]
++    unsafe fn split(
++        job: &Job,
++        tile: &Tile,
++        f: &Frames,
++        root: (usize, usize),
++        l: usize,
++        i: usize,
++        j: usize,
++    ) {
++        let size = job.cell << l;
++        let at = (root.0 + i * size, root.1 + j * size);
++        if at.0 >= job.w || at.1 >= job.h {
++            return;
++        }
++        let k = tile.levels[l] + (j << (job.depth - l)) + i;
++        if l > 0 {
++            let mut q = [0.0; 2];
++            _mm_storeu_pd(q.as_mut_ptr(), tile.moments[k]);
++            let node = Node {
++                q: q[0],
++                q2: q[1],
++                ..Node::default()
++            };
++            if node.stddev() > job.s.threshold {
++                for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
++                    split(job, tile, f, root, l - 1, 2 * i + di, 2 * j + dj);
++                }
++                return;
++            }
++        }
++        leaf(job, f, tile.colour[k], at, size);
++    }
++
++    /// The colours of a leaf, straight and without its coverage.
++    struct Paint<'a> {
++        job: &'a Job,
++        fill: __m256d,
++        border: __m256d,
++    }
++
++    impl Paint<'_> {
++        /// The premultiplied result of a pixel in ring `ring` whose original
++        /// is `orig` (which only one mode looks at).
++        #[inline(always)]
++        unsafe fn result(&self, ring: usize, orig: __m256d) -> __m256d {
++            let (shape, border) = self.job.rings[ring];
++            let output = self.job.s.output;
++            let base = if output == OutputMode::SourceWithGrid {
++                unpremul(orig)
++            } else {
++                self.fill
++            };
++            let border = _mm256_set1_pd(border);
++            let a = _mm256_permute4x64_pd::<0xff>(base);
++            let (rgb, a) = match output {
++                OutputMode::Flat => (base, a),
++                OutputMode::Wireframe => (self.border, _mm256_mul_pd(border, a)),
++                _ => (mix(base, self.border, border), a),
++            };
++            let a = _mm256_mul_pd(a, _mm256_set1_pd(shape));
++            _mm256_blend_pd::<8>(_mm256_mul_pd(rgb, a), a)
++        }
++
++        /// The pixels `xs` of a row, all in one ring.
++        #[inline(always)]
++        unsafe fn run(
++            &self,
++            ring: usize,
++            from: *const u8,
++            to: *mut u8,
++            xs: std::ops::Range<usize>,
++        ) {
++            let amount = _mm256_set1_pd(self.job.s.amount);
++            if let Some(table) = self.job.grid.get(ring) {
++                // Far from the border the picture stays: all blends have weight 0.
++                let same = self.job.rings[ring] == (1.0, 0.0);
++                for x in xs {
++                    let (from, to) = (from.add(x * 4), to.add(x * 4));
++                    let px = from.cast::<u32>().read_unaligned();
++                    let [b, g, r, a] = px.to_le_bytes();
++                    if a != 255 {
++                        let (_, orig) = pixel(from);
++                        put(mix(orig, self.result(ring, orig), amount), to);
++                        continue;
++                    }
++                    let v = if same {
++                        px
++                    } else {
++                        table[0][b as usize] | table[1][g as usize] | table[2][r as usize]
++                    };
++                    to.cast::<u32>().write_unaligned(v);
++                }
++                return;
++            }
++            let res = self.result(ring, self.fill);
++            let mut x = xs.start;
++            while x + 2 <= xs.end {
++                let px = from.add(x * 4).cast::<u64>().read_unaligned();
++                for (k, (_, orig)) in two(px).into_iter().enumerate() {
++                    put(mix(orig, res, amount), to.add((x + k) * 4));
++                }
++                x += 2;
++            }
++            if x < xs.end {
++                let (_, orig) = pixel(from.add(x * 4));
++                put(mix(orig, res, amount), to.add(x * 4));
++            }
++        }
++    }
++
++    #[inline(always)]
++    unsafe fn mix(a: __m256d, b: __m256d, t: __m256d) -> __m256d {
++        _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), t))
++    }
++
++    /// See [`super::unpremul`].
++    #[inline(always)]
++    unsafe fn unpremul(p: __m256d) -> __m256d {
++        if is_opaque(p) {
++            return p;
++        }
++        let a = _mm256_permute4x64_pd::<0xff>(p);
++        let some = _mm256_cmp_pd::<_CMP_GT_OQ>(a, _mm256_set1_pd(1e-6));
++        let k = _mm256_div_pd(_mm256_set1_pd(1.0), a);
++        _mm256_blend_pd::<8>(_mm256_and_pd(_mm256_mul_pd(p, k), some), p)
++    }
++
++    /// Whether the alpha of a pixel is exactly 1 (the usual case, in which
++    /// divisions by it can be left out).
++    #[inline(always)]
++    unsafe fn is_opaque(p: __m256d) -> bool {
++        _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(p, _mm256_set1_pd(1.0))) & 8 != 0
++    }
++
++    /// The pixel as straight f32 and premultiplied again.
++    #[inline(always)]
++    unsafe fn round_trip(p: __m256d) -> __m128 {
++        if is_opaque(p) {
++            return _mm256_cvtpd_ps(p);
++        }
++        let a = _mm256_permute4x64_pd::<0xff>(p);
++        let some = _mm256_cmp_pd::<_CMP_GT_OQ>(a, _mm256_setzero_pd());
++        let v = _mm256_and_pd(_mm256_div_pd(p, a), some);
++        let v = _mm256_cvtpd_ps(_mm256_blend_pd::<8>(v, p));
++        let a = _mm_permute_ps::<0xff>(v);
++        _mm_mul_ps(v, _mm_blend_ps::<8>(a, _mm_set1_ps(1.0)))
++    }
++
++    /// Values as 8-bit pixels, see `host_pixels::to_u8`.
++    #[inline(always)]
++    unsafe fn bytes(v: __m128) -> u32 {
++        let v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0));
++        let v = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0)), _mm_set1_ps(0.5));
++        let v = _mm_cvttps_epi32(v);
++        let v = _mm_packs_epi32(v, v);
++        _mm_cvtsi128_si32(_mm_packus_epi16(v, v)) as u32
++    }
++
++    #[inline(always)]
++    unsafe fn put(p: __m256d, to: *mut u8) {
++        to.cast::<u32>().write_unaligned(bytes(round_trip(p)));
++    }
++
++    /// [`super::solid`], quickly for the opaque pixels: there alpha is exact
++    /// (1 - alpha and the sum are), which leaves the colours' interval.
++    #[inline(always)]
++    unsafe fn solid(res: __m256d) -> Option<u32> {
++        let one = _mm256_set1_pd(1.0);
++        if is_opaque(res) {
++            let size = _mm256_andnot_pd(_mm256_set1_pd(-0.0), res);
++            let k = _mm256_set1_pd(1.0 / (1u64 << 51) as f64);
++            let slack = _mm256_mul_pd(_mm256_add_pd(size, one), k);
++            let slack = _mm256_blend_pd::<8>(slack, _mm256_setzero_pd());
++            let lo = bytes(_mm256_cvtpd_ps(_mm256_sub_pd(res, slack)));
++            let hi = bytes(_mm256_cvtpd_ps(_mm256_add_pd(res, slack)));
++            return (lo == hi).then_some(lo);
++        }
++        let mut v = [0.0; 4];
++        _mm256_storeu_pd(v.as_mut_ptr(), res);
++        super::solid(v).map(u32::from_ne_bytes)
++    }
++
++    /// Copies pixels; a transparent one has no colour.
++    #[inline(always)]
++    unsafe fn original(from: *const u8, to: *mut u8, n: usize) {
++        for x in 0..n {
++            let p = from.add(x * 4).cast::<u32>().read_unaligned();
++            let p = if u32::from_le(p) >> 24 == 0 { 0 } else { p };
++            to.add(x * 4).cast::<u32>().write_unaligned(p);
++        }
++    }
++
++    /// Draws the square: rings around a middle in which all pixels are alike.
++    #[target_feature(enable = "avx2")]
++    unsafe fn leaf(job: &Job, f: &Frames, node: __m256d, (x0, y0): (usize, usize), size: usize) {
++        let [r, g, b] = job.s.border_rgb;
++        let paint = Paint {
++            job,
++            fill: unpremul(node),
++            border: _mm256_setr_pd(b, g, r, 0.0),
++        };
++        let (w, h) = (size.min(job.w - x0), size.min(job.h - y0));
++        let last = job.rings.len() - 1;
++        // Rings count up from the edge to `inner`, which is the rest of a row.
++        let inner = |y: usize| y.min(size - 1 - y).min(last);
++        let grid = !job.grid.is_empty();
++        // The pixels of the rings, if they do not depend on the original.
++        // Tiny squares are cheaper pixel by pixel.
++        if job.s.amount == 1.0 && !grid && w * h >= 4 {
++            let mut known = [0u32; MAX_RINGS];
++            let known = &mut known[..=inner(size / 2)];
++            let mut all = true;
++            for (ring, k) in known.iter_mut().enumerate() {
++                match solid(paint.result(ring, node)) {
++                    Some(v) => *k = v,
++                    None => all = false,
++                }
++            }
++            if all {
++                super::fx_subdiv_leaf(known.as_ptr(), known.len(), size as u64, w as u64, h as u64,
++                    f.at(x0, y0).1, (h - 1) * f.dst_stride + 4 * w, f.dst_stride as u64);
++                return;
++            }
++        }
++        for y in 0..h {
++            let (from, to) = f.at(x0, y0 + y);
++            let inner = inner(y);
++            for x in 0..inner.min(w) {
++                paint.run(x, from, to, x..x + 1);
++            }
++            let end = (size - inner).min(w);
++            if inner < end {
++                paint.run(inner, from, to, inner..end);
++            }
++            for x in size - inner..w {
++                paint.run(size - 1 - x, from, to, x..x + 1);
++            }
++        }
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -955,6 +1619,77 @@ mod tests {
+     use super::*;
+     use ae_plugin_kit::geometry::Region;
+ 
++    #[test]
++    fn unit_is_the_division_for_every_byte() {
++        for c in 0..=255u8 {
++            let c = c as f32;
++            assert_eq!(c * UNIT[0] + c * UNIT[1], c / 255.0);
++        }
++    }
++
++    /// Whatever the original is, a solid pixel is the one its blend gives.
++    #[test]
++    fn solid_pixels_do_not_depend_on_the_original() {
++        let (mut solids, n) = (0, 20_000);
++        for i in 0..n {
++            let v = |k| rand2(i, k);
++            let a = [1.0, v(0), v(0) * 1e-3, 0.0][i as usize % 4];
++            let res = [v(1) * 1.2 - 0.1, v(2), (v(3) * 255.0).round() / 255.0].map(|c| c * a);
++            let res = [res[0], res[1], res[2], a];
++            let Some(px) = solid(res) else { continue };
++            solids += 1;
++            for k in 0..20 {
++                let byte = |c| (rand2(i * 20 + k, c) * 256.0) as u8;
++                let alpha = if k % 2 == 0 { 255 } else { byte(4) };
++                let orig = host_pixels::from_bgra8([byte(5), byte(6), byte(7), alpha]);
++                let orig = decode_premul(orig);
++                let mix = std::array::from_fn(|c| lerp(orig[c], res[c], 1.0));
++                let [b, g, r, a] = host_pixels::to_bgra8(encode(mix));
++                assert_eq!([r, g, b, a], px, "{res:?} over {orig:?}");
++            }
++        }
++        assert!(solids > n / 2);
++    }
++
++    /// The 8-bit path writes what decoding, rendering and encoding write.
++    #[test]
++    fn bgra8_frames_equal_the_float_path() {
++        for (w, h) in [(1, 1), (7, 5), (3, 40), (131, 77)] {
++            for opaque in [true, false] {
++                let stride = w * 4 + 12;
++                let src: Vec<u8> = (0..stride * h)
++                    .map(|i| match (i % stride % 4, opaque) {
++                        (3, true) => 255,
++                        (3, false) if i % 7 < 2 => 0,
++                        (c, _) => {
++                            // Flat areas and detailed ones.
++                            let (x, y) = ((i % stride / 4) as i32, (i / stride) as i32);
++                            let rough = rand2(i as i32, 1) * ((x / 20 + y / 20) % 3) as f64;
++                            (60.0 * c as f64 + 40.0 * rough) as u8
++                        }
++                    })
++                    .collect();
++                let img = host_pixels::decode_bgra8(&src, stride, w, h);
++                for k in 0..72 {
++                    let s = Settings {
++                        output: OutputMode::from_popup(k % 4 + 1),
++                        from: DetailFrom::from_popup(k / 4 % 3 + 1),
++                        min_cell: [1, 2, 7][k as usize % 3],
++                        depth: k / 12,
++                        threshold: [0.0, 0.05][k as usize / 3 % 2],
++                        amount: [1.0, 1.0, 0.3, 0.0][k as usize / 5 % 4],
++                        ..Settings::default()
++                    };
++                    let mut want = vec![7u8; src.len()];
++                    host_pixels::encode_bgra8(&render(s, &img), &mut want, stride);
++                    let mut got = vec![7u8; src.len()];
++                    render_bgra8(s, &src, stride, &mut got, stride, (w, h));
++                    assert!(got == want, "{w}x{h} opaque {opaque} {s:?}");
++                }
++            }
++        }
++    }
++
+     fn near(a: f64, b: f64, tol: f64) -> bool {
+         (a - b).abs() <= tol
+     }
+@@ -989,7 +1724,7 @@ mod tests {
+ 
+     /// Build a pyramid over the synthetic picture exactly
+     /// as the render does: the picture sampled at pixel
+-    /// centres into decoded planes (opaque, so premul ==
++    /// centres into a decoded plane (opaque, so premul ==
+     /// straight), then [`build_pyramid`] over the region's
+     /// own rect. (cx0, cy0, cw0, ch0) are in CELLS and must
+     /// cover whole roots, as in the original test.
+@@ -1005,16 +1740,15 @@ mod tests {
+         let iw = (cw0 * cell as usize) as i32;
+         let ih = (ch0 * cell as usize) as i32;
+         let origin = (cx0 * cell, cy0 * cell);
+-        let mut premul = vec![[0.0f64; 4]; (iw * ih) as usize];
++        let mut pixels = vec![[0.0f64; 4]; (iw * ih) as usize];
+         for by in 0..ih {
+             for bx in 0..iw {
+-                premul[(by * iw + bx) as usize] = pic_at(
++                pixels[(by * iw + bx) as usize] = pic_at(
+                     origin.0 as f64 + bx as f64 + 0.5,
+                     origin.1 as f64 + by as f64 + 0.5,
+                 );
+             }
+         }
+-        let straight = premul.clone();
+         let s = Settings {
+             from,
+             min_cell: cell,
+@@ -1022,8 +1756,7 @@ mod tests {
+             ..Settings::default()
+         };
+         build_pyramid(
+-            &premul,
+-            &straight,
++            |i| pixels[i],
+             iw,
+             ih,
+             origin,

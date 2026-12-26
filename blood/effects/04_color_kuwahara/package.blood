@@ -1,0 +1,5 @@
+Package {
+    name: "color_kuwahara"
+    ffi: Ffi { symbols: ["fx_*"] }
+    deps: [Dep { name: "channel_kuwahara", source: .Path { path: "../05_channel_kuwahara" } }]
+}

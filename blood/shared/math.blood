@@ -1,0 +1,183 @@
+namespace shared
+
+// The bits of `ae_detmath::{ln, exp, pow}`, four values at once. Same
+// operations in the same order; rare lanes take the scalar path.
+
+const LN2_HI: f64 = 0.6931471803691238
+const LN2_LO: f64 = 1.9082149292705877e-10
+const LOG2_E: f64 = 1.4426950408889634
+const SQRT_2: f64 = 1.4142135623730951
+const MAGIC: f64 = 6755399441055744.0
+const MAGIC_BITS: u64 = 0x4338000000000000
+
+fn ln_series(c: f64) -> f64 {
+    let t = (c - 1.0) / (c + 1.0)
+    let t2 = t * t
+    let s: f64 = 0.0
+    let k: u64 = 40
+    while k > 0 {
+        k -= 1
+        s = 1.0 / (2 * k + 1).to_f64() + t2 * s
+    }
+    2.0 * t * s
+}
+
+fn exp_series(x: f64) -> f64 {
+    let p: f64 = 1.0
+    let n: u64 = 30
+    while n > 0 {
+        p = 1.0 + p * x / n.to_f64()
+        n -= 1
+    }
+    p
+}
+
+fn ln_logc() -> [f64; 93] {
+    let t: [f64; 93] = [0.0; 93]
+    for i in 0..93 { t[i] = ln_series((90 + i).to_f64() / 128.0) }
+    t
+}
+
+fn ln_invc() -> [f64; 93] {
+    let t: [f64; 93] = [0.0; 93]
+    for i in 0..93 { t[i] = 128.0 / (90 + i).to_f64() }
+    t
+}
+
+fn exp_t() -> [f64; 128] {
+    let t: [f64; 128] = [0.0; 128]
+    for j in 0..128 { t[j] = exp_series(j.to_f64() * (0.6931471805599453 / 128.0)) }
+    t
+}
+
+const LN_LOGC: [f64; 93] = ln_logc()
+const LN_INVC: [f64; 93] = ln_invc()
+const EXP_T: [f64; 128] = exp_t()
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always) fn bits(v: simd<f64, 4>) -> [u64; 4] {
+    let a = v.to_array()
+    [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits()]
+}
+
+@inline(always) fn floats(b: [u64; 4]) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([
+        std.f64.from_bits(b[0]), std.f64.from_bits(b[1]), std.f64.from_bits(b[2]), std.f64.from_bits(b[3])])
+}
+
+/// ln of positive, normal, finite lanes.
+@inline(always) @overflow(wrap) fn ln4_normal(x: simd<f64, 4>) -> simd<f64, 4> {
+    let b = bits(x)
+    let e: [f64; 4] = [0.0; 4]
+    let mb: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        e[i] = ((b[i] >> 52).to_i64() - 1023).to_f64()
+        mb[i] = (b[i] & 0xfffffffffffff) | (1023u64 << 52)
+    }
+    let m = floats(mb)
+    let high = m > s4(SQRT_2)
+    m = std.simd.f64x4.select(high, m * s4(0.5), m)
+    let ef0 = std.simd.f64x4.from_array(e)
+    let ef = std.simd.f64x4.select(high, ef0 + s4(1.0), ef0)
+    let sum = m * s4(128.0) + s4(MAGIC)
+    let k = sum - s4(MAGIC)
+    let ki = bits(sum)
+    let ic: [f64; 4] = [0.0; 4]
+    let lc: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let at = std.num.min(ki[i] - MAGIC_BITS - 90, 92u64)
+        ic[i] = LN_INVC[at]
+        lc[i] = LN_LOGC[at]
+    }
+    let r = (m - k * s4(1.0 / 128.0)) * std.simd.f64x4.from_array(ic)
+    let p = s4(1.0 / 7.0)
+    p = s4(-1.0 / 6.0) + r * p
+    p = s4(1.0 / 5.0) + r * p
+    p = s4(-1.0 / 4.0) + r * p
+    p = s4(1.0 / 3.0) + r * p
+    p = s4(-1.0 / 2.0) + r * p
+    p = s4(1.0) + r * p
+    (ef * s4(LN2_HI) + std.simd.f64x4.from_array(lc)) + (r * p + ef * s4(LN2_LO))
+}
+
+/// e^y for -708 <= y <= 709.
+@inline(always) @overflow(wrap) fn exp4_normal(y: simd<f64, 4>) -> simd<f64, 4> {
+    let sum = y * s4(128.0 * LOG2_E) + s4(MAGIC)
+    let k = sum - s4(MAGIC)
+    let ki = bits(sum)
+    let t: [f64; 4] = [0.0; 4]
+    let two: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        let n = ki[i] - MAGIC_BITS
+        t[i] = EXP_T[n & 127]
+        two[i] = ((n + (1023u64 << 7)) >> 7) << 52
+    }
+    let r = (y - k * s4(LN2_HI / 128.0)) - k * s4(LN2_LO / 128.0)
+    let p = s4(1.0 / 720.0)
+    p = s4(1.0 / 120.0) + r * p
+    p = s4(1.0 / 24.0) + r * p
+    p = s4(1.0 / 6.0) + r * p
+    p = s4(1.0 / 2.0) + r * p
+    p = s4(1.0) + r * p
+    let tv = std.simd.f64x4.from_array(t)
+    (tv + tv * (r * p)) * floats(two)
+}
+
+/// x^y for lanes that are 0 or positive, normal and finite, y > 0, and
+/// results in the normal range: what the transfer functions need.
+@inline(always) pub fn pow4(x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+    let zero = x == s4(0.0)
+    let base = std.simd.f64x4.select(zero, s4(1.0), x)
+    std.simd.f64x4.select(zero, s4(0.0), exp4_normal(s4(y) * ln4_normal(base)))
+}
+
+@inline(always) fn to_f64s(v: [f32; 8], at: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([v[at].to_f64(), v[at + 1].to_f64(), v[at + 2].to_f64(), v[at + 3].to_f64()])
+}
+
+@inline(always) fn to_f32s(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+@inline(always) pub fn srgb_to_linear8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let low = v <= std.simd.f32x8.splat(0.04045)
+    let x = std.simd.f32x8.select(low, std.simd.f32x8.splat(1.0), v).to_array()
+    let lo = pow4((to_f64s(x, 0) + s4(0.055)) / s4(1.055), 2.4)
+    let hi = pow4((to_f64s(x, 4) + s4(0.055)) / s4(1.055), 2.4)
+    std.simd.f32x8.select(low, v / std.simd.f32x8.splat(12.92), to_f32s(lo, hi))
+}
+
+@inline(always) pub fn linear_to_srgb8(value: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let v = std.simd.f32x8.select(value > zero, value, zero)
+    let low = v <= std.simd.f32x8.splat(0.0031308)
+    let x = std.simd.f32x8.select(low, std.simd.f32x8.splat(1.0), v).to_array()
+    let lo = s4(1.055) * pow4(to_f64s(x, 0), 1.0 / 2.4) - s4(0.055)
+    let hi = s4(1.055) * pow4(to_f64s(x, 4), 1.0 / 2.4) - s4(0.055)
+    std.simd.f32x8.select(low, v * std.simd.f32x8.splat(12.92), to_f32s(lo, hi))
+}
+
+/// Every value of `xs` (a multiple of eight) from sRGB to linear light.
+@export("fx_srgb_to_linear") pub fn srgb_to_linear(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        srgb_to_linear8(std.simd.f32x8.load_slice(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Every value of `xs` (a multiple of eight) from linear light to sRGB.
+@export("fx_linear_to_srgb") pub fn linear_to_srgb(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        linear_to_srgb8(std.simd.f32x8.load_slice(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}

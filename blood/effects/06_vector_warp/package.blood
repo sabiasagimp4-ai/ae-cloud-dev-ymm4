@@ -1,0 +1,4 @@
+Package {
+    name: "vector_warp"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

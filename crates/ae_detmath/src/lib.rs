@@ -10,6 +10,7 @@
 //!   [`sin_cos_precise`], [`to_radians`] and [`floor_small`].
 //! - [`elementary`]: [`ln`], [`exp`], [`pow`] / [`pow_signed`], [`atan`] and
 //!   [`atan2`] without libm.
+//! - [`x4`]: the same functions on four values at once (AVX2), same bits.
 //!
 //! Only integer operations, +, -, *, /, sqrt and floor are used (`f64::sin`, `exp`
 //! and friends call the platform's libm, whose last bits differ between
@@ -22,6 +23,7 @@ pub mod elementary;
 pub mod hash;
 pub mod noise;
 pub mod trig;
+pub mod x4;
 
 pub use elementary::{atan, atan2, exp, ln, pow, pow_signed, round_small};
 pub use hash::{hash3, mix64, unit, SplitMix64};

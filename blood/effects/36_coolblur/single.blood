@@ -1,0 +1,500 @@
+namespace coolblur.single
+
+// The FFT layer engine for f32 samples; the text of layers.blood.
+
+// A mixed-radix (4, 2, 3, 5) Stockham FFT of many sequences side by side and
+// the four stages of the layered blur on it. Every lane does the operations
+// of the scalar transform in the same order.
+//
+// Element e of L sequences is x[2 L e .. 2 L e + L] (real parts) and the L
+// values after it (imaginary parts). A half spectrum is kept in strips of 16
+// columns: the column stages work on contiguous memory.
+
+@inline(always) fn at(p: u64, rad: [u32], keep: [u32]) -> coolblur.layers.At { coolblur.layers.at(p, rad, keep) }
+@inline(always) fn read_f32(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always) fn write_f32(mut x: [f32], at: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut x, at) }
+@inline(always) fn lo2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], q[0], p[1], q[1], p[4], q[4], p[5], q[5]])
+}
+@inline(always) fn hi2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[2], q[2], p[3], q[3], p[6], q[6], p[7], q[7]])
+}
+@inline(always) fn lo4(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], p[1], q[0], q[1], p[4], p[5], q[4], q[5]])
+}
+@inline(always) fn hi4(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[2], p[3], q[2], q[3], p[6], p[7], q[6], q[7]])
+}
+@inline(always) fn lo8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]])
+}
+@inline(always) fn hi8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]])
+}
+/// The transpose.
+@inline(always) fn turn(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a0 = lo2(v[0], v[1])
+    let a1 = hi2(v[0], v[1])
+    let a2 = lo2(v[2], v[3])
+    let a3 = hi2(v[2], v[3])
+    let a4 = lo2(v[4], v[5])
+    let a5 = hi2(v[4], v[5])
+    let a6 = lo2(v[6], v[7])
+    let a7 = hi2(v[6], v[7])
+    let b0 = lo4(a0, a2)
+    let b1 = hi4(a0, a2)
+    let b2 = lo4(a1, a3)
+    let b3 = hi4(a1, a3)
+    let b4 = lo4(a4, a6)
+    let b5 = hi4(a4, a6)
+    let b6 = lo4(a5, a7)
+    let b7 = hi4(a5, a7)
+    [lo8(b0, b4), lo8(b1, b5), lo8(b2, b6), lo8(b3, b7), hi8(b0, b4), hi8(b1, b5), hi8(b2, b6), hi8(b3, b7)]
+}
+
+/// Lanes per vector.
+const N: u64 = 8
+/// Complex rows (of two real rows each) per batch; columns per strip.
+const LANES: u64 = 8
+const COLS: u64 = 16
+const NOWHERE: u32 = 4294967295
+
+@derive(Copy) pub struct C { re: simd<f32, 8>, im: simd<f32, 8> }
+
+@inline(always) fn splat(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn load(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always) fn store(mut x: [f32], at: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut x, at) }
+@inline(always) fn add(a: C, b: C) -> C { C { re: a.re + b.re, im: a.im + b.im } }
+@inline(always) fn sub(a: C, b: C) -> C { C { re: a.re - b.re, im: a.im - b.im } }
+/// a - i b
+@inline(always) fn sub_i(a: C, b: C) -> C { C { re: a.re + b.im, im: a.im - b.re } }
+/// a + i b
+@inline(always) fn add_i(a: C, b: C) -> C { C { re: a.re - b.im, im: a.im + b.re } }
+@inline(always) fn scale(a: C, k: f32) -> C {
+    let s = splat(k)
+    C { re: a.re * s, im: a.im * s }
+}
+/// a times the twiddle q of t; `one`: that is 1.
+@inline(always) fn twiddle(one: bool, a: C, t: [f32], q: u64) -> C {
+    if one { a } else {
+        let r = splat(t[2 * q - 2])
+        let i = splat(t[2 * q - 1])
+        C { re: a.re * r - a.im * i, im: a.re * i + a.im * r }
+    }
+}
+
+/// Lanes v.. of an element: l real parts and l imaginary parts. `times`: the
+/// two swapped, which makes the transform the inverse one, times the real k.
+@inline(always) fn get(times: bool, l: u64, x: [f32], k: [f32], v: u64) -> C {
+    if times {
+        let f = load(k, v)
+        C { re: load(x, l + v) * f, im: load(x, v) * f }
+    } else {
+        C { re: load(x, v), im: load(x, l + v) }
+    }
+}
+
+/// Where element e goes: to its place, if it has one, when `compact`.
+@inline(always) fn slot(compact: bool, place: [u32], e: u64) -> u32 {
+    if compact { place[e] } else { e.to_u32() }
+}
+/// `compact`: swapped, like the input of the inverse transform.
+@inline(always) fn put(compact: bool, l: u64, mut x: [f32], e: u32, v: u64, c: C) {
+    if !compact || e != NOWHERE {
+        let at = e.to_u64() * 2 * l
+        store(mut x, at + v, if compact { c.im } else { c.re })
+        store(mut x, at + l + v, if compact { c.re } else { c.im })
+    }
+}
+
+/// The butterfly of radix r from the elements j + q n / r to o + q ns.
+@inline(always) fn step(
+    r: u64, l: u64, one: bool, times: bool, compact: bool,
+    j: u64, o: u64, ns: u64, n: u64, t: [f32], x: [f32], k: [f32], place: [u32], mut y: [f32],
+) {
+    let m = n / r
+    let e = 2 * l
+    let x0 = x[j * e..(j + 1) * e]
+    let k0 = if times { k[j * e..j * e + l] } else { k }
+    let p0 = slot(compact, place, o)
+    if r == 1 {
+        for i in 0..l / N { put(compact, l, mut y, p0, i * N, get(times, l, x0, k0, i * N)) }
+        return
+    }
+    let j1 = j + m
+    let x1 = x[j1 * e..(j1 + 1) * e]
+    let k1 = if times { k[j1 * e..j1 * e + l] } else { k }
+    let p1 = slot(compact, place, o + ns)
+    if r == 2 {
+        for i in 0..l / N {
+            let v = i * N
+            let a = get(times, l, x0, k0, v)
+            let b = twiddle(one, get(times, l, x1, k1, v), t, 1)
+            put(compact, l, mut y, p0, v, add(a, b))
+            put(compact, l, mut y, p1, v, sub(a, b))
+        }
+        return
+    }
+    let j2 = j1 + m
+    let x2 = x[j2 * e..(j2 + 1) * e]
+    let k2 = if times { k[j2 * e..j2 * e + l] } else { k }
+    let p2 = slot(compact, place, o + 2 * ns)
+    if r == 3 {
+        for i in 0..l / N {
+            let v = i * N
+            let a = get(times, l, x0, k0, v)
+            let b = twiddle(one, get(times, l, x1, k1, v), t, 1)
+            let c = twiddle(one, get(times, l, x2, k2, v), t, 2)
+            let s = add(b, c)
+            let h = sub(a, scale(s, 0.5))
+            let d = scale(sub(b, c), 0.8660254037844386)
+            put(compact, l, mut y, p0, v, add(a, s))
+            put(compact, l, mut y, p1, v, sub_i(h, d))
+            put(compact, l, mut y, p2, v, add_i(h, d))
+        }
+        return
+    }
+    let j3 = j2 + m
+    let x3 = x[j3 * e..(j3 + 1) * e]
+    let k3 = if times { k[j3 * e..j3 * e + l] } else { k }
+    let p3 = slot(compact, place, o + 3 * ns)
+    if r == 4 {
+        for i in 0..l / N {
+            let v = i * N
+            let a = get(times, l, x0, k0, v)
+            let b = twiddle(one, get(times, l, x1, k1, v), t, 1)
+            let c = twiddle(one, get(times, l, x2, k2, v), t, 2)
+            let d = twiddle(one, get(times, l, x3, k3, v), t, 3)
+            let s0 = add(a, c)
+            let d0 = sub(a, c)
+            let s1 = add(b, d)
+            let d1 = sub(b, d)
+            put(compact, l, mut y, p0, v, add(s0, s1))
+            put(compact, l, mut y, p1, v, sub_i(d0, d1))
+            put(compact, l, mut y, p2, v, sub(s0, s1))
+            put(compact, l, mut y, p3, v, add_i(d0, d1))
+        }
+        return
+    }
+    let j4 = j3 + m
+    let x4 = x[j4 * e..(j4 + 1) * e]
+    let k4 = if times { k[j4 * e..j4 * e + l] } else { k }
+    let p4 = slot(compact, place, o + 4 * ns)
+    for i in 0..l / N {
+        let v = i * N
+        let a = get(times, l, x0, k0, v)
+        let b = twiddle(one, get(times, l, x1, k1, v), t, 1)
+        let c = twiddle(one, get(times, l, x2, k2, v), t, 2)
+        let d = twiddle(one, get(times, l, x3, k3, v), t, 3)
+        let f = twiddle(one, get(times, l, x4, k4, v), t, 4)
+        let t1 = add(b, f)
+        let t2 = add(c, d)
+        let t3 = sub(b, f)
+        let t4 = sub(c, d)
+        let m1 = add(add(a, scale(t1, 0.30901699437494745)), scale(t2, -0.8090169943749475))
+        let m2 = add(add(a, scale(t1, -0.8090169943749475)), scale(t2, 0.30901699437494745))
+        let n1 = add(scale(t3, 0.9510565162951536), scale(t4, 0.5877852522924731))
+        let n2 = sub(scale(t3, 0.5877852522924731), scale(t4, 0.9510565162951536))
+        put(compact, l, mut y, p0, v, add(add(a, t1), t2))
+        put(compact, l, mut y, p1, v, sub_i(m1, n1))
+        put(compact, l, mut y, p4, v, add_i(m1, n1))
+        put(compact, l, mut y, p2, v, sub_i(m2, n2))
+        put(compact, l, mut y, p3, v, add_i(m2, n2))
+    }
+}
+
+@inline(always) fn pass(
+    r: u64, l: u64, times: bool, compact: bool,
+    ns: u64, n: u64, unit: bool, ks: [u32], tw: [f32], x: [f32], k: [f32], place: [u32], mut y: [f32],
+) {
+    for g in 0..n / r / ns {
+        for i in 0..ks.len() {
+            let q = ks[i].to_u64()
+            let t = tw[2 * q * (r - 1)..2 * (q + 1) * (r - 1)]
+            let j = g * ns + q
+            let o = g * ns * r + q
+            if q == 0 && unit {
+                step(r, l, true, times, compact, j, o, ns, n, t, x, k, place, mut y)
+            } else {
+                step(r, l, false, times, compact, j, o, ns, n, t, x, k, place, mut y)
+            }
+        }
+    }
+}
+
+@inline(always) fn any_radix(
+    r: u64, l: u64, times: bool, compact: bool,
+    ns: u64, n: u64, unit: bool, ks: [u32], tw: [f32], x: [f32], k: [f32], place: [u32], mut y: [f32],
+) {
+    if r == 1 { pass(1, l, times, compact, ns, n, unit, ks, tw, x, k, place, mut y) }
+    if r == 2 { pass(2, l, times, compact, ns, n, unit, ks, tw, x, k, place, mut y) }
+    if r == 3 { pass(3, l, times, compact, ns, n, unit, ks, tw, x, k, place, mut y) }
+    if r == 4 { pass(4, l, times, compact, ns, n, unit, ks, tw, x, k, place, mut y) }
+    if r == 5 { pass(5, l, times, compact, ns, n, unit, ks, tw, x, k, place, mut y) }
+}
+
+/// A plan and what is wanted of it: `rad` the radices, `keep` per pass how
+/// many k < ns matter and these k, `tw` the passes' twiddles (re, im) one
+/// after the other. `unit`: leave out the products with 1.
+@inline(never) fn plain8(p: u64, n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], mut y: [f32]) {
+    let a = at(p, rad, keep)
+    any_radix(a.r, LANES, false, false, a.ns, n, unit, keep[a.k0..a.k1], tw[a.tw..tw.len()], x, x, keep, mut y)
+}
+@inline(never) fn plain16(p: u64, n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], mut y: [f32]) {
+    let a = at(p, rad, keep)
+    any_radix(a.r, COLS, false, false, a.ns, n, unit, keep[a.k0..a.k1], tw[a.tw..tw.len()], x, x, keep, mut y)
+}
+@inline(always) fn plain(l: u64, p: u64, n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], mut y: [f32]) {
+    if l == LANES { plain8(p, n, unit, rad, keep, tw, x, mut y) } else { plain16(p, n, unit, rad, keep, tw, x, mut y) }
+}
+@inline(never) fn first16(n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], k: [f32], mut y: [f32]) {
+    let a = at(0, rad, keep)
+    any_radix(a.r, COLS, true, false, 1, n, unit, keep[a.k0..a.k1], tw, x, k, keep, mut y)
+}
+@inline(never) fn last16(n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], place: [u32], mut y: [f32]) {
+    let a = at(rad.len() - 1, rad, keep)
+    any_radix(a.r, COLS, false, true, a.ns, n, unit, keep[a.k0..a.k1], tw[a.tw..tw.len()], x, x, place, mut y)
+}
+@inline(never) fn only16(n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], x: [f32], k: [f32], place: [u32], mut y: [f32]) {
+    let a = at(0, rad, keep)
+    any_radix(a.r, COLS, true, true, 1, n, unit, keep[a.k0..a.k1], tw, x, k, place, mut y)
+}
+
+/// All passes from x, between x and y; whether the result is in x.
+@inline(always) fn between(l: u64, n: u64, unit: bool, rad: [u32], keep: [u32], tw: [f32], mut x: [f32], mut y: [f32]) -> bool {
+    let in_x = true
+    for p in 0..rad.len() {
+        if in_x { plain(l, p, n, unit, rad, keep, tw, x, mut y) } else { plain(l, p, n, unit, rad, keep, tw, y, mut x) }
+        in_x = !in_x
+    }
+    in_x
+}
+
+/// A strip of columns in place, through a and b.
+@export("fx_forward_cols_f32") pub fn forward_cols(
+    n: u64, unit: u32, rad: [u32], keep: [u32], tw: [f32], mut x: [f32], mut a: [f32], mut b: [f32],
+) -> i32 {
+    let count = rad.len()
+    let one = unit != 0
+    if count == 1 {
+        for i in 0..x.len() { a[i] = x[i] }
+        plain(COLS, 0, n, one, rad, keep, tw, a, mut x)
+        return 0
+    }
+    plain(COLS, 0, n, one, rad, keep, tw, x, mut b)
+    let in_b = true
+    for p in 1..count - 1 {
+        if in_b { plain(COLS, p, n, one, rad, keep, tw, b, mut a) } else { plain(COLS, p, n, one, rad, keep, tw, a, mut b) }
+        in_b = !in_b
+    }
+    if in_b { plain(COLS, count - 1, n, one, rad, keep, tw, b, mut x) } else { plain(COLS, count - 1, n, one, rad, keep, tw, a, mut x) }
+    0
+}
+
+/// The real spectra of an even kernel for the columns kx0 .. kx0 + 32 (below
+/// hw) of px, as real (the first 16) and imaginary parts; 0 if they are in a, 1 if in b.
+@export("fx_kernel_f32") pub fn kernel(
+    quad: [f64], ny: u64, cosines: [f64], kx0: u64, hw: u64,
+    n: u64, unit: u32, rad: [u32], keep: [u32], tw: [f32], mut a: [f32], mut b: [f32],
+) -> i32 {
+    for i in 0..a.len() { a[i] = 0.0 }
+    for lane in 0..std.num.min(2 * COLS, hw - kx0) {
+        let dy: u64 = 0
+        while dy < ny {
+            let s = coolblur.cosine_sums(quad, ny, cosines, kx0 + lane, dy)
+            for i in 0..std.num.min(16u64, ny - dy) {
+                let v = s[i].to_f32()
+                a[(dy + i) * 2 * COLS + lane] = v
+                if dy + i > 0 { a[(n - dy - i) * 2 * COLS + lane] = v }
+            }
+            dy += 16
+        }
+    }
+    if between(COLS, n, unit != 0, rad, keep, tw, mut a, mut b) { 0 } else { 1 }
+}
+
+/// The inverse transform of a strip of columns times the real spectrum k (16
+/// factors at the start of every 32 values); element e of the result goes to
+/// place[e] of `out`.
+@export("fx_filter_cols_f32") pub fn filter_cols(
+    n: u64, unit: u32, rad: [u32], keep: [u32], tw: [f32], x: [f32], k: [f32], place: [u32],
+    mut out: [f32], mut a: [f32], mut b: [f32],
+) -> i32 {
+    let count = rad.len()
+    let one = unit != 0
+    if count == 1 {
+        only16(n, one, rad, keep, tw, x, k, place, mut out)
+        return 0
+    }
+    first16(n, one, rad, keep, tw, x, k, mut b)
+    let in_b = true
+    for p in 1..count - 1 {
+        if in_b { plain(COLS, p, n, one, rad, keep, tw, b, mut a) } else { plain(COLS, p, n, one, rad, keep, tw, a, mut b) }
+        in_b = !in_b
+    }
+    if in_b { last16(n, one, rad, keep, tw, b, place, mut out) } else { last16(n, one, rad, keep, tw, a, place, mut out) }
+    0
+}
+
+/// 16 real rows (`stride` apart) to their half spectra, hw columns wide:
+/// row y0 + i of the strips of py rows in `out`, for those below py.
+@export("fx_forward_rows_f32") pub fn forward_rows(
+    rows: [f32], stride: u64, y0: u64, py: u64, hw: u64,
+    n: u64, unit: u32, rad: [u32], keep: [u32], tw: [f32], mut out: [f32], mut a: [f32], mut b: [f32],
+) -> i32 {
+    let x: u64 = 0
+    while x < n {
+        for part in 0..2 {
+            for g in 0..LANES / N {
+                let v: [simd<f32, 8>; 8] = [splat(0.0); 8]
+                for i in 0..N { v[i] = read_f32(rows, (2 * (g * N + i) + part) * stride + x) }
+                v = turn(v)
+                for i in 0..N { store(mut a, (x + i) * 2 * LANES + part * LANES + g * N, v[i]) }
+            }
+        }
+        x += N
+    }
+    if between(LANES, n, unit != 0, rad, keep, tw, mut a, mut b) {
+        split(a, y0, py, hw, n, mut out)
+    } else {
+        split(b, y0, py, hw, n, mut out)
+    }
+    0
+}
+
+/// Z = A + i B for two real rows: A = (Z(k) + Z*(-k)) / 2, B = (Z(k) - Z*(-k)) / 2i.
+@inline(always) fn split(z: [f32], y0: u64, py: u64, hw: u64, n: u64, mut out: [f32]) {
+    let half = splat(0.5)
+    let zero = splat(0.0)
+    let e = 2 * COLS
+    let x: u64 = 0
+    let end = (hw + COLS - 1) / COLS * COLS
+    while x < end {
+        let strip = (x / COLS) * py * e + x % COLS
+        for g in 0..LANES / N {
+            let ar: [simd<f32, 8>; 8] = [zero; 8]
+            let ai: [simd<f32, 8>; 8] = [zero; 8]
+            let br: [simd<f32, 8>; 8] = [zero; 8]
+            let bi: [simd<f32, 8>; 8] = [zero; 8]
+            // Columns past the last one are transformed with the rest: zeros
+            // from the next vector on, any column before.
+            if x < hw {
+                for i in 0..N {
+                    let kx = if x + i < hw { x + i } else { 0 }
+                    let m = if kx == 0 { 0 } else { n - kx }
+                    let p = z[kx * 2 * LANES..(kx + 1) * 2 * LANES]
+                    let q = z[m * 2 * LANES..(m + 1) * 2 * LANES]
+                    let zr = load(p, g * N)
+                    let zi = load(p, LANES + g * N)
+                    let cr = load(q, g * N)
+                    let ci = load(q, LANES + g * N)
+                    ar[i] = (zr + cr) * half
+                    ai[i] = (zi - ci) * half
+                    br[i] = (zi + ci) * half
+                    bi[i] = (cr - zr) * half
+                }
+                ar = turn(ar)
+                ai = turn(ai)
+                br = turn(br)
+                bi = turn(bi)
+            }
+            for i in 0..N {
+                let y = y0 + 2 * (g * N + i)
+                if y < py {
+                    store(mut out, strip + y * e, ar[i])
+                    store(mut out, strip + y * e + COLS, ai[i])
+                }
+                if y + 1 < py {
+                    store(mut out, strip + (y + 1) * e, br[i])
+                    store(mut out, strip + (y + 1) * e + COLS, bi[i])
+                }
+            }
+        }
+        x += N
+    }
+}
+
+/// Rows p0 .. p0 + 16 of the `rows` rows in the strips `cols` to eight
+/// complex sequences, transformed back: 0 if they are in a, 1 if in b. The
+/// even rows are the imaginary parts, the odd ones the real parts.
+@export("fx_inverse_rows_f32") pub fn inverse_rows(
+    cols: [f32], rows: u64, p0: u64, hw: u64,
+    n: u64, unit: u32, rad: [u32], keep: [u32], tw: [f32], mut a: [f32], mut b: [f32],
+) -> i32 {
+    let e = 2 * COLS
+    let zero = splat(0.0)
+    let x: u64 = 0
+    while x < hw {
+        let strip = cols[(x / COLS) * rows * e..((x / COLS) + 1) * rows * e]
+        for g in 0..LANES / N {
+            let ar: [simd<f32, 8>; 8] = [zero; 8]
+            let ai: [simd<f32, 8>; 8] = [zero; 8]
+            let br: [simd<f32, 8>; 8] = [zero; 8]
+            let bi: [simd<f32, 8>; 8] = [zero; 8]
+            for i in 0..N {
+                let p = p0 + 2 * (g * N + i)
+                if p < rows {
+                    let r = strip[p * e..(p + 1) * e]
+                    ar[i] = load(r, x % COLS)
+                    ai[i] = load(r, x % COLS + COLS)
+                }
+                if p + 1 < rows {
+                    let r = strip[(p + 1) * e..(p + 2) * e]
+                    br[i] = load(r, x % COLS)
+                    bi[i] = load(r, x % COLS + COLS)
+                }
+            }
+            ar = turn(ar)
+            ai = turn(ai)
+            br = turn(br)
+            bi = turn(bi)
+            for i in 0..N {
+                let kx = x + i
+                if kx < hw {
+                    // Z = A + i B, and the same of the conjugates at -kx; re
+                    // and im swapped for the inverse transform.
+                    let at = kx * 2 * LANES + g * N
+                    store(mut a, at + LANES, ar[i] - bi[i])
+                    store(mut a, at, ai[i] + br[i])
+                    if kx > 0 && n - kx >= hw {
+                        let at = (n - kx) * 2 * LANES + g * N
+                        store(mut a, at + LANES, ar[i] + bi[i])
+                        store(mut a, at, br[i] - ai[i])
+                    }
+                }
+            }
+        }
+        x += N
+    }
+    if between(LANES, n, unit != 0, rad, keep, tw, mut a, mut b) { 0 } else { 1 }
+}
+
+/// Pixels x0 .. of these rows times `norm`, `width` (a multiple of eight) per row.
+@export("fx_rows_out_f32") pub fn rows_out(z: [f32], x0: u64, norm: f64, width: u64, mut out: [f32]) -> i32 {
+    let k = splat(norm.to_f32())
+    let x: u64 = 0
+    while x < width {
+        for g in 0..LANES / N {
+            for part in 0..2 {
+                let v: [simd<f32, 8>; 8] = [k; 8]
+                for i in 0..N { v[i] = load(z, (x0 + x + i) * 2 * LANES + (1 - part) * LANES + g * N) * k }
+                v = turn(v)
+                for i in 0..N { write_f32(mut out, (2 * (g * N + i) + part) * width + x, v[i]) }
+            }
+        }
+        x += N
+    }
+    0
+}

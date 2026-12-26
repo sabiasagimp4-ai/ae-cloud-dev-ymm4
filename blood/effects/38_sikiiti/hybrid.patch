@@ -1,0 +1,98 @@
+diff --git a/tracks/38_sikiiti/crates/sikiiti_ffi/src/lib.rs b/tracks/38_sikiiti/crates/sikiiti_ffi/src/lib.rs
+index 2d8d339..f347042 100644
+--- a/tracks/38_sikiiti/crates/sikiiti_ffi/src/lib.rs
++++ b/tracks/38_sikiiti/crates/sikiiti_ffi/src/lib.rs
+@@ -240,6 +240,14 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let apart = in_ptr as usize + in_len <= out_ptr as usize
++        || out_ptr as usize + out_len <= in_ptr as usize;
++    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
++        // SAFETY: as for the input; the two do not overlap.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::blood_rows(settings, input, in_stride, output, out_stride, w, h);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/38_sikiiti/crates/sikiiti_plugin/src/effect.rs b/tracks/38_sikiiti/crates/sikiiti_plugin/src/effect.rs
+index 999bce7..fff03f4 100644
+--- a/tracks/38_sikiiti/crates/sikiiti_plugin/src/effect.rs
++++ b/tracks/38_sikiiti/crates/sikiiti_plugin/src/effect.rs
+@@ -536,6 +536,74 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     Image::new(w, h, out)
+ }
+ 
++// blood/effects/38_sikiiti/sikiiti.blood
++#[link(name = "blood_sikiiti")]
++extern "C" {
++    fn fx_sikiiti_row(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        mode: i32, threshold: f32, tr: f32, tg: f32, tb: f32, invert: bool,
++    ) -> i32;
++    fn fx_sikiiti_lab(
++        src: *const u8, src_len: usize, dst: *mut u8, dst_len: usize,
++        light: *const f32, light_len: usize, lstar: *const f32, lstar_len: usize,
++        lo: f32, hi: f32, threshold: f32, invert: bool,
++    ) -> i32;
++}
++
++pub fn blood_rows(s: Settings, src: &[u8], src_stride: usize, dst: &mut [u8], stride: usize, w: usize, h: usize) {
++    use ae_plugin_kit::host_pixels::from_bgra8;
++    let s = s.sanitized();
++    let luts: LabLuts = (srgb_lut(), lab_lstar_lut());
++    let light: Vec<f32> = [0.0721750f32, 0.7151522, 0.2126729]
++        .iter()
++        .flat_map(|w| (0..256).map(move |c| w * srgb_to_linear_fast(srgb_lut(), c as f32 / 255.0)))
++        .collect();
++    let step = LAB_LUT_MAX / LAB_LUT_STEPS as f32;
++    let seg = |i: usize| (luts.1[i].min(luts.1[i + 1]), luts.1[i].max(luts.1[i + 1]));
++    let lo = (0..LAB_LUT_STEPS)
++        .find(|&i| seg(i).1 * 1.00001 >= s.threshold)
++        .unwrap_or(LAB_LUT_STEPS) as f32 * step;
++    let hi = (0..LAB_LUT_STEPS)
++        .rfind(|&i| seg(i).0 * 0.99999 < s.threshold)
++        .map_or(0, |i| i + 1) as f32 * step;
++    let workers = (w * h / 65_536).clamp(1, std::thread::available_parallelism().map_or(1, usize::from));
++    ae_plugin_kit::parallel::par_rows(dst, stride, 32, workers, |y0, rows| {
++        for (y, row) in (y0..h).zip(rows.chunks_mut(stride)) {
++            let (src, row) = (&src[y * src_stride..][..w * 4], &mut row[..w * 4]);
++            if s.mode != Mode::LightnessLab {
++                let [tr, tg, tb] = s.target;
++                // SAFETY: lengths as passed.
++                unsafe {
++                    fx_sikiiti_row(
++                        src.as_ptr(), src.len(), row.as_mut_ptr(), row.len(),
++                        s.mode as i32, s.threshold, tr, tg, tb, s.invert,
++                    )
++                };
++                continue;
++            }
++            let mut at = 0;
++            while at < src.len() {
++                let (src, row) = (&src[at..], &mut row[at..]);
++                // SAFETY: lengths as passed.
++                at += unsafe {
++                    fx_sikiiti_lab(
++                        src.as_ptr(), src.len(), row.as_mut_ptr(), row.len(),
++                        light.as_ptr(), 768, luts.1.as_ptr(), LAB_LUT_STEPS + 1,
++                        lo, hi, s.threshold, s.invert,
++                    )
++                } as usize;
++                let done = at - (w * 4 - src.len());
++                let next = 32.min(src.len() - done);
++                for (p, d) in src[done..][..next].chunks_exact(4).zip(row[done..].chunks_exact_mut(4)) {
++                    let [r, g, b, a] = from_bgra8([p[0], p[1], p[2], p[3]]);
++                    d.fill(if decide_fast(&s, luts, r, g, b, a) { 255 } else { 0 });
++                }
++                at += next;
++            }
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

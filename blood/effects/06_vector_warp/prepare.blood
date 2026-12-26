@@ -1,0 +1,329 @@
+namespace vector_warp
+
+// The per-pixel stages before the regions: smoothing (a separable bilateral
+// filter), colour bins, brightness and the thin-line test.
+//
+// A row is kept as four planes (R, G, B, alpha) of `s` values; pixel x of the
+// picture is at x + PAD of each plane. What lies in the pads is a zero, and
+// the weights that would reach it are zero too, so every pixel runs the same
+// taps without a border case.
+
+const PAD: u64 = 16
+const TWO23: f32 = 8388608.0
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn u8s(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+
+@inline(always) fn bits8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Truncation of lanes in 0 .. 2^23, as integers (the conversion
+/// instruction is not reachable: `to_i32` is scalar).
+@inline(always) fn trunc8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let m = v + s8(TWO23)
+    let down = std.simd.f32x8.select(m - s8(TWO23) > v, m - s8(1.0), m)
+    bits8(down) & u8s(0x7fffff)
+}
+
+/// RGBA pixels to planes. Returns 1 if a pixel is not opaque (alpha below
+/// one half), + 2 if a value is not finite, + 4 if an opaque pixel's colour is outside 0..1.
+@export("fx_split_row") pub fn split_row(px: [f32], mut planes: [f32], s: u64) -> i32 {
+    let w = px.len() / 4
+    let q = px[0..4 * w]
+    let bad: u32 = 0
+    let half = s8(0.5)
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    let r = PAD
+    let g = s + PAD
+    let b = 2 * s + PAD
+    let a = 3 * s + PAD
+    let x: u64 = 0
+    while x + 8 <= w {
+        let p = q[4 * x..4 * x + 32]
+        let vr = std.simd.f32x8.from_array([p[0], p[4], p[8], p[12], p[16], p[20], p[24], p[28]])
+        let vg = std.simd.f32x8.from_array([p[1], p[5], p[9], p[13], p[17], p[21], p[25], p[29]])
+        let vb = std.simd.f32x8.from_array([p[2], p[6], p[10], p[14], p[18], p[22], p[26], p[30]])
+        let va = std.simd.f32x8.from_array([p[3], p[7], p[11], p[15], p[19], p[23], p[27], p[31]])
+        vr.store_slice(mut planes, r + x)
+        vg.store_slice(mut planes, g + x)
+        vb.store_slice(mut planes, b + x)
+        va.store_slice(mut planes, a + x)
+        let solid = va >= half
+        let unit = (vr >= zero) & (vr <= one) & (vg >= zero) & (vg <= one) & (vb >= zero) & (vb <= one)
+        let finite = (vr - vr == zero) & (vg - vg == zero) & (vb - vb == zero)
+        if !solid.all() { bad = bad | 1 }
+        if !finite.all() { bad = bad | 2 }
+        if (solid & !unit).any() { bad = bad | 4 }
+        x += 8
+    }
+    while x < w {
+        let v0 = q[4 * x]
+        let v1 = q[4 * x + 1]
+        let v2 = q[4 * x + 2]
+        let v3 = q[4 * x + 3]
+        planes[r + x] = v0
+        planes[g + x] = v1
+        planes[b + x] = v2
+        planes[a + x] = v3
+        let unit = v0 >= 0.0 && v0 <= 1.0 && v1 >= 0.0 && v1 <= 1.0 && v2 >= 0.0 && v2 <= 1.0
+        if !(v3 >= 0.5) { bad = bad | 1 }
+        if !(v0 - v0 == 0.0 && v1 - v1 == 0.0 && v2 - v2 == 0.0) { bad = bad | 2 }
+        if v3 >= 0.5 && !unit { bad = bad | 4 }
+        x += 1
+    }
+    bad.to_i32()
+}
+
+/// The weight of the pair (pixel i of row `a`, pixel i of row `b`) for `n`
+/// pixels, 0 where the colours are too far apart. It is the same seen from
+/// both pixels, so each pair is computed once. `at` / `bt`: the first pixel's
+/// place in the red plane of its row.
+@export("fx_pair_weights") pub fn pair_weights(
+    a: [f32], at: u64, b: [f32], bt: u64, s: u64, range: [f32], scale: f32, ks: f32, mut out: [f32],
+) -> i32 {
+    let n = out.len()
+    let lut = range[0..512]
+    let sc = s8(scale)
+    let kv = s8(ks)
+    let far = s8(512.0)
+    let zero = s8(0.0)
+    let ar = a[at..at + n]
+    let ag = a[at + s..at + s + n]
+    let ab = a[at + 2 * s..at + 2 * s + n]
+    let br = b[bt..bt + n]
+    let bg = b[bt + s..bt + s + n]
+    let bb = b[bt + 2 * s..bt + 2 * s + n]
+    let x: u64 = 0
+    while x + 8 <= n {
+        let er = std.simd.f32x8.load_slice(br, x) - std.simd.f32x8.load_slice(ar, x)
+        let eg = std.simd.f32x8.load_slice(bg, x) - std.simd.f32x8.load_slice(ag, x)
+        let eb = std.simd.f32x8.load_slice(bb, x) - std.simd.f32x8.load_slice(ab, x)
+        let d = (er * er + eg * eg + eb * eb) * sc
+        // NaN counts as "near" (index 0).
+        let near = std.simd.f32x8.select(d < far, d, zero)
+        let i = trunc8(near).to_array()
+        let k = kv * std.simd.f32x8.from_array([
+            lut[(i[0] & 511).to_u64()], lut[(i[1] & 511).to_u64()], lut[(i[2] & 511).to_u64()], lut[(i[3] & 511).to_u64()],
+            lut[(i[4] & 511).to_u64()], lut[(i[5] & 511).to_u64()], lut[(i[6] & 511).to_u64()], lut[(i[7] & 511).to_u64()]])
+        std.simd.f32x8.select(d >= far, zero, k).store_slice(mut out, x)
+        x += 8
+    }
+    while x < n {
+        let er = br[x] - ar[x]
+        let eg = bg[x] - ag[x]
+        let eb = bb[x] - ab[x]
+        let d = (er * er + eg * eg + eb * eb) * scale
+        let near = if d < 512.0 { d } else { 0.0 }
+        out[x] = if d >= 512.0 { 0.0 } else { ks * lut[near.to_u64() & 511] }
+        x += 1
+    }
+    0
+}
+
+/// One tap's product: 0 where the weight is, whatever the colour (it may be
+/// infinite).
+@inline(always) fn term(general: bool, q: simd<f32, 8>, k: simd<f32, 8>) -> simd<f32, 8> {
+    if general { std.simd.f32x8.select(k == s8(0.0), s8(0.0), q * k) } else { q * k }
+}
+
+@inline(always) fn sums(
+    general: bool, nb: [f32], nat: [u64], wt: [f32], wat: [u64], c: [f32], ct: u64, s: u64, w: u64, mut out: [f32],
+) {
+    let taps = nat.len()
+    let wa = wat[0..taps]
+    let zero = s8(0.0)
+    let half = s8(0.5)
+    let one = s8(1.0)
+    let x: u64 = 0
+    // The last step may run into the pad (its values are never read).
+    while x < w {
+        let r = zero
+        let g = zero
+        let b = zero
+        let t = zero
+        for j in 0..taps {
+            let at = nat[j] + x
+            let k = std.simd.f32x8.load_slice(wt, wa[j] + x)
+            if general {
+                // Transparent neighbours do not count.
+                k = std.simd.f32x8.select(std.simd.f32x8.load_slice(nb, at + 3 * s) < half, zero, k)
+            }
+            r = r + term(general, std.simd.f32x8.load_slice(nb, at), k)
+            g = g + term(general, std.simd.f32x8.load_slice(nb, at + s), k)
+            b = b + term(general, std.simd.f32x8.load_slice(nb, at + 2 * s), k)
+            t = t + k
+        }
+        let a = std.simd.f32x8.load_slice(c, ct + 3 * s + x)
+        if general {
+            // Transparent pixels, and those without a neighbour, stay.
+            let keep = (a < half) | !(t > zero)
+            r = std.simd.f32x8.select(keep, std.simd.f32x8.load_slice(c, ct + x), r / t)
+            g = std.simd.f32x8.select(keep, std.simd.f32x8.load_slice(c, ct + s + x), g / t)
+            b = std.simd.f32x8.select(keep, std.simd.f32x8.load_slice(c, ct + 2 * s + x), b / t)
+        } else {
+            r = r / t
+            g = g / t
+            b = b / t
+        }
+        r.store_slice(mut out, PAD + x)
+        g.store_slice(mut out, PAD + s + x)
+        b.store_slice(mut out, PAD + 2 * s + x)
+        a.store_slice(mut out, PAD + 3 * s + x)
+        x += 8
+    }
+}
+
+/// One filtered row: the taps in order, tap j taking the pixel at `nat[j]`
+/// (red plane) of `nb` with the weight at `wat[j]` of `wt`. `general` = 0
+/// needs opaque, finite pixels. The row's own pixels are at `ct` of `nb`.
+@export("fx_filter_row") pub fn filter_row(
+    nb: [f32], nat: [u64], wt: [f32], wat: [u64], ct: u64, s: u64, w: u64, general: u32, mut out: [f32],
+) -> i32 {
+    if general != 0 {
+        sums(true, nb, nat, wt, wat, nb, ct, s, w, mut out)
+    } else {
+        sums(false, nb, nat, wt, wat, nb, ct, s, w, mut out)
+    }
+    0
+}
+
+@inline(always) fn level8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let lo = std.simd.f32x8.select(v > s8(0.0), v, s8(0.0))
+    let c = std.simd.f32x8.select(lo < s8(1.0), lo, s8(1.0))
+    trunc8(c * s8(255.0) + s8(0.5)) >> u8s(2)
+}
+
+@inline(always) fn level1(v: f32) -> u32 {
+    let c = if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }
+    (c * 255.0 + 0.5).to_u32() >> 2
+}
+
+/// 1 + the 6-bit-per-channel colour bin of every opaque pixel, 0 for the others.
+@export("fx_bins_row") @overflow(wrap) pub fn bins_row(p: [f32], s: u64, mut out: [u32]) -> i32 {
+    let w = out.len()
+    let r = p[PAD..PAD + w]
+    let g = p[s + PAD..s + PAD + w]
+    let b = p[2 * s + PAD..2 * s + PAD + w]
+    let a = p[3 * s + PAD..3 * s + PAD + w]
+    let x: u64 = 0
+    while x + 8 <= w {
+        let bin = (level8(std.simd.f32x8.load_slice(r, x)) << u8s(12)) | (level8(std.simd.f32x8.load_slice(g, x)) << u8s(6))
+        bin = (bin | level8(std.simd.f32x8.load_slice(b, x))) + u8s(1)
+        let solid = std.simd.f32x8.load_slice(a, x) >= s8(0.5)
+        std.simd.u32x8.select(solid, bin, u8s(0)).store_slice(mut out, x)
+        x += 8
+    }
+    while x < w {
+        out[x] = if a[x] >= 0.5 { ((level1(r[x]) << 12) | (level1(g[x]) << 6) | level1(b[x])) + 1 } else { 0 }
+        x += 1
+    }
+    0
+}
+
+/// Brightness of the opaque pixels, NaN for the others.
+@export("fx_luma_row") pub fn luma_row(p: [f32], s: u64, mut out: [f32]) -> i32 {
+    let w = out.len()
+    let r = p[PAD..PAD + w]
+    let g = p[s + PAD..s + PAD + w]
+    let b = p[2 * s + PAD..2 * s + PAD + w]
+    let a = p[3 * s + PAD..3 * s + PAD + w]
+    let nan = std.f32.from_bits(0x7fc00000)
+    let x: u64 = 0
+    while x + 8 <= w {
+        let v = s8(0.299) * std.simd.f32x8.load_slice(r, x) + s8(0.587) * std.simd.f32x8.load_slice(g, x)
+        v = v + s8(0.114) * std.simd.f32x8.load_slice(b, x)
+        std.simd.f32x8.select(std.simd.f32x8.load_slice(a, x) >= s8(0.5), v, s8(nan)).store_slice(mut out, x)
+        x += 8
+    }
+    while x < w {
+        out[x] = if a[x] >= 0.5 { 0.299 * r[x] + 0.587 * g[x] + 0.114 * b[x] } else { nan }
+        x += 1
+    }
+    0
+}
+
+/// `min` / `max` that skip a NaN.
+@inline(always) fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select((a < b) | (b != b), a, b)
+}
+@inline(always) fn max8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select((a > b) | (b != b), a, b)
+}
+
+/// One row of the thin-line test: two bitmaps, pixels darker and pixels
+/// brighter than both sides (`k` pixels away) by `drop` in some direction.
+/// `lum` holds the brightness, `at` the row's first value, `v` how far the
+/// rows `k` above and below are (0: outside, only along the row).
+@export("fx_line_row") pub fn line_row(
+    lum: [f32], at: u64, v: u64, w: u64, k: u64, drop: f32, mut dark: [u64], mut bright: [u64],
+) -> i32 {
+    let d8 = s8(drop)
+    let x: u64 = 0
+    while x < w {
+        let word = x / 64
+        let db: u64 = 0
+        let bb: u64 = 0
+        let end = std.num.min(x + 64, w)
+        let i = x
+        while i < end {
+            // Eight pixels with both sides inside the row, or one.
+            if i >= k && i + 8 + k <= w && i + 8 <= end {
+                let p = at + i
+                let c = std.simd.f32x8.load_slice(lum, p)
+                let a = std.simd.f32x8.load_slice(lum, p - k)
+                let b = std.simd.f32x8.load_slice(lum, p + k)
+                let dk = min8(a, b) - c >= d8
+                let br = c - max8(a, b) >= d8
+                if v > 0 {
+                    let u = p - v
+                    let d = p + v
+                    a = std.simd.f32x8.load_slice(lum, u)
+                    b = std.simd.f32x8.load_slice(lum, d)
+                    dk = dk | (min8(a, b) - c >= d8)
+                    br = br | (c - max8(a, b) >= d8)
+                    a = std.simd.f32x8.load_slice(lum, u - k)
+                    b = std.simd.f32x8.load_slice(lum, d + k)
+                    dk = dk | (min8(a, b) - c >= d8)
+                    br = br | (c - max8(a, b) >= d8)
+                    a = std.simd.f32x8.load_slice(lum, d - k)
+                    b = std.simd.f32x8.load_slice(lum, u + k)
+                    dk = dk | (min8(a, b) - c >= d8)
+                    br = br | (c - max8(a, b) >= d8)
+                }
+                db = db | (dk.bitmask().to_u64() << (i - x))
+                bb = bb | (br.bitmask().to_u64() << (i - x))
+                i += 8
+            } else {
+                let p = at + i
+                let c = lum[p]
+                let across = i >= k && i + k < w
+                let code: u32 = 0
+                if across { code = side(c, lum[p - k], lum[p + k], drop) }
+                if v > 0 {
+                    code = code | side(c, lum[p - v], lum[p + v], drop)
+                    if across {
+                        code = code | side(c, lum[p - v - k], lum[p + v + k], drop)
+                        code = code | side(c, lum[p + v - k], lum[p - v + k], drop)
+                    }
+                }
+                db = db | ((code & 1).to_u64() << (i - x))
+                bb = bb | ((code >> 1).to_u64() << (i - x))
+                i += 1
+            }
+        }
+        dark[word] = db
+        bright[word] = bb & ~db
+        x = end
+    }
+    0
+}
+
+fn side(c: f32, a: f32, b: f32, drop: f32) -> u32 {
+    let lo = if a < b || b != b { a } else { b }
+    let hi = if a > b || b != b { a } else { b }
+    if lo - c >= drop { 1 } else if c - hi >= drop { 2 } else { 0 }
+}

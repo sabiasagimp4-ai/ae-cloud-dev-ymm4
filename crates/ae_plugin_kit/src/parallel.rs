@@ -62,6 +62,12 @@ fn cap_with_override(override_cap: usize, max_workers: usize) -> usize {
     }
 }
 
+/// The machine's threads, asked once: on Linux the system call reads files.
+pub fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 /// Pick a worker count for `elements` units of work.
 ///
 /// The machine's threads are shared between the renders currently holding
@@ -78,9 +84,8 @@ pub fn workers_for(elements: usize, min_elements: usize, max_workers: usize) -> 
     if elements < min_elements.max(1) {
         return 1;
     }
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
     fair_share(
-        cores,
+        cores(),
         active_renders(),
         cap_with_override(worker_cap_override(), max_workers),
     )

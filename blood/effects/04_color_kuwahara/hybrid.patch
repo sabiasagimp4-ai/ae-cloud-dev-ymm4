@@ -1,0 +1,1298 @@
+diff --git a/crates/ae_kuwahara/src/sector.rs b/crates/ae_kuwahara/src/sector.rs
+index 4d6421c..9f016f2 100644
+--- a/crates/ae_kuwahara/src/sector.rs
++++ b/crates/ae_kuwahara/src/sector.rs
+@@ -124,6 +124,11 @@ impl Shape {
+     pub fn reach(&self) -> (isize, isize) {
+         (self.bx, self.by)
+     }
++
++    /// Pixels from one tap to the next.
++    pub fn step(&self) -> usize {
++        self.step as usize
++    }
+ }
+ 
+ /// Something that visits a window's offsets with their sector weights.
+@@ -331,6 +336,27 @@ impl CircleKernels {
+         }
+     }
+ 
++    /// Number of different kernels, see [`Self::number`].
++    pub fn count(&self) -> usize {
++        self.bins.len()
++    }
++
++    /// The number of the kernel for radius `size`; 0, whose window reaches no
++    /// neighbour, for sizes that are not above 0.
++    #[inline]
++    pub fn number(&self, size: f64) -> usize {
++        if size > 0.0 {
++            Self::bin(size).min(self.bins.len() - 1)
++        } else {
++            0
++        }
++    }
++
++    /// The window of a kernel.
++    pub fn shape(&self, number: usize) -> Option<Shape> {
++        Shape::circle(Self::radius(number), self.ds)
++    }
++
+     fn bin(r: f64) -> usize {
+         if r <= Self::FINE_UP_TO {
+             (r * Self::FINE).round() as usize
+diff --git a/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs
+new file mode 100644
+index 0000000..5515de5
+--- /dev/null
++++ b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/blood.rs
+@@ -0,0 +1,1224 @@
++//! The kernels of `blood/effects/04_color_kuwahara`, plugged into the
++//! program as it was before the rewrite: only the work is shared out here.
++#![allow(clippy::too_many_arguments)]
++
++use super::{Region, Settings, View, Window, MAX_SIZE};
++use ae_kuwahara::sector::{tensor_radius, window_margin, CircleKernels, Kernel, Shape, Taps};
++use ae_plugin_kit::image::Image;
++use ae_plugin_kit::parallel::{new_rows, par_map};
++
++/// Parts of a picture for threads that write different ones.
++struct Pieces<T>(*mut T, usize);
++unsafe impl<T> Sync for Pieces<T> {}
++impl<T> Pieces<T> {
++    /// SAFETY: no two threads may ask for the same elements.
++    #[allow(clippy::mut_from_ref)]
++    unsafe fn get(&self, at: usize, n: usize) -> &mut [T] {
++        assert!(at + n <= self.1);
++        unsafe { std::slice::from_raw_parts_mut(self.0.add(at), n) }
++    }
++}
++
++/// The picture as planes, see `Picture` in squares.blood.
++struct Frame {
++    w: usize,
++    h: usize,
++    values: u64,
++    squared: u64,
++    opaque: bool,
++    data: Vec<f64>,
++    workers: usize,
++}
++
++impl Frame {
++    fn sums(&self) -> usize {
++        (2 * self.values - self.squared) as usize + usize::from(!self.opaque)
++    }
++
++    /// Strips over the width, `reach` columns read on both sides, and the
++    /// sums before them.
++    fn strips(&self, reach: usize) -> (Vec<usize>, Vec<f64>) {
++        let (w, h) = (self.w, self.h);
++        let least = w.div_ceil(self.workers.max(1) * 2).max(64);
++        let strip = (4 * reach).clamp(256, 1024).min(least.max(2 * reach));
++        let n = w.div_ceil(strip);
++        let bounds: Vec<usize> = (0..=n).map(|i| (i * strip).min(w)).collect();
++        let starts: Vec<u64> = bounds[..n]
++            .iter()
++            .map(|x| x.saturating_sub(reach) as u64)
++            .collect();
++        let last = starts[n - 1] as usize;
++        let len = n * self.sums();
++        let mut sums = Vec::new();
++        if last > 0 {
++            // SAFETY: every row is written.
++            sums = unsafe {
++                new_rows(h * len, len, 16, self.workers, |y, out: &mut [f64]| {
++                    let mut space = vec![0.0; self.sums() * (last + 8)];
++                    before(
++                        w as u64,
++                        h as u64,
++                        self.values,
++                        self.squared,
++                        u32::from(self.opaque),
++                        &self.data,
++                        y as u64,
++                        (out.len() / len) as u64,
++                        &starts,
++                        &mut space,
++                        out,
++                    );
++                })
++            };
++        }
++        (bounds, sums)
++    }
++
++    /// Jobs average `count` planes from their number on, with the variance of
++    /// plane number + `value`. `emit(y, x, n, means, stride)`.
++    fn squares(
++        &self,
++        jobs: usize,
++        count: u64,
++        value: u64,
++        sizes: &[f64],
++        sharpness: u32,
++        emit: impl Fn(usize, usize, usize, &[f64], usize) + Sync,
++    ) {
++        let reach = |axis: usize| {
++            let n = sizes.iter().skip(axis).step_by(2);
++            n.map(|v| v.ceil() as usize).max().unwrap_or(0)
++        };
++        let (reach, down) = (reach(0), reach(1));
++        let (bounds, sums) = self.strips(reach);
++        let n = bounds.len() - 1;
++        par_map(n, self.workers, |i| {
++            let (x, len) = (bounds[i], bounds[i + 1] - bounds[i]);
++            let lanes = len.next_multiple_of(4);
++            let row = jobs * (count as usize + usize::from(!self.opaque)) * lanes;
++            let mut space = [0u64; 5];
++            squares_space(len as u64, reach as u64, down as u64, &mut space);
++            let [mut table, mut line, mut store, mut across, mut mix] =
++                space.map(|n| vec![0.0; n as usize]);
++            let mut out = vec![0.0; row * self.h];
++            squares(
++                self.w as u64,
++                self.h as u64,
++                self.values,
++                self.squared,
++                u32::from(self.opaque),
++                &self.data,
++                x as u64,
++                len as u64,
++                jobs as u64,
++                count,
++                value,
++                sizes,
++                reach as u64,
++                down as u64,
++                &sums,
++                n as u64,
++                i as u64,
++                sharpness,
++                &mut table,
++                &mut line,
++                &mut store,
++                &mut across,
++                &mut mix,
++                &mut out,
++            );
++            for (y, means) in out.chunks_exact(row).enumerate() {
++                emit(y, x, len, means, lanes);
++            }
++        });
++    }
++
++    /// Means over the box of `r` pixels around every pixel, or the windows'
++    /// numbers.
++    fn smooth(&self, r: usize) -> Vec<f64> {
++        let (w, len) = (self.w, self.data.len());
++        // SAFETY: the strips write every element.
++        unsafe {
++            new_rows(len, len, 1, 1, |_, out| {
++                let out = Pieces(out.as_mut_ptr(), out.len());
++                self.smooth_strips(r, false, |x, n, means: &[f64], _: &[u16]| {
++                    let lanes = n.next_multiple_of(4);
++                    for (i, row) in means.chunks_exact(lanes).enumerate() {
++                        out.get(i * w + x, n).copy_from_slice(&row[..n]);
++                    }
++                });
++            })
++        }
++    }
++
++    fn smooth_strips(
++        &self,
++        r: usize,
++        bins: bool,
++        emit: impl Fn(usize, usize, &[f64], &[u16]) + Sync,
++    ) {
++        let (bounds, sums) = self.strips(r);
++        let count = bounds.len() - 1;
++        par_map(count, self.workers, |i| {
++            let (x, n) = (bounds[i], bounds[i + 1] - bounds[i]);
++            let lanes = n.next_multiple_of(4);
++            let stride = (n + 2 * r).next_multiple_of(4) + 8;
++            let mut table = vec![0.0; (2 * r + 2) * 4 * stride];
++            let mut row = vec![0.0; 4 * stride];
++            let mut across = vec![0.0; lanes];
++            let mut means = vec![0.0; self.values as usize * lanes * if bins { 1 } else { self.h }];
++            let mut numbers = vec![0u16; if bins { n * self.h } else { 0 }];
++            smooth(
++                self.w as u64,
++                self.h as u64,
++                self.values,
++                &self.data,
++                x as u64,
++                n as u64,
++                r as u64,
++                &sums,
++                count as u64,
++                i as u64,
++                &mut table,
++                &mut row,
++                &mut across,
++                &mut means,
++                &mut numbers,
++            );
++            emit(x, n, &means, &numbers);
++        });
++    }
++
++    /// Tensors of the first three planes.
++    fn tensors(&self) -> Frame {
++        let (w, h) = (self.w, self.h);
++        let planes = self.values + u64::from(!self.opaque);
++        // SAFETY: every row is written.
++        let data = unsafe {
++            new_rows(3 * w * h, 3 * w, 16, self.workers, |y, out| {
++                let rows = (out.len() / (3 * w)) as u64;
++                tensor(w as u64, h as u64, planes, &self.data, y as u64, rows, out);
++            })
++        };
++        self.with(data)
++    }
++
++    fn with(&self, data: Vec<f64>) -> Frame {
++        Frame {
++            data,
++            values: 3,
++            squared: 3,
++            opaque: true,
++            ..*self
++        }
++    }
++
++    /// Like [`Frame::squares`] with round windows; NaN: the pixel is kept.
++    fn rounds(
++        &self,
++        windows: &Windows,
++        jobs: usize,
++        active: u32,
++        count: u64,
++        value: u64,
++        bin: &[u16],
++        sharpness: u32,
++        emit: impl Fn(usize, usize, usize, &[f64], usize) + Sync,
++    ) {
++        let (w, h, side) = (self.w, self.h, windows.side);
++        let across = w.div_ceil(side.0);
++        par_map(across * h.div_ceil(side.1), self.workers, |i| {
++            let (x, y) = (i % across * side.0, i / across * side.1);
++            let (tw, th) = (side.0.min(w - x), side.1.min(h - y));
++            let (rx, ry) = windows.reach;
++            let row = tw.next_multiple_of(4) + 16;
++            let all = jobs * (count as usize + usize::from(!self.opaque)) * row;
++            let area = windows.stride * (th + 2 * ry) + 24;
++            let mut data = vec![0.0; (self.sums() + 1) * area];
++            let mut cells = vec![0.0; if bin.is_empty() { 0 } else { 8 * area }];
++            let mut order = vec![0u32; tw * th];
++            let mut ends = vec![0u32; windows.bins + 1];
++            let mut out = vec![0.0; all * th];
++            tile(
++                w as u64,
++                h as u64,
++                self.values,
++                self.squared,
++                u32::from(self.opaque),
++                &self.data,
++                &[x, y, tw, th, rx, ry, windows.stride].map(|v| v as u64),
++                jobs as u64,
++                active,
++                count,
++                value,
++                windows.bins as u64,
++                bin,
++                &windows.start,
++                &windows.offset,
++                &windows.weight,
++                &windows.totals,
++                &windows.info,
++                sharpness,
++                row as u64,
++                &mut data,
++                &mut cells,
++                &mut order,
++                &mut ends,
++                &mut out,
++            );
++            for (j, means) in out.chunks_exact(all).enumerate() {
++                emit(y + j, x, tw, means, row);
++            }
++        });
++    }
++}
++
++/// The taps of all windows, see `tile` in rounds.blood.
++struct Windows {
++    bins: usize,
++    reach: (usize, usize),
++    side: (usize, usize),
++    stride: usize,
++    start: Vec<u64>,
++    offset: Vec<u32>,
++    weight: Vec<f64>,
++    totals: Vec<f64>,
++    info: Vec<u64>,
++}
++
++impl Windows {
++    fn new((w, h): (usize, usize), shapes: &[Option<Shape>], bins: usize, workers: usize) -> Self {
++        // Taps that miss the picture from everywhere are left out.
++        let taps = |dx: isize, dy: isize| dx.unsigned_abs() < w && dy.unsigned_abs() < h;
++        let kernels = par_map(shapes.len(), workers, |i| {
++            shapes[i].map(|shape| {
++                let mut list = Vec::new();
++                Kernel::new(&shape).for_each_tap(|dx, dy, w| {
++                    if taps(dx, dy) {
++                        list.push((dx, dy, *w));
++                    }
++                });
++                list
++            })
++        });
++        let all = || kernels.iter().flatten().flatten();
++        let reach = (
++            all().map(|t| t.0.unsigned_abs()).max().unwrap_or(0),
++            all().map(|t| t.1.unsigned_abs()).max().unwrap_or(0),
++        );
++        let least = if bins == 1 { 64 } else { 128 };
++        let side = |reach: usize| (2 * reach).clamp(least, 256);
++        let side = (side(reach.0), side(reach.1));
++        let stride = side.0 + 2 * reach.0 + 16;
++        let mut o = Windows {
++            bins,
++            reach,
++            side,
++            stride,
++            start: Vec::new(),
++            offset: Vec::new(),
++            weight: Vec::new(),
++            totals: Vec::new(),
++            info: Vec::new(),
++        };
++        for (kernel, shape) in kernels.iter().zip(shapes) {
++            let taps = kernel.as_deref().unwrap_or(&[]);
++            let rx = taps.iter().map(|t| t.0.unsigned_abs()).max().unwrap_or(0);
++            let ry = taps.iter().map(|t| t.1.unsigned_abs()).max().unwrap_or(0);
++            let before = ry * stride + rx;
++            for k in 0..8 {
++                o.start.push(o.offset.len() as u64);
++                let mut total = 0.0;
++                for (dx, dy, w) in taps.iter().filter(|t| t.2[k] != 0.0) {
++                    let at = before as isize + dy * stride as isize + dx;
++                    o.offset.push(at as u32);
++                    o.weight.push(w[k]);
++                    total += w[k];
++                }
++                o.totals.push(total);
++            }
++            o.start.push(o.offset.len() as u64);
++            let step = shape.map_or(1, |s| s.step());
++            o.info
++                .extend([usize::from(shape.is_some()), rx, ry, step, before].map(|v| v as u64));
++        }
++        o
++    }
++}
++
++/// The planes that `fill` writes: the first three have no squares.
++fn planes(
++    input: &Image,
++    values: usize,
++    opaque: bool,
++    workers: usize,
++    fill: impl Fn(&[f32], &mut [f64]) + Sync,
++) -> Frame {
++    let (w, h) = (input.width, input.height);
++    let row = w * (values + usize::from(!opaque));
++    // SAFETY: every row is written.
++    let data = unsafe {
++        new_rows(row * h, row, 16, workers, |y, out| {
++            let pixels = &input.pixels[y * w..][..out.len() / row * w];
++            fill(pixels.as_flattened(), out);
++        })
++    };
++    Frame {
++        w,
++        h,
++        values: values as u64,
++        squared: values.min(3) as u64,
++        opaque,
++        data,
++        workers,
++    }
++}
++
++/// `size_map_region` of the whole picture; one radius across and down.
++fn size_map(s: &Settings, input: &Image, radius: usize, workers: usize) -> Vec<f32> {
++    let w = input.width;
++    let h = s.hue_sizes;
++    let table = [
++        h[0],
++        h[1],
++        h[2],
++        h[3],
++        h[4],
++        h[5],
++        s.gray_size,
++        s.threshold,
++        s.scale,
++        MAX_SIZE,
++    ];
++    let raw = planes(input, 1, true, workers, |pixels, out| {
++        sizes(pixels, &table, out);
++    });
++    let means = if radius == 0 {
++        raw.data
++    } else {
++        raw.smooth(radius)
++    };
++    // SAFETY: every row is written.
++    unsafe {
++        new_rows(w * input.height, w, 16, workers, |y, out: &mut [f32]| {
++            for (y, out) in (y..).zip(out.chunks_exact_mut(w)) {
++                for (o, v) in out.iter_mut().zip(&means[y * w..]) {
++                    *o = *v as f32;
++                }
++            }
++        })
++    }
++}
++
++/// Without an early exit, so that it runs in vectors.
++fn all(pixels: &[[f32; 4]], test: impl Fn(&[f32; 4]) -> bool) -> bool {
++    pixels
++        .chunks(4096)
++        .all(|c| c.iter().fold(true, |a, p| a & test(p)))
++}
++
++/// `None` for values that are not finite or very large, for which taps of
++/// weight 0 count, and for parts of a picture.
++pub fn render(s: &Settings, input: &Image, region: Region, workers: usize) -> Option<Image> {
++    let (w, h) = (input.width, input.height);
++    let whole = (region.x, region.y, region.width, region.height) == (0, 0, w, h);
++    let tame = |p: &[f32; 4]| p.iter().fold(true, |a, v| a & (v.abs() < 1e15));
++    let radius = s.smoothing_radius();
++    if !whole || region.is_empty() || radius.0 != radius.1 || !all(&input.pixels, tame) {
++        return None;
++    }
++    let map = size_map(s, input, radius.0 as usize, workers);
++    let ds = s.stretch();
++    let opaque = all(&input.pixels, |p| p[3] == 1.0);
++    let clear = u32::from(opaque);
++    // SAFETY: every pixel is written.
++    let pixels = unsafe {
++        new_rows(w * h, w * h, 1, 1, |_, out| {
++            let out = Pieces(out.as_mut_ptr(), out.len());
++            if s.view == View::SizeMap {
++                let white = s.max_size();
++                par_map(h, workers, |y| {
++                    for (o, r) in out.get(y * w, w).iter_mut().zip(&map[y * w..]) {
++                        let v = if white > 0.0 { r / white } else { 0.0 };
++                        *o = [v, v, v, 1.0];
++                    }
++                });
++                return;
++            }
++            let largest = map.iter().fold(0.0f32, |m, v| m.max(*v));
++            let same = map.iter().all(|v| *v == largest);
++            if largest <= 0.0 {
++                par_map(h, workers, |y| {
++                    out.get(y * w, w)
++                        .copy_from_slice(&input.pixels[y * w..][..w]);
++                });
++                return;
++            }
++            let emit = |y: usize, x: usize, n: usize, means: &[f64], stride: usize| {
++                compose(
++                    clear,
++                    input.pixels[y * w + x..][..n].as_flattened(),
++                    means,
++                    stride as u64,
++                    out.get(y * w + x, n).as_flattened_mut(),
++                );
++            };
++            let square = s.window == Window::Square;
++            let picture = planes(input, 4, opaque, workers, |pixels, out| {
++                frame(4, u32::from(!square), clear, w as u64, pixels, out);
++            });
++            let size = f64::from(largest);
++            if square && same {
++                let sizes = [size * ds.0, size * ds.1];
++                return picture.squares(1, 3, 3, &sizes, s.sharpness, emit);
++            }
++            if square {
++                return picture.varied(&map, size, ds, s.sharpness, emit);
++            }
++            let reach = window_margin(s.window, size, ds);
++            let reach = (reach.0 as usize, reach.1 as usize);
++            if s.window == Window::Anisotropic {
++                let colours = planes(input, 3, opaque, workers, |pixels, out| {
++                    frame(3, 0, clear, w as u64, pixels, out);
++                });
++                let r = tensor_radius(s.downsample.max());
++                let tensors = colours.tensors();
++                let tensors = tensors.with(tensors.smooth(r)).smooth(r);
++                return picture.fitted(&map, &tensors, reach, ds, s.sharpness, emit);
++            }
++            let kernels = CircleKernels::new(s.max_size() as f64, ds);
++            let used = |bin: usize| kernels.shape(bin);
++            let bin: Vec<u16> = if same {
++                Vec::new()
++            } else {
++                let rows = par_map(h, workers, |y| -> Vec<u16> {
++                    let row = map[y * w..][..w].iter();
++                    row.map(|v| kernels.number(f64::from(*v)) as u16).collect()
++                });
++                rows.concat()
++            };
++            let shapes: Vec<_> = if same {
++                vec![used(kernels.number(size))]
++            } else {
++                (0..=kernels.number(size)).map(used).collect()
++            };
++            let windows = Windows::new((w, h), &shapes, shapes.len(), workers);
++            picture.rounds(&windows, 1, 1, 3, 3, &bin, s.sharpness, emit);
++        })
++    };
++    Some(Image::new(w, h, pixels))
++}
++
++impl Frame {
++    /// Square windows with a size for every pixel.
++    fn varied(
++        &self,
++        sizes: &[f32],
++        largest: f64,
++        ds: (f64, f64),
++        sharpness: u32,
++        emit: impl Fn(usize, usize, usize, &[f64], usize) + Sync,
++    ) {
++        let most = |d: f64| (largest * d).floor() as usize + 1;
++        let (reach, down) = (most(ds.0), most(ds.1));
++        let (bounds, sums) = self.strips(reach);
++        let count = bounds.len() - 1;
++        par_map(count, self.workers, |i| {
++            let (x, n) = (bounds[i], bounds[i + 1] - bounds[i]);
++            let wide = n + 2 * reach + 16;
++            let lanes = n.next_multiple_of(4);
++            let mut out = vec![0.0; 4 * lanes * self.h];
++            varied(
++                self.w as u64,
++                self.h as u64,
++                u32::from(self.opaque),
++                &self.data,
++                x as u64,
++                n as u64,
++                sizes,
++                ds.0,
++                ds.1,
++                reach as u64,
++                down as u64,
++                &sums,
++                count as u64,
++                i as u64,
++                sharpness,
++                &mut vec![0.0; (2 * down + 2) * 6 * wide],
++                &mut vec![0.0; 6 * wide],
++                &mut vec![0; 2 * down + 2],
++                &mut out,
++            );
++            for (y, means) in out.chunks_exact(4 * lanes).enumerate() {
++                emit(y, x, n, means, lanes);
++            }
++        });
++    }
++
++    /// An ellipse for every pixel along the edge that `tensor` gives.
++    fn fitted(
++        &self,
++        sizes: &[f32],
++        tensor: &[f64],
++        reach: (usize, usize),
++        ds: (f64, f64),
++        sharpness: u32,
++        emit: impl Fn(usize, usize, usize, &[f64], usize) + Sync,
++    ) {
++        let (w, h) = (self.w, self.h);
++        let side = |reach: usize| (2 * reach).clamp(64, 256);
++        let side = (side(reach.0), side(reach.1));
++        let across = w.div_ceil(side.0);
++        par_map(across * h.div_ceil(side.1), self.workers, |i| {
++            let (x, y) = (i % across * side.0, i / across * side.1);
++            let (tw, th) = (side.0.min(w - x), side.1.min(h - y));
++            let row = tw.next_multiple_of(4);
++            let stride = row + 2 * reach.0 + 4;
++            const TAPS: usize = 8 * (33 * 33 / 2 + 33);
++            let mut out = vec![0.0; 4 * row * th];
++            fitted(
++                w as u64,
++                h as u64,
++                u32::from(self.opaque),
++                &self.data,
++                &[x, y, tw, th, reach.0, reach.1, stride].map(|v| v as u64),
++                sizes,
++                tensor,
++                ds.0,
++                ds.1,
++                sharpness,
++                row as u64,
++                &mut vec![0.0; 7 * (stride * (th + 2 * reach.1) + 24)],
++                &mut vec![0; TAPS],
++                &mut vec![0.0; 4 * TAPS],
++                &mut vec![0; TAPS],
++                &mut vec![0.0; 4 * TAPS],
++                &mut out,
++            );
++            for (j, means) in out.chunks_exact(4 * row).enumerate() {
++                emit(y + j, x, tw, means, row);
++            }
++        });
++    }
++}
++
++extern "C" {
++    fn fx_sizes(
++        px: *const f32,
++        px_len: usize,
++        s: *const f32,
++        s_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_frame(
++        values: u64,
++        round: u32,
++        opaque: u32,
++        w: u64,
++        px: *const f32,
++        px_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_compose(
++        opaque: u32,
++        px: *const f32,
++        px_len: usize,
++        means: *const f64,
++        means_len: usize,
++        stride: u64,
++        out: *mut f32,
++        out_len: usize,
++    ) -> i32;
++    fn fx_before(
++        w: u64,
++        h: u64,
++        values: u64,
++        squared: u64,
++        opaque: u32,
++        frame: *const f64,
++        frame_len: usize,
++        y0: u64,
++        rows: u64,
++        starts: *const u64,
++        starts_len: usize,
++        space: *mut f64,
++        space_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_squares_space(n: u64, reach: u64, down: u64, out: *mut u64, out_len: usize) -> i32;
++    fn fx_squares(
++        w: u64,
++        h: u64,
++        values: u64,
++        squared: u64,
++        opaque: u32,
++        frame: *const f64,
++        frame_len: usize,
++        x0: u64,
++        n: u64,
++        jobs: u64,
++        count: u64,
++        value: u64,
++        sizes: *const f64,
++        sizes_len: usize,
++        reach: u64,
++        down: u64,
++        sums: *const f64,
++        sums_len: usize,
++        strips: u64,
++        number: u64,
++        sharpness: u32,
++        table: *mut f64,
++        table_len: usize,
++        row: *mut f64,
++        row_len: usize,
++        store: *mut f64,
++        store_len: usize,
++        across: *mut f64,
++        across_len: usize,
++        mix: *mut f64,
++        mix_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_tile(
++        w: u64,
++        h: u64,
++        values: u64,
++        squared: u64,
++        opaque: u32,
++        frame: *const f64,
++        frame_len: usize,
++        at: *const u64,
++        at_len: usize,
++        jobs: u64,
++        active: u32,
++        count: u64,
++        value: u64,
++        bins: u64,
++        bin: *const u16,
++        bin_len: usize,
++        start: *const u64,
++        start_len: usize,
++        offset: *const u32,
++        offset_len: usize,
++        weight: *const f64,
++        weight_len: usize,
++        totals: *const f64,
++        totals_len: usize,
++        info: *const u64,
++        info_len: usize,
++        sharpness: u32,
++        row: u64,
++        data: *mut f64,
++        data_len: usize,
++        cells: *mut f64,
++        cells_len: usize,
++        order: *mut u32,
++        order_len: usize,
++        ends: *mut u32,
++        ends_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_tensor(
++        w: u64,
++        h: u64,
++        planes: u64,
++        frame: *const f64,
++        frame_len: usize,
++        y0: u64,
++        rows: u64,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_smooth(
++        w: u64,
++        h: u64,
++        planes: u64,
++        frame: *const f64,
++        frame_len: usize,
++        x0: u64,
++        n: u64,
++        r: u64,
++        sums: *const f64,
++        sums_len: usize,
++        strips: u64,
++        number: u64,
++        table: *mut f64,
++        table_len: usize,
++        row: *mut f64,
++        row_len: usize,
++        across: *mut f64,
++        across_len: usize,
++        out: *mut f64,
++        out_len: usize,
++        bins: *mut u16,
++        bins_len: usize,
++    ) -> i32;
++    fn fx_varied(
++        w: u64,
++        h: u64,
++        opaque: u32,
++        frame: *const f64,
++        frame_len: usize,
++        x0: u64,
++        n: u64,
++        sizes: *const f32,
++        sizes_len: usize,
++        dx: f64,
++        dy: f64,
++        reach: u64,
++        down: u64,
++        sums: *const f64,
++        sums_len: usize,
++        strips: u64,
++        number: u64,
++        sharpness: u32,
++        table: *mut f64,
++        table_len: usize,
++        values: *mut f64,
++        values_len: usize,
++        lines: *mut u64,
++        lines_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++    fn fx_fitted(
++        w: u64,
++        h: u64,
++        opaque: u32,
++        frame: *const f64,
++        frame_len: usize,
++        at: *const u64,
++        at_len: usize,
++        sizes: *const f32,
++        sizes_len: usize,
++        tensor: *const f64,
++        tensor_len: usize,
++        dx: f64,
++        dy: f64,
++        sharpness: u32,
++        row: u64,
++        data: *mut f64,
++        data_len: usize,
++        offset: *mut u32,
++        offset_len: usize,
++        weight: *mut f64,
++        weight_len: usize,
++        place: *mut u32,
++        place_len: usize,
++        other: *mut f64,
++        other_len: usize,
++        out: *mut f64,
++        out_len: usize,
++    ) -> i32;
++}
++
++fn sizes(px: &[f32], s: &[f32], out: &mut [f64]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_sizes(
++            px.as_ptr(),
++            px.len(),
++            s.as_ptr(),
++            s.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn frame(values: u64, round: u32, opaque: u32, w: u64, px: &[f32], out: &mut [f64]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_frame(
++            values,
++            round,
++            opaque,
++            w,
++            px.as_ptr(),
++            px.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn compose(opaque: u32, px: &[f32], means: &[f64], stride: u64, out: &mut [f32]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_compose(
++            opaque,
++            px.as_ptr(),
++            px.len(),
++            means.as_ptr(),
++            means.len(),
++            stride,
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn before(
++    w: u64,
++    h: u64,
++    values: u64,
++    squared: u64,
++    opaque: u32,
++    frame: &[f64],
++    y0: u64,
++    rows: u64,
++    starts: &[u64],
++    space: &mut [f64],
++    out: &mut [f64],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_before(
++            w,
++            h,
++            values,
++            squared,
++            opaque,
++            frame.as_ptr(),
++            frame.len(),
++            y0,
++            rows,
++            starts.as_ptr(),
++            starts.len(),
++            space.as_mut_ptr(),
++            space.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn squares_space(n: u64, reach: u64, down: u64, out: &mut [u64]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe { fx_squares_space(n, reach, down, out.as_mut_ptr(), out.len()) };
++    assert_eq!(code, 0);
++}
++
++fn squares(
++    w: u64,
++    h: u64,
++    values: u64,
++    squared: u64,
++    opaque: u32,
++    frame: &[f64],
++    x0: u64,
++    n: u64,
++    jobs: u64,
++    count: u64,
++    value: u64,
++    sizes: &[f64],
++    reach: u64,
++    down: u64,
++    sums: &[f64],
++    strips: u64,
++    number: u64,
++    sharpness: u32,
++    table: &mut [f64],
++    row: &mut [f64],
++    store: &mut [f64],
++    across: &mut [f64],
++    mix: &mut [f64],
++    out: &mut [f64],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_squares(
++            w,
++            h,
++            values,
++            squared,
++            opaque,
++            frame.as_ptr(),
++            frame.len(),
++            x0,
++            n,
++            jobs,
++            count,
++            value,
++            sizes.as_ptr(),
++            sizes.len(),
++            reach,
++            down,
++            sums.as_ptr(),
++            sums.len(),
++            strips,
++            number,
++            sharpness,
++            table.as_mut_ptr(),
++            table.len(),
++            row.as_mut_ptr(),
++            row.len(),
++            store.as_mut_ptr(),
++            store.len(),
++            across.as_mut_ptr(),
++            across.len(),
++            mix.as_mut_ptr(),
++            mix.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn tile(
++    w: u64,
++    h: u64,
++    values: u64,
++    squared: u64,
++    opaque: u32,
++    frame: &[f64],
++    at: &[u64],
++    jobs: u64,
++    active: u32,
++    count: u64,
++    value: u64,
++    bins: u64,
++    bin: &[u16],
++    start: &[u64],
++    offset: &[u32],
++    weight: &[f64],
++    totals: &[f64],
++    info: &[u64],
++    sharpness: u32,
++    row: u64,
++    data: &mut [f64],
++    cells: &mut [f64],
++    order: &mut [u32],
++    ends: &mut [u32],
++    out: &mut [f64],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_tile(
++            w,
++            h,
++            values,
++            squared,
++            opaque,
++            frame.as_ptr(),
++            frame.len(),
++            at.as_ptr(),
++            at.len(),
++            jobs,
++            active,
++            count,
++            value,
++            bins,
++            bin.as_ptr(),
++            bin.len(),
++            start.as_ptr(),
++            start.len(),
++            offset.as_ptr(),
++            offset.len(),
++            weight.as_ptr(),
++            weight.len(),
++            totals.as_ptr(),
++            totals.len(),
++            info.as_ptr(),
++            info.len(),
++            sharpness,
++            row,
++            data.as_mut_ptr(),
++            data.len(),
++            cells.as_mut_ptr(),
++            cells.len(),
++            order.as_mut_ptr(),
++            order.len(),
++            ends.as_mut_ptr(),
++            ends.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn tensor(w: u64, h: u64, planes: u64, frame: &[f64], y0: u64, rows: u64, out: &mut [f64]) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_tensor(
++            w,
++            h,
++            planes,
++            frame.as_ptr(),
++            frame.len(),
++            y0,
++            rows,
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn smooth(
++    w: u64,
++    h: u64,
++    planes: u64,
++    frame: &[f64],
++    x0: u64,
++    n: u64,
++    r: u64,
++    sums: &[f64],
++    strips: u64,
++    number: u64,
++    table: &mut [f64],
++    row: &mut [f64],
++    across: &mut [f64],
++    out: &mut [f64],
++    bins: &mut [u16],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_smooth(
++            w,
++            h,
++            planes,
++            frame.as_ptr(),
++            frame.len(),
++            x0,
++            n,
++            r,
++            sums.as_ptr(),
++            sums.len(),
++            strips,
++            number,
++            table.as_mut_ptr(),
++            table.len(),
++            row.as_mut_ptr(),
++            row.len(),
++            across.as_mut_ptr(),
++            across.len(),
++            out.as_mut_ptr(),
++            out.len(),
++            bins.as_mut_ptr(),
++            bins.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn varied(
++    w: u64,
++    h: u64,
++    opaque: u32,
++    frame: &[f64],
++    x0: u64,
++    n: u64,
++    sizes: &[f32],
++    dx: f64,
++    dy: f64,
++    reach: u64,
++    down: u64,
++    sums: &[f64],
++    strips: u64,
++    number: u64,
++    sharpness: u32,
++    table: &mut [f64],
++    values: &mut [f64],
++    lines: &mut [u64],
++    out: &mut [f64],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_varied(
++            w,
++            h,
++            opaque,
++            frame.as_ptr(),
++            frame.len(),
++            x0,
++            n,
++            sizes.as_ptr(),
++            sizes.len(),
++            dx,
++            dy,
++            reach,
++            down,
++            sums.as_ptr(),
++            sums.len(),
++            strips,
++            number,
++            sharpness,
++            table.as_mut_ptr(),
++            table.len(),
++            values.as_mut_ptr(),
++            values.len(),
++            lines.as_mut_ptr(),
++            lines.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
++
++fn fitted(
++    w: u64,
++    h: u64,
++    opaque: u32,
++    frame: &[f64],
++    at: &[u64],
++    sizes: &[f32],
++    tensor: &[f64],
++    dx: f64,
++    dy: f64,
++    sharpness: u32,
++    row: u64,
++    data: &mut [f64],
++    offset: &mut [u32],
++    weight: &mut [f64],
++    place: &mut [u32],
++    other: &mut [f64],
++    out: &mut [f64],
++) {
++    // SAFETY: slices, checked by Blood.
++    let code = unsafe {
++        fx_fitted(
++            w,
++            h,
++            opaque,
++            frame.as_ptr(),
++            frame.len(),
++            at.as_ptr(),
++            at.len(),
++            sizes.as_ptr(),
++            sizes.len(),
++            tensor.as_ptr(),
++            tensor.len(),
++            dx,
++            dy,
++            sharpness,
++            row,
++            data.as_mut_ptr(),
++            data.len(),
++            offset.as_mut_ptr(),
++            offset.len(),
++            weight.as_mut_ptr(),
++            weight.len(),
++            place.as_mut_ptr(),
++            place.len(),
++            other.as_mut_ptr(),
++            other.len(),
++            out.as_mut_ptr(),
++            out.len(),
++        )
++    };
++    assert_eq!(code, 0);
++}
+diff --git a/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/effect.rs b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/effect.rs
+index 1ccc8f3..b63d6f8 100644
+--- a/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/effect.rs
++++ b/tracks/04_color_kuwahara/crates/color_kuwahara_plugin/src/effect.rs
+@@ -301,6 +301,9 @@ pub(crate) fn size_map_region(
+         .collect()
+ }
+ 
++#[path = "blood.rs"]
++mod blood;
++
+ pub fn render_with_workers(
+     settings: Settings,
+     input: &Image,
+@@ -314,6 +317,9 @@ pub fn render_with_workers(
+     if region.is_empty() {
+         return Image::new(rw, rh, Vec::new());
+     }
++    if let Some(image) = blood::render(&s, input, region, workers) {
++        return image;
++    }
+     let sizes = size_map_region(&s, input, region, workers);
+     if s.view == View::SizeMap {
+         // White = the largest size the settings can give.

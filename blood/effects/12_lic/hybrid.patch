@@ -1,0 +1,215 @@
+diff --git a/tracks/12_lic/crates/lic_plugin/src/effect.rs b/tracks/12_lic/crates/lic_plugin/src/effect.rs
+index da6721b..69b5aaf 100644
+--- a/tracks/12_lic/crates/lic_plugin/src/effect.rs
++++ b/tracks/12_lic/crates/lic_plugin/src/effect.rs
+@@ -48,7 +48,6 @@ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+ use ae_plugin_kit::parallel::{
+     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+ };
+-use ae_plugin_kit::simd::with_avx2;
+ 
+ /// Longest kernel (full-resolution pixels on each side), also after Length
+ /// Scale.
+@@ -400,6 +399,89 @@ impl<'a> Conv<'a> {
+     }
+ }
+ 
++// Kernels in blood/effects/12_lic (slices arrive as pointer and length).
++#[link(name = "blood_lic")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_lic_row(
++        tan: *const f64,
++        tan_len: usize,
++        tex: *const f32,
++        tex_len: usize,
++        rgba: *const f32,
++        rgba_len: usize,
++        par: *const f64,
++        par_len: usize,
++        steps: *const f32,
++        steps_len: usize,
++        out: *mut f32,
++        out_len: usize,
++    ) -> i32;
++}
++
++/// The weights every interior streamline gives its samples (three channels,
++/// then bounds of the weights that only the ulps of the arc length decide),
++/// and the sums over both directions of the weights and their squares. `None`
++/// when the ulps could change a weight. All its steps are monotone, so the
++/// ends of the range of a sample's arc length bound its weight.
++fn kernel(lengths: &[f64; 3], inv: &[f64; 3], reach: f64) -> Option<(Vec<f32>, [f32; 6])> {
++    let ulps = 2f64.powi(-48);
++    let (short, long) = (STEP * (1.0 - ulps), STEP * (1.0 + ulps));
++    let (mut lo, mut hi) = (short, long);
++    let mut steps = Vec::new();
++    while lo < reach {
++        let mut k = [0.0f32; 6];
++        for c in 0..3 {
++            let weight = |d: f64| {
++                let u = d * inv[c];
++                let q = 1.0 - u * u;
++                (q * q) as f32
++            };
++            if hi < lengths[c] {
++                k[c] = weight(lo);
++                if k[c] != weight(hi) {
++                    return None;
++                }
++            } else if lo < lengths[c] {
++                k[c + 3] = weight(lo).max(1e-28);
++                if 1.0 + k[c + 3] != 1.0 {
++                    return None;
++                }
++            }
++        }
++        steps.extend(k);
++        lo += short;
++        hi += long;
++    }
++    let mut sums = [1.0f32; 6];
++    for k in steps.chunks_exact(6).chain(steps.chunks_exact(6)) {
++        for c in 0..3 {
++            sums[c] += k[c];
++            sums[c + 3] += k[c] * k[c];
++        }
++    }
++    Some((steps, sums))
++}
++
++/// `at(i)` of a `w x h` image with a border of one repeated pixel.
++fn bordered<T: Copy + Send + Default>(
++    w: usize,
++    h: usize,
++    workers: usize,
++    at: impl Fn(usize) -> T + Sync,
++) -> Vec<T> {
++    let mut out = vec![T::default(); (w + 2) * (h + 2)];
++    for_each_row_chunk(&mut out, w + 2, workers, |first, rows| {
++        for (r, row) in rows.chunks_exact_mut(w + 2).enumerate() {
++            let y = (first + r).clamp(1, h) - 1;
++            for (x, o) in row.iter_mut().enumerate() {
++                *o = at(y * w + x.clamp(1, w) - 1);
++            }
++        }
++    });
++    out
++}
++
+ pub fn render(settings: Settings, input: &Image) -> Image {
+     render_region_at(
+         settings,
+@@ -509,56 +591,64 @@ pub fn render_with_workers(
+     };
+     let ctx = &ctx;
+ 
+-    // Pixels are convolved in small groups, stepped alternately. Each
+-    // pixel's samples still accumulate strictly in trace order (centre,
+-    // forward streamline, backward streamline), so the output is
+-    // bit-identical to convolving one pixel at a time; the interleave only
+-    // lets the other pixels' arithmetic fill the stalls of one pixel's
+-    // direction chain (each step's direction depends on the previous
+-    // step's).
+-    const PAIR: usize = 4;
++    // One call per row; `par` is described in lic.blood.
++    let tan = field.map_or(Vec::new(), |f| bordered(w, h, workers, |i| f.get(i)));
++    let (tex4, tex1) = if s.texture.uses_noise() {
++        (Vec::new(), bordered(w, h, workers, |i| tex[i][0]))
++    } else {
++        (bordered(w, h, workers, |i| tex[i]), Vec::new())
++    };
++    let tex: &[f32] = if s.texture.uses_noise() { &tex1 } else { tex4.as_flattened() };
++    let mut par = [0.0f64; 23];
++    par[0] = w as f64;
++    par[1] = h as f64;
++    par[2] = region.x as f64;
++    par[4..7].copy_from_slice(&lengths);
++    par[7..10].copy_from_slice(&ctx.inv_lengths);
++    par[10] = reach;
++    par[11] = STEP * (1.0 - 1e-9);
++    par[12] = s.texture as i32 as f64;
++    par[13] = (ctx.cell_max / STEP).max(1.0);
++    par[14] = contrast;
++    par[15] = mix as f64;
++    par[16] = -1.0;
++    let mut steps = Vec::new();
++    let unit = tan.iter().all(|t| (t[0] * t[0] + t[1] * t[1] - 1.0).abs() < 2f64.powi(-49));
++    if let Some((k, sums)) = kernel(&lengths, &ctx.inv_lengths, reach).filter(|_| unit) {
++        steps = k;
++        par[16] = if reach > 0.0 { reach.ceil() + 1.0 } else { 0.0 };
++        par[17..].copy_from_slice(&sums.map(f64::from));
++    }
++    let steps = &steps[..];
+     let mut out = vec![[0.0f32; 4]; rw * rh];
+     for_each_row_chunk(&mut out, rw, workers, |first_row, chunk| {
+-        with_avx2(|| {
+-            for (r, row) in chunk.chunks_exact_mut(rw).enumerate() {
+-                let y = region.y + first_row + r;
+-                let mut ox = 0;
+-                while ox < rw {
+-                    let n = (rw - ox).min(PAIR);
+-                    let mut convs: [Option<Conv>; PAIR] = std::array::from_fn(|_| None);
+-                    let mut results: [Option<[f32; 4]>; PAIR] = std::array::from_fn(|_| None);
+-                    for k in 0..n {
+-                        let x = region.x + ox + k;
+-                        let i = y * w + x;
+-                        let p = input.pixels[i];
+-                        let alpha = finite_or_zero(p[3]);
+-                        if !(alpha > TRANSPARENT_EPSILON) {
+-                            results[k] = Some([0.0, 0.0, 0.0, alpha]);
+-                        } else {
+-                            convs[k] = Some(Conv::new(p, alpha, tex[i], field, x, y, reach, ds));
+-                        }
+-                    }
+-                    let mut active = n;
+-                    while active > 0 {
+-                        active = 0;
+-                        for k in 0..n {
+-                            if let Some(conv) = &mut convs[k] {
+-                                if conv.step(ctx) {
+-                                    results[k] = Some(conv.finish(ctx));
+-                                    convs[k] = None;
+-                                } else {
+-                                    active += 1;
+-                                }
+-                            }
+-                        }
+-                    }
+-                    for k in 0..n {
+-                        row[ox + k] = results[k].unwrap();
+-                    }
+-                    ox += n;
+-                }
+-            }
+-        })
++        let mut rgba = vec![[0.0f32; 4]; rw + 3];
++        let mut par = par;
++        for (r, row) in chunk.chunks_exact_mut(rw).enumerate() {
++            let y = region.y + first_row + r;
++            rgba[..rw].copy_from_slice(&input.pixels[y * w + region.x..][..rw]);
++            par[3] = y as f64;
++            let (tan, rgba) = (tan.as_flattened(), rgba.as_flattened());
++            let row = row.as_flattened_mut();
++            // SAFETY: the lengths belong to the pointers; `row` is not shared.
++            let code = unsafe {
++                fx_lic_row(
++                    tan.as_ptr(),
++                    tan.len(),
++                    tex.as_ptr(),
++                    tex.len(),
++                    rgba.as_ptr(),
++                    rgba.len(),
++                    par.as_ptr(),
++                    par.len(),
++                    steps.as_ptr(),
++                    steps.len(),
++                    row.as_mut_ptr(),
++                    row.len(),
++                )
++            };
++            assert_eq!(code, 0);
++        }
+     });
+     Image::new(rw, rh, out)
+ }

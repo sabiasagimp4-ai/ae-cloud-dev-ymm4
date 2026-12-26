@@ -40,15 +40,16 @@
 // index several arrays at once.
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
-use ae_flow::{bilinear, TangentField, Tracer, STEP};
+use ae_flow::{bilinear, bordered, TangentField, Tracer, STEP};
 use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
 pub use ae_plugin_kit::geometry::{Downsample, Region};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
-use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
-};
-use ae_plugin_kit::simd::with_avx2;
+use ae_plugin_kit::parallel::{new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS};
+
+#[cfg(target_arch = "x86_64")]
+#[path = "walk.rs"]
+mod walk;
 
 /// Longest kernel (full-resolution pixels on each side), also after Length
 /// Scale.
@@ -181,8 +182,17 @@ impl Settings {
 /// Noise value in [0, 1) of the layer pixel `(x, y)` (rendered pixels), for
 /// cells of `cell` rendered pixels.
 pub(crate) fn noise(seed: i32, x: i64, y: i64, cell: (f64, f64)) -> f32 {
-    let cx = (x as f64 / cell.0).floor() as i64;
-    let cy = (y as f64 / cell.1).floor() as i64;
+    cell_noise(seed, cell_of(x, cell.0), cell_of(y, cell.1))
+}
+
+/// The noise cell of size `cell` that layer row or column `v` is in.
+fn cell_of(v: i64, cell: f64) -> i64 {
+    (v as f64 / cell).floor() as i64
+}
+
+/// Noise value of a cell.
+#[inline]
+fn cell_noise(seed: i32, cx: i64, cy: i64) -> f32 {
     (0.5 + 0.5 * ae_detmath::hash3(seed as u64, cx, cy, 0, 0)) as f32
 }
 
@@ -209,9 +219,10 @@ pub fn overlay(base: f32, top: f32) -> f32 {
 
 /// Everything the per-pixel convolution reads besides the pixel itself.
 struct ConvCtx<'a> {
-    /// The texture under each input pixel (premultiplied colour and alpha,
-    /// or the noise value with alpha slot 1).
-    tex: &'a [[f32; 4]],
+    /// The texture under each input pixel, `bordered`: premultiplied colour
+    /// and alpha (Image) or the noise value; the other one is empty.
+    image: &'a [[f32; 4]],
+    noise: &'a [f32],
     w: usize,
     h: usize,
     /// Effective kernel length of each channel (full-resolution pixels).
@@ -226,6 +237,19 @@ struct ConvCtx<'a> {
     cell_max: f64,
     contrast: f64,
     mix: f32,
+}
+
+impl ConvCtx<'_> {
+    /// The texture of input pixel `i` (row-major); noise has alpha 1.
+    fn texel(&self, i: usize) -> [f32; 4] {
+        let i = (i / self.w + 1) * (self.w + 2) + i % self.w + 1;
+        if self.texture == Texture::Image {
+            self.image[i]
+        } else {
+            let n = self.noise[i];
+            [n, n, n, 1.0]
+        }
+    }
 }
 
 /// One output pixel's convolution in progress: the weighted sums over the
@@ -291,14 +315,14 @@ impl<'a> Conv<'a> {
             let (idx, wt) = bilinear(ctx.w, ctx.h, sx, sy);
             let mut t = [0.0f32; 4];
             for k in 0..4 {
-                let q = ctx.tex[idx[k]];
+                let q = ctx.texel(idx[k]);
                 for ch in 0..4 {
                     t[ch] += wt[k] as f32 * q[ch];
                 }
             }
             t
         } else {
-            ctx.tex[j]
+            ctx.texel(j)
         };
         for c in 0..3 {
             let l = ctx.lengths[c];
@@ -452,35 +476,28 @@ pub fn render_with_workers(
     let contrast = s.contrast as f64;
     let mix = s.mix;
 
-    // The texture under each input pixel: premultiplied colour and alpha
-    // (Image), or the noise value (Noise, Noise on Image; alpha slot 1).
-    let mut tex = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut tex, w, workers, |first_row, chunk| {
-        for (r, row) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = first_row + r;
-            for (x, t) in row.iter_mut().enumerate() {
-                *t = if s.texture.uses_noise() {
-                    let n = noise(
-                        s.seed,
-                        x as i64 + origin.0 as i64,
-                        y as i64 + origin.1 as i64,
-                        cell,
-                    );
-                    [n, n, n, 1.0]
-                } else {
-                    let p = input.pixels[y * w + x];
-                    let a = finite_or_zero(p[3]).max(0.0);
-                    [
-                        finite_or_zero(p[0]) * a,
-                        finite_or_zero(p[1]) * a,
-                        finite_or_zero(p[2]) * a,
-                        a,
-                    ]
-                };
-            }
-        }
-    });
-    let tex = &tex;
+    // The texture under each input pixel (see `ConvCtx`).
+    let (mut image, mut noise_plane) = (Vec::new(), Vec::new());
+    if s.texture.uses_noise() {
+        let cells = |n: usize, origin: i32, cell: f64| -> Vec<i64> {
+            (0..n as i64)
+                .map(|v| cell_of(v + origin as i64, cell))
+                .collect()
+        };
+        let (cx, cy) = (cells(w, origin.0, cell.0), cells(h, origin.1, cell.1));
+        noise_plane = bordered(w, h, workers, |x, y| cell_noise(s.seed, cx[x], cy[y]));
+    } else {
+        image = bordered(w, h, workers, |x, y| {
+            let p = input.pixels[y * w + x];
+            let a = finite_or_zero(p[3]).max(0.0);
+            [
+                finite_or_zero(p[0]) * a,
+                finite_or_zero(p[1]) * a,
+                finite_or_zero(p[2]) * a,
+                a,
+            ]
+        });
+    }
     let field = (reach > 0.0).then(|| {
         TangentField::from_image(w, h, s.tensor_radius(), workers, |i| -> [f64; 3] {
             let p = input.pixels[i];
@@ -491,7 +508,8 @@ pub fn render_with_workers(
     let field = field.as_ref();
 
     let ctx = ConvCtx {
-        tex,
+        image: &image,
+        noise: &noise_plane,
         w,
         h,
         lengths,
@@ -507,60 +525,75 @@ pub fn render_with_workers(
         contrast,
         mix,
     };
-    let ctx = &ctx;
+    Image::new(
+        rw,
+        rh,
+        convolve(&ctx, field, input, region, reach, ds, workers, true),
+    )
+}
 
-    // Pixels are convolved in small groups, stepped alternately. Each
-    // pixel's samples still accumulate strictly in trace order (centre,
-    // forward streamline, backward streamline), so the output is
-    // bit-identical to convolving one pixel at a time; the interleave only
-    // lets the other pixels' arithmetic fill the stalls of one pixel's
-    // direction chain (each step's direction depends on the previous
-    // step's).
-    const PAIR: usize = 4;
-    let mut out = vec![[0.0f32; 4]; rw * rh];
-    for_each_row_chunk(&mut out, rw, workers, |first_row, chunk| {
-        with_avx2(|| {
-            for (r, row) in chunk.chunks_exact_mut(rw).enumerate() {
+/// The output pixels of `region`. Without `simd`, or without AVX2, one pixel
+/// after the other: the same bits.
+#[allow(clippy::too_many_arguments)]
+fn convolve(
+    ctx: &ConvCtx,
+    field: Option<&TangentField>,
+    input: &Image,
+    region: Region,
+    reach: f64,
+    ds: (f64, f64),
+    workers: usize,
+    simd: bool,
+) -> Vec<[f32; 4]> {
+    let (w, rw, rh) = (ctx.w, region.width, region.height);
+    #[cfg(target_arch = "x86_64")]
+    if simd && std::is_x86_feature_detected!("avx2") {
+        // Interior pixels need steps of 0.5 within a few ulp.
+        let weights = (ds == (1.0, 1.0) && field.is_none_or(|f| f.is_unit()))
+            .then(|| walk::Weights::new(ctx, reach))
+            .flatten();
+        // SAFETY: `render` writes every pixel of its row.
+        return unsafe {
+            new_rows(rw * rh, rw, 4, workers, |first_row, rows| {
+                for (r, out) in rows.chunks_exact_mut(rw).enumerate() {
+                    let y = region.y + first_row + r;
+                    let row = walk::Row {
+                        ctx,
+                        field,
+                        weights: weights.as_ref(),
+                        reach,
+                        ds,
+                        step_lo: STEP * (1.0 / ds.0.abs()).min(1.0 / ds.1.abs()) * (1.0 - 1e-9),
+                        y,
+                    };
+                    row.render(region.x, &input.pixels[y * w + region.x..][..rw], out);
+                }
+            })
+        };
+    }
+    let _ = simd;
+
+    // SAFETY: every pixel is written.
+    unsafe {
+        new_rows(rw * rh, rw, 4, workers, |first_row, rows| {
+            for (r, out) in rows.chunks_exact_mut(rw).enumerate() {
                 let y = region.y + first_row + r;
-                let mut ox = 0;
-                while ox < rw {
-                    let n = (rw - ox).min(PAIR);
-                    let mut convs: [Option<Conv>; PAIR] = std::array::from_fn(|_| None);
-                    let mut results: [Option<[f32; 4]>; PAIR] = std::array::from_fn(|_| None);
-                    for k in 0..n {
-                        let x = region.x + ox + k;
-                        let i = y * w + x;
-                        let p = input.pixels[i];
-                        let alpha = finite_or_zero(p[3]);
-                        if !(alpha > TRANSPARENT_EPSILON) {
-                            results[k] = Some([0.0, 0.0, 0.0, alpha]);
-                        } else {
-                            convs[k] = Some(Conv::new(p, alpha, tex[i], field, x, y, reach, ds));
-                        }
-                    }
-                    let mut active = n;
-                    while active > 0 {
-                        active = 0;
-                        for k in 0..n {
-                            if let Some(conv) = &mut convs[k] {
-                                if conv.step(ctx) {
-                                    results[k] = Some(conv.finish(ctx));
-                                    convs[k] = None;
-                                } else {
-                                    active += 1;
-                                }
-                            }
-                        }
-                    }
-                    for k in 0..n {
-                        row[ox + k] = results[k].unwrap();
-                    }
-                    ox += n;
+                for (ox, o) in out.iter_mut().enumerate() {
+                    let x = region.x + ox;
+                    let i = y * w + x;
+                    let p = input.pixels[i];
+                    let alpha = finite_or_zero(p[3]);
+                    *o = if alpha > TRANSPARENT_EPSILON {
+                        let mut conv = Conv::new(p, alpha, ctx.texel(i), field, x, y, reach, ds);
+                        while !conv.step(ctx) {}
+                        conv.finish(ctx)
+                    } else {
+                        [0.0, 0.0, 0.0, alpha]
+                    };
                 }
             }
         })
-    });
-    Image::new(rw, rh, out)
+    }
 }
 
 #[cfg(test)]
@@ -603,6 +636,56 @@ mod tests {
             })
             .collect();
         Image::new(w, h, pixels)
+    }
+
+    #[test]
+    fn vectors_give_the_bits_of_single_pixels() {
+        let bits = |v: Vec<[f32; 4]>| -> Vec<[u32; 4]> {
+            v.into_iter().map(|p| p.map(f32::to_bits)).collect()
+        };
+        for (w, h) in [(1, 1), (7, 5), (3, 60), (90, 71)] {
+            let input = picture(w, h);
+            let region = Region::full(w, h);
+            let value = |i: usize| -> [f64; 3] {
+                let p = input.pixels[i];
+                std::array::from_fn(|c| p[c] as f64 * p[3] as f64)
+            };
+            let field = TangentField::from_image(w, h, 1, 1, value);
+            let image: Vec<[f32; 4]> = bordered(w, h, 1, |x, y| {
+                let p = input.pixels[y * w + x];
+                [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
+            });
+            let grain = bordered(w, h, 1, |x, y| hash(y * w + x, 9));
+            for texture in [Texture::Noise, Texture::Image, Texture::NoiseOnImage] {
+                // A channel without samples, one that ends exactly on a
+                // sample, and a fraction.
+                for lengths in [[0.4, 7.0, 12.5], [20.0, 3.0, 0.0], [0.5, 1.0, 1e-3]] {
+                    for ds in [(1.0, 1.0), (0.5, 0.25)] {
+                        for mix in [1.0, 0.3] {
+                            let noise = texture.uses_noise();
+                            let ctx = ConvCtx {
+                                image: if noise { &[] } else { &image },
+                                noise: if noise { &grain } else { &[] },
+                                w,
+                                h,
+                                lengths,
+                                inv_lengths: lengths.map(|l| if l > 0.0 { 1.0 / l } else { 0.0 }),
+                                texture,
+                                cell_max: 1.5,
+                                contrast: 1.2,
+                                mix,
+                            };
+                            let reach = lengths.iter().fold(0.0, |a: f64, l| a.max(*l));
+                            let run = |simd| {
+                                let f = Some(&field);
+                                bits(convolve(&ctx, f, &input, region, reach, ds, 2, simd))
+                            };
+                            assert!(run(true) == run(false), "{w}x{h} {texture:?} {lengths:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The image varies only with y: horizontal tangents everywhere.

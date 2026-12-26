@@ -1,0 +1,81 @@
+diff --git a/tracks/33_crosschroma/crates/crosschroma_plugin/src/effect.rs b/tracks/33_crosschroma/crates/crosschroma_plugin/src/effect.rs
+index 85548cc..535c1b8 100644
+--- a/tracks/33_crosschroma/crates/crosschroma_plugin/src/effect.rs
++++ b/tracks/33_crosschroma/crates/crosschroma_plugin/src/effect.rs
+@@ -1051,6 +1051,37 @@ fn process_channel(
+     value
+ }
+ 
++#[link(name = "blood_crosschroma")]
++extern "C" {
++    fn fx_row(
++        data: *const f32, data_len: usize, out: *mut f32, out_len: usize, p: *const f32, p_len: usize,
++        q: *const u64, q_len: usize, w: u64, h: u64, stride: u64, y: u64, steps: u64,
++    ) -> i32;
++}
++
++/// The colour rows of an opaque frame with values in 0..1, with the edge
++/// repeated as the Blood kernel wants it; `None` for other frames.
++fn planes_of(premul: &[[f32; 4]], w: usize, h: usize, stride: usize, workers: usize) -> Option<Vec<f32>> {
++    if !premul.iter().all(|p| p[3] == 1.0 && p.iter().all(|v| (0.0..=1.0).contains(v))) {
++        return None;
++    }
++    let mut data = vec![0.0f32; 4 * stride * (h + 6)];
++    for_each_row_chunk(&mut data, 4 * stride, workers, |y0, rows| {
++        for (dy, rows) in rows.chunks_exact_mut(4 * stride).enumerate() {
++            let y = (y0 + dy).saturating_sub(3).min(h - 1);
++            let src = &premul[y * w..][..w];
++            for (c, row) in rows.chunks_exact_mut(stride).take(3).enumerate() {
++                row[..3].fill(src[0][c]);
++                for (o, p) in row[3..].iter_mut().zip(src) {
++                    *o = p[c];
++                }
++                row[3 + w..].fill(src[w - 1][c]);
++            }
++        }
++    });
++    Some(data)
++}
++
+ /// One pass over the whole frame.
+ fn apply_once(
+     s: &Settings,
+@@ -1069,7 +1100,38 @@ fn apply_once(
+             *o = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
+         }
+     });
++    let stride = w + 15;
+     let mut out = vec![[0.0f32; 4]; w * h];
++    if let Some(data) = planes_of(&premul, w, h, stride, workers) {
++        let p = [
++            s.edge_radius, s.intensity / s.steps as f32, s.edge_gain, s.edge_gamma, r.sin, r.cos,
++            s.blur, s.morphology, s.filter_radius, s.mix,
++        ];
++        let mut q = [0u64; 8];
++        for c in 0..3 {
++            q[c] = r.drivers[c].index() as u64;
++            q[3 + c] = r.mods[c].index() as u64;
++        }
++        q[6] = r.filter_enabled as u64;
++        q[7] = s.invert_modulation as u64;
++        let long = w.next_multiple_of(8);
++        par_rows(&mut out, w, 4, workers, |y0, chunk| {
++            let mut rgb = vec![0.0f32; 3 * long];
++            for (dy, row) in chunk.chunks_mut(w).enumerate() {
++                // SAFETY: slices of the lengths the kernel expects.
++                unsafe {
++                    fx_row(
++                        data.as_ptr(), data.len(), rgb.as_mut_ptr(), rgb.len(), p.as_ptr(), p.len(), q.as_ptr(), q.len(),
++                        w as u64, h as u64, stride as u64, (y0 + dy) as u64, s.steps as u64,
++                    );
++                }
++                for (x, cell) in row.iter_mut().enumerate() {
++                    *cell = [rgb[x], rgb[long + x], rgb[2 * long + x], 1.0];
++                }
++            }
++        });
++        return out;
++    }
+     // Rows claimed dynamically: the walk's cost varies per row
+     // and the target CPU mixes fast and slow cores.
+     par_rows(&mut out, w, 4, workers, |y0, chunk| {

@@ -1,0 +1,92 @@
+namespace repeat
+
+// One run of columns of one copy over an opaque BGRA8 source. The caller has
+// cut the row to the columns the copy can reach and that no copy in front
+// covers. A pixel that is the first thing seen at full opacity goes to the
+// frame directly; anything else is put under what `acc` holds so far.
+
+const EPS: f64 = 0.999
+
+fn unit() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256 { t[i] = (i.to_f32() / 255.0).to_f64() }
+    t
+}
+
+const UNIT: [f64; 256] = unit()
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always) fn px(src: [u8], at: u64) -> simd<f64, 4> {
+    let p = src[at..at + 4]
+    std.simd.f64x4.from_array([
+        UNIT[p[0].to_u64()], UNIT[p[1].to_u64()], UNIT[p[2].to_u64()], UNIT[p[3].to_u64()]])
+}
+
+/// Empty outside the frame.
+@inline(always) fn tap(src: [u8], stride: u64, w: i64, h: i64, x: i64, y: i64) -> simd<f64, 4> {
+    if x < 0 || y < 0 || x >= w || y >= h { return s4(0.0) }
+    px(src, y.to_u64() * stride + x.to_u64() * 4)
+}
+
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let magic = s4(6755399441055744.0)
+    let r = (v + magic) - magic
+    std.simd.f64x4.select(r > v, r - s4(1.0), r)
+}
+
+@inline(always) fn mix(a: simd<f64, 4>, b: simd<f64, 4>, t: simd<f64, 4>) -> simd<f64, 4> { a + (b - a) * t }
+
+/// `map` is `a, bu, e, c, bv, f`: u = (a * x + bu) + e, v = (c * x + bv) + f.
+/// `state[i]`: bit 0 = covered, bit 1 = `acc` holds the pixel.
+@export("fx_repeat_run") pub fn run(
+    src: [u8], stride: u64, w: i64, h: i64, map: [f64], opacity: f64, bilinear: u64,
+    x0: u64, mut acc: [f64], mut dst: [u8], mut state: [u8]) -> i32 {
+    let m = map[0..6]
+    let n = state.len()
+    let one = s4(1.0)
+    let back = if bilinear == 1 { 0.5 } else { 0.0 }
+    let i: u64 = 0
+    while i < n {
+        let f = (x0 + i).to_f64()
+        let lx = std.simd.f64x4.from_array([f + 0.5, f + 1.5, f + 2.5, f + 3.5])
+        let u = s4(m[0]) * lx + s4(m[1]) + s4(m[2]) - s4(back)
+        let v = s4(m[3]) * lx + s4(m[4]) + s4(m[5]) - s4(back)
+        let fu = floor4(u)
+        let fv = floor4(v)
+        let su = fu.to_array()
+        let sv = fv.to_array()
+        let tu = (u - fu).to_array()
+        let tv = (v - fv).to_array()
+        for k in 0..std.num.min(4, n - i) {
+            let x = su[k].to_i64()
+            let y = sv[k].to_i64()
+            let s = tap(src, stride, w, h, x, y)
+            if bilinear == 1 {
+                let tx = s4(tu[k])
+                let p = mix(s, tap(src, stride, w, h, x + 1, y), tx)
+                let q = mix(tap(src, stride, w, h, x, y + 1), tap(src, stride, w, h, x + 1, y + 1), tx)
+                s = mix(p, q, s4(tv[k]))
+            }
+            let at = i + k
+            let fresh = state[at] & 2 == 0
+            if fresh && opacity >= 1.0 && s.lane(3) == 1.0 {
+                let c = s.to_array()
+                for j in 0..4 { dst[4 * at + j] = (c[j].to_f32() * 255.0 + 0.5).to_u8() }
+                state[at] = 1
+            } else {
+                if opacity < 1.0 { s = s * s4(opacity) }
+                if !fresh {
+                    let sofar = std.simd.f64x4.load_slice(acc, 4 * at)
+                    s = sofar + s * (one - s4(sofar.lane(3)))
+                }
+                let c = s.to_array()
+                if c[3] > 1.0 { c[3] = 1.0 }
+                std.simd.f64x4.from_array(c).store_slice(mut acc, 4 * at)
+                state[at] = if c[3] >= EPS { 3 } else { 2 }
+            }
+        }
+        i += 4
+    }
+    0
+}

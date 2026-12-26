@@ -1,0 +1,327 @@
+namespace l0_gradient
+
+// The three stages of one solver iteration, on batches of 16 rows (eight
+// complex rows of two real ones) and strips of eight columns. Rust hands out
+// the batches and strips to its threads and moves the blocks between them.
+
+@inline(always) fn lo2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], q[0], p[1], q[1], p[4], q[4], p[5], q[5]])
+}
+@inline(always) fn hi2(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[2], q[2], p[3], q[3], p[6], q[6], p[7], q[7]])
+}
+@inline(always) fn lo4(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], p[1], q[0], q[1], p[4], p[5], q[4], q[5]])
+}
+@inline(always) fn hi4(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[2], p[3], q[2], q[3], p[6], p[7], q[6], q[7]])
+}
+@inline(always) fn lo8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]])
+}
+@inline(always) fn hi8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]])
+}
+@inline(always) fn transpose(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a0 = lo2(v[0], v[1])
+    let a1 = hi2(v[0], v[1])
+    let a2 = lo2(v[2], v[3])
+    let a3 = hi2(v[2], v[3])
+    let a4 = lo2(v[4], v[5])
+    let a5 = hi2(v[4], v[5])
+    let a6 = lo2(v[6], v[7])
+    let a7 = hi2(v[6], v[7])
+    let b0 = lo4(a0, a2)
+    let b1 = hi4(a0, a2)
+    let b2 = lo4(a1, a3)
+    let b3 = hi4(a1, a3)
+    let b4 = lo4(a4, a6)
+    let b5 = hi4(a4, a6)
+    let b6 = lo4(a5, a7)
+    let b7 = hi4(a5, a7)
+    [lo8(b0, b4), lo8(b1, b5), lo8(b2, b6), lo8(b3, b7), hi8(b0, b4), hi8(b1, b5), hi8(b2, b6), hi8(b3, b7)]
+}
+
+@inline(always) fn wide(xs: [f32], at: u64) -> simd<f64, 4> {
+    let v = xs[at..at + 4]
+    std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+}
+@inline(always) fn store_narrow(v: simd<f64, 4>, mut out: [f32], at: u64) {
+    let a = v.to_array()
+    std.simd.f32x4.store_slice(std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()]), mut out, at)
+}
+/// [a3, b0, b1, b2]
+@inline(always) fn shift_in(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f64x4.from_array([p[3], q[0], q[1], q[2]])
+}
+
+/// One row of the right-hand sides I + beta D^T (h, v) of two planes (s, t;
+/// t may be empty): (h, v) are the forward differences where their squared
+/// magnitude over the planes reaches the threshold. `up` holds the kept v of
+/// the row above and receives this row's; without `out` only that is done.
+@export("fx_rhs_row") pub fn rhs_row(
+    s: [f32], s_down: [f32], t: [f32], t_down: [f32], input: [f64], t_input: [f64], input32: [f32],
+    beta: f64, threshold: f64, mut up: [f64], mut out: [f32], mut t_out: [f32],
+) -> i32 {
+    if t.len() == 0 {
+        row(false, s, s_down, s, s_down, input, input, input32, beta, threshold, mut up, mut out, mut t_out)
+    } else {
+        row(true, s, s_down, t, t_down, input, t_input, input32, beta, threshold, mut up, mut out, mut t_out)
+    }
+    0
+}
+
+@inline(always) fn row(
+    two: bool, s: [f32], s_down: [f32], t: [f32], t_down: [f32], input: [f64], t_input: [f64], input32: [f32],
+    beta: f64, threshold: f64, mut up: [f64], mut out: [f32], mut t_out: [f32],
+) {
+    let w = s.len()
+    let write = out.len() > 0
+    let from32 = input32.len() > 0
+    let limit = std.simd.f64x4.splat(threshold)
+    let b = std.simd.f64x4.splat(beta)
+    let zero = std.simd.f64x4.splat(0.0)
+    // h(-1) = h(w - 1)
+    let h0 = s[0].to_f64() - s[w - 1].to_f64()
+    let v0 = s_down[w - 1].to_f64() - s[w - 1].to_f64()
+    let m0 = h0 * h0 + v0 * v0
+    let g0: f64 = 0.0
+    if two {
+        g0 = t[0].to_f64() - t[w - 1].to_f64()
+        let u0 = t_down[w - 1].to_f64() - t[w - 1].to_f64()
+        m0 += g0 * g0 + u0 * u0
+    }
+    let left = if m0 >= threshold { h0 } else { 0.0 }
+    let t_left = if m0 >= threshold { g0 } else { 0.0 }
+    let before = std.simd.f64x4.splat(left)
+    let t_before = std.simd.f64x4.splat(t_left)
+    let x: u64 = 0
+    while x + 4 < w {
+        let c = wide(s, x)
+        let h = wide(s, x + 1) - c
+        let v = wide(s_down, x) - c
+        let m = h * h + v * v
+        let g = zero
+        let u = zero
+        if two {
+            let d = wide(t, x)
+            g = wide(t, x + 1) - d
+            u = wide(t_down, x) - d
+            m = m + (g * g + u * u)
+        }
+        let keep = m >= limit
+        h = std.simd.f64x4.select(keep, h, zero)
+        v = std.simd.f64x4.select(keep, v, zero)
+        if write {
+            let a = (shift_in(before, h) - h) + (std.simd.f64x4.load_slice(up, x) - v)
+            let i = if from32 { wide(input32, x) } else { std.simd.f64x4.load_slice(input, x) }
+            store_narrow(i + b * a, mut out, x)
+        }
+        std.simd.f64x4.store_slice(v, mut up, x)
+        before = h
+        if two {
+            g = std.simd.f64x4.select(keep, g, zero)
+            u = std.simd.f64x4.select(keep, u, zero)
+            if write {
+                let a = (shift_in(t_before, g) - g) + (std.simd.f64x4.load_slice(up, w + x) - u)
+                store_narrow(std.simd.f64x4.load_slice(t_input, x) + b * a, mut t_out, x)
+            }
+            std.simd.f64x4.store_slice(u, mut up, w + x)
+            t_before = g
+        }
+        x += 4
+    }
+    left = before.to_array()[3]
+    t_left = t_before.to_array()[3]
+    while x < w {
+        let r = if x + 1 < w { x + 1 } else { 0 }
+        let h = s[r].to_f64() - s[x].to_f64()
+        let v = s_down[x].to_f64() - s[x].to_f64()
+        let m = h * h + v * v
+        let g: f64 = 0.0
+        let u: f64 = 0.0
+        if two {
+            g = t[r].to_f64() - t[x].to_f64()
+            u = t_down[x].to_f64() - t[x].to_f64()
+            m += g * g + u * u
+        }
+        if !(m >= threshold) {
+            h = 0.0
+            v = 0.0
+            g = 0.0
+            u = 0.0
+        }
+        if write {
+            let i = if from32 { input32[x].to_f64() } else { input[x] }
+            out[x] = (i + beta * ((left - h) + (up[x] - v))).to_f32()
+        }
+        up[x] = v
+        left = h
+        if two {
+            if write { t_out[x] = (t_input[x] + beta * ((t_left - g) + (up[w + x] - u))).to_f32() }
+            up[w + x] = u
+            t_left = g
+        }
+        x += 1
+    }
+}
+
+/// Row FFTs of 16 real rows (`rows`, w values each). The half spectra go to
+/// `out`, 256 values per eight columns: 16 rows of eight re and eight im.
+@export("fx_forward_rows") pub fn forward_rows(
+    shape: Shape, rad: [u32], tw: [f32], dft: [f32], chirp: [f32],
+    rows: [f32], mut x: [f32], mut y: [f32], mut out: [f32],
+) -> i32 {
+    let w = shape.n
+    let at: u64 = 0
+    while at + 8 <= w {
+        for part in 0..2 {
+            let v: [simd<f32, 8>; 8] = [s8(0.0); 8]
+            for l in 0..8 { v[l] = std.simd.f32x8.load_slice(rows, (2 * l + part) * w + at) }
+            let t = transpose(v)
+            for i in 0..8 { std.simd.f32x8.store_slice(t[i], mut x, 16 * (at + i) + 8 * part) }
+        }
+        at += 8
+    }
+    while at < w {
+        for l in 0..8 {
+            x[16 * at + l] = rows[2 * l * w + at]
+            x[16 * at + 8 + l] = rows[(2 * l + 1) * w + at]
+        }
+        at += 1
+    }
+    if fft(shape, rad, tw, dft, chirp, mut x, mut y) { split(w, x, mut out) } else { split(w, y, mut out) }
+    0
+}
+
+/// The spectra A, B of the two real rows in z = A + i B.
+@inline(always) fn split(w: u64, z: [f32], mut out: [f32]) {
+    let hw = w / 2 + 1
+    let half = s8(0.5)
+    let zero = s8(0.0)
+    for strip in 0..(hw + 7) / 8 {
+        let ar: [simd<f32, 8>; 8] = [zero; 8]
+        let ai: [simd<f32, 8>; 8] = [zero; 8]
+        let br: [simd<f32, 8>; 8] = [zero; 8]
+        let bi: [simd<f32, 8>; 8] = [zero; 8]
+        for i in 0..8 {
+            let k = 8 * strip + i
+            if k < hw {
+                let p = get(z, k)
+                let q = get(z, if k == 0 { 0 } else { w - k })
+                ar[i] = (p.re + q.re) * half
+                ai[i] = (p.im - q.im) * half
+                br[i] = half * (p.im + q.im)
+                bi[i] = -half * (p.re - q.re)
+            }
+        }
+        let o = 256 * strip
+        let tar = transpose(ar)
+        let tai = transpose(ai)
+        let tbr = transpose(br)
+        let tbi = transpose(bi)
+        for l in 0..8 {
+            std.simd.f32x8.store_slice(tar[l], mut out, o + 32 * l)
+            std.simd.f32x8.store_slice(tai[l], mut out, o + 32 * l + 8)
+            std.simd.f32x8.store_slice(tbr[l], mut out, o + 32 * l + 16)
+            std.simd.f32x8.store_slice(tbi[l], mut out, o + 32 * l + 24)
+        }
+    }
+}
+
+/// Eight columns: FFT, times 1 / (1 + beta (dx + dy)), conjugate, FFT. The
+/// result (still conjugated) is in x.
+@export("fx_filter_columns") pub fn filter_columns(
+    shape: Shape, rad: [u32], tw: [f32], dft: [f32], chirp: [f32],
+    dx: [f32], dy: [f32], beta: f32, mut x: [f32], mut y: [f32],
+) -> i32 {
+    let in_x = fft(shape, rad, tw, dft, chirp, mut x, mut y)
+    if in_x { divide(dx, dy, beta, mut x) } else { divide(dx, dy, beta, mut y) }
+    if in_x { fft(shape, rad, tw, dft, chirp, mut x, mut y) } else { fft(shape, rad, tw, dft, chirp, mut y, mut x) }
+    0
+}
+
+@inline(always) fn divide(dx: [f32], dy: [f32], beta: f32, mut z: [f32]) {
+    let one = s8(1.0)
+    let b = s8(beta)
+    let d = std.simd.f32x8.load_slice(dx, 0)
+    for k in 0..dy.len() {
+        let m = one / (one + b * (d + s8(dy[k])))
+        let v = get(z, k)
+        put(mut z, k, C { re: v.re * m, im: -(v.im * m) })
+    }
+}
+
+/// The inverse of `forward_rows` for the conjugated columns, times `norm`.
+@export("fx_inverse_rows") pub fn inverse_rows(
+    shape: Shape, rad: [u32], tw: [f32], dft: [f32], chirp: [f32],
+    spectra: [f32], norm: f32, mut x: [f32], mut y: [f32], mut rows: [f32],
+) -> i32 {
+    let w = shape.n
+    let hw = w / 2 + 1
+    for strip in 0..(hw + 7) / 8 {
+        let s = spectra[256 * strip..256 * strip + 256]
+        let ar: [simd<f32, 8>; 8] = [s8(0.0); 8]
+        let ai: [simd<f32, 8>; 8] = [s8(0.0); 8]
+        let br: [simd<f32, 8>; 8] = [s8(0.0); 8]
+        let bi: [simd<f32, 8>; 8] = [s8(0.0); 8]
+        for l in 0..8 {
+            ar[l] = std.simd.f32x8.load_slice(s, 32 * l)
+            ai[l] = std.simd.f32x8.load_slice(s, 32 * l + 8)
+            br[l] = std.simd.f32x8.load_slice(s, 32 * l + 16)
+            bi[l] = std.simd.f32x8.load_slice(s, 32 * l + 24)
+        }
+        ar = transpose(ar)
+        ai = transpose(ai)
+        br = transpose(br)
+        bi = transpose(bi)
+        for i in 0..8 {
+            let k = 8 * strip + i
+            if k < hw {
+                // conj(A + i B), and for the other half of the row
+                // conj(conj(A) + i conj(B)); ai and bi come negated.
+                put(mut x, k, C { re: ar[i] + bi[i], im: -(br[i] - ai[i]) })
+                if k > 0 && w - k >= hw {
+                    put(mut x, w - k, C { re: ar[i] - bi[i], im: -(br[i] + ai[i]) })
+                }
+            }
+        }
+    }
+    if fft(shape, rad, tw, dft, chirp, mut x, mut y) { unpack(w, norm, x, mut rows) } else { unpack(w, norm, y, mut rows) }
+    0
+}
+
+@inline(always) fn unpack(w: u64, norm: f32, z: [f32], mut rows: [f32]) {
+    let at: u64 = 0
+    while at + 8 <= w {
+        for part in 0..2 {
+            let f = s8(if part == 0 { norm } else { -norm })
+            let v: [simd<f32, 8>; 8] = [s8(0.0); 8]
+            for i in 0..8 { v[i] = std.simd.f32x8.load_slice(z, 16 * (at + i) + 8 * part) * f }
+            let t = transpose(v)
+            for l in 0..8 { std.simd.f32x8.store_slice(t[l], mut rows, (2 * l + part) * w + at) }
+        }
+        at += 8
+    }
+    while at < w {
+        for l in 0..8 {
+            rows[2 * l * w + at] = z[16 * at + l] * norm
+            rows[(2 * l + 1) * w + at] = z[16 * at + 8 + l] * -norm
+        }
+        at += 1
+    }
+}

@@ -6,7 +6,10 @@
 //! between frames, and a pixel does not depend on the size of the frame,
 //! on the part drawn, or on the number of threads.
 
+use ae_plugin_kit::host_pixels;
 use ae_plugin_kit::image::Image;
+#[cfg(target_arch = "x86_64")]
+use ae_plugin_kit::parallel::par_rows;
 use ae_plugin_kit::parallel::{for_each_row_chunk, workers_for, DEFAULT_MIN_ELEMENTS};
 
 /// One kind of grain.
@@ -334,10 +337,12 @@ fn scramble(mut v: u32) -> u32 {
     v ^ (v >> 15)
 }
 
+/// Of the sum of four random bytes.
+const DEVIATION: f32 = 147.8;
+
 /// White noise of one row: near-Gaussian, mean 0, variance 1.
 #[inline(always)]
 fn white(key: u32, x0: i32, gain: f32, out: &mut [f32]) {
-    const DEVIATION: f32 = 147.8;
     for (i, o) in out.iter_mut().enumerate() {
         let x = (x0 as u32).wrapping_add(i as u32);
         let v = scramble(x.wrapping_mul(0x9e37_79b1) ^ key).wrapping_add(key);
@@ -411,6 +416,20 @@ impl Field {
         }
     }
 
+    /// Which noise a row has.
+    #[inline(always)]
+    fn key(&self, s: &Settings, step: i64, y: i32) -> u32 {
+        let mut key = scramble(s.seed ^ 0x5a17_9e3d);
+        for v in [step as u32, self.channel, y as u32] {
+            key = scramble(
+                key.wrapping_mul(31)
+                    .wrapping_add(v)
+                    .wrapping_mul(0x85eb_ca6b),
+            );
+        }
+        key
+    }
+
     /// Grain of `rows` rows from `y0` (in noise coordinates), mean 0 and
     /// variance 1.
     #[inline(always)]
@@ -423,14 +442,7 @@ impl Field {
             line.fill(0.0);
             for (step, gain) in steps(s) {
                 if gain != 0.0 {
-                    let mut key = scramble(s.seed ^ 0x5a17_9e3d);
-                    for v in [step as u32, self.channel, y as u32] {
-                        key = scramble(
-                            key.wrapping_mul(31)
-                                .wrapping_add(v)
-                                .wrapping_mul(0x85eb_ca6b),
-                        );
-                    }
+                    let key = self.key(s, step, y);
                     white(key, s.origin[0].wrapping_sub(rx as i32), gain, &mut line);
                 }
             }
@@ -484,69 +496,106 @@ impl Mixer {
     }
 }
 
+/// Everything about the grain that the whole frame shares.
+struct Grain {
+    /// Preset and settings together.
+    s: Settings,
+    mixer: Mixer,
+    /// One per channel, then the coarse layer's.
+    fields: Vec<Field>,
+    channels: usize,
+    /// Of the fine and the coarse layer.
+    shares: [f32; 2],
+}
+
+impl Grain {
+    /// `None` if there is no grain to see.
+    fn new(settings: Settings) -> Option<Self> {
+        let mut s = settings.sanitized();
+        let look = s.preset.look();
+        // From here on `s` holds the result of preset and settings together.
+        s.mono |= look.mono;
+        s.clump = (s.clump + look.clump).min(1.0);
+        s.softness = (s.softness + look.softness).min(1.0);
+        s.aspect = (s.aspect + look.aspect).clamp(-1.0, 1.0);
+        s.shadows *= look.tone[0];
+        s.midtones *= look.tone[1];
+        s.highlights *= look.tone[2];
+        let s = s;
+        // One grain for all channels is grey: no balance between them either.
+        let own = |c: usize| {
+            if s.mono {
+                1.0
+            } else {
+                look.balance[c] * s.channel_intensity[c]
+            }
+        };
+        let strength: [f32; 3] = std::array::from_fn(|c| look.strength * s.intensity * own(c));
+        if s.mix == 0.0 || strength == [0.0; 3] {
+            return None;
+        }
+        let mixer = Mixer {
+            strength,
+            // A tinted grain has that one colour.
+            saturation: look.saturation * s.saturation * (1.0 - s.tint),
+            tint: {
+                let top = s.tint_color.iter().fold(1e-3f32, |a, &b| a.max(b));
+                s.tint_color.map(|v| 1.0 + (v / top - 1.0) * s.tint)
+            },
+        };
+        // Presets of single pixels stay so until they are enlarged.
+        let sigma = |size: f32| match look.sigma {
+            0.0 if size <= 1.0 => 0.0,
+            0.0 => 0.6 * size,
+            v => v * size,
+        };
+        let channels = if s.mono { 1 } else { 3 };
+        // The coarse layer's share; the squares of both shares sum to 1, so
+        // the strength stays.
+        let coarse = 0.75 * s.clump;
+        let fine = (1.0 - coarse * coarse).sqrt();
+        let fields: Vec<Field> = (0..if coarse > 0.0 { 2 } else { 1 })
+            .flat_map(|layer| (0..channels).map(move |c| (layer, c)))
+            .map(|(layer, c)| {
+                let own = if s.mono { 1.0 } else { s.channel_size[c] };
+                let sigma = sigma(s.size * own);
+                let sigma = if layer == 0 {
+                    sigma
+                } else {
+                    3.5 * sigma.max(0.5)
+                };
+                Field::new((layer * 8 + c) as u32, sigma, &s)
+            })
+            .collect();
+        Some(Self {
+            s,
+            mixer,
+            fields,
+            channels,
+            shares: [fine, coarse],
+        })
+    }
+}
+
 pub fn render(settings: Settings, input: Image) -> Image {
     let workers = workers_for(input.width * input.height, DEFAULT_MIN_ELEMENTS, 64);
     render_with_workers(settings, input, workers)
 }
 
 pub fn render_with_workers(settings: Settings, mut img: Image, workers: usize) -> Image {
-    let mut s = settings.sanitized();
-    let look = s.preset.look();
-    // From here on `s` holds the result of preset and settings together.
-    s.mono |= look.mono;
-    s.clump = (s.clump + look.clump).min(1.0);
-    s.softness = (s.softness + look.softness).min(1.0);
-    s.aspect = (s.aspect + look.aspect).clamp(-1.0, 1.0);
-    s.shadows *= look.tone[0];
-    s.midtones *= look.tone[1];
-    s.highlights *= look.tone[2];
-    let s = s;
-    // One grain for all channels is grey: no balance between them either.
-    let own = |c: usize| {
-        if s.mono {
-            1.0
-        } else {
-            look.balance[c] * s.channel_intensity[c]
-        }
-    };
-    let strength: [f32; 3] = std::array::from_fn(|c| look.strength * s.intensity * own(c));
     let (w, h) = (img.width, img.height);
-    if w * h == 0 || s.mix == 0.0 || strength == [0.0; 3] {
-        return img;
-    }
-    let mixer = Mixer {
-        strength,
-        // A tinted grain has that one colour.
-        saturation: look.saturation * s.saturation * (1.0 - s.tint),
-        tint: {
-            let top = s.tint_color.iter().fold(1e-3f32, |a, &b| a.max(b));
-            s.tint_color.map(|v| 1.0 + (v / top - 1.0) * s.tint)
-        },
+    let grain = match Grain::new(settings) {
+        Some(grain) if w * h > 0 => grain,
+        _ => return img,
     };
-    // Presets of single pixels stay so until they are enlarged.
-    let sigma = |size: f32| match look.sigma {
-        0.0 if size <= 1.0 => 0.0,
-        0.0 => 0.6 * size,
-        v => v * size,
-    };
-    let channels = if s.mono { 1 } else { 3 };
-    // The coarse layer's share; the squares of both shares sum to 1, so
-    // the strength stays.
-    let coarse = 0.75 * s.clump;
-    let fine = (1.0 - coarse * coarse).sqrt();
-    let fields: Vec<Field> = (0..if coarse > 0.0 { 2 } else { 1 })
-        .flat_map(|layer| (0..channels).map(move |c| (layer, c)))
-        .map(|(layer, c)| {
-            let own = if s.mono { 1.0 } else { s.channel_size[c] };
-            let sigma = sigma(s.size * own);
-            let sigma = if layer == 0 {
-                sigma
-            } else {
-                3.5 * sigma.max(0.5)
-            };
-            Field::new((layer * 8 + c) as u32, sigma, &s)
-        })
-        .collect();
+    let Grain {
+        s,
+        mixer,
+        fields,
+        channels,
+        shares: [fine, coarse],
+    } = &grain;
+    let (channels, fine, coarse) = (*channels, *fine, *coarse);
     let strip = fields.iter().map(|f| f.ky.len()).max().unwrap_or(1).max(32);
     for_each_row_chunk(&mut img.pixels, w, workers, |y0, chunk| {
         ae_plugin_kit::simd::with_avx2(|| {
@@ -554,7 +603,7 @@ pub fn render_with_workers(settings: Settings, mut img: Image, workers: usize) -
             for (k, part) in chunk.chunks_mut(strip * w).enumerate() {
                 let y = s.origin[1].wrapping_add((y0 + k * strip) as i32);
                 for (f, plane) in fields.iter().zip(planes.chunks_exact_mut(strip * w)) {
-                    f.rows(&s, y, part.len() / w, w, &mut plane[..part.len()]);
+                    f.rows(s, y, part.len() / w, w, &mut plane[..part.len()]);
                 }
                 let (first, second) = planes.split_at_mut(channels * strip * w);
                 for (a, b) in first
@@ -572,7 +621,7 @@ pub fn render_with_workers(settings: Settings, mut img: Image, workers: usize) -
                 macro_rules! go {
                     ($($mode:ident)*) => { match s.blend { $(Blend::$mode => {
                         for (((p, &r), &g), &b) in part.iter_mut().zip(r).zip(g).zip(b) {
-                            *p = mixer.pixel(&s, Blend::$mode, *p, [r, g, b]);
+                            *p = mixer.pixel(s, Blend::$mode, *p, [r, g, b]);
                         }
                     })* } };
                 }
@@ -583,12 +632,559 @@ pub fn render_with_workers(settings: Settings, mut img: Image, workers: usize) -
     img
 }
 
+/// [`render`] from a premultiplied BGRA8 frame straight into another one, the
+/// bytes that decoding, rendering and encoding give.
+pub fn render_bgra8(
+    settings: Settings,
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (w, h): (usize, usize),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, 64);
+        let Some(grain) = Grain::new(settings) else {
+            par_rows(dst, dst_stride, 64, workers, |y0, rows| {
+                for (y, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
+                    let from = src[y * src_stride..][..w * 4].chunks_exact(4);
+                    for (to, p) in row[..w * 4].chunks_exact_mut(4).zip(from) {
+                        // A transparent pixel has no colour.
+                        let p: [u8; 4] = p.try_into().expect("four bytes");
+                        to.copy_from_slice(&if p[3] == 0 { [0; 4] } else { p });
+                    }
+                }
+            });
+            return;
+        };
+        // A block starts with the blurred rows above it, which its neighbour
+        // makes too: not worth much for more than a few radii.
+        let reach = grain.fields.iter().map(|f| f.ky.len()).max().unwrap_or(1);
+        let block = (8 * reach).max(32).min(h.div_ceil(workers));
+        par_rows(dst, dst_stride, block, workers, |y0, rows| {
+            // SAFETY: AVX2 is present.
+            unsafe { avx2::block(&grain, src, src_stride, (y0, w, h), rows, dst_stride) }
+        });
+        return;
+    }
+    let img = host_pixels::decode_bgra8(src, src_stride, w, h);
+    host_pixels::encode_bgra8(&render(settings, img), dst, dst_stride);
+}
+
+/// `c / 255 == c * UNIT[0] + c * UNIT[1]` in f32 for every byte `c`: the first
+/// product is exact, so there is one rounding, as in the division.
+#[cfg(any(test, target_arch = "x86_64"))]
+const UNIT: [f32; 2] = [0.003_921_509, 5.983839e-8];
+
+/// The arithmetic of [`Field::rows`] and [`Mixer::pixel`], value by value, with
+/// the blurred rows kept while the frame goes down. Designed in
+/// `blood/effects/90_grain/grain.blood`.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Blend, Field, Grain, Settings, UNIT};
+    use std::arch::x86_64::*;
+
+    impl Field {
+        fn then(&self, shares: [f32; 2]) -> Then {
+            Then {
+                crisp: self.crisp,
+                gain: self.gain,
+                shares,
+            }
+        }
+    }
+
+    /// The rows of one field that are blurred along x, as many as the blur
+    /// along y needs for `strip` rows.
+    struct Ring {
+        /// Row length, a multiple of 8.
+        w: usize,
+        count: usize,
+        rows: Vec<f32>,
+        line: Vec<f32>,
+        /// The rows from this one on are still to be made.
+        next: usize,
+        window: Vec<*const f32>,
+    }
+
+    impl Ring {
+        fn new(f: &Field, w: usize, strip: usize) -> Self {
+            let count = f.ky.len() - 1 + strip;
+            Self {
+                w,
+                count,
+                rows: vec![0.0; count * w],
+                line: vec![0.0; w + f.kx.len() + 7],
+                next: 0,
+                window: Vec::with_capacity(count),
+            }
+        }
+
+        /// Makes the rows up to `end`, counted from the first the block needs,
+        /// which is row `y0` of the noise.
+        #[target_feature(enable = "avx2")]
+        unsafe fn fill(&mut self, f: &Field, s: &Settings, y0: i32, end: usize) {
+            let x0 = s.origin[0].wrapping_sub((f.kx.len() / 2) as i32);
+            while self.next < end {
+                let y = y0.wrapping_add(self.next as i32);
+                let dst = &mut self.rows[self.next % self.count * self.w..][..self.w];
+                let sharp = f.kx.len() == 1;
+                let line = if sharp {
+                    &mut dst[..]
+                } else {
+                    &mut self.line[..]
+                };
+                let mut first = true;
+                for (step, gain) in super::steps(s) {
+                    if gain != 0.0 {
+                        white(f.key(s, step, y), x0, gain, first, line);
+                        first = false;
+                    }
+                }
+                if first {
+                    line.fill(0.0);
+                }
+                if !sharp {
+                    let taps = |k: usize| self.line.as_ptr().add(k);
+                    blur::<PLAIN>(taps, &f.kx, f.then([0.0; 2]), dst);
+                }
+                self.next += 1;
+            }
+        }
+    }
+
+    /// See [`super::white`]; `first`: the noise replaces what is in `out`. A
+    /// rest of less than 8 values is left out.
+    #[target_feature(enable = "avx2")]
+    unsafe fn white(key: u32, x0: i32, gain: f32, first: bool, out: &mut [f32]) {
+        const STEP: u32 = 0x9e37_79b1;
+        #[inline(always)]
+        unsafe fn scramble(v: __m256i) -> __m256i {
+            let v = _mm256_xor_si256(v, _mm256_srli_epi32::<15>(v));
+            let v = _mm256_mullo_epi32(v, _mm256_set1_epi32(0x2c1b_3c6d));
+            let v = _mm256_xor_si256(v, _mm256_srli_epi32::<12>(v));
+            let v = _mm256_mullo_epi32(v, _mm256_set1_epi32(0x297a_2d39));
+            _mm256_xor_si256(v, _mm256_srli_epi32::<15>(v))
+        }
+        let x: [u32; 8] = std::array::from_fn(|i| (x0 as u32).wrapping_add(i as u32));
+        let mut x = _mm256_loadu_si256(x.map(|x| x.wrapping_mul(STEP)).as_ptr().cast());
+        let step = _mm256_set1_epi32(STEP.wrapping_mul(8) as i32);
+        let key = _mm256_set1_epi32(key as i32);
+        let gain = _mm256_set1_ps(gain / super::DEVIATION);
+        for out in out.chunks_exact_mut(8) {
+            let v = scramble(_mm256_xor_si256(x, key));
+            let v = scramble(_mm256_add_epi32(v, key));
+            x = _mm256_add_epi32(x, step);
+            // The sum of the four bytes.
+            let v = _mm256_maddubs_epi16(v, _mm256_set1_epi8(1));
+            let v = _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+            let v = _mm256_sub_epi32(v, _mm256_set1_epi32(510));
+            let v = _mm256_mul_ps(_mm256_cvtepi32_ps(v), gain);
+            let v = if first {
+                v
+            } else {
+                _mm256_add_ps(_mm256_loadu_ps(out.as_ptr()), v)
+            };
+            _mm256_storeu_ps(out.as_mut_ptr(), v);
+        }
+    }
+
+    /// What happens to a blurred value.
+    #[derive(Clone, Copy)]
+    struct Then {
+        crisp: f32,
+        gain: f32,
+        /// Of what is there already and of this.
+        shares: [f32; 2],
+    }
+
+    /// Nothing at all.
+    const PLAIN: u8 = 0;
+    /// Sharpened by `crisp` and `gain`.
+    const CRISP: u8 = 1;
+    /// Plain or sharpened, then mixed with what `out` holds.
+    const OVER: u8 = 2;
+
+    impl Then {
+        #[inline(always)]
+        unsafe fn finish<const THEN: u8>(&self, mut v: __m256, to: *mut f32) {
+            let k = _mm256_set1_ps;
+            if THEN == CRISP || (THEN == OVER && self.crisp > 0.0) {
+                let crisp = _mm256_mul_ps(_mm256_mul_ps(k(self.crisp), v), v);
+                let root = _mm256_sqrt_ps(_mm256_add_ps(k(1.0), crisp));
+                v = _mm256_div_ps(_mm256_mul_ps(k(self.gain), v), root);
+            }
+            if THEN == OVER {
+                let below = _mm256_mul_ps(k(self.shares[0]), _mm256_loadu_ps(to));
+                v = _mm256_add_ps(below, _mm256_mul_ps(k(self.shares[1]), v));
+            }
+            _mm256_storeu_ps(to, v);
+        }
+    }
+
+    /// `out[x] = sum of taps(k)[x] * kernel[k]`, in the order of k.
+    #[inline(always)]
+    unsafe fn blur<const THEN: u8>(
+        taps: impl Fn(usize) -> *const f32,
+        kernel: &[f32],
+        then: Then,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let out = out.as_mut_ptr();
+        let mut x = 0;
+        while x + 64 <= n {
+            let mut sum = [_mm256_setzero_ps(); 8];
+            for (k, kw) in kernel.iter().enumerate() {
+                let from = taps(k).add(x);
+                let kw = _mm256_set1_ps(*kw);
+                for (i, sum) in sum.iter_mut().enumerate() {
+                    let v = _mm256_loadu_ps(from.add(8 * i));
+                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(kw, v));
+                }
+            }
+            for (i, sum) in sum.into_iter().enumerate() {
+                then.finish::<THEN>(sum, out.add(x + 8 * i));
+            }
+            x += 64;
+        }
+        while x + 8 <= n {
+            let mut sum = _mm256_setzero_ps();
+            for (k, kw) in kernel.iter().enumerate() {
+                let v = _mm256_loadu_ps(taps(k).add(x));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_set1_ps(*kw), v));
+            }
+            then.finish::<THEN>(sum, out.add(x));
+            x += 8;
+        }
+    }
+
+    /// Grain of `rows` rows of a field into `out`, over the finer one if there
+    /// are shares.
+    #[target_feature(enable = "avx2")]
+    unsafe fn down(
+        f: &Field,
+        ring: &mut Ring,
+        from: usize,
+        rows: usize,
+        shares: Option<[f32; 2]>,
+        out: &mut [f32],
+    ) {
+        let (count, w) = (ring.count, ring.w);
+        ring.window.clear();
+        for y in from..from + rows + f.ky.len() - 1 {
+            let row = &ring.rows[y % count * w..][..w];
+            ring.window.push(row.as_ptr());
+        }
+        // Column by column, so that high kernels find their rows in the cache.
+        const COLUMN: usize = 64;
+        let then = f.then(shares.unwrap_or_default());
+        for x in (0..w).step_by(COLUMN) {
+            let n = COLUMN.min(w - x);
+            for y in 0..rows {
+                let window = &ring.window[y..][..f.ky.len()];
+                let taps = |k: usize| window.get_unchecked(k).add(x);
+                let out = &mut out[y * w + x..][..n];
+                if shares.is_some() {
+                    blur::<OVER>(taps, &f.ky, then, out);
+                } else if f.crisp > 0.0 {
+                    blur::<CRISP>(taps, &f.ky, then, out);
+                } else {
+                    blur::<PLAIN>(taps, &f.ky, then, out);
+                }
+            }
+        }
+    }
+
+    /// The rows from `y0` on, `dst` holding only them.
+    ///
+    /// # Safety
+    /// AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn block(
+        grain: &Grain,
+        src: &[u8],
+        src_stride: usize,
+        (y0, w, h): (usize, usize, usize),
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) {
+        let (s, fields) = (&grain.s, &grain.fields);
+        let wide = w.next_multiple_of(8);
+        let reach = fields.iter().map(|f| f.ky.len()).max().unwrap_or(1);
+        // More rows at once only pay when their windows leave the cache.
+        let strip = (reach / 4).clamp(1, 8);
+        let mut rings: Vec<Ring> = fields.iter().map(|f| Ring::new(f, wide, strip)).collect();
+        let mut planes = vec![0.0f32; grain.channels * strip * wide];
+        let rows = (h - y0).min(dst.len().div_ceil(dst_stride));
+        for from in (0..rows).step_by(strip) {
+            let n = strip.min(rows - from);
+            for (i, (f, ring)) in fields.iter().zip(&mut rings).enumerate() {
+                let ry = f.ky.len() / 2;
+                let first = s.origin[1].wrapping_add(y0 as i32).wrapping_sub(ry as i32);
+                ring.fill(f, s, first, from + n + 2 * ry);
+                let shares = (i >= grain.channels).then_some(grain.shares);
+                let plane = &mut planes[i % grain.channels * strip * wide..][..strip * wide];
+                down(f, ring, from, n, shares, plane);
+            }
+            for y in from..from + n {
+                let plane = |c: usize| {
+                    let c = if s.mono { 0 } else { c };
+                    &planes[(c * strip + y - from) * wide..][..wide]
+                };
+                let planes = [plane(0), plane(1), plane(2)];
+                let from = &src[(y0 + y) * src_stride..][..w * 4];
+                let to = &mut dst[y * dst_stride..][..w * 4];
+                // One loop per mode, each without a choice inside.
+                macro_rules! go {
+                    ($($mode:ident)*) => { match s.blend { $(
+                        Blend::$mode => mix::<{ Blend::$mode as u8 }>(grain, planes, from, to),
+                    )* } };
+                }
+                go!(Film Multiply Add Screen Overlay SoftLight Darken Lighten);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn clamp01(v: __m256) -> __m256 {
+        _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(1.0))
+    }
+
+    /// See [`Blend::apply`]; `t` is `c` within 0..=1.
+    #[inline(always)]
+    unsafe fn apply<const MODE: u8>(c: __m256, t: __m256, g: __m256) -> __m256 {
+        let k = |v: f32| _mm256_set1_ps(v);
+        let one = k(1.0);
+        let twice = _mm256_mul_ps(k(2.0), g);
+        const MULTIPLY: u8 = Blend::Multiply as u8;
+        const ADD: u8 = Blend::Add as u8;
+        const SCREEN: u8 = Blend::Screen as u8;
+        const OVERLAY: u8 = Blend::Overlay as u8;
+        const SOFT_LIGHT: u8 = Blend::SoftLight as u8;
+        const DARKEN: u8 = Blend::Darken as u8;
+        const LIGHTEN: u8 = Blend::Lighten as u8;
+        match MODE {
+            MULTIPLY => _mm256_mul_ps(c, _mm256_add_ps(one, twice)),
+            ADD => _mm256_add_ps(c, g),
+            SCREEN => {
+                let rest = _mm256_mul_ps(_mm256_sub_ps(one, c), _mm256_sub_ps(one, twice));
+                _mm256_sub_ps(one, rest)
+            }
+            OVERLAY => {
+                let room = _mm256_min_ps(c, _mm256_sub_ps(one, c));
+                let room = _mm256_max_ps(room, _mm256_setzero_ps());
+                _mm256_add_ps(c, _mm256_mul_ps(twice, room))
+            }
+            SOFT_LIGHT => {
+                let v = _mm256_mul_ps(_mm256_mul_ps(k(5.2), t), _mm256_sqrt_ps(t));
+                let v = _mm256_mul_ps(_mm256_mul_ps(v, _mm256_sub_ps(one, t)), g);
+                _mm256_add_ps(c, _mm256_mul_ps(v, k(0.5f32.sqrt())))
+            }
+            DARKEN => _mm256_add_ps(c, _mm256_mul_ps(k(1.7), _mm256_min_ps(g, k(0.0)))),
+            LIGHTEN => _mm256_add_ps(c, _mm256_mul_ps(k(1.7), _mm256_max_ps(g, k(0.0)))),
+            _ => {
+                let v = _mm256_mul_ps(_mm256_mul_ps(k(4.0), t), _mm256_sub_ps(one, t));
+                _mm256_add_ps(c, _mm256_mul_ps(v, g))
+            }
+        }
+    }
+
+    /// [`super::Mixer::pixel`] for one row.
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix<const MODE: u8>(grain: &Grain, planes: [&[f32]; 3], src: &[u8], dst: &mut [u8]) {
+        let (s, m) = (&grain.s, &grain.mixer);
+        let simple = s.shadows == 1.0
+            && s.midtones == 1.0
+            && s.highlights == 1.0
+            && m.tint == [1.0; 3]
+            && s.mix == 1.0;
+        let whole = src.len() / 32 * 32;
+        for x in (0..whole).step_by(32) {
+            let grains = planes.map(|p| _mm256_loadu_ps(p.as_ptr().add(x / 4)));
+            let px = _mm256_loadu_si256(src.as_ptr().add(x).cast());
+            let px = eight::<MODE>(grain, simple, px, grains);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(x).cast(), px);
+        }
+        if whole < src.len() {
+            let mut part = [0u8; 32];
+            let n = src.len() - whole;
+            part[..n].copy_from_slice(&src[whole..]);
+            let grains = planes.map(|p| _mm256_loadu_ps(p[whole / 4..][..8].as_ptr()));
+            let px = _mm256_loadu_si256(part.as_ptr().cast());
+            let px = eight::<MODE>(grain, simple, px, grains);
+            _mm256_storeu_si256(part.as_mut_ptr().cast(), px);
+            dst[whole..].copy_from_slice(&part[..n]);
+        }
+    }
+
+    /// `simple`: all factors but the strength are 1.
+    #[inline(always)]
+    unsafe fn eight<const MODE: u8>(
+        grain: &Grain,
+        simple: bool,
+        px: __m256i,
+        grains: [__m256; 3],
+    ) -> __m256i {
+        let alphas = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        let opaque = _mm256_cmpeq_epi32(_mm256_and_si256(px, alphas), alphas);
+        match (_mm256_movemask_epi8(opaque) == -1, simple) {
+            (true, true) => eight_of::<MODE, true, true>(grain, px, grains),
+            (true, false) => eight_of::<MODE, true, false>(grain, px, grains),
+            _ => eight_of::<MODE, false, false>(grain, px, grains),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn eight_of<const MODE: u8, const OPAQUE: bool, const SIMPLE: bool>(
+        grain: &Grain,
+        px: __m256i,
+        grains: [__m256; 3],
+    ) -> __m256i {
+        let (s, mixer) = (&grain.s, &grain.mixer);
+        let k = |v: f32| _mm256_set1_ps(v);
+        let zero = _mm256_setzero_ps();
+        let bytes = [
+            _mm256_srli_epi32::<16>(px),
+            _mm256_srli_epi32::<8>(px),
+            px,
+            _mm256_srli_epi32::<24>(px),
+        ];
+        let mut p = [zero; 4];
+        for (p, v) in p.iter_mut().zip(bytes) {
+            let v = _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
+            *p = _mm256_add_ps(_mm256_mul_ps(v, k(UNIT[0])), _mm256_mul_ps(v, k(UNIT[1])));
+        }
+        let a = p[3];
+        if !OPAQUE {
+            let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, zero);
+            for p in &mut p {
+                *p = _mm256_and_ps(_mm256_div_ps(*p, a), some);
+            }
+        }
+        let tone = if SIMPLE || s.shadows == s.midtones && s.midtones == s.highlights {
+            // Both slopes are 0.
+            k(s.shadows)
+        } else {
+            tone(s, p)
+        };
+        let grey = _mm256_add_ps(_mm256_add_ps(grains[0], grains[1]), grains[2]);
+        let grey = _mm256_mul_ps(grey, k(1.0 / 3.0));
+        let mut out = _mm256_and_si256(px, _mm256_set1_epi32(0xff00_0000u32 as i32));
+        for c in 0..3 {
+            let mut g = grey;
+            if mixer.saturation != 0.0 {
+                let own = _mm256_mul_ps(_mm256_sub_ps(grains[c], grey), k(mixer.saturation));
+                g = _mm256_add_ps(g, own);
+            }
+            g = _mm256_mul_ps(g, k(mixer.strength[c]));
+            if !SIMPLE {
+                g = _mm256_mul_ps(_mm256_mul_ps(g, k(mixer.tint[c])), tone);
+            }
+            // A colour is never below 0 here, and over 1 only if its alpha is
+            // too low for it.
+            let (within, top) = if OPAQUE {
+                (p[c], k(1.0))
+            } else {
+                (clamp01(p[c]), _mm256_max_ps(p[c], k(1.0)))
+            };
+            let v = apply::<MODE>(p[c], within, g);
+            let v = _mm256_min_ps(_mm256_max_ps(v, zero), top);
+            let mut v = _mm256_sub_ps(v, p[c]);
+            if !SIMPLE {
+                v = _mm256_mul_ps(v, k(s.mix));
+            }
+            v = _mm256_add_ps(p[c], v);
+            if !OPAQUE {
+                // Else it is within 0..=1 up to a rounding, which the
+                // conversion does not see.
+                v = clamp01(_mm256_mul_ps(v, a));
+            }
+            let v = _mm256_add_ps(_mm256_mul_ps(v, k(255.0)), k(0.5));
+            let v = _mm256_cvttps_epi32(v);
+            let v = match c {
+                0 => _mm256_slli_epi32::<16>(v),
+                1 => _mm256_slli_epi32::<8>(v),
+                _ => v,
+            };
+            out = _mm256_or_si256(out, v);
+        }
+        out
+    }
+
+    /// Shadows -> midtones -> highlights.
+    #[inline(always)]
+    unsafe fn tone(s: &Settings, p: [__m256; 4]) -> __m256 {
+        let k = |v: f32| _mm256_set1_ps(v);
+        let red = _mm256_mul_ps(k(0.2126), p[0]);
+        let luma = _mm256_add_ps(red, _mm256_mul_ps(k(0.7152), p[1]));
+        let luma = clamp01(_mm256_add_ps(luma, _mm256_mul_ps(k(0.0722), p[2])));
+        let below = _mm256_min_ps(_mm256_div_ps(luma, k(s.midpoint)), k(1.0));
+        let above = _mm256_div_ps(_mm256_sub_ps(luma, k(s.midpoint)), k(1.0 - s.midpoint));
+        let above = _mm256_max_ps(above, k(0.0));
+        let ease = |t: __m256| {
+            let rest = _mm256_sub_ps(k(3.0), _mm256_mul_ps(k(2.0), t));
+            _mm256_mul_ps(_mm256_mul_ps(t, t), rest)
+        };
+        let below = _mm256_mul_ps(k(s.midtones - s.shadows), ease(below));
+        let above = _mm256_mul_ps(k(s.highlights - s.midtones), ease(above));
+        _mm256_add_ps(_mm256_add_ps(k(s.shadows), below), above)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const W: usize = 240;
     const H: usize = 160;
+
+    #[test]
+    fn unit_is_the_division_for_every_byte() {
+        for c in 0..=255u8 {
+            let c = c as f32;
+            assert_eq!(c * UNIT[0] + c * UNIT[1], c / 255.0);
+        }
+    }
+
+    /// The 8-bit path writes what decoding, rendering and encoding write.
+    #[test]
+    fn bgra8_frames_equal_the_float_path() {
+        for (w, h) in [(1, 1), (7, 5), (3, 90), (141, 67)] {
+            for opaque in [true, false] {
+                let stride = w * 4 + 12;
+                let src: Vec<u8> = (0..stride * h)
+                    .map(|i| match (i % stride % 4, opaque) {
+                        (3, true) => 255,
+                        (3, false) if i % 7 < 2 => 0,
+                        _ => (i as u32).wrapping_mul(0x9E37_79B1).to_be_bytes()[0],
+                    })
+                    .collect();
+                for (i, preset) in Preset::ALL.into_iter().enumerate() {
+                    let s = Settings {
+                        preset,
+                        blend: Blend::from_popup(i as i32 % 8 + 1),
+                        size: [1.0, 1.0, 5.0][i % 3],
+                        aspect: [0.0, 0.0, -1.0][i / 2 % 3],
+                        intensity: [1.0, 4.0][i % 2],
+                        smooth: i % 5 == 0,
+                        time: i as f64 * 0.3,
+                        tint: [0.0, 0.0, 0.5][i / 3 % 3],
+                        mix: [1.0, 1.0, 1.0, 0.4, 0.0][i % 5],
+                        origin: [-3, i32::MAX - 20],
+                        ..Settings::default()
+                    };
+                    let img = host_pixels::decode_bgra8(&src, stride, w, h);
+                    let mut want = vec![7u8; src.len()];
+                    host_pixels::encode_bgra8(&render(s, img), &mut want, stride);
+                    let mut got = vec![7u8; src.len()];
+                    render_bgra8(s, &src, stride, &mut got, stride, (w, h));
+                    assert!(got == want, "{w}x{h} opaque {opaque} {s:?}");
+                }
+            }
+        }
+    }
 
     fn flat(v: f32, a: f32) -> Image {
         Image::new(W, H, vec![[v, v, v, a]; W * H])

@@ -1,0 +1,447 @@
+diff --git a/tracks/87_anaflare/crates/anaflare_ffi/src/lib.rs b/tracks/87_anaflare/crates/anaflare_ffi/src/lib.rs
+index 66adac3..c83d85d 100644
+--- a/tracks/87_anaflare/crates/anaflare_ffi/src/lib.rs
++++ b/tracks/87_anaflare/crates/anaflare_ffi/src/lib.rs
+@@ -268,6 +268,20 @@ unsafe fn process_inner(
+     // ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    if format == ONMK_FORMAT_BGRA8_PREMULT && in_stride % 4 == 0 && out_stride % 4 == 0 {
++        // SAFETY: the host's guarantee.
++        let pixels = unsafe { slice::from_raw_parts(in_ptr, in_len) };
++        let (from, to) = (in_ptr as usize, out_ptr as usize);
++        // Two slices may not share memory, even though every
++        // pixel is read before it is written.
++        let copy = (from < to + out_len && to < from + in_len).then(|| pixels.to_vec());
++        let pixels = copy.as_deref().unwrap_or(pixels);
++        // SAFETY: same guarantee as the input buffer; `pixels`
++        // is elsewhere.
++        let out = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, (w, h), pixels, in_stride, out, out_stride);
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/87_anaflare/crates/anaflare_plugin/src/effect.rs b/tracks/87_anaflare/crates/anaflare_plugin/src/effect.rs
+index e53a613..99e31bf 100644
+--- a/tracks/87_anaflare/crates/anaflare_plugin/src/effect.rs
++++ b/tracks/87_anaflare/crates/anaflare_plugin/src/effect.rs
+@@ -1022,6 +1022,417 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     Image::new(w, h, out)
+ }
+ 
++// ---------------------------------------------------------------------------
++// BGRA8 frames through the kernels of blood/effects/87_anaflare
++
++#[link(name = "blood_anaflare")]
++#[rustfmt::skip]
++extern "C" {
++    fn fx_small(
++        src: *const u8, src_n: usize, w: u64, h: u64, stride: u64, first: u64,
++        out: *mut f32, out_n: usize,
++    ) -> i32;
++    fn fx_blur(
++        plane: *mut f32, plane_n: usize, w: u64, h: u64, widths: *const u64, widths_n: usize,
++        a: *mut f32, a_n: usize, b: *mut f32, b_n: usize,
++    ) -> i32;
++    fn fx_score(small: *const f32, small_n: usize, blurred: *mut f32, blurred_n: usize) -> i32;
++    fn fx_smear(
++        rows: *mut f32, rows_n: usize, n: u64, widths: *const u64, widths_n: usize, gain: f32,
++        core: *mut f32, core_n: usize, a: *mut f32, a_n: usize, b: *mut f32, b_n: usize,
++    ) -> i32;
++    fn fx_rows(
++        src: *const u8, src_n: usize, size: *const u64, size_n: usize, intensity: f32,
++        shapes: *const f32, shapes_n: usize, at: *const u32, at_n: usize,
++        streaks: *const f32, streaks_n: usize, left: *const u32, left_n: usize,
++        tx: *const f32, tx_n: usize, line: *mut f32, line_n: usize,
++        rest: *mut f32, rest_n: usize, out: *mut u8, out_n: usize,
++    ) -> i32;
++}
++
++fn lines(n: usize) -> Vec<f32> {
++    vec![0.0; n.next_multiple_of(8) * 8]
++}
++
++fn blur_plane(plane: &mut [f32], w: usize, h: usize, widths: [usize; 3]) {
++    let widths = widths.map(|v| v as u64);
++    let (mut a, mut b) = (lines(w.max(h)), lines(w.max(h)));
++    // SAFETY: the kernel checks the lengths.
++    let status = unsafe {
++        fx_blur(
++            plane.as_mut_ptr(),
++            plane.len(),
++            w as u64,
++            h as u64,
++            widths.as_ptr(),
++            3,
++            a.as_mut_ptr(),
++            a.len(),
++            b.as_mut_ptr(),
++            b.len(),
++        )
++    };
++    assert_eq!(status, 0);
++}
++
++/// [`detect_sources`] from the bytes of the frame.
++fn detect_bytes(
++    src: &[u8],
++    w: usize,
++    h: usize,
++    stride: usize,
++    max: usize,
++    workers: usize,
++) -> Vec<Source> {
++    let (dw, dh) = (w.div_ceil(DETECT_DOWN), h.div_ceil(DETECT_DOWN));
++    let scale = DETECT_DOWN as f32;
++    let pitch = dw.next_multiple_of(8);
++    let mut small = vec![0.0f32; pitch * dh.next_multiple_of(8)];
++    for_each_row_chunk(&mut small[..pitch * dh], pitch, workers, |first, out| {
++        // SAFETY: the kernel checks the lengths.
++        let status = unsafe {
++            fx_small(
++                src.as_ptr(),
++                src.len(),
++                w as u64,
++                h as u64,
++                stride as u64,
++                first as u64,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++        assert_eq!(status, 0);
++    });
++    let mut score = small.clone();
++    blur_plane(&mut score, dw, dh, box_widths(DETECT_BLUR_SIGMA / scale));
++    // SAFETY: two planes of the same length.
++    let status = unsafe { fx_score(small.as_ptr(), small.len(), score.as_mut_ptr(), score.len()) };
++    assert_eq!(status, 0);
++    blur_plane(&mut score, dw, dh, box_widths(DETECT_SMOOTH_SIGMA / scale));
++    let highest = |row: &[f32]| {
++        row[..dw]
++            .iter()
++            .fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a })
++    };
++    let mut best: Vec<f32> = score.chunks(pitch).take(dh).map(highest).collect();
++    let top = best.iter().fold(0.0f32, |a, &b| a.max(b));
++    if !(top > DETECT_EPS) {
++        return Vec::new();
++    }
++    let min_d = DETECT_MIN_DIST / scale;
++    let min_d2 = min_d * min_d;
++    let rad = min_d.ceil() as i32;
++    let mut sources = Vec::new();
++    for _ in 0..max {
++        let (mut py, mut best_v) = (0usize, f32::NEG_INFINITY);
++        for (y, &v) in best.iter().enumerate() {
++            if v > best_v {
++                best_v = v;
++                py = y;
++            }
++        }
++        if !(best_v > DETECT_KEEP_FRAC * top) {
++            break;
++        }
++        let px = score[py * pitch..]
++            .iter()
++            .position(|&v| v == best_v)
++            .unwrap();
++        sources.push(Source {
++            x: (px * DETECT_DOWN) as f32,
++            y: (py * DETECT_DOWN) as f32,
++            strength: best_v / top,
++        });
++        for yy in (py as i32 - rad).max(0)..=(py as i32 + rad).min(dh as i32 - 1) {
++            let row = &mut score[yy as usize * pitch..][..pitch];
++            for xx in (px as i32 - rad).max(0)..=(px as i32 + rad).min(dw as i32 - 1) {
++                let ddx = xx - px as i32;
++                let ddy = yy - py as i32;
++                if (ddx * ddx + ddy * ddy) as f32 <= min_d2 {
++                    row[xx as usize] = 0.0;
++                }
++            }
++            best[yy as usize] = highest(row);
++        }
++    }
++    sources
++}
++
++/// A premultiplied BGRA8 frame.
++struct Frame<'a> {
++    data: &'a [u8],
++    stride: usize,
++    w: usize,
++    h: usize,
++}
++
++/// The bright-pass of one pixel.
++fn bright(s: &Settings, src: &Frame, x: usize, y: usize) -> [f32; 3] {
++    let i = y * src.stride + x * 4;
++    let p = ae_plugin_kit::host_pixels::from_bgra8(src.data[i..i + 4].try_into().unwrap());
++    let l = LUMA[0] * p[0] + LUMA[1] * p[1] + LUMA[2] * p[2];
++    let weight = smoothstep01((l - s.threshold) / KNEE);
++    [p[0] * weight, p[1] * weight, p[2] * weight]
++}
++
++/// The streaks of the flare rows that have any (three planes each), and for
++/// each flare row one more than its place there, or 0.
++fn streak_rows(
++    s: &Settings,
++    src: &Frame,
++    sources: &[Source],
++    workers: usize,
++) -> (Vec<u32>, Vec<f32>) {
++    let (w, h) = (src.w, src.h);
++    let (fw, fh) = (w.div_ceil(2), h.div_ceil(2));
++    let mut at = vec![0u32; fh];
++    if !(s.streak_intensity > 0.0) {
++        return (at, Vec::new());
++    }
++    let pr = (SEED_PATCH_R * 0.5).round() as i32;
++    let patch = |v: f32, n: usize| {
++        let c = (v * 0.5) as i32;
++        (c - pr).max(0) as usize..((c + pr).min(n as i32 - 1) + 1) as usize
++    };
++    for source in sources {
++        at[patch(source.y, fh)].fill(1);
++    }
++    let mut count = 0;
++    for v in at.iter_mut().filter(|v| **v > 0) {
++        count += 1;
++        *v = count;
++    }
++    let pitch = fw.next_multiple_of(8);
++    let group = 24 * pitch;
++    let mut rows = vec![0.0f32; (count as usize).div_ceil(8) * group];
++    for source in sources {
++        for yy in patch(source.y, fh) {
++            for xx in patch(source.x, fw) {
++                let mut sum = [0.0f32; 3];
++                let (y_end, x_end) = ((yy * 2 + 2).min(h), (xx * 2 + 2).min(w));
++                for y in yy * 2..y_end {
++                    for x in xx * 2..x_end {
++                        let v = bright(s, src, x, y);
++                        for c in 0..3 {
++                            sum[c] += v[c];
++                        }
++                    }
++                }
++                let n = ((x_end - xx * 2) * (y_end - yy * 2)) as f32;
++                for c in 0..3 {
++                    let i = ((at[yy] as usize - 1) * 3 + c) * pitch + xx;
++                    rows[i] += sum[c] / n * source.strength;
++                }
++            }
++        }
++    }
++    let sx_full = (w as f32 * s.streak_len / 6.0).max(2.0);
++    let gain = STREAK_TOTAL_GAIN * s.streak_intensity;
++    let mut widths = [0u64; 6];
++    for (i, v) in box_widths(sx_full * 0.5)
++        .into_iter()
++        .chain(box_widths(sx_full * STREAK_CORE_LEN_MUL * 0.5))
++        .enumerate()
++    {
++        widths[i] = v as u64;
++    }
++    for_each_row_chunk(&mut rows, group, workers, |_, rows| {
++        let mut core = vec![0.0f32; group];
++        let (mut a, mut b) = (lines(fw), lines(fw));
++        for rows in rows.chunks_mut(group) {
++            // SAFETY: the kernel checks the lengths.
++            let status = unsafe {
++                fx_smear(
++                    rows.as_mut_ptr(),
++                    rows.len(),
++                    fw as u64,
++                    widths.as_ptr(),
++                    6,
++                    gain,
++                    core.as_mut_ptr(),
++                    core.len(),
++                    a.as_mut_ptr(),
++                    a.len(),
++                    b.as_mut_ptr(),
++                    b.len(),
++                )
++            };
++            assert_eq!(status, 0);
++        }
++    });
++    (at, rows)
++}
++
++/// A soft ellipse of the flare: the halo, or a ghost with its rim. The disc
++/// is 1 inside, smoothstepping with the transition width `soft` to 0 at
++/// normalised distance 1.
++struct Shape {
++    cx: f32,
++    cy: f32,
++    /// Half axes.
++    rx: f32,
++    ry: f32,
++    soft: f32,
++    /// Half axes of the disc cut out of a ghost's rim.
++    inner: Option<(f32, f32)>,
++    colour: [f32; 3],
++    gain: f32,
++}
++
++/// The numbers of a shape in the order `fx_rows` reads them.
++fn flat(s: Shape) -> [f32; 11] {
++    let (irx, iry) = s.inner.unwrap_or((0.0, 0.0));
++    let [r, g, b] = s.colour;
++    [s.cx, s.cy, s.rx, s.ry, s.soft, irx, iry, r, g, b, s.gain]
++}
++
++/// Halo + ghost train per source, in the order they are added.
++fn shapes(s: &Settings, src: &Frame, sources: &[Source]) -> Vec<f32> {
++    let (w, h) = (src.w, src.h);
++    let (fw, fh) = (w.div_ceil(2), h.div_ceil(2));
++    let base_r_h = (w.min(h) as f32 * BASE_R_FRAC) * 0.5;
++    let cxh = w as f32 * 0.25;
++    let cyh = h as f32 * 0.25;
++    let mut shapes = Vec::new();
++    for source in sources {
++        // Source colour: bright-pass at the source pixel,
++        // normalised by its max (the prototype's `col`).
++        let mut col = bright(s, src, source.x as usize, source.y as usize);
++        let m = col[0].max(col[1]).max(col[2]);
++        if m > DETECT_EPS {
++            col = [col[0] / m, col[1] / m, col[2] / m];
++        }
++        let sxh = source.x * 0.5;
++        let syh = source.y * 0.5;
++        // Halo: the anamorphic aperture's bokeh at the source.
++        let halo_r = base_r_h * HALO_R_SCALE;
++        shapes.extend(flat(Shape {
++            cx: sxh,
++            cy: syh,
++            rx: halo_r.max(0.5),
++            ry: (halo_r * s.squeeze).max(0.5),
++            soft: HALO_SOFT,
++            inner: None,
++            colour: [0, 1, 2].map(|c| col[c] * HALO_SRC_MIX + HALO_TINT[c] * (1.0 - HALO_SRC_MIX)),
++            gain: HALO_GAIN * source.strength,
++        }));
++        // Ghost train along the optical axis.
++        if !(s.ghost_intensity > 0.0) {
++            continue;
++        }
++        let vx = cxh - sxh;
++        let vy = cyh - syh;
++        for &(f, rscale, tint, gstr) in &GHOSTS {
++            let gx = cxh + vx * f;
++            let gy = cyh + vy * f;
++            if gx < -base_r_h
++                || gx >= fw as f32 + base_r_h
++                || gy < -base_r_h
++                || gy >= fh as f32 + base_r_h
++            {
++                continue;
++            }
++            let r = base_r_h * rscale * GHOST_R_BOOST;
++            let ry = r * s.squeeze;
++            let near =
++                ((gx - sxh) * (gx - sxh) + (gy - syh) * (gy - syh)).sqrt() / base_r_h.max(1e-6);
++            let atten = (1.0 / (1.0 + GHOST_ATTEN * f)) * ((near - 0.35) / 0.65).clamp(0.15, 1.0);
++            shapes.extend(flat(Shape {
++                cx: gx,
++                cy: gy,
++                rx: r.max(0.5),
++                ry: ry.max(0.5),
++                soft: GHOST_SOFT,
++                inner: Some((
++                    (r * GHOST_RIM_INNER).max(0.5),
++                    (ry * GHOST_RIM_INNER).max(0.5),
++                )),
++                colour: [0, 1, 2].map(|c| {
++                    (tint[c] * TINT_DESAT + (1.0 - TINT_DESAT))
++                        * (col[c] * GHOST_SRC_MIX + (1.0 - GHOST_SRC_MIX))
++                }),
++                gain: gstr * GHOST_GAIN * s.ghost_intensity * source.strength * atten,
++            }));
++        }
++    }
++    shapes
++}
++
++/// [`render`] from bytes to bytes; strides count bytes.
++pub fn render_bgra8(
++    settings: Settings,
++    (w, h): (usize, usize),
++    src: &[u8],
++    stride: usize,
++    out: &mut [u8],
++    out_stride: usize,
++) {
++    let s = settings.sanitized();
++    let workers = workers_for_frame(w, h);
++    let mut shape_list = Vec::new();
++    let (mut at, mut streaks) = (vec![0; h.div_ceil(2)], Vec::new());
++    if s.intensity != 0.0 && s.sources > 0 {
++        let sources = detect_bytes(src, w, h, stride / 4, s.sources as usize, workers);
++        let src = Frame {
++            data: src,
++            stride,
++            w,
++            h,
++        };
++        shape_list = shapes(&s, &src, &sources);
++        if !sources.is_empty() {
++            (at, streaks) = streak_rows(&s, &src, &sources, workers);
++        }
++    }
++    let (fw, scale) = (w.div_ceil(2), w.div_ceil(2) as f32 / w as f32);
++    let (left, tx): (Vec<u32>, Vec<f32>) = (0..w)
++        .map(|x| {
++            let fx = ((x as f32 + 0.5) * scale - 0.5).clamp(0.0, (fw - 1) as f32);
++            (fx.floor() as u32, fx - fx.floor())
++        })
++        .unzip();
++    let block = (h / (workers * 4)).clamp(16, 64);
++    let blocks: Vec<_> = out
++        .chunks_mut(out_stride * block)
++        .map(std::sync::Mutex::new)
++        .collect();
++    let n = blocks.len();
++    ae_plugin_kit::parallel::par_map(n, workers, |i| {
++        let mut out = blocks[i].lock().unwrap();
++        let size = [w, h, stride / 4, out_stride / 4, i * block].map(|v| v as u64);
++        let mut line = vec![0.0f32; 3 * (fw.next_multiple_of(8) + 16)];
++        let mut rest = vec![0.0f32; 6 * (w.next_multiple_of(8) + 8)];
++        // SAFETY: the kernel checks the lengths.
++        let status = unsafe {
++            fx_rows(
++                src.as_ptr(),
++                src.len(),
++                size.as_ptr(),
++                5,
++                s.intensity,
++                shape_list.as_ptr(),
++                shape_list.len(),
++                at.as_ptr(),
++                at.len(),
++                streaks.as_ptr(),
++                streaks.len(),
++                left.as_ptr(),
++                w,
++                tx.as_ptr(),
++                w,
++                line.as_mut_ptr(),
++                line.len(),
++                rest.as_mut_ptr(),
++                rest.len(),
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++        assert_eq!(status, 0);
++    });
++}
++
+ /// Render the requested region of the output. The effect is
+ /// global, so this renders the full frame from the full input
+ /// and crops — the region always sees the whole layer's lights.

@@ -1,0 +1,342 @@
+namespace csinvert
+
+// Inverts components of a colour space on premultiplied BGRA8 rows, eight
+// pixels at once and without an f32 image in between. The arithmetic per
+// value is that of the Rust `from_bgra8`, `apply_fast` and `to_bgra8`.
+
+const LO: u32 = 4096   // intervals of a gamma table over [0, 1]
+const HI: u32 = 1024   // intervals over [1, 4], stored after the first part
+const TWO23: f32 = 8388608.0
+
+@derive(Copy) struct V3 { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+/// What stays the same for a frame.
+@derive(Copy) struct Job {
+    inv: [bool; 3]
+    amount: [f32; 3]
+    mix: f32
+}
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn max8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { sel(a > b, a, b) }
+@inline(always) fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { sel(a < b, a, b) }
+@inline(always) fn abs8(v: simd<f32, 8>) -> simd<f32, 8> { max8(v, s8(0.0) - v) }
+
+/// floor of 0 <= v < 2^23.
+@inline(always) fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t = (v + s8(TWO23)) - s8(TWO23)
+    sel(t > v, t - s8(1.0), t)
+}
+
+/// The integers 0 <= v < 2^23.
+@inline(always) fn ints(v: simd<f32, 8>) -> [u32; 8] {
+    let a = (v + s8(TWO23)).to_array()
+    let o: [u32; 8] = [0; 8]
+    for i in 0..8 { o[i] = a[i].to_bits() & 0x7fffff }
+    o
+}
+
+/// Linear interpolation in a gamma table (0 <= x <= 4).
+@inline(always) fn table(lut: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
+    let low = x <= s8(1.0)
+    let pos = sel(low, x * s8(4096.0), (x - s8(1.0)) * s8(1024.0 / 3.0))
+    let k = min8(floor8(pos), sel(low, s8(4095.0), s8(1023.0)))
+    let frac = pos - k
+    let at = ints(k + sel(low, s8(0.0), s8(4097.0)))
+    let a: [f32; 8] = [0.0; 8]
+    let b: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let j = std.num.min(at[i].to_u64(), 5120u64)
+        a[i] = lut[j]
+        b[i] = lut[j + 1]
+    }
+    let av = std.simd.f32x8.from_array(a)
+    av + (std.simd.f32x8.from_array(b) - av) * frac
+}
+
+/// The exact curve, for colours above the table (far brighter than alpha).
+@cold fn bright_linear(c: simd<f32, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = c.to_array()
+    let o = v.to_array()
+    for i in 0..8 {
+        if x[i] > 4.0 {
+            let p = shared.pow4(std.simd.f64x4.splat((x[i].to_f64() + 0.055) / 1.055), 2.4).to_array()
+            o[i] = p[0].to_f32()
+        }
+    }
+    std.simd.f32x8.from_array(o)
+}
+
+@inline(always) fn to_linear(lut: [f32], c: simd<f32, 8>) -> simd<f32, 8> {
+    let low = c <= s8(0.04045)
+    let over = c > s8(4.0)
+    let inside = sel(low | over, s8(0.0), c)
+    let v = sel(low, c * s8(1.0 / 12.92), table(lut, inside))
+    if over.any() { bright_linear(c, v) } else { v }
+}
+
+/// The exact curve, for light above the table.
+@cold fn bright(c: simd<f32, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = c.to_array()
+    let o = v.to_array()
+    for i in 0..8 {
+        if x[i] > 4.0 {
+            let p = shared.pow4(std.simd.f64x4.splat(x[i].to_f64()), 1.0 / 2.4).to_array()
+            o[i] = (1.055 * p[0] - 0.055).to_f32()
+        }
+    }
+    std.simd.f32x8.from_array(o)
+}
+
+@inline(always) fn to_srgb(lut: [f32], c: simd<f32, 8>) -> simd<f32, 8> {
+    let over = c > s8(4.0)
+    let inside = sel(over, s8(0.0), max8(c, s8(0.0)))
+    let v = sel(c <= s8(0.0), s8(0.0), sel(c <= s8(0.0031308), c * s8(12.92), table(lut, inside)))
+    if over.any() { bright(c, v) } else { v }
+}
+
+/// Cube root of x >= 0 by three division-free Newton steps.
+@inline(always) @overflow(wrap) fn cbrt(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = x.to_array()
+    let seed: [f32; 8] = [0.0; 8]
+    for i in 0..8 { seed[i] = std.f32.from_bits(0x54a00000u32 - a[i].to_bits() / 3u32) }
+    let z = std.simd.f32x8.from_array(seed)
+    for _i in 0..3 { z = z * (s8(4.0) - x * z * z * z) * s8(1.0 / 3.0) }
+    sel(x == s8(0.0), s8(0.0), x * z * z)
+}
+
+@inline(always) fn row3(a: f32, b: f32, c: f32, v: V3) -> simd<f32, 8> { s8(a) * v.x + s8(b) * v.y + s8(c) * v.z }
+
+const EPSILON: f32 = 0.008856451679035631
+const KAPPA: f32 = 903.2962962962963
+
+@inline(always) fn lab_f(t: simd<f32, 8>) -> simd<f32, 8> {
+    let curve = t > s8(EPSILON)
+    sel(curve, cbrt(sel(curve, t, s8(1.0))), (s8(KAPPA) * t + s8(16.0)) * s8(1.0 / 116.0))
+}
+
+@inline(always) fn lab_finv(f: simd<f32, 8>) -> simd<f32, 8> {
+    let f3 = f * f * f
+    sel(f3 > s8(EPSILON), f3, (s8(116.0) * f - s8(16.0)) * s8(27.0 / 24389.0))
+}
+
+/// Hue (0..1), max and min.
+@inline(always) fn hue(p: V3) -> V3 {
+    let zero = s8(0.0)
+    let mx = max8(max8(p.x, p.y), p.z)
+    let mn = min8(min8(p.x, p.y), p.z)
+    let d = mx - mn
+    let flat = d == zero
+    let e = sel(flat, s8(1.0), d)
+    let t = (p.y - p.z) / e
+    let hr = sel(t < zero, t + s8(6.0), t)
+    let hg = (p.z - p.x) / e + s8(2.0)
+    let hb = (p.x - p.y) / e + s8(4.0)
+    let h = sel(flat, zero, sel(mx == p.x, hr, sel(mx == p.y, hg, hb)))
+    V3 { x: h * s8(1.0 / 6.0), y: mx, z: mn }
+}
+
+/// Picks by hue sector 0..5 (a sixth sector counts as the first).
+@inline(always) fn sector(k: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, e: simd<f32, 8>, f: simd<f32, 8>) -> simd<f32, 8> {
+    let low = sel(k < s8(1.0), a, sel(k < s8(2.0), b, c))
+    let high = sel(k < s8(4.0), d, sel(k < s8(5.0), e, sel(k < s8(6.0), f, a)))
+    sel(k < s8(3.0), low, high)
+}
+
+@inline(always) fn forward(space: u32, lut: [f32], p: V3) -> V3 {
+    if space == 1 { return p }
+    if space == 2 {
+        let h = hue(p)
+        let zero = h.y == s8(0.0)
+        let s = sel(zero, s8(0.0), (h.y - h.z) / max8(h.y, s8(1e-12)))
+        return V3 { x: h.x, y: s, z: h.y }
+    }
+    if space == 3 {
+        let h = hue(p)
+        let l = (h.y + h.z) / s8(2.0)
+        let d = h.y - h.z
+        let s = sel(d == s8(0.0), s8(0.0), d / max8(s8(1.0) - abs8(s8(2.0) * l - s8(1.0)), s8(1e-12)))
+        return V3 { x: h.x, y: s, z: l }
+    }
+    if space == 4 {
+        return V3 { x: row3(0.299, 0.587, 0.114, p), y: row3(0.5959, -0.2746, -0.3213, p), z: row3(0.2115, -0.5227, 0.3112, p) }
+    }
+    let lin = V3 { x: to_linear(lut, p.x), y: to_linear(lut, p.y), z: to_linear(lut, p.z) }
+    if space == 5 {
+        let fx = lab_f(row3(0.41239080, 0.35758434, 0.18048079, lin) * s8((1.0f64 / 0.95047).to_f32()))
+        let fy = lab_f(row3(0.21263901, 0.71516868, 0.07219232, lin) * s8(1.0))
+        let fz = lab_f(row3(0.01933082, 0.11919478, 0.95053215, lin) * s8((1.0f64 / 1.08883).to_f32()))
+        return V3 { x: (s8(116.0) * fy - s8(16.0)) * s8(0.01), y: s8(500.0) * (fx - fy), z: s8(200.0) * (fy - fz) }
+    }
+    let l = cbrt(max8(row3(0.4122214708, 0.5363325363, 0.0514459929, lin), s8(0.0)))
+    let m = cbrt(max8(row3(0.2119034982, 0.6806995451, 0.1073969566, lin), s8(0.0)))
+    let s = cbrt(max8(row3(0.0883024619, 0.2817188376, 0.6299787005, lin), s8(0.0)))
+    V3 {
+        x: s8(0.2104542553) * l + s8(0.7936177850) * m - s8(0.0040720468) * s,
+        y: s8(1.9779984951) * l - s8(2.4285922050) * m + s8(0.4505937099) * s,
+        z: s8(0.0259040371) * l + s8(0.7827717662) * m - s8(0.8086757660) * s,
+    }
+}
+
+@inline(always) fn turned(space: u32, job: Job, k: u64, c: simd<f32, 8>) -> simd<f32, 8> {
+    if !job.inv[k] { return c }
+    let one = s8(1.0)
+    if k == 0 && (space == 2 || space == 3) {
+        let h = c + s8(0.5 * job.amount[0])
+        return sel(h >= one, h - one, h)
+    }
+    let to = if k > 0 && space >= 4 { -c } else { one - c }
+    if job.amount[k] == 1.0 { to } else { c + (to - c) * s8(job.amount[k]) }
+}
+
+@inline(always) fn backward(space: u32, lut: [f32], c: V3) -> V3 {
+    let one = s8(1.0)
+    let zero = s8(0.0)
+    if space == 1 { return c }
+    if space == 2 {
+        let h6 = (c.x - floor8(c.x)) * s8(6.0)
+        let k = floor8(h6)
+        let f = h6 - k
+        let p = c.z * (one - c.y)
+        let q = c.z * (one - f * c.y)
+        let t = c.z * (one - (one - f) * c.y)
+        return V3 { x: sector(k, c.z, q, p, p, t, c.z), y: sector(k, t, c.z, c.z, q, p, p), z: sector(k, p, p, t, c.z, c.z, q) }
+    }
+    if space == 3 {
+        let ch = (one - abs8(s8(2.0) * c.z - one)) * c.y
+        let h6 = c.x * s8(6.0)
+        let x = ch * (one - abs8(h6 - s8(2.0) * floor8(h6 * s8(0.5)) - one))
+        let m = c.z - ch / s8(2.0)
+        let k = floor8(h6)
+        return V3 {
+            x: sector(k, ch, x, zero, zero, x, ch) + m,
+            y: sector(k, x, ch, ch, x, zero, zero) + m,
+            z: sector(k, zero, zero, x, ch, ch, x) + m,
+        }
+    }
+    if space == 4 {
+        return V3 {
+            x: row3(1.0, 0.9560502263958944, 0.6207549413271235, c),
+            y: row3(1.0, -0.2720523436889242, -0.6472057134551779, c),
+            z: row3(1.0, -1.1067043153243323, 1.7044212836963109, c),
+        }
+    }
+    let lin = if space == 5 {
+        let fy = (c.x * s8(100.0) + s8(16.0)) * s8(1.0 / 116.0)
+        let xyz = V3 {
+            x: lab_finv(fy + c.y * s8(0.002)) * s8(0.95047),
+            y: lab_finv(fy),
+            z: lab_finv(fy - c.z * s8(0.005)) * s8(1.08883),
+        }
+        V3 {
+            x: row3(3.240969956886719, -1.5373831848246122, -0.4986107617124822, xyz),
+            y: row3(-0.9692436579718211, 1.8759675106107703, 0.04155505340627138, xyz),
+            z: row3(0.055630078074015224, -0.2039769586936403, 1.0569715179397963, xyz),
+        }
+    } else {
+        let l = c.x + s8(0.3963377774) * c.y + s8(0.2158037573) * c.z
+        let m = c.x - s8(0.1055613458) * c.y - s8(0.0638541728) * c.z
+        let s = c.x - s8(0.0894841775) * c.y - s8(1.2914855480) * c.z
+        let l3 = l * l * l
+        let m3 = m * m * m
+        let s3 = s * s * s
+        V3 {
+            x: s8(4.0767416621) * l3 - s8(3.3077115913) * m3 + s8(0.2309699292) * s3,
+            y: s8(-1.2684380046) * l3 + s8(2.6097574011) * m3 - s8(0.3413193965) * s3,
+            z: s8(-0.0041960863) * l3 - s8(0.7034186147) * m3 + s8(1.7076147010) * s3,
+        }
+    }
+    V3 { x: to_srgb(lut, lin.x), y: to_srgb(lut, lin.y), z: to_srgb(lut, lin.z) }
+}
+
+/// A straight channel back to a premultiplied byte in the low mantissa bits.
+@inline(always) fn byte(v: simd<f32, 8>, a: simd<f32, 8>) -> [u32; 8] {
+    let p = v * a
+    let c = min8(sel(p > s8(0.0), p, s8(0.0)), s8(1.0)) * s8(255.0) + s8(0.5)
+    ints(floor8(c))
+}
+
+@inline(always) fn eight(space: u32, job: Job, lin: [f32], srgb: [f32], px: [u32; 8]) -> [u32; 8] {
+    let b: [f32; 8] = [0.0; 8]
+    let g: [f32; 8] = [0.0; 8]
+    let r: [f32; 8] = [0.0; 8]
+    let al: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        b[i] = (px[i] & 255).to_i32().to_f32()
+        g[i] = ((px[i] >> 8) & 255).to_i32().to_f32()
+        r[i] = ((px[i] >> 16) & 255).to_i32().to_f32()
+        al[i] = (px[i] >> 24).to_i32().to_f32()
+    }
+    let full = s8(255.0)
+    let a = std.simd.f32x8.from_array(al) / full
+    let some = a > s8(0.0)
+    let d = sel(some, a, s8(1.0))
+    let p = V3 {
+        x: std.simd.f32x8.from_array(r) / full / d,
+        y: std.simd.f32x8.from_array(g) / full / d,
+        z: std.simd.f32x8.from_array(b) / full / d,
+    }
+    let c = forward(space, lin, p)
+    let i = V3 { x: turned(space, job, 0, c.x), y: turned(space, job, 1, c.y), z: turned(space, job, 2, c.z) }
+    let q = backward(space, srgb, i)
+    let m = s8(job.mix)
+    let rb = byte(p.x + (q.x - p.x) * m, a)
+    let gb = byte(p.y + (q.y - p.y) * m, a)
+    let bb = byte(p.z + (q.z - p.z) * m, a)
+    let o: [u32; 8] = [0; 8]
+    for k in 0..8 { o[k] = bb[k] | (gb[k] << 8) | (rb[k] << 16) | (px[k] & 0xff000000) }
+    o
+}
+
+@inline(always) fn row(space: u32, job: Job, lin: [f32], srgb: [f32], src: [u8], mut dst: [u8]) {
+    let n = src.len() / 32
+    for i in 0..n {
+        let px = std.simd.u32x8.load(src, i * 32).to_array()
+        std.simd.u32x8.from_array(eight(space, job, lin, srgb, px)).store(mut dst, i * 32)
+    }
+    let rest = src.len() - n * 32
+    if rest > 0 {
+        let tmp: [u8; 32] = [0; 32]
+        for i in 0..rest { tmp[i] = src[n * 32 + i] }
+        let px = std.simd.u32x8.load(tmp, 0).to_array()
+        std.simd.u32x8.from_array(eight(space, job, lin, srgb, px)).store(mut tmp, 0)
+        for i in 0..rest { dst[n * 32 + i] = tmp[i] }
+    }
+}
+
+/// `job`: 1 or 0 for each inverted component, their amounts, mix. The gamma
+/// tables hold 4097 values over [0, 1], then 1025 over [1, 4].
+@export("fx_csinvert_row") pub fn csinvert_row(space: u32, job: [f32], lin: [f32], srgb: [f32], src: [u8], mut dst: [u8]) -> i32 {
+    let j = Job {
+        inv: [job[0] > 0.0, job[1] > 0.0, job[2] > 0.0],
+        amount: [job[3], job[4], job[5]],
+        mix: job[6],
+    }
+    if space == 1 { row(1, j, lin, srgb, src, mut dst) }
+    else if space == 2 { row(2, j, lin, srgb, src, mut dst) }
+    else if space == 3 { row(3, j, lin, srgb, src, mut dst) }
+    else if space == 4 { row(4, j, lin, srgb, src, mut dst) }
+    else if space == 5 { row(5, j, lin, srgb, src, mut dst) }
+    else { row(6, j, lin, srgb, src, mut dst) }
+    0
+}
+
+/// Nothing inverted, or mix 0: decoding and encoding keep every pixel, except
+/// that transparent ones become 0.
+@export("fx_csinvert_same") pub fn csinvert_same(src: [u8], mut dst: [u8]) -> i32 {
+    let i: u64 = 0
+    let least = std.simd.u32x8.splat(0x01000000)
+    let zero = std.simd.u32x8.splat(0)
+    while i + 32 <= src.len() {
+        let px = std.simd.u32x8.load(src, i)
+        std.simd.u32x8.select(px < least, zero, px).store(mut dst, i)
+        i += 32
+    }
+    while i < src.len() {
+        let some = src[i + 3] > 0
+        for k in 0..4 { dst[i + k] = if some { src[i + k] } else { 0 } }
+        i += 4
+    }
+    0
+}

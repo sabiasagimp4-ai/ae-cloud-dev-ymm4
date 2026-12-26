@@ -268,6 +268,21 @@ unsafe fn process_inner(
     // ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     let settings = settings_from(params, params_len);
+    if format == ONMK_FORMAT_BGRA8_PREMULT && in_stride % 4 == 0 && out_stride % 4 == 0 {
+        // SAFETY: pixels are byte arrays, and both lengths are
+        // multiples of 4.
+        let pixels = unsafe { slice::from_raw_parts(in_ptr.cast::<[u8; 4]>(), in_len / 4) };
+        let (from, to) = (in_ptr as usize, out_ptr as usize);
+        // Two slices may not share memory, even though every
+        // pixel is read before it is written.
+        let copy = (from < to + out_len && to < from + in_len).then(|| pixels.to_vec());
+        let pixels = copy.as_deref().unwrap_or(pixels);
+        // SAFETY: same guarantee as the input buffer; `pixels`
+        // is elsewhere.
+        let out = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<[u8; 4]>(), out_len / 4) };
+        effect::render_bgra8(settings, (w, h), pixels, in_stride / 4, out, out_stride / 4);
+        return ONMK_OK;
+    }
     let decoded = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {

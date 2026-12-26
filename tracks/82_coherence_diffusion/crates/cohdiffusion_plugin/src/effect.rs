@@ -61,8 +61,12 @@ pub use ae_plugin_kit::geometry::Region;
 use ae_plugin_kit::image::finite_or_zero;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_range, new_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use ae_plugin_kit::pool;
+use ae_plugin_kit::separable::{convolve_map, convolve_spans};
+use ae_plugin_kit::simd::with_avx2;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Iterations valid range (a count, never resolution-scaled).
 pub const ITERATIONS_MIN: i32 = 0;
@@ -205,332 +209,590 @@ pub(super) fn gaussian_kernel_f32(sigma: f64) -> Vec<f32> {
     gaussian_kernel(sigma).iter().map(|&v| v as f32).collect()
 }
 
-/// Separable Gaussian blur of a scalar f32 plane, horizontal
-/// then vertical, clamp-to-edge (scipy's `mode="nearest"`).
-///
-/// Each pass first pads its input once with edge replication,
-/// so the tap loop reads `padded[x + i]` directly instead of
-/// clamping an index per element per tap. The padded values
-/// ARE the clamped source values and every output element
-/// still accumulates the same products in the same tap order,
-/// so the result is bit-identical to the clamped form.
-fn blur_plane(f: &[f32], w: usize, h: usize, kernel: &[f32], workers: usize) -> Vec<f32> {
-    if kernel.len() == 1 {
-        return f.to_vec();
+/// Memory whose parts are used by different threads.
+#[derive(Clone, Copy)]
+struct Shared(*mut f32);
+// SAFETY: the users touch disjoint parts at any one time.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+impl Shared {
+    /// # Safety
+    /// `i` must be inside the allocation.
+    unsafe fn at(&self, i: usize) -> *mut f32 {
+        self.0.add(i)
     }
-    let r = kernel.len() / 2;
-    // Horizontal pass over edge-replicated rows of width w + 2r.
-    let pw = w + 2 * r;
-    let mut padded = vec![0.0f32; pw * h];
-    for_each_row_chunk(&mut padded, pw, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(pw).enumerate() {
-            let src = &f[(y0 + dy) * w..(y0 + dy + 1) * w];
-            row[..r].fill(src[0]);
-            row[r..r + w].copy_from_slice(src);
-            row[r + w..].fill(src[w - 1]);
-        }
-    });
-    let mut tmp = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut tmp, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &padded[(y0 + dy) * pw..(y0 + dy + 1) * pw];
-            for (x, cell) in row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (i, &k) in kernel.iter().enumerate() {
-                    acc += k * src[x + i];
-                }
-                *cell = acc;
-            }
-        }
-    });
-    // Vertical pass over edge-replicated rows of `tmp`.
-    let mut padded = vec![0.0f32; w * (h + 2 * r)];
-    for py in 0..h + 2 * r {
-        // Row py of the padded buffer is tmp's row clamp(py - r).
-        let sy = if py < r {
-            0
-        } else if py >= h + r {
-            h - 1
+}
+
+/// The products `[gx gx, gx gy, gy gy]` of the pixels of row `y` from `x0`
+/// on, with `np.gradient`'s derivatives (edge_order = 1) of the plane `f`:
+/// central differences in the interior, one-sided at the edges, 0 along an
+/// axis of length 1.
+#[inline(always)]
+fn gradient_products(f: &[f32], w: usize, h: usize, y: usize, x0: usize, out: &mut [[f32; 3]]) {
+    let product = |gx: f32, gy: f32| [gx * gx, gx * gy, gy * gy];
+    let row = &f[y * w..(y + 1) * w];
+    let up = &f[y.saturating_sub(1) * w..][..w];
+    let down = &f[(y + 1).min(h - 1) * w..][..w];
+    let one_sided_y = y == 0 || y == h - 1;
+    let gy = |x: usize| {
+        if h == 1 {
+            0.0
+        } else if one_sided_y {
+            down[x] - up[x]
         } else {
-            py - r
+            0.5 * (down[x] - up[x])
+        }
+    };
+    let edge = |x: usize| {
+        let gx = if w == 1 {
+            0.0
+        } else if x == 0 {
+            row[1] - row[0]
+        } else {
+            row[w - 1] - row[w - 2]
         };
-        padded[py * w..(py + 1) * w].copy_from_slice(&tmp[sy * w..(sy + 1) * w]);
+        product(gx, gy(x))
+    };
+    let (mut x0, mut out) = (x0, out);
+    if x0 == 0 && !out.is_empty() {
+        out[0] = edge(0);
+        (x0, out) = (1, &mut out[1..]);
     }
-    let mut out = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let y = y0 + dy;
-            for x in 0..w {
-                let mut acc = 0.0f32;
-                for (i, &k) in kernel.iter().enumerate() {
-                    acc += k * padded[(y + i) * w + x];
-                }
-                row[x] = acc;
-            }
+    let n = out.len();
+    if n > 0 && x0 + n == w {
+        out[n - 1] = edge(w - 1);
+        out = &mut out[..n - 1];
+    }
+    let n = out.len();
+    if n == 0 {
+        return;
+    }
+    let (next, last) = (&row[x0 + 1..][..n], &row[x0 - 1..][..n]);
+    let (up, down) = (&up[x0..][..n], &down[x0..][..n]);
+    // 0 - 0 = 0 where h is 1: both rows are the same one.
+    if one_sided_y {
+        for i in 0..n {
+            out[i] = product(0.5 * (next[i] - last[i]), down[i] - up[i]);
         }
-    });
-    out
+    } else {
+        for i in 0..n {
+            out[i] = product(0.5 * (next[i] - last[i]), 0.5 * (down[i] - up[i]));
+        }
+    }
 }
 
-/// `np.gradient` (edge_order = 1): central differences in the
-/// interior, one-sided at the edges. A degenerate axis
-/// (length 1) has zero gradient.
-fn gradient(f: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut gx = vec![0.0f32; w * h];
-    let mut gy = vec![0.0f32; w * h];
-    if w > 1 {
-        for y in 0..h {
-            let row = &f[y * w..(y + 1) * w];
-            let out = &mut gx[y * w..(y + 1) * w];
-            out[0] = row[1] - row[0];
-            for x in 1..w - 1 {
-                out[x] = 0.5 * (row[x + 1] - row[x - 1]);
-            }
-            out[w - 1] = row[w - 1] - row[w - 2];
-        }
-    }
-    if h > 1 {
-        for y in 0..h {
-            for x in 0..w {
-                gy[y * w + x] = if y == 0 {
-                    f[w + x] - f[x]
-                } else if y == h - 1 {
-                    f[y * w + x] - f[(y - 1) * w + x]
-                } else {
-                    0.5 * (f[(y + 1) * w + x] - f[(y - 1) * w + x])
-                };
-            }
-        }
-    }
-    (gx, gy)
+/// The diffusion tensor `[dxx, dxy, dyy]` of a smoothed structure tensor
+/// `[a, b, c]`, formula for formula the prototype's `_diffusion_tensor`.
+fn tensor_of([a, b, c]: [f32; 3], s: &Settings) -> [f32; 3] {
+    let disc = ((a - c) * (a - c) + 4.0 * b * b).max(0.0).sqrt();
+    // kappa = (mu1 - mu2)^2 and mu1 - mu2 == disc,
+    // evaluated in f64 for the eigenvalue below.
+    let kappa = (disc as f64) * (disc as f64);
+    let lam1 = s.min_diffusion;
+    let lam2 = lam1 + (1.0 - lam1) * ae_detmath::exp(-s.coherence / kappa.max(1e-12));
+    // Eigenvector of mu1 (the across-structure direction).
+    let theta = 0.5 * ae_detmath::atan2(2.0 * b as f64, a as f64 - c as f64);
+    let (st, ct) = ae_detmath::sin_cos(theta);
+    let (lam1, lam2) = (lam1 as f32, lam2 as f32);
+    let (st, ct) = (st as f32, ct as f32);
+    [
+        lam1 * ct * ct + lam2 * st * st,
+        (lam1 - lam2) * ct * st,
+        lam1 * st * st + lam2 * ct * ct,
+    ]
 }
 
-/// The diffusion tensor field, packed per pixel as
-/// `[dxx, dxy, dyy]`, from the structure tensor of `gray`
-/// (the prototype's `_structure_tensor` + `_diffusion_tensor`,
-/// formula for formula). The field is stored and blurred in
-/// f32; the per-pixel eigen decomposition's transcendentals
-/// (`exp`, `atan2`, `sin`/`cos`) are evaluated in f64 through
-/// `ae_detmath` on the cast-up f32 values, so the field is
-/// platform-identical (see the module's Precision note).
+/// [`tensor_of`] every pixel of `j`, written from `d[c]` on.
+///
+/// # Safety
+/// The three planes must have room for `j.len()` values.
+unsafe fn tensor_span(j: &[[f32; 3]], s: &Settings, d: [*mut f32; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if ae_detmath::x4::available() {
+        avx2::tensor_span(j, s, d)
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (i, j) in j.iter().enumerate().skip(done) {
+        let t = tensor_of(*j, s);
+        for (d, t) in d.iter().zip(t) {
+            d.add(i).write(t);
+        }
+    }
+}
+
+/// The diffusion tensor field as the planes `dxx, dxy, dyy`,
+/// from the structure tensor of `gray` (the prototype's
+/// `_structure_tensor` + `_diffusion_tensor`). The field is
+/// blurred and stored in f32; the per-pixel eigen
+/// decomposition's transcendentals (`exp`, `atan2`,
+/// `sin`/`cos`) are evaluated in f64 through `ae_detmath` on
+/// the cast-up f32 values, so the field is platform-identical
+/// (see the module's Precision note).
 fn diffusion_tensor(
-    gray: &[f32],
+    gray: Vec<f32>,
     w: usize,
     h: usize,
     s: &Settings,
     workers: usize,
-) -> Vec<[f32; 3]> {
-    let smooth = blur_plane(gray, w, h, &gaussian_kernel_f32(s.sigma), workers);
-    let (gx, gy) = gradient(&smooth, w, h);
-    let krho = gaussian_kernel_f32(s.rho);
-    let jxx = blur_plane(
-        &gx.iter().map(|a| a * a).collect::<Vec<_>>(),
-        w,
-        h,
-        &krho,
-        workers,
-    );
-    let jxy = blur_plane(
-        &gx.iter().zip(&gy).map(|(a, b)| a * b).collect::<Vec<_>>(),
-        w,
-        h,
-        &krho,
-        workers,
-    );
-    let jyy = blur_plane(
-        &gy.iter().map(|b| b * b).collect::<Vec<_>>(),
-        w,
-        h,
-        &krho,
-        workers,
-    );
-    let mut d = vec![[0.0f32; 3]; w * h];
-    for_each_row_chunk(&mut d, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let base = (y0 + dy) * w;
-            for (x, cell) in row.iter_mut().enumerate() {
-                let i = base + x;
-                let (a, b, c) = (jxx[i], jxy[i], jyy[i]);
-                let disc = ((a - c) * (a - c) + 4.0 * b * b).max(0.0).sqrt();
-                // kappa = (mu1 - mu2)^2 and mu1 - mu2 == disc,
-                // evaluated in f64 for the eigenvalue below.
-                let kappa = (disc as f64) * (disc as f64);
-                let lam1 = s.min_diffusion;
-                let lam2 = lam1 + (1.0 - lam1) * ae_detmath::exp(-s.coherence / kappa.max(1e-12));
-                // Eigenvector of mu1 (the across-structure direction).
-                let theta = 0.5 * ae_detmath::atan2(2.0 * b as f64, a as f64 - c as f64);
-                let (st, ct) = ae_detmath::sin_cos(theta);
-                let (lam1, lam2) = (lam1 as f32, lam2 as f32);
-                let (st, ct) = (st as f32, ct as f32);
-                *cell = [
-                    lam1 * ct * ct + lam2 * st * st,
-                    (lam1 - lam2) * ct * st,
-                    lam1 * st * st + lam2 * ct * ct,
-                ];
-            }
+) -> [Vec<f32>; 3] {
+    let kernel = gaussian_kernel_f32(s.sigma);
+    let smooth = if kernel.len() == 1 {
+        gray
+    } else {
+        // SAFETY: floats.
+        unsafe { convolve_map(w, h, &kernel, workers, |i| [gray[i]], |[v]| v) }
+    };
+    let mut d: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(w * h));
+    let to = [0, 1, 2].map(|c| Shared(d[c].as_mut_ptr()));
+    let fill = |y: usize, x: usize, out: &mut [[f32; 3]]| {
+        #[cfg(target_arch = "x86_64")]
+        if ae_detmath::x4::available() {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::gradient_products(&smooth, w, h, y, x, out) };
         }
-    });
+        gradient_products(&smooth, w, h, y, x, out);
+    };
+    let emit = |y: usize, x: usize, j: &[[f32; 3]]| {
+        // SAFETY: inside the planes; every pixel is written once.
+        unsafe { tensor_span(j, s, to.map(|t| t.at(y * w + x))) }
+    };
+    let kernel = gaussian_kernel_f32(s.rho);
+    if kernel.len() == 1 {
+        for_each_row_range(h, workers, |rows| {
+            let mut j = vec![[0.0f32; 3]; w];
+            for y in rows {
+                fill(y, 0, &mut j);
+                emit(y, 0, &j);
+            }
+        });
+    } else {
+        convolve_spans(w, h, &kernel, workers, fill, emit);
+    }
+    for d in &mut d {
+        // SAFETY: every pixel was written.
+        unsafe { d.set_len(w * h) };
+    }
     d
 }
 
-/// One explicit step of the prototype's scheme on every
-/// active plane at once, written into `out`: forward
-/// differences put the flux on half-grid points, backward
-/// differences take its divergence; the "flux from outside
-/// the frame" is zero, exactly as the prototype's
-/// zero-initialised difference arrays make it. The result
-/// is clamped to [0, 1], the prototype's per-iteration
-/// clamp.
+/// Steps computed per visit of a tile (see [`diffuse`]).
+const BLOCK: usize = 16;
+
+/// `iterations` explicit steps of the prototype's scheme on
+/// every active plane, in place: forward differences put the
+/// flux on half-grid points, backward differences take its
+/// divergence; the "flux from outside the frame" is zero,
+/// exactly as the prototype's zero-initialised difference
+/// arrays make it. Every step's result is clamped to [0, 1],
+/// the prototype's per-iteration clamp.
 ///
-/// The four planes share one sweep because they share the
-/// diffusion tensor: stepping the planes in separate sweeps
-/// would re-stream the tensor from memory once per plane
-/// per iteration. Within the sweep each plane's row work is
-/// split into unit-stride passes (forward differences, flux,
-/// divergence + update) so the compiler can vectorise them;
-/// splitting the passes changes no arithmetic — each output
-/// element is the same expression in the same order the
-/// fused scalar form computed — so the result is
-/// bit-identical to it.
-///
-/// The flux is evaluated row by row (only the previous
-/// row's vertical flux is kept per plane), so no full-frame
-/// flux buffer is allocated per step.
-fn ced_step_all(
-    src: &[Vec<f32>; 4],
+/// A step of a row reads the row, the one below and the flux
+/// of the one above, which is kept, so it can overwrite the
+/// row. Sweeping the frame once per step would re-stream
+/// planes and tensor from memory each time; instead blocks of
+/// up to [`BLOCK`] steps run together: first every tile of rows
+/// takes all steps, losing a row per step at each end it
+/// shares with another tile, then the gaps between the tiles
+/// are filled (split tiling). Each value is still the same
+/// expression of the previous step's values, whatever the
+/// tiles. Designed in
+/// `blood/effects/82_coherence_diffusion/cohdiffusion.blood`.
+fn diffuse(
+    planes: &mut [Vec<f32>; 4],
     active: &[bool; 4],
     d: &[Vec<f32>; 3],
+    (w, h): (usize, usize),
+    dt: f32,
+    iterations: usize,
+    workers: usize,
+) {
+    let which: Vec<usize> = (0..4).filter(|&p| active[p]).collect();
+    let n = which.len();
+    if n == 0 {
+        return;
+    }
+    let workers = workers.clamp(1, h);
+    // A tile must be higher than two halves of gaps, and there
+    // should be one for every thread.
+    let block = BLOCK.min((h / workers).saturating_sub(2) / 2).max(1);
+    let tiles = (h / (2 * block + 2)).clamp(1, workers);
+    let edge = |i: usize| h * i / tiles;
+    let u = planes.each_mut().map(|p| Shared(p.as_mut_ptr()));
+    let size = block * w;
+    // Per tile and plane: the flux below the tile and its first rows,
+    // before each step. Both are written before they are read.
+    let mut kept: Vec<f32> = Vec::with_capacity(tiles * n * size * 2);
+    let kept = Shared(kept.as_mut_ptr());
+    let run = |i: usize, k: usize, steps: usize, gap: bool| {
+        let (top, bottom, lo, hi, dlo, dhi) = if gap {
+            let e = edge(i + 1);
+            (e - steps - 1, e + steps + 1, e - 1, e + 1, -1, 1)
+        } else {
+            let (a, b) = (edge(i), edge(i + 1));
+            let (first, last) = (i == 0, i + 1 == tiles);
+            let lo = if first { a } else { a + 1 };
+            let hi = if last { b } else { b - 1 };
+            (a, b, lo, hi, !first as isize, -(!last as isize))
+        };
+        debug_assert!(top <= lo && hi <= bottom && bottom <= h);
+        // SAFETY: the tiles of a phase have no rows in common, and
+        // neither have their parts of `kept`.
+        unsafe {
+            Tile {
+                u: u[which[k]].0,
+                d: [d[0].as_ptr(), d[1].as_ptr(), d[2].as_ptr()],
+                fy: kept.at((i * n + k) * size),
+                firsts: kept.at(((tiles + i + gap as usize) * n + k) * size),
+                w,
+                h,
+                dt,
+                steps,
+                lo: lo as isize,
+                hi: hi as isize,
+                dlo,
+                dhi,
+            }
+            .run()
+        }
+    };
+    let mut left = iterations;
+    while left > 0 {
+        let steps = block.min(left);
+        left -= steps;
+        for (count, gap) in [(tiles, false), (tiles - 1, true)] {
+            let next = AtomicUsize::new(0);
+            pool::run(workers.min(count * n), &|_| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= count * n {
+                    break;
+                }
+                run(i / n, i % n, steps, gap);
+            });
+        }
+    }
+}
+
+/// `steps` steps of one plane on a tile that shrinks or grows by a row per
+/// step at its ends: step s covers the rows `lo + s * dlo .. hi + s * dhi`.
+struct Tile {
+    u: *mut f32,
+    d: [*const f32; 3],
+    /// `steps` rows: the vertical flux of the last row computed in each
+    /// step. A tile that shrinks at its top or begins with the frame's
+    /// first row sets it, a gap takes it from the tile above.
+    fy: *mut f32,
+    /// `steps` rows: the tile's first row before each step. Written by a
+    /// tile that shrinks at its top, read by the gap above it.
+    firsts: *mut f32,
     w: usize,
     h: usize,
     dt: f32,
-    workers: usize,
-    out: &mut [Vec<f32>; 4],
+    steps: usize,
+    lo: isize,
+    hi: isize,
+    dlo: isize,
+    dhi: isize,
+}
+
+impl Tile {
+    /// # Safety
+    /// The pointers must be valid for these rows and no other thread may
+    /// use them.
+    unsafe fn run(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            return avx2::run_tile(self);
+        }
+        self.sweep::<false>();
+    }
+
+    /// Runs the steps as a wave: each follows a row behind the step before
+    /// it, two rows at a time, so that only about [`BLOCK`] rows are in use at
+    /// any moment.
+    #[inline(always)]
+    unsafe fn sweep<const AVX2: bool>(&self) {
+        let (w, n) = (self.w, self.steps as isize);
+        let row = |y: isize| self.u.offset(y * w as isize);
+        let d = |y: isize| self.d.map(|d| d.offset(y * w as isize));
+        let first = |s: isize| self.lo + s * self.dlo;
+        let last = |s: isize| self.hi + s * self.dhi;
+        if self.lo == 0 {
+            // No flux from outside the frame.
+            std::ptr::write_bytes(self.fy, 0, w * self.steps);
+        }
+        let mut tmp = vec![0.0f32; if AVX2 { 0 } else { 2 * w + 1 }];
+        let mut next: Vec<isize> = (0..n).map(first).collect();
+        let mut front = self.lo;
+        while next[self.steps - 1] < last(n - 1) || next[0] < last(0) {
+            front += 2;
+            for s in 0..n {
+                // The step before has done the row below these.
+                let end = last(s).min(front - s);
+                let y = &mut next[s as usize];
+                let fy = self.fy.offset(s * w as isize);
+                let firsts = self.firsts.offset(s * w as isize);
+                while *y < end {
+                    if *y == first(s) && self.dlo > 0 {
+                        std::ptr::copy_nonoverlapping(row(*y), firsts, w);
+                        flux_down(row(*y - 1), row(*y), d(*y - 1), fy, w);
+                    }
+                    let rows = if AVX2 && *y + 2 <= end { 2 } else { 1 };
+                    let below = *y + rows;
+                    let below = if below == self.h as isize {
+                        // The frame's last row: no difference, no flux.
+                        row(below - 1)
+                    } else if self.dhi > 0 && below == last(s) {
+                        firsts
+                    } else {
+                        row(below)
+                    };
+                    #[cfg(target_arch = "x86_64")]
+                    if AVX2 {
+                        if rows == 2 {
+                            avx2::step_rows::<2>(row(*y), below, d(*y), fy, w, self.dt);
+                        } else {
+                            avx2::step_rows::<1>(row(*y), below, d(*y), fy, w, self.dt);
+                        }
+                        *y += rows;
+                        continue;
+                    }
+                    step_row(row(*y), below, d(*y), fy, w, self.dt, &mut tmp);
+                    *y += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The vertical flux of the row `u`, whose tensor rows are `d`.
+///
+/// # Safety
+/// All pointers need `w` values; `fy` overlaps none of the others.
+#[inline(always)]
+unsafe fn flux_down(u: *const f32, below: *const f32, d: [*const f32; 3], fy: *mut f32, w: usize) {
+    use std::slice::{from_raw_parts, from_raw_parts_mut};
+    let (u, below) = (from_raw_parts(u, w), from_raw_parts(below, w));
+    let (dxy, dyy) = (from_raw_parts(d[1], w), from_raw_parts(d[2], w));
+    let fy = from_raw_parts_mut(fy, w);
+    for x in 0..w - 1 {
+        fy[x] = dxy[x] * (u[x + 1] - u[x]) + dyy[x] * (below[x] - u[x]);
+    }
+    let x = w - 1;
+    fy[x] = dxy[x] * 0.0 + dyy[x] * (below[x] - u[x]);
+}
+
+/// One step of the row `u` in place. `fy` holds the vertical flux of the
+/// row above and receives this row's; `tmp` has room for `2 w + 1` values.
+///
+/// # Safety
+/// All pointers need `w` values; `fy` overlaps none of the others.
+unsafe fn step_row(
+    u: *mut f32,
+    below: *const f32,
+    d: [*const f32; 3],
+    fy: *mut f32,
+    w: usize,
+    dt: f32,
+    tmp: &mut [f32],
 ) {
-    // The flux of one row of one plane, in unit-stride
-    // passes over row slices so the compiler can vectorise
-    // them: forward differences first (`ux` toward x + 1,
-    // `uy` toward y + 1, both zero past the frame edge),
-    // then the tensor applied component by component. Every
-    // output element is the same expression in the same
-    // order the fused scalar form computed, so the result
-    // is bit-identical to it.
-    let flux_row = |u: &[f32],
-                    d: &[Vec<f32>; 3],
-                    y: usize,
-                    ux: &mut [f32],
-                    uy: &mut [f32],
-                    fx: &mut [f32],
-                    fy: &mut [f32]| {
-        let row = &u[y * w..(y + 1) * w];
-        if w > 1 {
-            for (o, (a, b)) in ux[..w - 1]
-                .iter_mut()
-                .zip(row[1..].iter().zip(row[..w - 1].iter()))
-            {
-                *o = a - b;
-            }
+    use std::slice::{from_raw_parts, from_raw_parts_mut};
+    let (fx, dy) = tmp.split_at_mut(w + 1);
+    let d = d.map(|d| from_raw_parts(d, w));
+    let fy = from_raw_parts_mut(fy, w);
+    {
+        // `below` may be `u` itself.
+        let (u, below) = (from_raw_parts(u, w), from_raw_parts(below, w));
+        for x in 0..w {
+            let ux = if x + 1 < w { u[x + 1] - u[x] } else { 0.0 };
+            let uy = below[x] - u[x];
+            let f = d[1][x] * ux + d[2][x] * uy;
+            fx[x + 1] = d[0][x] * ux + d[1][x] * uy;
+            dy[x] = f - fy[x];
+            fy[x] = f;
         }
-        ux[w - 1] = 0.0;
-        if y + 1 < h {
-            let below = &u[(y + 1) * w..(y + 2) * w];
-            for (o, (a, b)) in uy.iter_mut().zip(below.iter().zip(row.iter())) {
-                *o = a - b;
-            }
-        } else {
-            uy.fill(0.0);
-        }
-        let dxx = &d[0][y * w..(y + 1) * w];
-        let dxy = &d[1][y * w..(y + 1) * w];
-        let dyy = &d[2][y * w..(y + 1) * w];
-        for (o, (a, (b, (x, yv)))) in fx
-            .iter_mut()
-            .zip(dxx.iter().zip(dxy.iter().zip(ux.iter().zip(uy.iter()))))
-        {
-            *o = a * x + b * yv;
-        }
-        for (o, (b, (c, (x, yv)))) in fy
-            .iter_mut()
-            .zip(dxy.iter().zip(dyy.iter().zip(ux.iter().zip(uy.iter()))))
-        {
-            *o = b * x + c * yv;
-        }
-    };
-    let run_chunk = |y0: usize, chunk: &mut [&mut [f32]; 4]| {
-        // Vertical flux of the row above this chunk (zero
-        // for the frame's first row, where the divergence
-        // subtracts the zero-initialised buffer instead —
-        // `fy - 0.0 == fy` in IEEE arithmetic, so the update
-        // below needs no first-row case).
-        let mut prev_fy: [Vec<f32>; 4] = [vec![0.0; w], vec![0.0; w], vec![0.0; w], vec![0.0; w]];
-        let mut ux = vec![0.0f32; w];
-        let mut uy = vec![0.0f32; w];
-        let mut fx = vec![0.0f32; w];
-        let mut fy = vec![0.0f32; w];
-        if y0 > 0 {
-            for p in 0..4 {
-                if active[p] {
-                    flux_row(
-                        &src[p],
-                        d,
-                        y0 - 1,
-                        &mut ux,
-                        &mut uy,
-                        &mut fx,
-                        &mut prev_fy[p],
-                    );
-                }
-            }
-        }
-        let rows = chunk[0].len() / w;
-        for dy in 0..rows {
-            let y = y0 + dy;
-            for p in 0..4 {
-                if !active[p] {
-                    continue;
-                }
-                let u = &src[p];
-                flux_row(u, d, y, &mut ux, &mut uy, &mut fx, &mut fy);
-                let row = &u[y * w..(y + 1) * w];
-                let out_row = &mut chunk[p][dy * w..(dy + 1) * w];
-                // x = 0: the divergence uses the flux itself
-                // (the flux from outside the frame is zero).
-                out_row[0] = (row[0] + dt * (fx[0] + (fy[0] - prev_fy[p][0]))).clamp(0.0, 1.0);
-                for (o, (uv, (fxc, (fxp, (fyc, fyp))))) in out_row[1..].iter_mut().zip(
-                    row[1..].iter().zip(
-                        fx[1..].iter().zip(
-                            fx[..w - 1]
-                                .iter()
-                                .zip(fy[1..].iter().zip(prev_fy[p][1..].iter())),
-                        ),
-                    ),
-                ) {
-                    *o = (uv + dt * ((fxc - fxp) + (fyc - fyp))).clamp(0.0, 1.0);
-                }
-                std::mem::swap(&mut prev_fy[p], &mut fy);
-            }
-        }
-    };
-    let workers = workers.clamp(1, h.max(1));
-    let rows_per_chunk = h.div_ceil(workers);
-    let mut split: [Vec<&mut [f32]>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for (p, plane) in out.iter_mut().enumerate() {
-        split[p] = plane.chunks_mut(rows_per_chunk * w).collect();
     }
-    let [mut i0, mut i1, mut i2, mut i3] = split.map(|v| v.into_iter());
-    let mut chunks: Vec<[&mut [f32]; 4]> = Vec::new();
-    while let (Some(a), Some(b), Some(c), Some(e)) = (i0.next(), i1.next(), i2.next(), i3.next()) {
-        chunks.push([a, b, c, e]);
+    let u = from_raw_parts_mut(u, w);
+    fx[0] = 0.0;
+    for x in 0..w {
+        u[x] = (u[x] + dt * ((fx[x + 1] - fx[x]) + dy[x])).clamp(0.0, 1.0);
     }
-    if chunks.len() == 1 {
-        run_chunk(0, &mut chunks.into_iter().next().unwrap());
-        return;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Settings, Tile};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub fn gradient_products(
+        f: &[f32],
+        w: usize,
+        h: usize,
+        y: usize,
+        x0: usize,
+        out: &mut [[f32; 3]],
+    ) {
+        super::gradient_products(f, w, h, y, x0, out);
     }
-    ae_plugin_kit::scoped::scope(|scope| {
-        for (ci, mut chunk) in chunks.into_iter().enumerate() {
-            let run_chunk = &run_chunk;
-            scope.spawn(move || run_chunk(ci * rows_per_chunk, &mut chunk));
+
+    /// See [`Tile::run`].
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn run_tile(tile: &Tile) {
+        tile.sweep::<true>();
+    }
+
+    /// One step of `ROWS` rows from `u` on, in place; `below` is the row
+    /// after them, `d` the first row's tensor. `fy` holds the vertical flux
+    /// of the row above and receives the last row's.
+    ///
+    /// # Safety
+    /// The pointers must be valid for these rows; `fy` overlaps no other.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn step_rows<const ROWS: usize>(
+        u: *mut f32,
+        below: *const f32,
+        d: [*const f32; 3],
+        fy: *mut f32,
+        w: usize,
+        dt: f32,
+    ) {
+        let load = |p: *const f32, x: usize| _mm256_loadu_ps(p.add(x));
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let vdt = _mm256_set1_ps(dt);
+        // Lane i takes lane i - 1, lane 0 the last one.
+        let turn = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+        // The horizontal flux of the eight pixels before, turned.
+        let mut before = [zero; ROWS];
+        let mut x = 0;
+        while x + 8 <= w {
+            let end = x + 8 == w;
+            let mut c = load(u, x);
+            let mut above = load(fy, x);
+            for r in 0..ROWS {
+                let at = r * w + x;
+                let next = if r + 1 < ROWS {
+                    load(u, at + w)
+                } else {
+                    load(below, x)
+                };
+                let right = if end {
+                    // The last difference is 0.
+                    _mm256_permutevar8x32_ps(c, _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7))
+                } else {
+                    load(u, at + 1)
+                };
+                let ux = _mm256_sub_ps(right, c);
+                let uy = _mm256_sub_ps(next, c);
+                let xy = load(d[1], at);
+                let fx = _mm256_add_ps(_mm256_mul_ps(load(d[0], at), ux), _mm256_mul_ps(xy, uy));
+                let f = _mm256_add_ps(_mm256_mul_ps(xy, ux), _mm256_mul_ps(load(d[2], at), uy));
+                let turned = _mm256_permutevar8x32_ps(fx, turn);
+                let dx = _mm256_sub_ps(fx, _mm256_blend_ps::<1>(turned, before[r]));
+                before[r] = turned;
+                let div = _mm256_add_ps(dx, _mm256_sub_ps(f, above));
+                above = f;
+                let o = _mm256_add_ps(c, _mm256_mul_ps(vdt, div));
+                // `clamp`: both return their second operand for NaN and
+                // for zeros of either sign.
+                _mm256_storeu_ps(u.add(at), _mm256_min_ps(one, _mm256_max_ps(zero, o)));
+                c = next;
+            }
+            _mm256_storeu_ps(fy.add(x), above);
+            x += 8;
         }
-    });
+        let mut before = before.map(|v| _mm256_cvtss_f32(v));
+        while x < w {
+            for (r, before) in before.iter_mut().enumerate() {
+                let at = r * w + x;
+                let c = *u.add(at);
+                let next = if r + 1 < ROWS {
+                    *u.add(at + w)
+                } else {
+                    *below.add(x)
+                };
+                let ux = if x + 1 < w { *u.add(at + 1) - c } else { 0.0 };
+                let uy = next - c;
+                let fx = *d[0].add(at) * ux + *d[1].add(at) * uy;
+                let f = *d[1].add(at) * ux + *d[2].add(at) * uy;
+                let div = (fx - *before) + (f - *fy.add(x));
+                *before = fx;
+                *fy.add(x) = f;
+                *u.add(at) = (c + dt * div).clamp(0.0, 1.0);
+            }
+            x += 1;
+        }
+    }
+
+    /// [`super::tensor_of`] four values at a time.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn tensor4(a: __m128, b: __m128, c: __m128, s: &Settings) -> [__m128; 3] {
+        use ae_detmath::x4::avx2 as det;
+        let set = |v: f64| _mm256_set1_pd(v);
+        let amc = _mm_sub_ps(a, c);
+        let disc = _mm_add_ps(
+            _mm_mul_ps(amc, amc),
+            _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(4.0), b), b),
+        );
+        let disc = _mm256_cvtps_pd(_mm_sqrt_ps(_mm_max_ps(disc, _mm_setzero_ps())));
+        let kappa = _mm256_max_pd(_mm256_mul_pd(disc, disc), set(1e-12));
+        let e = _mm256_div_pd(set(-s.coherence), kappa);
+        // Flat areas: exp is 0 there, without its slow path.
+        let none = _mm256_cmp_pd::<_CMP_LT_OQ>(e, set(-745.2));
+        let e = det::exp(_mm256_andnot_pd(none, e));
+        let e = _mm256_andnot_pd(none, e);
+        let lam1 = s.min_diffusion;
+        let lam2 = _mm256_add_pd(set(lam1), _mm256_mul_pd(set(1.0 - lam1), e));
+        let y = _mm256_mul_pd(set(2.0), _mm256_cvtps_pd(b));
+        let x = _mm256_sub_pd(_mm256_cvtps_pd(a), _mm256_cvtps_pd(c));
+        let theta = _mm256_mul_pd(set(0.5), det::atan2(y, x));
+        let (st, ct) = det::sin_cos(theta);
+        let (lam1, lam2) = (_mm_set1_ps(lam1 as f32), _mm256_cvtpd_ps(lam2));
+        let (st, ct) = (_mm256_cvtpd_ps(st), _mm256_cvtpd_ps(ct));
+        let squares = |p: __m128, q: __m128| {
+            _mm_add_ps(
+                _mm_mul_ps(_mm_mul_ps(lam1, p), p),
+                _mm_mul_ps(_mm_mul_ps(lam2, q), q),
+            )
+        };
+        [
+            squares(ct, st),
+            _mm_mul_ps(_mm_mul_ps(_mm_sub_ps(lam1, lam2), ct), st),
+            squares(st, ct),
+        ]
+    }
+
+    /// See [`super::tensor_span`]; returns the number of pixels done.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn tensor_span(j: &[[f32; 3]], s: &Settings, d: [*mut f32; 3]) -> usize {
+        let n = j.len() / 4 * 4;
+        for i in (0..n).step_by(4) {
+            let p = j.as_ptr().add(i) as *const f32;
+            // a0 b0 c0 a1 | b1 c1 a2 b2 | c2 a3 b3 c3
+            let (u, v, w) = (
+                _mm_loadu_ps(p),
+                _mm_loadu_ps(p.add(4)),
+                _mm_loadu_ps(p.add(8)),
+            );
+            let a23 = _mm_shuffle_ps::<0b01_01_10_10>(v, w); // a2 a2 a3 a3
+            let a = _mm_shuffle_ps::<0b10_00_11_00>(u, a23);
+            let b01 = _mm_shuffle_ps::<0b00_00_01_01>(u, v); // b0 b0 b1 b1
+            let b23 = _mm_shuffle_ps::<0b10_10_11_11>(v, w); // b2 b2 b3 b3
+            let b = _mm_shuffle_ps::<0b10_00_10_00>(b01, b23);
+            let c01 = _mm_shuffle_ps::<0b01_01_10_10>(u, v); // c0 c0 c1 c1
+            let c = _mm_shuffle_ps::<0b11_00_10_00>(c01, w);
+            let t = tensor4(a, b, c, s);
+            for (d, t) in d.iter().zip(t) {
+                _mm_storeu_ps(d.add(i), t);
+            }
+        }
+        n
+    }
 }
 
 /// The full render: diffuse, un-premultiply, mix with the
@@ -569,73 +831,41 @@ pub fn render_region_at(
     }
 }
 
+/// Rows handed out at a time by the passes over whole pixels.
+const ROWS: usize = 16;
+
 fn render_inner(settings: Settings, input: &Image, workers: usize) -> Image {
     let s = settings.sanitized();
     let (w, h) = (input.width, input.height);
     if w == 0 || h == 0 {
         return Image::new(w, h, Vec::new());
     }
-    // The sanitised input, straight, in f64: the mix target
-    // and the source of the luminance field.
-    let base: Vec<[f64; 4]> = input
-        .pixels
-        .iter()
-        .map(|p| {
-            [
-                finite_or_zero(p[0]) as f64,
-                finite_or_zero(p[1]) as f64,
-                finite_or_zero(p[2]) as f64,
-                finite_or_zero(p[3]) as f64,
-            ]
-        })
-        .collect();
-    let to_image = |px: &[[f64; 4]]| -> Image {
-        Image::new(
-            w,
-            h,
-            px.iter()
-                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32])
-                .collect(),
-        )
-    };
+    // The sanitised input is the mix target and the source of
+    // the luminance field.
+    let base = |i: usize| input.pixels[i].map(finite_or_zero);
     if s.iterations == 0 || s.mix == 0.0 {
-        return to_image(&base);
-    }
-    let gray: Vec<f32> = base
-        .iter()
-        .map(|p| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
-        .collect();
-    let d = diffusion_tensor(&gray, w, h, &s, workers);
-    // Deinterleave the tensor into component planes, once:
-    // the step's flux passes stream them unit-stride.
-    let mut dplanes: [Vec<f32>; 3] = [vec![0.0; w * h], vec![0.0; w * h], vec![0.0; w * h]];
-    for (i, c) in d.iter().enumerate() {
-        dplanes[0][i] = c[0];
-        dplanes[1][i] = c[1];
-        dplanes[2][i] = c[2];
+        // SAFETY: every pixel is written.
+        let out = unsafe {
+            new_rows(w * h, w, ROWS, workers, |y0, rows| {
+                for (o, p) in rows.iter_mut().zip(&input.pixels[y0 * w..]) {
+                    *o = p.map(finite_or_zero);
+                }
+            })
+        };
+        return Image::new(w, h, out);
     }
     // Premultiplied working planes, clamped into the
     // prototype's [0, 1] working range.
-    let mut planes: [Vec<f32>; 4] = [
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-    ];
-    for (i, p) in base.iter().enumerate() {
-        let a = (p[3] as f32).clamp(0.0, 1.0);
-        planes[0][i] = (p[0] as f32 * a).clamp(0.0, 1.0);
-        planes[1][i] = (p[1] as f32 * a).clamp(0.0, 1.0);
-        planes[2][i] = (p[2] as f32 * a).clamp(0.0, 1.0);
-        planes[3][i] = a;
-    }
-    // Ping-pong buffers, allocated once for all iterations.
-    let mut scratch: [Vec<f32>; 4] = [
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-        vec![0.0; w * h],
-    ];
+    let premultiplied = |p: [f32; 4]| {
+        let a = p[3].clamp(0.0, 1.0);
+        [
+            (p[0] * a).clamp(0.0, 1.0),
+            (p[1] * a).clamp(0.0, 1.0),
+            (p[2] * a).clamp(0.0, 1.0),
+            a,
+        ]
+    };
+    let first = premultiplied(base(0));
     // A plane whose every value is equal has zero flux
     // everywhere — forward differences of equal neighbours
     // are exactly zero — so every step maps it to itself,
@@ -644,50 +874,82 @@ fn render_inner(settings: Settings, input: &Image, workers: usize) -> Image {
     // it is stepped zero times instead of `iterations`
     // times, with a bit-identical result. The common case
     // is the alpha plane of opaque input (a constant 1).
-    let active: [bool; 4] = std::array::from_fn(|p| planes[p].iter().any(|&v| v != planes[p][0]));
-    for _ in 0..s.iterations {
-        ced_step_all(
-            &planes,
-            &active,
-            &dplanes,
-            w,
-            h,
-            s.dt as f32,
-            workers,
-            &mut scratch,
-        );
-        for p in 0..4 {
-            if active[p] {
-                std::mem::swap(&mut planes[p], &mut scratch[p]);
-            }
-        }
+    let varies: [AtomicBool; 4] = Default::default();
+    let mut planes: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(w * h));
+    let to = planes.each_mut().map(|p| Shared(p.as_mut_ptr()));
+    // SAFETY: every pixel is written, those of the planes too.
+    let gray: Vec<f32> = unsafe {
+        new_rows(w * h, w, ROWS, workers, |y0, rows| {
+            with_avx2(
+                #[inline(always)]
+                || {
+                    let mut differs = [false; 4];
+                    for (x, o) in rows.iter_mut().enumerate() {
+                        let p = base(y0 * w + x);
+                        *o = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                        let v = premultiplied(p);
+                        for c in 0..4 {
+                            to[c].at(y0 * w + x).write(v[c]);
+                            differs[c] |= v[c] != first[c];
+                        }
+                    }
+                    for (v, d) in varies.iter().zip(differs) {
+                        v.fetch_or(d, Ordering::Relaxed);
+                    }
+                },
+            )
+        })
+    };
+    for p in &mut planes {
+        // SAFETY: see above.
+        unsafe { p.set_len(w * h) };
     }
+    let active = varies.map(AtomicBool::into_inner);
+    let d = diffusion_tensor(gray, w, h, &s, workers);
+    let iterations = s.iterations as usize;
+    diffuse(
+        &mut planes,
+        &active,
+        &d,
+        (w, h),
+        s.dt as f32,
+        iterations,
+        workers,
+    );
+    drop(d);
     // Un-premultiply and mix with the input, in straight
     // space, alpha included.
     let m = s.mix;
-    let out: Vec<[f64; 4]> = base
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let a = planes[3][i] as f64;
-            let straight = if a > 1e-9 {
-                [
-                    planes[0][i] as f64 / a,
-                    planes[1][i] as f64 / a,
-                    planes[2][i] as f64 / a,
-                ]
-            } else {
-                [0.0; 3]
-            };
-            [
-                b[0] * (1.0 - m) + straight[0].clamp(0.0, 1.0) * m,
-                b[1] * (1.0 - m) + straight[1].clamp(0.0, 1.0) * m,
-                b[2] * (1.0 - m) + straight[2].clamp(0.0, 1.0) * m,
-                b[3] * (1.0 - m) + a * m,
-            ]
+    // SAFETY: every pixel is written.
+    let out = unsafe {
+        new_rows(w * h, w, ROWS, workers, |y0, rows| {
+            with_avx2(
+                #[inline(always)]
+                || {
+                    let n = rows.len();
+                    let at = y0 * w;
+                    let input = &input.pixels[at..][..n];
+                    let u = planes.each_ref().map(|p| &p[at..][..n]);
+                    for i in 0..n {
+                        let b = input[i].map(finite_or_zero).map(f64::from);
+                        let a = u[3][i] as f64;
+                        let some = a > 1e-9;
+                        let straight = |c: usize| {
+                            let v = u[c][i] as f64 / a;
+                            (if some { v } else { 0.0 }).clamp(0.0, 1.0)
+                        };
+                        rows[i] = [
+                            (b[0] * (1.0 - m) + straight(0) * m) as f32,
+                            (b[1] * (1.0 - m) + straight(1) * m) as f32,
+                            (b[2] * (1.0 - m) + straight(2) * m) as f32,
+                            (b[3] * (1.0 - m) + a * m) as f32,
+                        ];
+                    }
+                },
+            )
         })
-        .collect();
-    to_image(&out)
+    };
+    Image::new(w, h, out)
 }
 
 #[cfg(test)]

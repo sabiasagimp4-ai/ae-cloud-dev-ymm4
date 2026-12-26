@@ -1,0 +1,365 @@
+diff --git a/tracks/16_spectral/crates/spectral_plugin/src/effect.rs b/tracks/16_spectral/crates/spectral_plugin/src/effect.rs
+index ff912f2..ebaad9b 100644
+--- a/tracks/16_spectral/crates/spectral_plugin/src/effect.rs
++++ b/tracks/16_spectral/crates/spectral_plugin/src/effect.rs
+@@ -12,10 +12,10 @@
+ pub use ae_plugin_kit::geometry::Region;
+ pub use ae_plugin_kit::image::Image;
+ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+-use ae_plugin_kit::imaging::srgb_to_linear_f64;
+ use ae_plugin_kit::parallel::{
+     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+ };
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ pub(crate) const BAND_COUNT: usize = 13;
+ const LAMBDA_MIN: f64 = 430.0;
+@@ -64,22 +64,6 @@ impl Settings {
+     }
+ }
+ 
+-/// Decode sRGB, keeping HDR values. The finite input clamp avoids overflow
+-/// in the f32 linear-light working buffer for extreme finite inputs.
+-/// The transfer itself is the shared f64 core; this track's guard is
+-/// the clamp to +-MAX_LINEAR around it.
+-fn srgb_to_linear(v: f32) -> f32 {
+-    let x = srgb_to_linear_f64(finite_or_zero(v));
+-    x.clamp(-(MAX_LINEAR as f64), MAX_LINEAR as f64) as f32
+-}
+-
+-/// Encode linear light held in f64: clamp to the working range,
+-/// then the shared plain pair (its negative clip is a no-op here).
+-fn linear_to_srgb(v: f64) -> f32 {
+-    let v = v.clamp(0.0, MAX_LINEAR as f64) as f32;
+-    ae_plugin_kit::imaging::linear_to_srgb(v)
+-}
+-
+ /// Camera RGB response at wavelength index `k`, using the prototype's
+ /// Gaussian sensitivity curves (red 605/55, green 535/48, blue 460/42 nm).
+ pub(crate) fn response(k: usize) -> [f64; 3] {
+@@ -136,44 +120,29 @@ pub(crate) fn band_scale(s: &Settings, k: usize) -> f64 {
+     1.0 + (s.dispersion as f64 / 100.0) * signed_cauchy
+ }
+ 
+-/// Bilinear sample, extending the nearest edge beyond the image. Input
+-/// coordinates are already in source-pixel space.
+-struct Sampler<'a> {
+-    linear: &'a [[f32; 4]],
+-    width: usize,
+-    height: usize,
+-    opaque: bool,
++/// The bilinear samples of one axis: the sample before each position (the
++/// one after it follows, or is the same at the end), and the position
++/// between the two.
++struct Axis {
++    before: Vec<u32>,
++    t: Vec<f64>,
+ }
+ 
+-impl Sampler<'_> {
+-    /// Interpolate alpha-weighted spectral values and divide by coverage.
+-    /// Transparent RGB is excluded from colour sampling; when no covered
+-    /// sample contributes, use the output pixel's own straight colour.
+-    fn sample_band(&self, x: f64, y: f64, r: [f64; 3], fallback: [f32; 4]) -> f64 {
+-        let (w, h) = (self.width, self.height);
+-        let x = x.clamp(0.0, (w - 1) as f64);
+-        let y = y.clamp(0.0, (h - 1) as f64);
+-        let x0 = x.floor() as usize;
+-        let y0 = y.floor() as usize;
+-        let x1 = (x0 + 1).min(w - 1);
+-        let y1 = (y0 + 1).min(h - 1);
+-        let tx = x - x0 as f64;
+-        let ty = y - y0 as f64;
+-        let source = [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1].map(|i| self.linear[i]);
+-        let project = |pixel: [f32; 4]| {
+-            r[0] * pixel[0] as f64 + r[1] * pixel[1] as f64 + r[2] * pixel[2] as f64
++impl Axis {
++    /// Positions `centre + (i - centre) / scale` for `n` pixels from `first`
++    /// on, limited to `len` samples; `more` positions at the end are 0.
++    fn new(first: usize, n: usize, more: usize, centre: f64, scale: f64, len: usize) -> Self {
++        let mut axis = Axis {
++            before: vec![0; n + more],
++            t: vec![0.0; n + more],
+         };
+-        let lerp = |a: f64, b: f64, t: f64| a * (1.0 - t) + b * t;
+-        let bilinear = |[a, b, c, d]: [f64; 4]| lerp(lerp(a, b, tx), lerp(c, d, tx), ty);
+-        if self.opaque {
+-            return bilinear(source.map(project));
+-        }
+-        let coverage = bilinear(source.map(|pixel| pixel[3] as f64));
+-        if coverage > 0.0 {
+-            bilinear(source.map(|pixel| project(pixel) * pixel[3] as f64)) / coverage
+-        } else {
+-            project(fallback)
++        for i in 0..n {
++            let d = (first + i) as f64 - centre;
++            let x = (centre + d / scale).clamp(0.0, (len - 1) as f64);
++            axis.before[i] = x as u32;
++            axis.t[i] = x - (x as u32) as f64;
+         }
++        axis
+     }
+ }
+ 
+@@ -198,64 +167,217 @@ pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image
+         }
+         return output;
+     }
+-    let linear: Vec<[f32; 4]> = input
+-        .pixels
+-        .iter()
+-        .map(|p| {
+-            [
+-                srgb_to_linear(p[0]),
+-                srgb_to_linear(p[1]),
+-                srgb_to_linear(p[2]),
+-                finite_or_zero(p[3]).clamp(0.0, 1.0),
+-            ]
+-        })
+-        .collect();
++    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    // Per row the red, green, blue and alpha values one after the other.
++    let mut light = vec![0.0f32; w * h * 4];
++    let opaque = AtomicBool::new(true);
++    for_each_row_chunk(&mut light, w * 4, workers, |y0, rows| {
++        let mut clean = vec![[0.0f32; 4]; w];
++        for (y, row) in (y0..).zip(rows.chunks_exact_mut(w * 4)) {
++            for (c, p) in clean.iter_mut().zip(&input.pixels[y * w..]) {
++                *c = p.map(finite_or_zero);
++            }
++            if !fx::light_row(clean.as_flattened(), MAX_LINEAR, row) {
++                opaque.store(false, Ordering::Relaxed);
++            }
++        }
++    });
++    let opaque = opaque.into_inner();
+     let resp: [[f64; 3]; BAND_COUNT] = std::array::from_fn(response);
+     let inv = normal_inverse(&resp);
+-    let sampler = Sampler {
+-        linear: &linear,
+-        width: w,
+-        height: h,
+-        opaque: linear.iter().all(|pixel| pixel[3] == 1.0),
+-    };
+     let cx = (w - 1) as f64 * s.center_x as f64 / 100.0;
+     let cy = (h - 1) as f64 * s.center_y as f64 / 100.0;
+-    let scales: [f64; BAND_COUNT] = std::array::from_fn(|k| band_scale(&s, k));
++    // The kernels work on whole blocks of eight pixels.
++    let stride = region.width.next_multiple_of(8);
++    let bands: [(Axis, Axis); BAND_COUNT] = std::array::from_fn(|k| {
++        let scale = band_scale(&s, k);
++        let more = stride - region.width;
++        (
++            Axis::new(region.x, region.width, more, cx, scale, w),
++            Axis::new(region.y, region.height, 0, cy, scale, h),
++        )
++    });
+     let mut out = vec![[0.0f32; 4]; region.width * region.height];
+     let workers = workers_for(out.len(), DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+     for_each_row_chunk(&mut out, region.width, workers, |first, rows| {
+-        for (dy, row) in rows.chunks_exact_mut(region.width).enumerate() {
+-            let y = region.y + first + dy;
+-            let dy = y as f64 - cy;
+-            for (ox, pixel) in row.iter_mut().enumerate() {
+-                let x = region.x + ox;
+-                let src = y * w + x;
+-                let dx = x as f64 - cx;
+-                let mut response_sum = [0.0f64; 3];
+-                for (&scale, &response) in scales.iter().zip(&resp) {
+-                    let value = sampler.sample_band(
+-                        cx + dx / scale,
+-                        cy + dy / scale,
+-                        response,
+-                        linear[src],
+-                    );
+-                    for (sum, weight) in response_sum.iter_mut().zip(response) {
+-                        *sum += value * weight;
+-                    }
++        // Per band the two source rows it needed last (`usize::MAX`: none):
++        // both projections, then both alphas.
++        let mut kept = vec![0.0f64; stride * 4 * BAND_COUNT];
++        let mut sources = [[usize::MAX; 2]; BAND_COUNT];
++        let mut line = vec![0.0f64; w + 1];
++        for (dy, row) in (first..).zip(rows.chunks_exact_mut(region.width)) {
++            let mut places = [0usize; 4 * BAND_COUNT];
++            let mut ts = [0.0f64; BAND_COUNT];
++            for (k, (across, down)) in bands.iter().enumerate() {
++                ts[k] = down.t[dy];
++                let top = down.before[dy] as usize;
++                let need = [top, (top + 1).min(h - 1)];
++                for (i, y) in need.into_iter().enumerate() {
++                    let slot = match sources[k].iter().position(|&kept| kept == y) {
++                        Some(slot) => slot,
++                        None => {
++                            // Replace the row that is not needed any more.
++                            let slot = (sources[k][0] == need[1 - i]) as usize;
++                            sources[k][slot] = y;
++                            let light = &light[y * w * 4..][..w * 4];
++                            let mut fill = |line: &[f64], at: usize| {
++                                let to = &mut kept[(4 * k + at) * stride..][..stride];
++                                fx::resample_row(line, &across.before, &across.t, to);
++                            };
++                            fx::project_row(light, &resp[k], !opaque, &mut line);
++                            fill(&line, slot);
++                            if !opaque {
++                                for (v, &a) in line.iter_mut().zip(&light[w * 3..]) {
++                                    *v = a as f64;
++                                }
++                                line[w] = line[w - 1];
++                                fill(&line, 2 + slot);
++                            }
++                            slot
++                        }
++                    };
++                    places[4 * k + i] = 4 * k + slot;
++                    places[4 * k + 2 + i] = 4 * k + 2 + slot;
+                 }
+-                let [r, g, b] = inv.map(|row| {
+-                    let v = row[0] * response_sum[0]
+-                        + row[1] * response_sum[1]
+-                        + row[2] * response_sum[2];
+-                    linear_to_srgb(v)
+-                });
+-                *pixel = [r, g, b, finite_or_zero(input.pixels[src][3])];
+             }
++            let y = region.y + dy;
++            for (p, src) in row.iter_mut().zip(&input.pixels[y * w + region.x..]) {
++                p[3] = finite_or_zero(src[3]);
++            }
++            let here = if opaque {
++                &[][..]
++            } else {
++                &light[y * w * 4..][..w * 4]
++            };
++            fx::reconstruct_row(
++                (&kept, stride),
++                &places,
++                &ts,
++                resp.as_flattened(),
++                inv.as_flattened(),
++                (here, region.x),
++                MAX_LINEAR,
++                row.as_flattened_mut(),
++            );
+         }
+     });
+     Image::new(region.width, region.height, out)
+ }
+ 
++/// The kernels in blood/effects/16_spectral.
++mod fx {
++    #[link(name = "blood_spectral")]
++    extern "C" {
++        fn fx_light_row(s: *const f32, sn: usize, limit: f32, d: *mut f32, dn: usize) -> i32;
++        fn fx_project_row(
++            s: *const f32,
++            sn: usize,
++            r: *const f64,
++            rn: usize,
++            covered: i32,
++            d: *mut f64,
++            dn: usize,
++        ) -> i32;
++        fn fx_resample_row(
++            s: *const f64,
++            sn: usize,
++            at: *const u32,
++            atn: usize,
++            t: *const f64,
++            tn: usize,
++            d: *mut f64,
++            dn: usize,
++        ) -> i32;
++        fn fx_reconstruct_row(
++            rows: *const f64,
++            rn: usize,
++            stride: usize,
++            places: *const usize,
++            pn: usize,
++            ts: *const f64,
++            tn: usize,
++            resp: *const f64,
++            respn: usize,
++            inv: *const f64,
++            invn: usize,
++            here: *const f32,
++            hn: usize,
++            from: usize,
++            limit: f32,
++            d: *mut f32,
++            dn: usize,
++        ) -> i32;
++    }
++
++    pub fn light_row(s: &[f32], limit: f32, d: &mut [f32]) -> bool {
++        // SAFETY: slices, here and below.
++        unsafe { fx_light_row(s.as_ptr(), s.len(), limit, d.as_mut_ptr(), d.len()) != 0 }
++    }
++
++    pub fn project_row(s: &[f32], r: &[f64; 3], covered: bool, d: &mut [f64]) {
++        unsafe {
++            fx_project_row(
++                s.as_ptr(),
++                s.len(),
++                r.as_ptr(),
++                r.len(),
++                covered as i32,
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++
++    pub fn resample_row(s: &[f64], at: &[u32], t: &[f64], d: &mut [f64]) {
++        unsafe {
++            fx_resample_row(
++                s.as_ptr(),
++                s.len(),
++                at.as_ptr(),
++                at.len(),
++                t.as_ptr(),
++                t.len(),
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn reconstruct_row(
++        (rows, stride): (&[f64], usize),
++        places: &[usize],
++        ts: &[f64],
++        resp: &[f64],
++        inv: &[f64],
++        (here, from): (&[f32], usize),
++        limit: f32,
++        d: &mut [f32],
++    ) {
++        unsafe {
++            fx_reconstruct_row(
++                rows.as_ptr(),
++                rows.len(),
++                stride,
++                places.as_ptr(),
++                places.len(),
++                ts.as_ptr(),
++                ts.len(),
++                resp.as_ptr(),
++                resp.len(),
++                inv.as_ptr(),
++                inv.len(),
++                here.as_ptr(),
++                here.len(),
++                from,
++                limit,
++                d.as_mut_ptr(),
++                d.len(),
++            )
++        };
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

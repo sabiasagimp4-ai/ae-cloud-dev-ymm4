@@ -1,0 +1,4 @@
+Package {
+    name: "fieldline"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

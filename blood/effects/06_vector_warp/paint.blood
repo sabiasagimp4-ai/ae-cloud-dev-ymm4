@@ -1,0 +1,190 @@
+namespace vector_warp
+
+// Colours: sums per bin and per region, evenly changing fills, strokes.
+
+/// Whether every opaque pixel's clamped colour is a whole multiple of
+/// `1 / scale` (a power of two below 2^22): 1 or 0.
+@export("fx_row_is_multiple") pub fn row_is_multiple(p: [f32], s: u64, w: u64, scale: f32) -> i32 {
+    let a = p[3 * s + PAD..3 * s + PAD + w]
+    let x: u64 = 0
+    while x + 8 <= w {
+        let odd = s8(0.0) > s8(0.0)
+        for c in 0..3 {
+            let v = std.simd.f32x8.load_slice(p, c * s + PAD + x)
+            v = std.simd.f32x8.select(v > s8(0.0), v, s8(0.0))
+            v = std.simd.f32x8.select(v < s8(1.0), v, s8(1.0)) * s8(scale)
+            // Beside 2^23 only whole numbers stay as they are.
+            odd = odd | ((v + s8(TWO23)) - s8(TWO23) != v)
+        }
+        if (odd & (std.simd.f32x8.load_slice(a, x) >= s8(0.5))).any() { return 0 }
+        x += 8
+    }
+    while x < w {
+        if a[x] >= 0.5 {
+            for c in 0..3 {
+                let v = p[c * s + PAD + x]
+                let k = (if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }) * scale
+                if (k + TWO23) - TWO23 != k { return 0 }
+            }
+        }
+        x += 1
+    }
+    1
+}
+
+@inline(always) fn wide4(p: [f32], i: u64, last: f64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([p[i].to_f64(), p[i + 1].to_f64(), p[i + 2].to_f64(), last])
+}
+
+/// Adds every pixel with `bins[i] != 0` to its bin's sums (R, G, B and the
+/// count). `slot[bin]` is 1 + the place of the bin in `sums`; a new bin takes
+/// the next place and goes to `keys`. Returns how many places are taken.
+@export("fx_tally_row") @overflow(wrap) pub fn tally_row(
+    px: [f32], bins: [u32], mut slot: [u32], mut keys: [u32], mut sums: [f64], taken: u64,
+) -> u64 {
+    let n = taken
+    let p = px[0..4 * bins.len()]
+    for x in 0..bins.len() {
+        let b = bins[x]
+        if b == 0 { continue }
+        let i = slot[b.to_u64()].to_u64()
+        if i == 0 {
+            keys[n] = b
+            for c in 0..4 { sums[4 * n + c] = 0.0 }
+            n += 1
+            slot[b.to_u64()] = n.to_u32()
+            i = n
+        }
+        let at = 4 * (i - 1)
+        (std.simd.f64x4.load_slice(sums, at) + wide4(p, 4 * x, 1.0)).store_slice(mut sums, at)
+    }
+    n
+}
+
+/// Adds the pixels with `label` to `acc` in order: R, G, B and the column (`x`
+/// is that of the first pixel). Returns how many there are.
+@export("fx_sum_run") @overflow(wrap) pub fn sum_run(px: [f32], labels: [u16], label: u32, x: f64, mut acc: [f64]) -> u64 {
+    let p = px[0..4 * labels.len()]
+    let sum = at4(acc, 0)
+    let at = x
+    let n: u64 = 0
+    for i in 0..labels.len() {
+        if labels[i].to_u32() == label {
+            sum = sum + wide4(p, 4 * i, at)
+            n += 1
+        }
+        at = at + 1.0
+    }
+    sum.store_slice(mut acc, 0)
+    n
+}
+
+/// Adds the pixels with `label` to the sums of a plane fit, in order. With `v` =
+/// the colour (in 0..1) and `dx`, the first three fours of `acc` get `v`,
+/// `v * dx` and `v * dy`, the last one the squares of the colour and `dy`.
+@export("fx_plane_run") @overflow(wrap) pub fn plane_run(
+    px: [f32], labels: [u16], label: u32, x: f64, cx: f64, dy: f64, mut acc: [f64],
+) -> i32 {
+    let p = px[0..4 * labels.len()]
+    let a0 = at4(acc, 0)
+    let a1 = at4(acc, 4)
+    let a2 = at4(acc, 8)
+    let a3 = at4(acc, 12)
+    let at = x
+    for i in 0..labels.len() {
+        if labels[i].to_u32() == label {
+            let dx = at - cx
+            let vx = wide4(p, 4 * i, dx)
+            let vy = wide4(p, 4 * i, dy)
+            a0 = a0 + vx
+            a1 = a1 + vx * d4(dx)
+            a2 = a2 + vx * d4(dy)
+            a3 = a3 + vy * vy
+        }
+        at = at + 1.0
+    }
+    a0.store_slice(mut acc, 0)
+    a1.store_slice(mut acc, 4)
+    a2.store_slice(mut acc, 8)
+    a3.store_slice(mut acc, 12)
+    0
+}
+
+@inline(always) fn clamp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(v < s8(0.0), s8(0.0), std.simd.f32x8.select(v > s8(1.0), s8(1.0), v))
+}
+@inline(always) fn clamp1(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// Eight places `centre + (col + row) - at` as f32.
+@inline(always) fn place8(col: [f64], i: u64, row: f64, centre: f64, at: f64) -> simd<f32, 8> {
+    let a = (d4(centre) + (at4(col, i) + d4(row)) - d4(at)).to_array()
+    let b = (d4(centre) + (at4(col, i + 4) + d4(row)) - d4(at)).to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(), b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+/// The colour of a plane, within 0..1, at the pixels whose place in the way
+/// back to the picture is `centre + (col + row)`. `at` = row x, y, centre x, y,
+/// plane x, y; `plane` = the colour there (4), its slopes along x (3) and y (3).
+@export("fx_shade_run") @overflow(wrap) pub fn shade_run(cx: [f64], cy: [f64], at: [f64], plane: [f32], mut out: [f32]) -> i32 {
+    let n = cx.len()
+    let k = plane[0..10]
+    let x: u64 = 0
+    while x + 8 <= n {
+        let dx = place8(cx, x, at[0], at[2], at[4])
+        let dy = place8(cy, x, at[1], at[3], at[5])
+        let r = clamp8(s8(k[0]) + s8(k[4]) * dx + s8(k[7]) * dy).to_array()
+        let g = clamp8(s8(k[1]) + s8(k[5]) * dx + s8(k[8]) * dy).to_array()
+        let b = clamp8(s8(k[2]) + s8(k[6]) * dx + s8(k[9]) * dy).to_array()
+        let i: u64 = 0
+        while i < 8 {
+            let two = std.simd.f32x8.from_array([r[i], g[i], b[i], k[3], r[i + 1], g[i + 1], b[i + 1], k[3]])
+            two.store_slice(mut out, 4 * (x + i))
+            i += 2
+        }
+        x += 8
+    }
+    while x < n {
+        let dx = (at[2] + (cx[x] + at[0]) - at[4]).to_f32()
+        let dy = (at[3] + (cy[x] + at[1]) - at[5]).to_f32()
+        for c in 0..3 { out[4 * x + c] = clamp1(k[c] + k[4 + c] * dx + k[7 + c] * dy) }
+        out[4 * x + 3] = k[3]
+        x += 1
+    }
+    0
+}
+
+/// Raises the coverage of pixels, eight per step, to that by the stroke of the
+/// edge `e` = ax, ay, bx, by, which falls from 1 to 0 at the distance `reach`.
+/// (x, y): the centre of the first pixel. Steps that are `full` are left out.
+@export("fx_cover_span") @overflow(wrap) pub fn cover_span(
+    x: f64, y: f64, e: [f64], reach: f64, mut cover: [f32], mut full: [u8],
+) -> i32 {
+    let ax = e[0]
+    let ay = e[1]
+    let dx = e[2] - ax
+    let dy = e[3] - ay
+    let len2 = dx * dx + dy * dy
+    let down = (y - ay) * dy
+    for i in 0..full.len() {
+        if full[i] != 0 { continue }
+        let x0 = x + (8 * i).to_f64()
+        let c: [f32; 8] = [0.0; 8]
+        for h in 0..2 {
+            let o = (4 * h).to_f64()
+            let px = d4(x0) + std.simd.f64x4.from_array([o, o + 1.0, o + 2.0, o + 3.0])
+            let t = d4(0.0)
+            if len2 > 0.0 { t = unit4(((px - d4(ax)) * d4(dx) + d4(down)) / d4(len2)) }
+            let qx = d4(ax) + t * d4(dx) - px
+            let qy = d4(ay) + t * d4(dy) - d4(y)
+            let d = unit4(d4(reach) - (qx * qx + qy * qy).sqrt()).to_array()
+            for j in 0..4 { c[4 * h + j] = d[j].to_f32() }
+        }
+        let new = std.simd.f32x8.from_array(c)
+        let old = std.simd.f32x8.load_slice(cover, 8 * i)
+        let most = std.simd.f32x8.select(new > old, new, old)
+        most.store_slice(mut cover, 8 * i)
+        full[i] = if (most == s8(1.0)).all() { 1 } else { 0 }
+    }
+    0
+}

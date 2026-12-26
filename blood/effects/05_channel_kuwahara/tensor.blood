@@ -1,0 +1,166 @@
+namespace channel_kuwahara
+
+// The structure tensor (Sobel gradients, edge pixels repeated), its means
+// over boxes, and the number of the window along the edge it gives.
+
+/// Rows y0.. of e, f, g from a frame of `planes` planes whose first three
+/// are the colours.
+@overflow(wrap) pub fn tensor_rows(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) {
+    for y in y0..y0 + rows {
+        let up = (if y == 0 { 0 } else { y - 1 }) * planes * w
+        let here = y * planes * w
+        let down = std.num.min(y + 1, h - 1) * planes * w
+        let to = (y - y0) * 3 * w
+        let r0 = frame[up..up + 3 * w]
+        let r1 = frame[here..here + 3 * w]
+        let r2 = frame[down..down + 3 * w]
+        let x: u64 = 0
+        while x < w {
+            let inner = x >= 1 && x + 5 <= w
+            let e = s4(0.0)
+            let f = s4(0.0)
+            let g = s4(0.0)
+            for c in 0..3 {
+                let p: [simd<f64, 4>; 9] = [s4(0.0); 9]
+                if inner {
+                    for d in 0..3 {
+                        p[d] = at4(r0, c * w + x + d - 1)
+                        p[3 + d] = at4(r1, c * w + x + d - 1)
+                        p[6 + d] = at4(r2, c * w + x + d - 1)
+                    }
+                } else {
+                    for d in 0..3 {
+                        let i: [u64; 4] = [0; 4]
+                        for k in 0..4 {
+                            let at = x + k + d
+                            i[k] = c * w + std.num.min(if at == 0 { 0 } else { at - 1 }, w - 1)
+                        }
+                        p[d] = std.simd.f64x4.from_array([r0[i[0]], r0[i[1]], r0[i[2]], r0[i[3]]])
+                        p[3 + d] = std.simd.f64x4.from_array([r1[i[0]], r1[i[1]], r1[i[2]], r1[i[3]]])
+                        p[6 + d] = std.simd.f64x4.from_array([r2[i[0]], r2[i[1]], r2[i[2]], r2[i[3]]])
+                    }
+                }
+                let two = s4(2.0)
+                let gx = ((p[2] + two * p[5] + p[8]) - (p[0] + two * p[3] + p[6])) * s4(0.25)
+                let gy = ((p[6] + two * p[7] + p[8]) - (p[0] + two * p[1] + p[2])) * s4(0.25)
+                e = e + gx * gx
+                f = f + gx * gy
+                g = g + gy * gy
+            }
+            put(e, mut out, to + x, w - x)
+            put(f, mut out, to + w + x, w - x)
+            put(g, mut out, to + 2 * w + x, w - x)
+            x += 4
+        }
+    }
+}
+
+@export("fx_tensor") pub fn fx_tensor(w: u64, h: u64, planes: u64, frame: [f64], y0: u64, rows: u64, mut out: [f64]) -> i32 {
+    tensor_rows(w, h, planes, frame, y0, rows, mut out)
+    0
+}
+
+/// Numbers from 0 on, rounded half up.
+@inline(always) fn round4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let x = v + s4(0.49999999999999994)
+    let t = (x + s4(4503599627370496.0)) - s4(4503599627370496.0)
+    sel(t > x, t - s4(1.0), t)
+}
+
+/// The direction along the edge of tensors, as cosine and sine, and their
+/// anisotropy.
+@inline(always) @overflow(wrap) pub fn orient4(e: simd<f64, 4>, f: simd<f64, 4>, g: simd<f64, 4>) -> [simd<f64, 4>; 3] {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let d = std.simd.f64x4.sqrt((e - g) * (e - g) + s4(4.0) * f * f)
+    let l1 = s4(0.5) * (e + g + d)
+    let l2 = s4(0.5) * (e + g - d)
+    let tx = l1 - e
+    let ty = -f
+    let len = std.simd.f64x4.sqrt(tx * tx + ty * ty)
+    let long = len > zero
+    let across = e > g
+    let c = sel(long, tx / len, sel(across, zero, one))
+    let s = sel(long, ty / len, sel(across, one, zero))
+    let sum = l1 + l2
+    let a = max4(min4((l1 - l2) / sum, one), zero)
+    a = sel(sum > zero, a, zero)
+    [c, s, a]
+}
+
+/// The window's number for tensors: `OrientedKernels` has 8 levels of
+/// anisotropy for 32 directions of half a turn.
+@inline(always) @overflow(wrap) fn bins4(e: simd<f64, 4>, f: simd<f64, 4>, g: simd<f64, 4>) -> [u16; 4] {
+    let zero = s4(0.0)
+    let one = s4(1.0)
+    let o = orient4(e, f, g)
+    let c = o[0]
+    let s = o[1]
+    let a = o[2]
+    // The angle in the upper half plane, a polynomial for atan.
+    let flat = sel(s == zero, sel(c < zero, one, zero), zero)
+    let turned = sel(s < zero, one, flat) > zero
+    c = sel(turned, -c, c)
+    s = sel(turned, -s, s)
+    let behind = c < zero
+    let ac = sel(behind, -c, c)
+    let steep = s > ac
+    let num = sel(steep, ac, s)
+    let den = sel(steep, s, ac)
+    let t = num / den
+    let t2 = t * t
+    let v = t * (s4(0.9998660) + t2 * (s4(-0.3302995) + t2 * (s4(0.1801410) + t2 * (s4(-0.0851330) + t2 * s4(0.0208351)))))
+    v = sel(steep, s4(1.5707963267948966) - v, v)
+    v = sel(behind, s4(3.141592653589793) - v, v)
+    let turn = min4(max4(v / s4(3.141592653589793), zero), one)
+    turn = sel(den > zero, turn, zero)
+    let ds = round4(turn * s4(32.0)).to_array()
+    let ls = round4(a * s4(7.0)).to_array()
+    let o: [u16; 4] = [0; 4]
+    for i in 0..4 { o[i] = ((ds[i].to_i32().to_u32() & 31) * 8 + ls[i].to_i32().to_u32()).to_u16() }
+    o
+}
+
+/// Columns x0..x0 + n of all rows: the means of a frame of `planes` planes over
+/// the box of `r` pixels around every pixel. If `bins` is not empty it
+/// receives the windows' numbers for tensors, else `out` the means (n rounded up to 4
+/// values a plane).
+@overflow(wrap) pub fn smooth_strip(w: u64, h: u64, planes: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) {
+    let p = Picture { w: w, h: h, values: planes, squared: planes, opaque: true }
+    let s = strip_of(w, x0, n, r, 2 * r + 2)
+    let lanes = (n + 3) & ~3
+    let len = ((planes + 3) & ~3) * s.stride
+    std.slice.fill(mut table[0..len], 0.0)
+    std.slice.fill(mut row, 0.0)
+    for i in 0..lanes {
+        let x = x0 + i
+        across[i] = (std.num.min(x + r + 1, w) - std.num.min(if x < r { 0 } else { x - r }, w)).to_f64()
+    }
+    let zero: [f64; 3] = [0.0; 3]
+    let built: u64 = 0
+    for y in 0..h {
+        let top = if y < r { 0 } else { y - r }
+        let end = std.num.min(y + r + 1, h)
+        while built < end {
+            let from = (built * strips + number) * planes
+            if sums.len == 0 { grow(p, frame, s, built, zero[0..planes], mut row, mut table) } else { grow(p, frame, s, built, sums[from..from + planes], mut row, mut table) }
+            built += 1
+        }
+        let to = if bins.len == 0 { y * planes * lanes } else { 0 }
+        for c in 0..planes {
+            means(table, (top % s.ring) * len + c * s.stride, (end % s.ring) * len + c * s.stride, 0, 2 * r + 1, across, (end - top).to_f64(), mut out, to + c * lanes, lanes)
+        }
+        if bins.len == 0 { continue }
+        let i: u64 = 0
+        while i < n {
+            let b = bins4(at4(out, i), at4(out, lanes + i), at4(out, 2 * lanes + i))
+            for k in 0..std.num.min(n - i, 4) { bins[y * n + i + k] = b[k] }
+            i += 4
+        }
+    }
+}
+
+@export("fx_smooth") pub fn fx_smooth(w: u64, h: u64, planes: u64, frame: [f64], x0: u64, n: u64, r: u64, sums: [f64], strips: u64, number: u64, mut table: [f64], mut row: [f64], mut across: [f64], mut out: [f64], mut bins: [u16]) -> i32 {
+    smooth_strip(w, h, planes, frame, x0, n, r, sums, strips, number, mut table, mut row, mut across, mut out, mut bins)
+    0
+}

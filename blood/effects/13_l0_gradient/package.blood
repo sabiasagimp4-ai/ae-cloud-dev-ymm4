@@ -1,0 +1,4 @@
+Package {
+    name: "l0_gradient"
+    ffi: Ffi { symbols: ["fx_*"] }
+}

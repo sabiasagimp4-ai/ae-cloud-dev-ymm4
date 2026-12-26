@@ -1,0 +1,215 @@
+namespace hexpixel
+
+// The mosaic as a choice between whole rows. A hexagon pixel belongs to one of
+// two rectangular lattices; everything a lattice says about a pixel depends on
+// x alone or on y alone. So per row there are two "palettes" (the source pixel
+// of the candidate of each lattice, for every column) and the per-pixel work
+// is one comparison. Triangles need their column too, N-gons test their stamps
+// only where the pixel is outside the circle every stamp contains.
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+/// floor of values far below 2^51: the rounded integer, corrected.
+@inline(always) fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let magic = s4(6755399441055744.0)
+    let r = (v + magic) - magic
+    std.simd.f64x4.select(r > v, r - s4(1.0), r)
+}
+
+@inline(always) fn pixel(src: [u8], at: u64) -> u32 {
+    let p = src[at..at + 4]
+    p[0].to_u32() | (p[1].to_u32() << 8) | (p[2].to_u32() << 16) | (p[3].to_u32() << 24)
+}
+
+/// The source pixels `cols` of one row; a transparent one has no colour.
+@export("fx_hex_palette") pub fn palette(row: [u8], cols: [u32], mut out: [u32]) -> i32 {
+    for x in 0..out.len() {
+        let p = pixel(row, cols[x].to_u64() * 4)
+        out[x] = if p >> 24 == 0 { 0 } else { p }
+    }
+    0
+}
+
+/// Which of the two lattice centres is nearer: `near_a + ya < near_b + yb`.
+@export("fx_hex_row") pub fn hex_row(
+    near_a: [f64], near_b: [f64], ya: f64, yb: f64, pal_a: [u32], pal_b: [u32], mut out: [u32]) -> i32 {
+    let n = out.len()
+    let x: u64 = 0
+    while x + 4 <= n {
+        let a = std.simd.f64x4.load_slice(near_a, x) + s4(ya)
+        let b = std.simd.f64x4.load_slice(near_b, x) + s4(yb)
+        let v = std.simd.u32x4.select(a < b, std.simd.u32x4.load_slice(pal_a, x), std.simd.u32x4.load_slice(pal_b, x))
+        v.store_slice(mut out, x)
+        x += 4
+    }
+    while x < n {
+        out[x] = if near_a[x] + ya < near_b[x] + yb { pal_a[x] } else { pal_b[x] }
+        x += 1
+    }
+    0
+}
+
+/// The result blended with the original in premultiplied space, for opaque
+/// pixels: `own + (cell - own) * amount` per channel.
+@export("fx_hex_mix") pub fn mix(own: [u8], cells: [u32], amount: f64, mut dst: [u8]) -> i32 {
+    let n = cells.len()
+    let t = s4(amount)
+    for x in 0..n {
+        let c = cells[x]
+        let p = std.simd.f64x4.from_array([
+            UNIT[(c & 255).to_u64()], UNIT[(c >> 8 & 255).to_u64()], UNIT[(c >> 16 & 255).to_u64()], 1.0])
+        let q = own[4 * x..4 * x + 4]
+        let o = std.simd.f64x4.from_array([UNIT[q[0].to_u64()], UNIT[q[1].to_u64()], UNIT[q[2].to_u64()], 1.0])
+        let v = (o + (p - o) * t).to_array()
+        let f = std.simd.f32x4.from_array([v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()])
+        let k = f * std.simd.f32x4.splat(255.0) + std.simd.f32x4.splat(0.5)
+        // Truncation: beside 2^23 the low mantissa byte is the rounded integer.
+        let magic = std.simd.f32x4.splat(8388608.0)
+        let m = k + magic
+        let tmp: [u8; 16] = [0; 16]
+        std.simd.f32x4.select(m - magic > k, m - std.simd.f32x4.splat(1.0), m).store(mut tmp, 0)
+        dst[4 * x] = tmp[0]
+        dst[4 * x + 1] = tmp[4]
+        dst[4 * x + 2] = tmp[8]
+        dst[4 * x + 3] = tmp[12]
+    }
+    0
+}
+
+fn unit() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256 { t[i] = (i.to_f32() / 255.0).to_f64() }
+    t
+}
+
+const UNIT: [f64; 256] = unit()
+
+@inline(always) fn at(v: f64, n: u64) -> u64 {
+    let i = v.to_i64()
+    if i < 0 { 0 } else { std.num.min(i.to_u64(), n - 1) }
+}
+
+/// Triangles. `px`: x / size per column; `v`, `h`, `size`, `half` (= the
+/// column shift of the two centroids) and `rows` (their source rows) belong to
+/// the output row.
+@export("fx_tri_row") pub fn tri_row(
+    src: [u8], stride: u64, px: [f64], v: f64, h: f64, size: f64, half: [f64], rows: [u32], mut out: [u32]) -> i32 {
+    let n = out.len()
+    let up = src[rows[0].to_u64() * stride..rows[0].to_u64() * stride + 4 * n]
+    let down = src[rows[1].to_u64() * stride..rows[1].to_u64() * stride + 4 * n]
+    let third = s4(1.0 / 3.0)
+    let x: u64 = 0
+    while x < n {
+        let four: [f64; 4] = [0.0; 4]
+        let m = std.num.min(4, n - x)
+        if m == 4 {
+            four = std.simd.f64x4.load_slice(px, x).to_array()
+        } else {
+            for k in 0..m { four[k] = px[x + k] }
+        }
+        let u = std.simd.f64x4.from_array(four) - s4(v * 0.5)
+        let i = floor4(u)
+        let is_up = (u - i) + s4(h) < s4(1.0)
+        let uc = i + std.simd.f64x4.select(is_up, third, s4(2.0 / 3.0))
+        let cx = floor4(uc * s4(size) + std.simd.f64x4.select(is_up, s4(half[0]), s4(half[1]))).to_array()
+        let bits = is_up.bitmask()
+        for k in 0..m {
+            let col = at(cx[k], n) * 4
+            let p = if (bits >> k.to_u32()) & 1 == 1 { pixel(up, col) } else { pixel(down, col) }
+            out[x + k] = if p >> 24 == 0 { 0 } else { p }
+        }
+        x += 4
+    }
+    0
+}
+
+/// Everything about the N-gon grid that a pixel needs.
+@inline(always) fn inside(
+    dx: simd<f64, 4>, dy: simd<f64, 4>, nx: [f64], ny: [f64], r: f64, rcirc2: f64) -> simd<bool, 4> {
+    let q = dx * dx + dy * dy
+    let near = q <= s4(r * r)
+    let far = q > s4(rcirc2)
+    if (near | far).all() { return near & !far }
+    let m = s4(-1.0e30)
+    for k in 0..nx.len() {
+        let d = dx * s4(nx[k]) + dy * s4(ny[k])
+        m = std.simd.f64x4.select(d > m, d, m)
+    }
+    (near | (m <= s4(r))) & !far
+}
+
+/// N-gon stamps: `hex_row` first, then the pixels outside the inner circle of
+/// their own stamp look at the stamps around and at the corners. `ca`/`cb`:
+/// the lattice column of both candidates; `da`/`db` the distance to them in x.
+@export("fx_ngon_row") pub fn ngon_row(
+    src: [u8], stride: u64, height: u64, py: f64,
+    near_a: [f64], near_b: [f64], ya: f64, yb: f64, pal_a: [u32], pal_b: [u32],
+    ca: [f64], cb: [f64], da2: [f64], db2: [f64], ra: f64, rb: f64, ea: f64, eb: f64,
+    ux: f64, uy: f64, nx: [f64], ny: [f64], r: f64, rcirc2: f64, mut out: [u32]) -> i32 {
+    let n = out.len()
+    let nix: [f64; 6] = [2.0, -2.0, 1.0, -1.0, 1.0, -1.0]
+    let niy: [f64; 6] = [0.0, 0.0, 3.0, 3.0, -3.0, -3.0]
+    let kix: [f64; 6] = [1.0, 0.0, -1.0, -1.0, 0.0, 1.0]
+    let kiy: [f64; 6] = [1.0, 2.0, 1.0, -1.0, -2.0, -1.0]
+    let x: u64 = 0
+    while x < n {
+        // The last step overlaps the one before; narrower frames stay with the caller.
+        if x + 4 > n { x = n - 4 }
+        let a = std.simd.f64x4.load_slice(near_a, x) + s4(ya)
+        let b = std.simd.f64x4.load_slice(near_b, x) + s4(yb)
+        let is_a = a < b
+        let q = std.simd.f64x4.select(
+            is_a, std.simd.f64x4.load_slice(da2, x) + s4(ea), std.simd.f64x4.load_slice(db2, x) + s4(eb))
+        std.simd.u32x4.select(is_a, std.simd.u32x4.load_slice(pal_a, x), std.simd.u32x4.load_slice(pal_b, x))
+            .store_slice(mut out, x)
+        if !(q <= s4(r * r)).all() {
+            let ci = std.simd.f64x4.select(is_a, std.simd.f64x4.load_slice(ca, x), std.simd.f64x4.load_slice(cb, x))
+            let cj = std.simd.f64x4.select(is_a, s4(ra), s4(rb))
+            let fx = x.to_f64() + 0.5
+            let px = std.simd.f64x4.from_array([fx, fx + 1.0, fx + 2.0, fx + 3.0])
+            let hx = ci * s4(ux)
+            let hy = cj * s4(uy)
+            let done = inside(px - hx, s4(py) - hy, nx, ny, r, rcirc2)
+            let own = done
+            let i = ci
+            let j = cj
+            let k: u64 = 0
+            while k < 6 && !done.all() {
+                let ni = ci + s4(nix[k])
+                let nj = cj + s4(niy[k])
+                let hit = inside(px - ni * s4(ux), s4(py) - nj * s4(uy), nx, ny, r, rcirc2) & !done
+                i = std.simd.f64x4.select(hit, ni, i)
+                j = std.simd.f64x4.select(hit, nj, j)
+                done = done | hit
+                k += 1
+            }
+            if !done.all() {
+                let best = s4(1.0e30)
+                let bi = ci
+                let bj = cj
+                for k in 0..6 {
+                    let dx = px - (hx + s4(kix[k] * ux))
+                    let dy = s4(py) - (hy + s4(kiy[k] * uy))
+                    let d = dx * dx + dy * dy
+                    let less = d < best
+                    best = std.simd.f64x4.select(less, d, best)
+                    bi = std.simd.f64x4.select(less, ci + s4(kix[k]), bi)
+                    bj = std.simd.f64x4.select(less, cj + s4(kiy[k]), bj)
+                }
+                i = std.simd.f64x4.select(done, i, bi)
+                j = std.simd.f64x4.select(done, j, bj)
+            }
+            let sx = floor4(i * s4(ux)).to_array()
+            let sy = floor4(j * s4(uy)).to_array()
+            let bits = own.bitmask()
+            for k in 0..4 {
+                if (bits >> k.to_u32()) & 1 == 0 {
+                    let p = pixel(src, at(sy[k], height) * stride + at(sx[k], n) * 4)
+                    out[x + k] = if p >> 24 == 0 { 0 } else { p }
+                }
+            }
+        }
+        x += 4
+    }
+    0
+}

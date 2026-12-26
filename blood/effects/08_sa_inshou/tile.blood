@@ -1,0 +1,508 @@
+namespace sa_inshou
+
+// Paints a tile's brush strokes, eight pixels at a time.
+//
+// Strokes pile up some twenty deep and nearly all of that is hidden. The
+// blend is `o += k (v - o)`: with k = 1 and `v / 2 <= o <= 2 v` the
+// subtraction is exact, so the result is v whatever o was. A first pass goes
+// from the top and finds for every pixel the last stroke for which that is
+// certain: the paints between it and the next one with k = 1 bound `o`. It
+// notes the groups in which each stroke still has something to paint, so the
+// second pass, from the bottom, only visits those. Distances are in single
+// precision in the first pass; only pixels at an edge need the exact ones.
+
+// (f64) stroke: cx cy dirx diry half radius bx0 by0 bx1 by1 tex -
+const ST: u64 = 12
+// (f32) colours: paint[4] sampled[4]
+const CO: u64 = 8
+/// Lattice points of a noise kept in a table, as (value, next - value).
+const LAT: u64 = 64
+/// Largest tile, and groups of eight pixels in it.
+const SIDE: u64 = 128
+const GROUPS: u64 = 2048
+
+const WOBBLE: f64 = 0.15
+const BOUND_LO: f64 = 0.06
+const BOUND_HI: f64 = 0.14
+// `d2 < LO2` and `d2 >= HI2` in f32 say the same as the f64 comparisons
+// `d2 < 0.0035` and `d2 > 0.0197` of the reference.
+const LO2: f32 = 0.0035
+const HI2: f32 = 0.0197
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline @overflow(wrap) fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@inline @overflow(wrap) fn unit(h: u64, n: i64) -> f64 {
+    (mix64(h ^ (n.to_u64() * 0xd1b54a32d192ed03)) >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// A noise along one axis: `n` of its points from `k0` on, as pairs.
+struct Lattice { h: u64, k0: f64, n: u64 }
+
+/// Fills `v` with the points for `lo..=hi`.
+@inline @overflow(wrap) fn lattice(seed: u64, channel: u64, lo: f64, hi: f64, mut v: [f64]) -> Lattice {
+    let h = seed ^ (channel * 0x9e3779b97f4a7c15)
+    // One point more on each side: rounding may step over the range's ends.
+    let k0 = lo.floor().to_i64() - 1
+    let n = std.num.min((hi.floor().to_i64() + 3 - k0).to_u64(), LAT)
+    let a = unit(h, k0)
+    for i in 0..n {
+        let b = unit(h, k0 + i.to_i64() + 1)
+        v[2 * i] = a
+        v[2 * i + 1] = b - a
+        a = b
+    }
+    Lattice { h: h, k0: k0.to_f64(), n: n }
+}
+
+@inline(always) @overflow(wrap) fn Lattice.at(l: Lattice, v: [f64], x: simd<f64, 4>) -> simd<f64, 4> {
+    let m = d4(6755399441055744.0)
+    let r = (x + m) - m
+    let i = std.simd.f64x4.select(r > x, r - d4(1.0), r)
+    let f = x - i
+    let at = (i - d4(l.k0)).to_array()
+    let a: [f64; 4] = [0.0; 4]
+    let d: [f64; 4] = [0.0; 4]
+    for k in 0..4 {
+        let j = at[k].to_i64().to_u64()
+        if j < l.n {
+            a[k] = v[2 * j]
+            d[k] = v[2 * j + 1]
+        } else {
+            let i = (at[k] + l.k0).to_i64()
+            a[k] = unit(l.h, i)
+            d[k] = unit(l.h, i + 1) - a[k]
+        }
+    }
+    let s = f * f * (d4(3.0) - d4(2.0) * f)
+    std.simd.f64x4.from_array(a) + s * std.simd.f64x4.from_array(d)
+}
+
+@inline(always) fn narrow(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+/// 1 - smoothstep of the distance whose square is `d2`: how much of the
+/// stroke is left there.
+@inline(always) fn bound(d2: simd<f32, 8>) -> simd<f32, 8> {
+    let d = d2.sqrt().to_array()
+    let lo = std.simd.f64x4.from_array([d[0].to_f64(), d[1].to_f64(), d[2].to_f64(), d[3].to_f64()])
+    let hi = std.simd.f64x4.from_array([d[4].to_f64(), d[5].to_f64(), d[6].to_f64(), d[7].to_f64()])
+    let s = f8(1.0) - narrow(smooth(lo), smooth(hi))
+    std.simd.f32x8.select(d2 < f8(LO2), f8(1.0), s)
+}
+
+@inline(always) fn smooth(v: simd<f64, 4>) -> simd<f64, 4> {
+    let q = (v - d4(BOUND_LO)) / d4(BOUND_HI - BOUND_LO)
+    // NaN fails both comparisons of the first select: 0, as the reference says.
+    let p = std.simd.f64x4.select(q > d4(0.0), q, d4(0.0))
+    let t = std.simd.f64x4.select(p < d4(1.0), p, d4(1.0))
+    t * t * (d4(3.0) - d4(2.0) * t)
+}
+
+@inline(always) fn dist2(q: [f32], at: u64, n: u64, s: [simd<f32, 8>; 4]) -> simd<f32, 8> {
+    let a = std.simd.f32x8.load_slice(q, at) - s[0]
+    let b = std.simd.f32x8.load_slice(q, at + n) - s[1]
+    let c = std.simd.f32x8.load_slice(q, at + 2 * n) - s[2]
+    let d = std.simd.f32x8.load_slice(q, at + 3 * n) - s[3]
+    a * a + b * b + c * c + d * d
+}
+
+/// 16 steps an octave: the upper bits of a float, `zero` steps down. Nothing
+/// below 0 can be compared.
+@inline(always) @overflow(wrap) fn code(v: f32, zero: i64) -> i64 {
+    if v >= 0.0 { (v.to_bits() >> 19).to_i64() - zero } else { -1000 }
+}
+
+@inline(always) fn byte(v: i64) -> u32 { std.num.max(std.num.min(v, 255), 0).to_u32() }
+
+/// The codes of a stroke's paint (least, most), and those between which a
+/// canvas is replaced exactly by it where k = 1; a byte per channel.
+@inline(always) @overflow(wrap) fn codes(paint: [f32], tex: f64, zero: i64) -> [u32; 4] {
+    if zero < -10000 { return [0, 0xffffffff, 0xffffffff, 0] }
+    let e = (tex * 0.175 + 1.0e-6).to_f32()
+    let r: [u32; 4] = [0; 4]
+    for c in 0..4 {
+        let v = paint[c]
+        let a = code(if c < 3 { v * (1.0 - e) } else { v }, zero)
+        let b = code(if c < 3 { v * (1.0 + e) } else { v }, zero)
+        let at = 8 * c.to_u32()
+        r[0] = r[0] | (byte(a) << at)
+        r[1] = r[1] | (byte(b) << at)
+        // 16 steps are a factor of 2; two less for rounding.
+        r[2] = r[2] | (if v == 0.0 { 0 } else { byte(std.num.max(b - 14, 1)) } << at)
+        r[3] = r[3] | (if v == 0.0 { 254 } else { byte(std.num.min(a + 14, 254)) } << at)
+    }
+    r
+}
+
+/// Lanes whose four codes `lo..=hi` are inside the range at `at`.
+@inline(always) @overflow(wrap) fn within(lo: simd<u8, 32>, hi: simd<u8, 32>, ranges: [u8], at: u64, n: u64) -> simd<bool, 8> {
+    let ok = !(lo < std.simd.u8x32.load(ranges, 4 * at)) & !(hi > std.simd.u8x32.load(ranges, 4 * (at + n)))
+    let four = std.simd.u32x8.from_array([0xf, 0xf0, 0xf00, 0xf000, 0xf0000, 0xf00000, 0xf000000, 0xf0000000])
+    (u8s(ok.bitmask()) & four) == four
+}
+
+@inline(always) fn lanes(bits: u32) -> simd<bool, 8> {
+    let each = std.simd.u32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
+    (u8s(bits) & each) == each
+}
+
+/// `strokes`, `colours`, `grains`: all strokes; `ids`: this tile's, in
+/// stacking order. `q` (the picture) and `o` (the canvas) are four planes of
+/// `stride x rows` with the tile at their top left. `geom`: layer position of
+/// the tile, its width and height, stride, full-resolution pixels per pixel
+/// (x, y), anti-aliasing width. The rest is working space: `first` and `next`
+/// (a number per pixel), `ranges` (eight bytes per pixel), `pieces` (a number
+/// per group of a stroke), `spans` (two per stroke).
+@export("fx_paint_tile") @overflow(wrap) pub fn paint_tile(
+    strokes: [f64], colours: [f32], grains: [u64], ids: [u32], q: [f32], geom: [f64],
+    mut o: [f32], mut first: [u32], mut next: [u32], mut ranges: [u8], mut pieces: [u32], mut spans: [u32]
+) -> i32 {
+    let (ox, oy) = (geom[0], geom[1])
+    let (wt, ht) = (geom[2].to_u64(), geom[3].to_u64())
+    let stride = geom[4].to_u64()
+    let (inv_x, inv_y, aa) = (geom[5], geom[6], geom[7])
+    let (sx, sy) = (1.0 / inv_x, 1.0 / inv_y)
+    let n = stride * ht
+    let step8 = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let none = u8s(0)
+    let all = u8s(0xffffffff)
+
+    // The largest number there is gets the code 200.
+    let top8 = f8(1.0e-20)
+    for at in 0..n / 2 { top8 = std.simd.f32x8.max(std.simd.f32x8.load_slice(q, 8 * at).abs(), top8) }
+    let top = top8.reduce_max()
+    for id in ids {
+        for c in 0..4 { top = std.num.max(top, colours[CO * id.to_u64() + c].abs()) }
+    }
+    top = top * 2.0
+    let zero: i64 = if top < 1.0e30 { (top.to_bits() >> 19).to_i64() - 200 } else { -100000 }
+
+    for y in 0..ht {
+        for g in 0..stride / 8 {
+            let at = y * stride + 8 * g
+            none.store_slice(mut next, at)
+            all.store(mut ranges, 4 * at)
+            none.store(mut ranges, 4 * (at + n))
+            none.store_slice(mut first, at)
+        }
+        // Beyond the edge nothing is wanted.
+        for x in wt..stride { first[y * stride + x] = 0xffffffff }
+    }
+
+    // Finished groups, a bit per row of a block.
+    let done: [u32; 256] = [0; 256]
+    for b in 0..16 {
+        for y in 0..8 {
+            if 8 * b + y >= ht { for g in 0..16 { done[16 * b + g] = done[16 * b + g] | (1u32 << y.to_u32()) } }
+        }
+    }
+    let lo_x: [f32; 136] = [0.0; 136]
+    let hi_x: [f32; 136] = [0.0; 136]
+    let ax: [f32; 128] = [0.0; 128]
+    let ay: [f32; 128] = [0.0; 128]
+    let (np, ns): (u64, u64) = (0, 0)
+
+    let k = ids.len()
+    while k > 0 {
+        let rank = k.to_u32()
+        k -= 1
+        let i = ids[k].to_u64()
+        let s = strokes[(ST * i)..(ST * i + ST)]
+        let (x0, x1) = (std.num.max(s[6] - ox, 0.0).to_u64(), std.num.min(s[8] - ox, (wt - 1).to_f64()).to_u64())
+        let (y0, y1) = (std.num.max(s[7] - oy, 0.0).to_u64(), std.num.min(s[9] - oy, (ht - 1).to_f64()).to_u64())
+        let (g0, g1) = (x0 / 8, x1 / 8)
+        let open = false
+        for b in y0 / 8..=y1 / 8 {
+            for g in g0..=g1 { open = open || done[16 * b + g] != 255 }
+        }
+        if !open { continue }
+        let (half, radius, tex) = (s[4], s[5], s[10])
+        let (d0, d1) = (s[2], s[3])
+        // More than the error of the distances.
+        let rough = 1.0e-3 * aa + 1.0e-5 * (half + radius)
+        // The radius is r0 - r1 along, +- the wobble.
+        let r0 = radius * (1.0 - tex * 0.125)
+        let r1 = radius * (tex * 0.125) / (half + radius)
+        let (thin, wide) = (1.0 - tex * WOBBLE, 1.0 + tex * WOBBLE)
+        let margin = 0.5 * aa + rough
+        let (in0, in1) = (r0 * thin - margin, -r1 * thin)
+        let (out0, out1) = (r0 * wide + margin, -r1 * wide)
+        let (bx, by) = ((ox + 0.5) * inv_x - s[0], (oy + 0.5) * inv_y - s[1])
+        let e = half * d1.abs() + reach(radius, half, tex, aa)
+        y0 = std.num.max(y0, ((-e - by) * sy).to_u64())
+        y1 = std.num.min(y1, std.num.max((e - by) * sy, 0.0).to_u64())
+        if y0 > y1 { continue }
+
+        // The four sides as a x + b y <= c, solved for the column.
+        let a = std.simd.f64x4.from_array([-d1 - out1 * d0, d1 - out1 * d0, d0, -d0])
+        let b = std.simd.f64x4.from_array([d0 - out1 * d1, -d0 - out1 * d1, d1, -d1])
+        let end = half + out0
+        let c = std.simd.f64x4.from_array([out0, out0, end, end]) / std.simd.f64x4.from_array([1.0, 1.0, 1.0 - out1, 1.0 + out1])
+        let per = d4(sx) / a
+        let slopes = (d4(0.0) - b * per).to_array()
+        let starts = (c * per - d4(bx * sx)).to_array()
+        let sides = a.to_array()
+        let rows = y1 - y0 + 1
+        for r in 0..(rows + 7) / 8 {
+            f8((x0).to_f32()).store_slice(mut lo_x, 8 * r)
+            f8((x1).to_f32()).store_slice(mut hi_x, 8 * r)
+        }
+        for m in 0..4 {
+            // A side along the rows hardly limits the columns.
+            if sides[m].abs() <= 1.0e-2 { continue }
+            let slope = f8((slopes[m] * inv_y).to_f32())
+            let start = starts[m] + slopes[m] * (by + y0.to_f64() * inv_y)
+            for r in 0..(rows + 7) / 8 {
+                let v = f8(start.to_f32()) + slope * (f8((8 * r).to_f32()) + step8)
+                if sides[m] > 0.0 {
+                    std.simd.f32x8.min(std.simd.f32x8.load_slice(hi_x, 8 * r), v + f8(0.02)).store_slice(mut hi_x, 8 * r)
+                } else {
+                    std.simd.f32x8.max(std.simd.f32x8.load_slice(lo_x, 8 * r), v - f8(0.02)).store_slice(mut lo_x, 8 * r)
+                }
+            }
+        }
+        let step = step8 * f8(inv_x.to_f32())
+        for g in g0..=g1 {
+            let fx = f8((bx + (8 * g).to_f64() * inv_x).to_f32()) + step
+            (fx * f8(d0.to_f32())).store_slice(mut ax, 8 * g)
+            (fx * f8(d1.to_f32())).store_slice(mut ay, 8 * g)
+        }
+
+        let co = colours[(CO * i)..(CO * i + CO)]
+        let cs = codes(co, tex, zero)
+        let bytes: [u8; 64] = [0; 64]
+        u8s(cs[0]).store(mut bytes, 0)
+        u8s(cs[1]).store(mut bytes, 32)
+        let (paint0, paint1) = (std.simd.u8x32.load(bytes, 0), std.simd.u8x32.load(bytes, 32))
+        let sampled = [f8(co[4]), f8(co[5]), f8(co[6]), f8(co[7])]
+        let half8 = f8(half.to_f32())
+        let (i0, i1) = (f8(in0.to_f32()), f8(in1.to_f32()))
+        let (o0, o1) = (f8(out0.to_f32()), f8(out1.to_f32()))
+        let from = np
+        for y in y0..=y1 {
+            let (lo, hi) = (lo_x[y - y0], hi_x[y - y0])
+            if lo > hi { continue }
+            let fy = by + y.to_f64() * inv_y
+            let across0 = f8((fy * d0).to_f32())
+            let along0 = f8((fy * d1).to_f32())
+            let bit = 1u32 << (y % 8).to_u32()
+            for g in lo.to_u64() / 8..=hi.to_u64() / 8 {
+                let block = 16 * (y / 8) + g
+                if (done[block] & bit) != 0 { continue }
+                let at = y * stride + 8 * g
+                let along = std.simd.f32x8.load_slice(ax, 8 * g) + along0
+                let across = across0 - std.simd.f32x8.load_slice(ay, 8 * g)
+                let da = std.simd.f32x8.max(along.abs() - half8, f8(0.0))
+                let dist = da * da + across * across
+                let outer = std.simd.f32x8.max(o0 + o1 * along, f8(0.0))
+                let was = std.simd.u32x8.load_slice(first, at)
+                let touched = (dist < outer * outer) & (was == none)
+                if !touched.any() { continue }
+                let far = dist2(q, at, n, sampled)
+                touched = touched & !(far >= f8(HI2))
+                if !touched.any() { continue }
+                let inner = std.simd.f32x8.max(i0 + i1 * along, f8(0.0))
+                let inside = dist < inner * inner
+                let same = far < f8(LO2)
+                let full = inside & same & touched
+                // The stroke above hides all of this one's paint if everything
+                // since was close to its paint too.
+                let fits = within(paint0, paint1, ranges, at, n)
+                let hidden = full & fits
+                let lost = touched & !fits
+                let rival = std.simd.u32x8.load_slice(next, at)
+                let now = std.simd.u32x8.select(hidden, rival, was)
+                now.store_slice(mut first, at)
+                if !(now == none).any() { done[block] = done[block] | bit }
+                // This one is the next candidate if it was not.
+                if lost.any() {
+                    let u = std.simd.u32x8.select(full, u8s(rank), none)
+                    std.simd.u32x8.select(lost, u, rival).store_slice(mut next, at)
+                    let least = std.simd.u32x8.select(full, u8s(cs[2]), all)
+                    let most = std.simd.u32x8.select(full, u8s(cs[3]), none)
+                    std.simd.u32x8.select(lost, least, std.simd.u32x8.load(ranges, 4 * at)).store(mut ranges, 4 * at)
+                    std.simd.u32x8.select(lost, most, std.simd.u32x8.load(ranges, 4 * (at + n))).store(mut ranges, 4 * (at + n))
+                }
+                let live = (touched & !hidden).bitmask()
+                let bounded = if (live & (same.bitmask() ^ 255)) != 0 { 1u32 << 27 } else { 0u32 }
+                pieces[np] = (at / 8).to_u32() | (live << 11) | (inside.bitmask() << 19) | bounded
+                np += if live != 0 { 1u64 } else { 0u64 }
+            }
+        }
+        if np > from {
+            spans[2 * ns] = k.to_u32()
+            spans[2 * ns + 1] = from.to_u32()
+            ns += 1
+        }
+    }
+
+    // Below the last stroke is the picture.
+    if zero > -10000 {
+        for at in 0..n {
+            if first[at] != 0 || next[at] == 0 { continue }
+            let fits = true
+            for c in 0..4 {
+                let v = byte(code(q[c * n + at], zero)).to_u8()
+                fits = fits && v >= ranges[4 * at + c] && v <= ranges[4 * (at + n) + c]
+            }
+            if fits { first[at] = next[at] }
+        }
+    }
+
+    // From the bottom: what is left of every stroke.
+    let groups: [u32; 2048] = [0; 2048]
+    let ks: [f32; 16384] = [0.0; 16384]
+    let shades: [f32; 16384] = [1.0; 16384]
+    let edge_px: [u32; 16392] = [0; 16392]
+    let inner_px: [u32; 16392] = [0; 16392]
+    let edge_v: [f64; 128] = [0.0; 128]
+    let bristle_v: [f64; 128] = [0.0; 128]
+    let stop = np
+    while ns > 0 {
+        ns -= 1
+        let (k, from) = (spans[2 * ns].to_u64(), spans[2 * ns + 1].to_u64())
+        let i = ids[k].to_u64()
+        let rank = u8s(k.to_u32() + 1)
+        let co = colours[(CO * i)..(CO * i + CO)]
+        let sampled = [f8(co[4]), f8(co[5]), f8(co[6]), f8(co[7])]
+        let (ng, ne, ni): (u64, u64, u64) = (0, 0, 0)
+        for piece in pieces[from..stop] {
+            let g = piece & 2047
+            let at = 8 * g.to_u64()
+            let top = std.simd.u32x8.load_slice(first, at)
+            let hidden = (top > rank).bitmask()
+            // Beyond the tile's edge the marks are large, but nothing is live.
+            let live = (piece >> 11) & (hidden ^ 255)
+            if live == 0 { continue }
+            // Where this one hides all below, the canvas becomes 0: what was
+            // not painted there would have been close enough for the result
+            // to be exactly this paint, but the picture need not be.
+            let lowest = top == rank
+            for c in 0..4 {
+                let was = std.simd.f32x8.load_slice(o, c * n + at)
+                std.simd.f32x8.select(lowest, f8(0.0), was).store_slice(mut o, c * n + at)
+            }
+            let f = std.simd.f32x8.select(lanes(live), f8(1.0), f8(0.0))
+            if (piece >> 27) != 0 { f = f * bound(dist2(q, at, n, sampled)) }
+            f.store_slice(mut ks, 8 * ng)
+            groups[ng] = g
+            let inside = piece >> 19
+            let base = (((ng * 2048) + g.to_u64()) * 8).to_u32()
+            let left = live & (inside ^ 0xffffffff)
+            while left != 0 {
+                edge_px[ne] = base + left.trailing_zeros()
+                ne += 1
+                left = left & (left - 1)
+            }
+            left = live & inside
+            while left != 0 {
+                inner_px[ni] = base + left.trailing_zeros()
+                ni += 1
+                left = left & (left - 1)
+            }
+            ng += 1
+        }
+        stop = from
+        if ng == 0 { continue }
+        let s = strokes[(ST * i)..(ST * i + ST)]
+        let (cx, cy, d0, d1) = (s[0], s[1], s[2], s[3])
+        let (half, radius, tex) = (s[4], s[5], s[10])
+        let textured = tex > 0.0
+        let len = half + radius
+        let r = reach(radius, half, tex, aa)
+        let e = (half + r) / len * 3.0
+        let b = r / radius * 3.5
+        let edge = Lattice { h: 0, k0: 0.0, n: 0 }
+        let bristle = edge
+        if textured {
+            if ne > 0 { edge = lattice(grains[i], 0, -e, e, mut edge_v) }
+            bristle = lattice(grains[i], 1, 4.0 - b, 4.0 + b, mut bristle_v)
+        }
+        // Whole fours: the last pixel again.
+        if ne > 0 { for m in 0..3 { edge_px[ne + m] = edge_px[ne - 1] } }
+        if ni > 0 { for m in 0..3 { inner_px[ni + m] = inner_px[ni - 1] } }
+        for m in 0..(ne + 3) / 4 {
+            let (fx, fy, to) = place(edge_px[(4 * m)..(4 * m + 4)], stride, geom, cx, cy)
+            let along = fx * d4(d0) + fy * d4(d1)
+            let across = fy * d4(d0) - fx * d4(d1)
+            let t = std.simd.f64x4.max(std.simd.f64x4.min(along, d4(half)), d4(-half))
+            let da = along - t
+            let dist = (da * da + across * across).sqrt()
+            let rad = d4(radius)
+            if textured {
+                // Taper towards the end and a wobbly edge.
+                let u = along / d4(len)
+                let taper = d4(1.0) - d4(tex * 0.25) * (u + d4(1.0)) * d4(0.5)
+                let wobble = d4(1.0) + d4(tex * 2.0 * WOBBLE) * (edge.at(edge_v, u * d4(3.0)) - d4(0.5))
+                rad = rad * taper * wobble
+                shade(bristle, bristle_v, across, radius, tex, to, mut shades)
+            }
+            let raw = (rad - dist) * d4(1.0 / aa) + d4(0.5)
+            let v = std.simd.f64x4.min(std.simd.f64x4.max(raw, d4(0.0)), d4(1.0)).to_array()
+            // All are read before any is written: the last may be repeated.
+            let w = [ks[to[0]], ks[to[1]], ks[to[2]], ks[to[3]]]
+            for j in 0..4 { ks[to[j]] = v[j].to_f32() * w[j] }
+        }
+        if textured {
+            for m in 0..(ni + 3) / 4 {
+                let (fx, fy, to) = place(inner_px[(4 * m)..(4 * m + 4)], stride, geom, cx, cy)
+                shade(bristle, bristle_v, fy * d4(d0) - fx * d4(d1), radius, tex, to, mut shades)
+            }
+        }
+        for g in 0..ng {
+            let f = std.simd.f32x8.load_slice(ks, 8 * g)
+            let on = f > f8(0.0)
+            let at = 8 * groups[g].to_u64()
+            let sh = if textured { std.simd.f32x8.load_slice(shades, 8 * g) } else { f8(1.0) }
+            for c in 0..4 {
+                let was = std.simd.f32x8.load_slice(o, c * n + at)
+                let v = if c < 3 { f8(co[c]) * sh } else { f8(co[c]) }
+                std.simd.f32x8.select(on, was + f * (v - was), was).store_slice(mut o, c * n + at)
+            }
+        }
+    }
+    0
+}
+
+/// No pixel further than this from the axis is painted.
+@inline(always) fn reach(radius: f64, half: f64, tex: f64, aa: f64) -> f64 {
+    let taper = tex * 0.125 * radius / (half + radius)
+    radius * (1.0 + tex * WOBBLE) * (1.0 + taper) + aa + 2.0 * (1.0e-3 * aa + 1.0e-5 * (half + radius))
+}
+
+/// Four pixels as seen from the stroke's centre, and their numbers in it.
+@inline(always) fn place(px: [u32], stride: u64, geom: [f64], cx: f64, cy: f64) -> (simd<f64, 4>, simd<f64, 4>, [u64; 4]) {
+    let x: [f64; 4] = [0.0; 4]
+    let y: [f64; 4] = [0.0; 4]
+    let to: [u64; 4] = [0; 4]
+    for j in 0..4 {
+        let at = (px[j] & 16383).to_u64()
+        x[j] = (at % stride).to_f64()
+        y[j] = (at / stride).to_f64()
+        to[j] = (((px[j] >> 14) << 3) + (px[j] & 7)).to_u64()
+    }
+    let fx = (d4(geom[0]) + std.simd.f64x4.from_array(x) + d4(0.5)) * d4(geom[5]) - d4(cx)
+    let fy = (d4(geom[1]) + std.simd.f64x4.from_array(y) + d4(0.5)) * d4(geom[6]) - d4(cy)
+    (fx, fy, to)
+}
+
+/// Bristle streaks.
+@inline(always) fn shade(bristle: Lattice, points: [f64], across: simd<f64, 4>, radius: f64, tex: f64, to: [u64; 4], mut shades: [f32]) {
+    let streak = bristle.at(points, across / d4(radius) * d4(3.5) + d4(4.0))
+    let v = (d4(1.0) + d4(tex * 0.35) * (streak - d4(0.5))).to_array()
+    for j in 0..4 { shades[to[j]] = v[j].to_f32() }
+}

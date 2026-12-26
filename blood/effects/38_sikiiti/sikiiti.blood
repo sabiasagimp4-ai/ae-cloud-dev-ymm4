@@ -1,0 +1,150 @@
+namespace sikiiti
+
+// Binarisation straight from premultiplied BGRA8 to white or transparent.
+// Per pixel the arithmetic is that of `decide_fast` in the Rust core on the
+// decoded pixel; `mode` is the 1-based popup value.
+
+// c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
+const K0: f32 = 0.00390625
+const K1: f32 = 0.000015318627450980392
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn max(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { sel(a > b, a, b) }
+@inline(always) fn min(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { sel(a < b, a, b) }
+
+@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
+    let f = c.to_f32()
+    f * f8(K0) + f * f8(K1)
+}
+
+struct Params { threshold: f32, tr: f32, tg: f32, tb: f32, invert: bool }
+
+/// Whether each of eight pixels passes (Invert not applied).
+@inline(always) fn passes(mode: i32, p: Params, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>) -> simd<bool, 8> {
+    let t = f8(p.threshold)
+    if mode == 15 {
+        let dr = r - f8(p.tr)
+        let dg = g - f8(p.tg)
+        let db = b - f8(p.tb)
+        let bound = 1.0 - p.threshold
+        let near = dr * dr + dg * dg + db * db <= f8(3.0 * bound * bound)
+        return if p.threshold <= 0.0 { std.simd.boolx8.splat(true) } else { near }
+    }
+    let hi = max(max(r, g), b)
+    let lo = min(min(r, g), b)
+    let zero = f8(0.0)
+    let m = if mode == 1 { a }
+        else if mode == 2 { f8(0.2126) * r + f8(0.7152) * g + f8(0.0722) * b }
+        else if mode == 3 { r }
+        else if mode == 4 { g }
+        else if mode == 5 { b }
+        else if mode == 6 { (r + g + b) / f8(3.0) }
+        else if mode == 7 || mode == 11 { hi }
+        else if mode == 8 { lo }
+        else if mode == 9 { sel(hi == zero, zero, (hi - lo) / hi) }
+        else if mode == 10 {
+            let delta = hi - lo
+            let red = hi == r
+            let green = hi == g
+            // One division for the three sectors.
+            let num = sel(red, g - b, sel(green, b - r, r - g))
+            let h = num / delta
+            let turn = sel(red, sel(h < zero, f8(6.0), zero), sel(green, f8(2.0), f8(4.0)))
+            sel(delta == zero, zero, (h + turn) / f8(6.0))
+        }
+        else if mode == 12 { (hi + lo) / f8(2.0) }
+        else { hi - lo }
+    m >= t
+}
+
+@inline(always) fn eight(mode: i32, p: Params, px: simd<u32, 8>) -> simd<u32, 8> {
+    let a8 = px >> u8s(24)
+    let r = unit((px >> u8s(16)) & u8s(255))
+    let g = unit((px >> u8s(8)) & u8s(255))
+    let b = unit(px & u8s(255))
+    let a = f8(1.0)
+    if !(a8 == u8s(255)).all() {
+        a = unit(a8)
+        let some = a > f8(0.0)
+        r = sel(some, r / a, f8(0.0))
+        g = sel(some, g / a, f8(0.0))
+        b = sel(some, b / a, f8(0.0))
+    }
+    let on = if p.invert { 0u32 } else { 0xffffffffu32 }
+    std.simd.u32x8.select(passes(mode, p, r, g, b, a), u8s(on), u8s(~on))
+}
+
+@inline(always) fn row(mode: i32, p: Params, src: [u8], mut dst: [u8]) {
+    let n = src.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        eight(mode, p, std.simd.u32x8.load(src, i)).store(mut dst, i)
+        i += 32
+    }
+    if i < n {
+        let tmp: [u8; 32] = [0; 32]
+        for k in 0..n - i { tmp[k] = src[i + k] }
+        eight(mode, p, std.simd.u32x8.load(tmp, 0)).store(mut tmp, 0)
+        for k in 0..n - i { dst[i + k] = tmp[k] }
+    }
+}
+
+/// Every mode but Lightness (Lab).
+@export("fx_sikiiti_row") pub fn sikiiti_row(src: [u8], mut dst: [u8], mode: i32, threshold: f32, tr: f32, tg: f32, tb: f32, invert: bool) -> i32 {
+    let p = Params { threshold: threshold, tr: tr, tg: tg, tb: tb, invert: invert }
+    match mode {
+        1 => row(1, p, src, mut dst),
+        2 => row(2, p, src, mut dst),
+        3 => row(3, p, src, mut dst),
+        4 => row(4, p, src, mut dst),
+        5 => row(5, p, src, mut dst),
+        6 => row(6, p, src, mut dst),
+        7 | 11 => row(7, p, src, mut dst),
+        8 => row(8, p, src, mut dst),
+        9 => row(9, p, src, mut dst),
+        10 => row(10, p, src, mut dst),
+        12 => row(12, p, src, mut dst),
+        14 => row(14, p, src, mut dst),
+        _ => row(15, p, src, mut dst),
+    }
+    0
+}
+
+/// Lightness (Lab) of opaque pixels: `light` holds each byte's share of the
+/// luminance (256 blue, 256 green, 256 red). A luminance below `lo` surely
+/// fails and one from `hi` on surely passes; between them the pixel reads the
+/// curve `lstar` (4096 steps over 0..4). Stops before the first group of eight
+/// that is not opaque or not whole and returns the number of bytes done.
+@export("fx_sikiiti_lab") pub fn sikiiti_lab(src: [u8], mut dst: [u8], light: [f32], lstar: [f32], lo: f32, hi: f32, threshold: f32, invert: bool) -> i32 {
+    let n = src.len()
+    let blue = light[0..256]
+    let green = light[256..512]
+    let red = light[512..768]
+    let on = if invert { 0u32 } else { 0xffffffffu32 }
+    let i: u64 = 0
+    while i + 32 <= n {
+        if !(std.simd.u32x8.load(src, i) >= u8s(0xff000000)).all() { return i.to_i32() }
+        let ys: [f32; 8] = [0.0; 8]
+        for k in 0..8 {
+            let at = i + 4 * k
+            ys[k] = red[src[at + 2].to_u64()] + green[src[at + 1].to_u64()] + blue[src[at].to_u64()]
+        }
+        let y = std.simd.f32x8.from_array(ys)
+        let pass = y >= f8(hi)
+        if ((y >= f8(lo)) & !pass).any() {
+            let flags: [bool; 8] = [false; 8]
+            for k in 0..8 {
+                let pos = ys[k] * 1024.0
+                let at = std.num.min(pos.to_u64(), 4095u64)
+                let frac = pos - at.to_f32()
+                flags[k] = lstar[at] + (lstar[at + 1] - lstar[at]) * frac >= threshold
+            }
+            pass = std.simd.boolx8.from_array(flags)
+        }
+        std.simd.u32x8.select(pass, u8s(on), u8s(~on)).store(mut dst, i)
+        i += 32
+    }
+    i.to_i32()
+}

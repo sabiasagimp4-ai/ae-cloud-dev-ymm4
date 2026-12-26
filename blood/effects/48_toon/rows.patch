@@ -1,0 +1,28 @@
+diff --git a/tracks/48_toon/crates/toon_ffi/src/rows.rs b/tracks/48_toon/crates/toon_ffi/src/rows.rs
+index da3a95c..eb13211 100644
+--- a/tracks/48_toon/crates/toon_ffi/src/rows.rs
++++ b/tracks/48_toon/crates/toon_ffi/src/rows.rs
+@@ -175,6 +175,11 @@ mod avx {
+             mul(mul(t, t), sub(f(3.), mul(f(2.), t)))
+         };
+         let n = (s.levels - 1) as f32;
++        extern "C" {fn fx_bands(n:f32,data:*mut f32,len:usize)->i32;}
++ let mut data=[0f32;16];
++ unsafe{assert_eq!(fx_bands(n,data.as_mut_ptr(),16),0);}
++ let low=unsafe{_mm256_loadu_ps(data.as_ptr())};
++ let step=unsafe{_mm256_loadu_ps(data[8..].as_ptr())};
+         let soft = (s.band_softness / 100.) as f32;
+         let sat = (s.saturation / 100.) as f32;
+         let threshold = (s.edge_threshold / 100.) as f32;
+@@ -197,7 +202,10 @@ mod avx {
+             } else {
+                 smooth(0.5 - soft * 0.5, 0.5 + soft * 0.5, frac)
+             };
+-            let band = lerp(div(i, f(n)), div(add(i, one), f(n)), blend);
++            let band = if n<=8. {
++ let index=_mm256_cvttps_epi32(i);
++ add(_mm256_permutevar8x32_ps(low,index),mul(_mm256_permutevar8x32_ps(step,index),blend))
++ }else{lerp(div(i,f(n)),div(add(i,one),f(n)),blend)};
+             let valid = _mm256_cmp_ps::<_CMP_GT_OQ>(level, f(1e-5));
+             let gain = div(band, _mm256_blendv_ps(one, level, valid));
+             let mut color = source.map(|v| _mm256_blendv_ps(band, mul(v, gain), valid));

@@ -1,0 +1,532 @@
+namespace stepprint
+
+// The shutter window straight from premultiplied BGRA8 frames: all frames
+// are read together, eight pixels at a time. Groups whose pixels are opaque
+// in every frame have constant alphas, so most divisions disappear; where
+// the exact result is a whole-number average, maximum, difference and so on,
+// far enough from any rounding boundary, bytes are combined directly. The
+// arithmetic of the rest is that of the Rust core.
+
+// c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
+const K0: f32 = 0.00390625
+const K1: f32 = 0.000015318627450980392
+const MAGIC: f32 = 8388608.0
+const MAGIC64: f64 = 6755399441055744.0
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn sel4(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
+    let f = c.to_f32()
+    f * f8(K0) + f * f8(K1)
+}
+
+/// The byte of a premultiplied value; NaN is 0.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let lo = sel(v > f8(0.0), v, f8(0.0))
+    let q = sel(lo < f8(1.0), lo, f8(1.0)) * f8(255.0) + f8(0.5)
+    let m = q + f8(MAGIC)
+    let tmp: [u8; 32] = [0; 32]
+    sel(m - f8(MAGIC) > q, m - f8(1.0), m).store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0) & u8s(255)
+}
+
+/// x - floor(x) and floor(x) for |x| < 2^51.
+@inline(always) fn split(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let r = (x + d4(MAGIC64)) - d4(MAGIC64)
+    let fl = sel4(r > x, r - d4(1.0), r)
+    (x - fl, fl)
+}
+
+@inline(always) fn halves(v: simd<f32, 8>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let a = v.to_array()
+    (std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+        std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]))
+}
+
+@inline(always) fn joined(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+
+/// The frames of one row and the plan of the composite.
+struct Job {
+    // Every frame is a part of `mem`; `rows` are the starts of this row.
+    mem: [u8], rows: [u64],
+    /// 0 average, 1 average with the masked layers over it, 2 stack, 3 motion.
+    kind: i32,
+    /// Average and motion: factor per layer (motion: from layer 1 on).
+    fac: [f32],
+    /// Merges in order (stack: the first one is the backdrop): layer, masked.
+    order: [i32],
+    /// Per merge: weight, exact, k1, k2, k3, ab, ao, unused (opaque layers).
+    con: [f32],
+    /// The backdrop of masked merges is opaque where the layers are.
+    solid: bool,
+    /// Alpha of an opaque group without a mask.
+    alpha: f32,
+    masked: bool, dark: bool, lo: f64, soft: f64
+}
+
+@inline(always) fn nan(v: simd<f32, 8>) -> simd<bool, 8> { v != v }
+
+/// `f32::clamp(0, 1)`: NaN stays.
+@inline(always) fn sat(v: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = sel(v < f8(0.0), f8(0.0), v)
+    sel(lo > f8(1.0), f8(1.0), lo)
+}
+
+/// Blend function on straight colours (cb backdrop, cs source); `mode` is
+/// the 1-based popup value.
+@inline(always) fn blend(mode: i32, cb: simd<f32, 8>, cs: simd<f32, 8>) -> simd<f32, 8> {
+    let one = f8(1.0)
+    let two = f8(2.0)
+    let half = f8(0.5)
+    let zero = f8(0.0)
+    if mode == 3 { return cb - cs }
+    if mode == 4 { return cb + cs - cb * cs }
+    if mode == 5 { return cb * cs }
+    if mode == 6 { return sel((cb > cs) | nan(cs), cb, cs) }
+    if mode == 7 { return sel((cb < cs) | nan(cs), cb, cs) }
+    if mode == 8 { return (cb - cs).abs() }
+    if mode == 9 {
+        let d = cb / (one - cs)
+        return sel(cs >= one, one, sel(d < one, d, one))
+    }
+    if mode == 10 {
+        let d = one - (one - cb) / cs
+        return sel(cs <= zero, zero, sel(d > zero, d, zero))
+    }
+    if mode == 11 { return sel(cb <= half, two * cb * cs, one - two * (one - cb) * (one - cs)) }
+    if mode == 12 {
+        let low = cb - (one - two * cs) * cb * (one - cb)
+        let d = sel(cb <= f8(0.25), ((f8(16.0) * cb - f8(12.0)) * cb + f8(4.0)) * cb, cb.sqrt())
+        return sel(cs <= half, low, cb + (two * cs - one) * (d - cb))
+    }
+    if mode == 13 { return sel(cs <= half, two * cb * cs, one - two * (one - cb) * (one - cs)) }
+    if mode == 14 { return sel(cs <= zero, one, cb / cs) }
+    if mode == 15 { return cb + cs - two * cb * cs }
+    cs
+}
+
+/// `src` over `dst`, both premultiplied.
+@inline(always) fn merge(mode: i32, dst: [simd<f32, 8>; 4], src: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let out = dst
+    if mode == 2 {
+        for k in 0..4 { out[k] = dst[k] + src[k] }
+        return out
+    }
+    let z = f8(0.0)
+    let one = f8(1.0)
+    let ab = dst[3]
+    let sa = src[3]
+    let ao = sa + ab * (one - sa)
+    let none = ao <= z
+    let k1 = sa * (one - ab)
+    let k2 = sa * ab
+    let k3 = (one - sa) * ab
+    for k in 0..3 {
+        let cb = sel(ab > z, dst[k] / ab, z)
+        let cs = sel(sa > z, src[k] / sa, z)
+        let v = (k1 * cs + k2 * blend(mode, cb, cs) + k3 * cb) / ao
+        out[k] = sel(none, z, v * ao)
+    }
+    out[3] = sel(none, z, ao)
+    out
+}
+
+@inline(always) fn fetch(job: Job, layer: u64, at: u64) -> simd<u32, 8> { std.simd.u32x8.load(job.mem, job.rows[layer] + at) }
+
+@inline(always) fn rgb(px: simd<u32, 8>) -> [simd<f32, 8>; 3] {
+    [unit((px >> u8s(16)) & u8s(255)), unit((px >> u8s(8)) & u8s(255)), unit(px & u8s(255))]
+}
+
+/// Straight colours, their premultiplied values and alpha.
+@inline(always) fn decode(px: simd<u32, 8>) -> ([simd<f32, 8>; 3], [simd<f32, 8>; 4]) {
+    let c = rgb(px)
+    let a = unit(px >> u8s(24))
+    if (px >= u8s(0xff000000)).all() { return (c, [c[0], c[1], c[2], f8(1.0)]) }
+    for k in 0..3 { c[k] = sel(a > f8(0.0), c[k] / a, f8(0.0)) }
+    (c, [c[0] * a, c[1] * a, c[2] * a, a])
+}
+
+/// Threshold mask of straight colours. Where an f32 estimate is clearly
+/// outside the ramp, the f64 value would clamp to 0 or 1.
+@inline(always) fn mask(job: Job, c: [simd<f32, 8>; 3]) -> simd<f32, 8> {
+    let near = c[0] * f8(0.2126) + c[1] * f8(0.7152) + c[2] * f8(0.0722)
+    let start = job.lo.to_f32()
+    let up = if job.dark { f8(start) - near } else { near - f8(start) }
+    let below = up < f8(-0.0001)
+    let above = up > f8(job.soft.to_f32() + 0.0001)
+    if (below | above).all() { return sel(above, f8(1.0), f8(0.0)) }
+    let r = halves(c[0])
+    let g = halves(c[1])
+    let b = halves(c[2])
+    joined(ramp(job, r.0, g.0, b.0), ramp(job, r.1, g.1, b.1))
+}
+
+@inline(always) fn ramp(job: Job, r: simd<f64, 4>, g: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let l = d4(0.2126) * r + d4(0.7152) * g + d4(0.0722) * b
+    let v = if job.dark { (d4(job.lo) - l) / d4(job.soft) } else { (l - d4(job.lo)) / d4(job.soft) }
+    let v = sel4(v < d4(0.0), d4(0.0), v)
+    sel4(v > d4(1.0), d4(1.0), v)
+}
+
+/// Displayable range: straight colours and alpha in 0..=1.
+@inline(always) fn clamped(p: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = sat(p[3])
+    let none = (a <= f8(0.0)) | (p[3] <= f8(0.0))
+    let inv = f8(1.0) / p[3]
+    [sel(none, f8(0.0), sat(p[0] * inv) * a), sel(none, f8(0.0), sat(p[1] * inv) * a),
+        sel(none, f8(0.0), sat(p[2] * inv) * a), a]
+}
+
+/// Any alpha.
+@inline(always) fn general(kind: i32, mode: i32, job: Job, at: u64) -> [simd<f32, 8>; 4] {
+    let p = [f8(0.0), f8(0.0), f8(0.0), f8(0.0)]
+    if kind == 3 {
+        let base = decode(fetch(job, 0, at)).1
+        if job.rows.len() == 1 { return merge(8, base, base) }
+        for i in 0..job.fac.len() {
+            let c = decode(fetch(job, i + 1, at))
+            let d = merge(8, base, c.1)
+            let m = f8(job.fac[i])
+            if job.masked { m = mask(job, c.0) * m }
+            for k in 0..4 { p[k] = p[k] + d[k] * m }
+        }
+        return clamped(p)
+    }
+    if kind != 2 {
+        for i in 0..job.fac.len() {
+            let c = decode(fetch(job, i, at))
+            for k in 0..4 { p[k] = p[k] + c.1[k] * f8(job.fac[i]) }
+        }
+        if kind == 0 { return p }
+    }
+    for i in 0..job.order.len() {
+        let c = decode(fetch(job, (job.order[i] & 0xff).to_u64(), at))
+        let q = c.1
+        let f = f8(job.con[8 * i])
+        if job.order[i] >= 256 { f = f * mask(job, c.0) }
+        for k in 0..4 { q[k] = q[k] * f }
+        p = if kind == 2 && i == 0 { q } else { merge(mode, p, q) }
+    }
+    clamped(p)
+}
+
+/// Eight pixels that are opaque in every layer.
+@inline(always) fn opaque(kind: i32, mode: i32, job: Job, at: u64) -> [simd<f32, 8>; 4] {
+    let z = f8(0.0)
+    let one = f8(1.0)
+    let p = [z, z, z, f8(job.alpha)]
+    if kind == 3 {
+        let base = rgb(fetch(job, 0, at))
+        if job.masked { p[3] = z }
+        for i in 0..job.fac.len() {
+            let c = rgb(fetch(job, i + 1, at))
+            let m = f8(job.fac[i])
+            if job.masked {
+                m = mask(job, c) * m
+                p[3] = p[3] + m
+            }
+            for k in 0..3 { p[k] = p[k] + (base[k] - c[k]).abs() * m }
+        }
+        return clamped(p)
+    }
+    if kind != 2 {
+        for i in 0..job.fac.len() {
+            let c = rgb(fetch(job, i, at))
+            for k in 0..3 { p[k] = p[k] + c[k] * f8(job.fac[i]) }
+        }
+        if kind == 0 { return p }
+    }
+    for i in 0..job.order.len() {
+        let c = rgb(fetch(job, (job.order[i] & 0xff).to_u64(), at))
+        let w = job.con[8 * i]
+        let exact = job.con[8 * i + 1] != 0.0
+        let first = kind == 2 && i == 0
+        if job.masked {
+            // The backdrop's alpha stays 1 (Add: is a plain sum).
+            let f = f8(w)
+            if job.order[i] >= 256 { f = f * mask(job, c) }
+            if first {
+                for k in 0..3 { p[k] = c[k] * f }
+                p[3] = f
+                continue
+            }
+            if mode == 2 {
+                for k in 0..3 { p[k] = p[k] + c[k] * f }
+                p[3] = p[3] + f
+                continue
+            }
+            // No ink: the backdrop stays (Divide may be infinite there).
+            if mode != 14 && (f == z).all() { continue }
+            let left = one - f
+            for k in 0..3 {
+                let cs = sel(f > z, c[k] * f / f, z)
+                p[k] = z * cs + f * blend(mode, p[k], cs) + left * p[k]
+            }
+            continue
+        }
+        if first {
+            for k in 0..3 { p[k] = c[k] * f8(w) }
+            continue
+        }
+        if mode == 2 {
+            for k in 0..3 { p[k] = p[k] + c[k] * f8(w) }
+            continue
+        }
+        let ab = job.con[8 * i + 5]
+        let ao = job.con[8 * i + 6]
+        for k in 0..3 {
+            let cs = if exact { c[k] } else { c[k] * f8(w) / f8(w) }
+            let cb = if ab == 1.0 { p[k] } else { p[k] / f8(ab) }
+            let b = blend(mode, cb, cs)
+            let v = f8(job.con[8 * i + 2]) * cs + f8(job.con[8 * i + 3]) * b + f8(job.con[8 * i + 4]) * cb
+            p[k] = if ao == 1.0 { v } else { v / f8(ao) * f8(ao) }
+        }
+    }
+    if !job.masked && job.alpha == 1.0 { return [sat(p[0]), sat(p[1]), sat(p[2]), one] }
+    clamped(p)
+}
+
+@inline(always) fn eight(kind: i32, mode: i32, job: Job, at: u64) -> [simd<f32, 8>; 4] {
+    let all = fetch(job, 0, at)
+    for i in 1..job.rows.len() { all = all & fetch(job, i, at) }
+    if (all >= u8s(0xff000000)).all() && job.solid { opaque(kind, mode, job, at) } else { general(kind, mode, job, at) }
+}
+
+/// Un-premultiplies and encodes.
+@inline(always) fn finish(p: [simd<f32, 8>; 4]) -> simd<u32, 8> {
+    let c = [p[0], p[1], p[2]]
+    if !(p[3] == f8(1.0)).all() {
+        let none = p[3] <= f8(0.0000152587890625)
+        for k in 0..3 { c[k] = sel(none, f8(0.0), p[k] / p[3]) * p[3] }
+    }
+    (byte(p[3]) << u8s(24)) | (byte(c[0]) << u8s(16)) | (byte(c[1]) << u8s(8)) | byte(c[2])
+}
+
+fn bytes(kind: i32, mode: i32, job: Job, mut dst: [u8]) {
+    let i: u64 = 0
+    while i + 32 <= dst.len() {
+        finish(eight(kind, mode, job, i)).store(mut dst, i)
+        i += 32
+    }
+}
+
+fn floats(kind: i32, mode: i32, job: Job, mut dst: [f32]) {
+    let i: u64 = 0
+    while i + 32 <= dst.len() {
+        let p = eight(kind, mode, job, i)
+        let r = p[0].to_array()
+        let g = p[1].to_array()
+        let b = p[2].to_array()
+        let a = p[3].to_array()
+        for k in 0..8 {
+            dst[i + 4 * k] = r[k]
+            dst[i + 4 * k + 1] = g[k]
+            dst[i + 4 * k + 2] = b[k]
+            dst[i + 4 * k + 3] = a[k]
+        }
+        i += 32
+    }
+}
+
+// Every kernel that writes returns 1. A call whose output overlaps an input
+// slice does nothing and does not: with `mem` spanning several frames that
+// depends on where the output lies in memory, so callers check it.
+
+/// Composites whole groups of eight pixels of a row to bytes.
+@export("fx_step_bytes") pub fn step_bytes(mut dst: [u8], mem: [u8], rows: [u64], kind: i32, mode: i32, fac: [f32], order: [i32], con: [f32], solid: bool, alpha: f32, masked: bool, dark: bool, lo: f64, soft: f64) -> i32 {
+    let job = Job { mem: mem, rows: rows, kind: kind, fac: fac, order: order, con: con, solid: solid, alpha: alpha, masked: masked, dark: dark, lo: lo, soft: soft }
+    match (kind, mode) {
+        (1, 1) => bytes(1, 1, job, mut dst),
+        (1, 2) => bytes(1, 2, job, mut dst),
+        (1, 3) => bytes(1, 3, job, mut dst),
+        (1, 4) => bytes(1, 4, job, mut dst),
+        (1, 5) => bytes(1, 5, job, mut dst),
+        (1, 6) => bytes(1, 6, job, mut dst),
+        (1, 7) => bytes(1, 7, job, mut dst),
+        (1, 8) => bytes(1, 8, job, mut dst),
+        (1, 9) => bytes(1, 9, job, mut dst),
+        (1, 10) => bytes(1, 10, job, mut dst),
+        (1, 11) => bytes(1, 11, job, mut dst),
+        (1, 12) => bytes(1, 12, job, mut dst),
+        (1, 13) => bytes(1, 13, job, mut dst),
+        (1, 14) => bytes(1, 14, job, mut dst),
+        (1, 15) => bytes(1, 15, job, mut dst),
+        (2, 1) => bytes(2, 1, job, mut dst),
+        (2, 2) => bytes(2, 2, job, mut dst),
+        (2, 3) => bytes(2, 3, job, mut dst),
+        (2, 4) => bytes(2, 4, job, mut dst),
+        (2, 5) => bytes(2, 5, job, mut dst),
+        (2, 6) => bytes(2, 6, job, mut dst),
+        (2, 7) => bytes(2, 7, job, mut dst),
+        (2, 8) => bytes(2, 8, job, mut dst),
+        (2, 9) => bytes(2, 9, job, mut dst),
+        (2, 10) => bytes(2, 10, job, mut dst),
+        (2, 11) => bytes(2, 11, job, mut dst),
+        (2, 12) => bytes(2, 12, job, mut dst),
+        (2, 13) => bytes(2, 13, job, mut dst),
+        (2, 14) => bytes(2, 14, job, mut dst),
+        (2, 15) => bytes(2, 15, job, mut dst),
+        (3, _) => bytes(3, 1, job, mut dst),
+        _ => bytes(0, 1, job, mut dst),
+    }
+    1
+}
+
+/// The same to premultiplied floats, for the shake.
+@export("fx_step_floats") pub fn step_floats(mut dst: [f32], mem: [u8], rows: [u64], kind: i32, mode: i32, fac: [f32], order: [i32], con: [f32], solid: bool, alpha: f32, masked: bool, dark: bool, lo: f64, soft: f64) -> i32 {
+    let job = Job { mem: mem, rows: rows, kind: kind, fac: fac, order: order, con: con, solid: solid, alpha: alpha, masked: masked, dark: dark, lo: lo, soft: soft }
+    match (kind, mode) {
+        (1, 1) => floats(1, 1, job, mut dst),
+        (1, 2) => floats(1, 2, job, mut dst),
+        (1, 3) => floats(1, 3, job, mut dst),
+        (1, 4) => floats(1, 4, job, mut dst),
+        (1, 5) => floats(1, 5, job, mut dst),
+        (1, 6) => floats(1, 6, job, mut dst),
+        (1, 7) => floats(1, 7, job, mut dst),
+        (1, 8) => floats(1, 8, job, mut dst),
+        (1, 9) => floats(1, 9, job, mut dst),
+        (1, 10) => floats(1, 10, job, mut dst),
+        (1, 11) => floats(1, 11, job, mut dst),
+        (1, 12) => floats(1, 12, job, mut dst),
+        (1, 13) => floats(1, 13, job, mut dst),
+        (1, 14) => floats(1, 14, job, mut dst),
+        (1, 15) => floats(1, 15, job, mut dst),
+        (2, 1) => floats(2, 1, job, mut dst),
+        (2, 2) => floats(2, 2, job, mut dst),
+        (2, 3) => floats(2, 3, job, mut dst),
+        (2, 4) => floats(2, 4, job, mut dst),
+        (2, 5) => floats(2, 5, job, mut dst),
+        (2, 6) => floats(2, 6, job, mut dst),
+        (2, 7) => floats(2, 7, job, mut dst),
+        (2, 8) => floats(2, 8, job, mut dst),
+        (2, 9) => floats(2, 9, job, mut dst),
+        (2, 10) => floats(2, 10, job, mut dst),
+        (2, 11) => floats(2, 11, job, mut dst),
+        (2, 12) => floats(2, 12, job, mut dst),
+        (2, 13) => floats(2, 13, job, mut dst),
+        (2, 14) => floats(2, 14, job, mut dst),
+        (2, 15) => floats(2, 15, job, mut dst),
+        (3, _) => floats(3, 1, job, mut dst),
+        _ => floats(0, 1, job, mut dst),
+    }
+    1
+}
+
+/// Whole-number average of `n` rows of any alpha (a colour without alpha
+/// counts as black): (2 * sum + n) / (2 * n) of each byte, for odd `n`.
+@export("fx_step_mean") pub fn step_mean(mut dst: [u8], mem: [u8], rows: [u64], magic: u32, shift: u32) -> i32 {
+    let n = rows.len()
+    let low = u8s(0x00ff00ff)
+    let round = u8s(n.to_u32() * 0x00010001u32)
+    let i: u64 = 0
+    while i + 32 <= dst.len() {
+        let s0 = u8s(0)
+        let s1 = u8s(0)
+        for k in 0..n {
+            let px = std.simd.u32x8.load(mem, rows[k] + i)
+            let px = std.simd.u32x8.select(px >= u8s(0x01000000), px, u8s(0))
+            s0 = s0 + (px & low)
+            s1 = s1 + ((px >> u8s(8)) & low)
+        }
+        s0 = s0 + s0 + round
+        s1 = s1 + s1 + round
+        let q0 = ((s0 & u8s(0xffff)) * u8s(magic)) >> u8s(16 + shift)
+        let q1 = ((s1 & u8s(0xffff)) * u8s(magic)) >> u8s(16 + shift)
+        let q2 = ((s0 >> u8s(16)) * u8s(magic)) >> u8s(16 + shift)
+        let q3 = ((s1 >> u8s(16)) * u8s(magic)) >> u8s(16 + shift)
+        (q0 | (q1 << u8s(8)) | (q2 << u8s(16)) | (q3 << u8s(24))).store(mut dst, i)
+        i += 32
+    }
+    1
+}
+
+/// One opaque row over `dst` in place, on bytes: 3 subtract, 6 lighten,
+/// 7 darken, 8 difference, 0 makes it opaque again, anything else replaces.
+@export("fx_step_over") pub fn step_over(mut dst: [u8], src: [u8], mode: i32) -> i32 {
+    let n = std.num.min(dst.len(), src.len())
+    match mode {
+        3 => { for i in 0..n { dst[i] = (if dst[i] > src[i] { dst[i] - src[i] } else { 0u8 }) } }
+        6 => { for i in 0..n { dst[i] = (if dst[i] > src[i] { dst[i] } else { src[i] }) } }
+        7 => { for i in 0..n { dst[i] = (if dst[i] < src[i] { dst[i] } else { src[i] }) } }
+        8 => { for i in 0..n { dst[i] = (if dst[i] > src[i] { dst[i] - src[i] } else { src[i] - dst[i] }) } }
+        0 => {
+            let i: u64 = 0
+            while i + 32 <= n {
+                (std.simd.u32x8.load(dst, i) | u8s(0xff000000)).store(mut dst, i)
+                i += 32
+            }
+        }
+        _ => { for i in 0..n { dst[i] = src[i] } }
+    }
+    1
+}
+
+/// Whether a row is opaque.
+@export("fx_step_solid") pub fn step_solid(src: [u8]) -> i32 {
+    let all = u8s(0xffffffff)
+    let i: u64 = 0
+    while i + 32 <= src.len() {
+        all = all & std.simd.u32x8.load(src, i)
+        i += 32
+    }
+    if (all >= u8s(0xff000000)).all() { 1 } else { 0 }
+}
+
+/// Bilinear samples of a premultiplied tile for whole groups of eight pixels
+/// of an output row, un-premultiplied and encoded. The first pixel's centre
+/// is at `ox`; the tile starts at (x0, y0), is `tw` wide
+/// and `th` high and holds everything the row reads, its outermost pixels
+/// being transparent where positions are clamped to them.
+@export("fx_step_shake") pub fn step_shake(mut dst: [u8], tile: [f32], x0: f64, y0: f64, tw: f64, th: f64, ox: f64, dx: f64, ry: f64, cx: f64, cy: f64, cos: f64, sin: f64, inv: f64) -> i32 {
+    let i: u64 = 0
+    while i + 32 <= dst.len() {
+        let ch: [[f32; 8]; 4] = [[0.0; 8]; 4]
+        let txs: [f64; 8] = [0.0; 8]
+        let tys: [f64; 8] = [0.0; 8]
+        let at: [u64; 8] = [0; 8]
+        for h in 0..2 {
+            let n = (i / 4 + 4 * h).to_f64()
+            let x = std.simd.f64x4.from_array([ox + n, ox + (n + 1.0), ox + (n + 2.0), ox + (n + 3.0)]) - d4(cx) - d4(dx)
+            let fx = split(d4(cx) + (d4(cos) * x + d4(sin * ry)) * d4(inv) - d4(0.5))
+            let fy = split(d4(cy) + (d4(-sin) * x + d4(cos * ry)) * d4(inv) - d4(0.5))
+            let col = fx.1 - d4(x0)
+            let col = sel4(col > d4(0.0), col, d4(0.0))
+            let col = sel4(col < d4(tw - 2.0), col, d4(tw - 2.0))
+            let line = fy.1 - d4(y0)
+            let line = sel4(line > d4(0.0), line, d4(0.0))
+            let line = sel4(line < d4(th - 2.0), line, d4(th - 2.0))
+            let p = (line * d4(tw) + col).to_array()
+            let a = fx.0.to_array()
+            let b = fy.0.to_array()
+            for k in 0..4 {
+                at[4 * h + k] = 4 * p[k].to_u64()
+                txs[4 * h + k] = a[k]
+                tys[4 * h + k] = b[k]
+            }
+        }
+        let down = 4 * tw.to_u64()
+        for k in 0..8 {
+            let tx = std.simd.f32x4.splat(txs[k].to_f32())
+            let ty = std.simd.f32x4.splat(tys[k].to_f32())
+            let one = std.simd.f32x4.splat(1.0)
+            let c = at[k]
+            let top = std.simd.f32x4.load_slice(tile, c) * (one - tx) + std.simd.f32x4.load_slice(tile, c + 4) * tx
+            let low = std.simd.f32x4.load_slice(tile, c + down) * (one - tx) + std.simd.f32x4.load_slice(tile, c + down + 4) * tx
+            let v = (top * (one - ty) + low * ty).to_array()
+            for j in 0..4 { ch[j][k] = v[j] }
+        }
+        finish([std.simd.f32x8.from_array(ch[0]), std.simd.f32x8.from_array(ch[1]), std.simd.f32x8.from_array(ch[2]), std.simd.f32x8.from_array(ch[3])]).store(mut dst, i)
+        i += 32
+    }
+    1
+}

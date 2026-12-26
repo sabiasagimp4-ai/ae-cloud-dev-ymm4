@@ -1,0 +1,24 @@
+namespace coolblur
+
+/// Sums over dx of quad[dx][dy + i] cos(2 pi kx dx / px) for i below 16: the
+/// spectrum along x of an even kernel. `quad` holds its columns, `ny` rounded
+/// up to four values each and already doubled for dx > 0; `cosines` the px
+/// values cos(2 pi m / px).
+@inline(always) pub fn cosine_sums(quad: [f64], ny: u64, cosines: [f64], kx: u64, dy: u64) -> [f64; 16] {
+    let step = (ny + 3) / 4 * 4
+    let n = std.num.min(step - dy, 16u64) / 4
+    let acc: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
+    for i in 0..n { acc[i] = std.simd.f64x4.load_slice(quad, dy + 4 * i) }
+    let px = cosines.len()
+    let m: u64 = 0
+    for dx in 1..quad.len() / step {
+        m += kx
+        if m >= px { m -= px }
+        let c = std.simd.f64x4.splat(cosines[m])
+        let q = quad[dx * step + dy..dx * step + dy + 4 * n]
+        for i in 0..n { acc[i] = acc[i] + std.simd.f64x4.load_slice(q, 4 * i) * c }
+    }
+    let sums: [f64; 16] = [0.0; 16]
+    for i in 0..4 { std.simd.f64x4.store_slice(acc[i], mut sums, 4 * i) }
+    sums
+}

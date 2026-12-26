@@ -22,19 +22,26 @@
 //! platform and for every worker count (scripts/cloud/parity.py saido
 //! compares the preview with the .aex).
 //!
-//! Speed: decoded channel values ([`DecodeCache`]) and the results of recent
-//! colours (`Memo`, for the costly spaces) are remembered per worker. Both
-//! are direct mapped on the exact input bits, so they change no result.
+//! Speed: with AVX2 eight pixels are computed at once (`effect_avx2.rs`, the
+//! same bits), and BGRA8 frames go from bytes to bytes. The results of recent
+//! colours (`Memo`, for the costly spaces) are remembered per worker, direct
+//! mapped on the exact input bits, so that they change no result.
 
 use ae_color::DecodeCache;
 pub use ae_color::{Space, Transfer};
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    for_each_row_chunk, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 use ae_plugin_kit::pixels::Rgba;
+use ae_plugin_kit::pool::pieces;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "effect_avx2.rs"]
+mod avx2;
 
 /// Parameter names (in parameter order). Never rename after a release.
 pub mod names {
@@ -159,24 +166,76 @@ impl Default for Settings {
     }
 }
 
-/// One straight pixel's colour. Non-finite results keep the input channel.
-/// `dec` decodes with the settings' transfer.
-#[inline]
-fn colour(space: Space, k: f64, p: Rgba, dec: &mut DecodeCache) -> [f32; 3] {
-    let rgb = [p[0], p[1], p[2]].map(|c| finite_or_zero(c) as f64);
-    let lin = if space.is_linear_light() {
-        dec.decode3(rgb)
+/// What every worker needs to know.
+struct Job {
+    space: Space,
+    /// The factor, 0 to 4.
+    k: f64,
+    tf: Transfer,
+    /// Whether the space takes linear light.
+    linear: bool,
+    /// The bytes 0 to 255 decoded with `tf` (all 0 when not `linear`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    table: Box<[f64; 256]>,
+    #[cfg(target_arch = "x86_64")]
+    bytes: Option<avx2::Bytes>,
+}
+
+impl Job {
+    fn new(settings: Settings) -> Self {
+        let (space, tf) = (settings.space, settings.transfer);
+        let linear = space.is_linear_light();
+        let mut table = Box::new([0.0; 256]);
+        if linear {
+            for (i, t) in table.iter_mut().enumerate() {
+                *t = tf.decode((i as f32 / 255.0) as f64);
+            }
+        }
+        Self {
+            space,
+            k: factor(settings),
+            tf,
+            linear,
+            table,
+            #[cfg(target_arch = "x86_64")]
+            bytes: linear.then(|| avx2::Bytes::new(tf)).flatten(),
+        }
+    }
+}
+
+/// The sanitized 彩度.
+fn factor(settings: Settings) -> f64 {
+    sanitize(
+        settings.saturation,
+        0.0,
+        MAX_SATURATION / 100.0,
+        DEFAULT_SATURATION / 100.0,
+    ) as f64
+}
+
+/// A job with one thread's cache of decoded values.
+struct Worker<'a> {
+    job: &'a Job,
+    dec: DecodeCache,
+}
+
+/// One straight finite colour. Non-finite results keep the input channel.
+fn colour(w: &mut Worker, p: [f32; 3]) -> [f32; 3] {
+    let Job { space, k, .. } = *w.job;
+    let rgb = p.map(|c| c as f64);
+    let lin = if w.job.linear {
+        w.dec.decode3(rgb)
     } else {
         rgb
     };
     let v = space.saturate(space.from_rgb_and_linear(rgb, lin), k);
-    let out = space.to_rgb(v, dec.transfer());
+    let out = space.to_rgb(v, w.job.tf);
     std::array::from_fn(|c| {
         let v = out[c] as f32;
         if v.is_finite() {
             v
         } else {
-            finite_or_zero(p[c])
+            p[c]
         }
     })
 }
@@ -187,44 +246,204 @@ fn expensive(space: Space) -> bool {
     space.is_linear_light() || space == Space::Hsi
 }
 
-/// Remembers the colours of recent input colours (images repeat colours:
-/// flat areas, 8 bpc gradients, graphics). Direct mapped and keyed by the
-/// exact input bits, so a pixel always gets exactly `colour`'s result: the
-/// output does not depend on the pixel order or the worker split.
-struct Memo {
-    keys: Vec<[u32; 3]>,
-    values: Vec<[f32; 3]>,
+/// The bits of a colour as the key of a [`Memo`].
+trait Key: Copy + PartialEq + Default {
+    fn hash(self) -> u32;
 }
 
-impl Memo {
-    const BITS: u32 = 13;
-
-    /// Every slot starts as a valid entry (black).
-    fn new(space: Space, k: f64, dec: &mut DecodeCache) -> Self {
-        let black = colour(space, k, [0.0; 4], dec);
-        let n = 1usize << Self::BITS;
-        Self {
-            keys: vec![[0; 3]; n],
-            values: vec![black; n],
-        }
+impl Key for [u8; 4] {
+    #[inline(always)]
+    fn hash(self) -> u32 {
+        u32::from_le_bytes(self).wrapping_mul(0x9E37_79B1)
     }
+}
 
-    #[inline]
-    fn get(&mut self, space: Space, k: f64, p: Rgba, dec: &mut DecodeCache) -> [f32; 3] {
-        let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
-        let h = (key[0] as u64)
+impl Key for [u32; 3] {
+    #[inline(always)]
+    fn hash(self) -> u32 {
+        let h = (self[0] as u64)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            .wrapping_add((key[1] as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
-            .wrapping_add((key[2] as u64).wrapping_mul(0x1656_67b1_9e37_79f9));
-        let slot = (h >> (64 - Self::BITS)) as usize;
-        if self.keys[slot] == key {
-            return self.values[slot];
-        }
-        let v = colour(space, k, p, dec);
-        self.keys[slot] = key;
-        self.values[slot] = v;
-        v
+            .wrapping_add((self[1] as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+            .wrapping_add((self[2] as u64).wrapping_mul(0x1656_67b1_9e37_79f9));
+        (h >> 32) as u32
     }
+}
+
+/// Pixels looked up before their missing colours are computed together.
+const BLOCK: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Entry<K> {
+    key: K,
+    value: K,
+}
+
+/// Remembers the results of recent input colours (images repeat colours:
+/// flat areas, 8 bpc gradients, graphics). Direct mapped and keyed by the
+/// exact input bits, so a pixel always gets exactly its own result: the
+/// output does not depend on the pixel order or the worker split.
+struct Memo<K> {
+    entries: Vec<Entry<K>>,
+    shift: u32,
+    /// The colours missed in this block, by hash: a colour and the running
+    /// number of its miss. Repeats in a block are computed once.
+    recent: Vec<(K, u32)>,
+    misses: u32,
+}
+
+/// Writes the remembered results of the pixels `range` of `src` and lists the
+/// pixels that have none in `missed`. Returns their number.
+#[inline(always)]
+fn recall<K: Key>(
+    entries: &[Entry<K>],
+    shift: u32,
+    (src, dst): (&[K], &mut [K]),
+    range: std::ops::Range<usize>,
+    missed: &mut [u32],
+) -> usize {
+    let mut n = 0;
+    for i in range {
+        let e = entries[(src[i].hash() >> shift) as usize];
+        dst[i] = e.value;
+        missed[n] = i as u32;
+        n += usize::from(e.key != src[i]);
+    }
+    n
+}
+
+impl<K: Key> Memo<K> {
+    /// For about `n` pixels. `zero` is the result of the all-zero key, a
+    /// valid entry of every slot.
+    fn new(n: usize, zero: K) -> Self {
+        let bits = n.next_power_of_two().ilog2().clamp(10, 17);
+        let zero = Entry {
+            key: K::default(),
+            value: zero,
+        };
+        Self {
+            entries: vec![zero; 1 << bits],
+            shift: 32 - bits,
+            recent: vec![(K::default(), 0); 512],
+            misses: 1,
+        }
+    }
+
+    /// The results of `src` in `dst`. `recall` is [`recall`] of a block;
+    /// `compute` fills the results of a list of colours.
+    #[inline(always)]
+    fn map(
+        &mut self,
+        src: &[K],
+        dst: &mut [K],
+        recall: impl Fn(&[Entry<K>], u32, (&[K], &mut [K]), usize, &mut [u32; BLOCK + 8]) -> usize,
+        mut compute: impl FnMut(&[K], &mut [K]),
+    ) {
+        let mut missed = [0u32; BLOCK + 8];
+        let mut which = [0u32; BLOCK];
+        let mut keys = [K::default(); BLOCK];
+        let mut values = [K::default(); BLOCK];
+        for start in (0..src.len()).step_by(BLOCK) {
+            let count = recall(&self.entries, self.shift, (src, dst), start, &mut missed);
+            if count == 0 {
+                continue;
+            }
+            let first = self.misses;
+            let mut new = 0;
+            for (i, j) in missed[..count].iter().zip(&mut which) {
+                let k = src[*i as usize];
+                let r = &mut self.recent[(k.hash() >> 23) as usize];
+                if r.0 != k || r.1 < first {
+                    *r = (k, first + new as u32);
+                    keys[new] = k;
+                    new += 1;
+                }
+                *j = r.1 - first;
+            }
+            self.misses += new as u32;
+            compute(&keys[..new], &mut values[..new]);
+            for (&key, &value) in keys[..new].iter().zip(&values) {
+                self.entries[(key.hash() >> self.shift) as usize] = Entry { key, value };
+            }
+            for (i, j) in missed[..count].iter().zip(&which) {
+                dst[*i as usize] = values[*j as usize];
+            }
+        }
+    }
+}
+
+/// `$run::<S>($args)` with the space's number as a constant.
+#[cfg(target_arch = "x86_64")]
+macro_rules! for_space {
+    ($space:expr, $run:path, ($($a:expr),*)) => {
+        for_space!($space, $run, ($($a),*),
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24)
+    };
+    ($space:expr, $run:path, $args:tt, $($s:literal)*) => {
+        match $space as u8 {
+            $($s => for_space!(@ $run, $s, $args),)*
+            _ => unreachable!(),
+        }
+    };
+    (@ $run:path, $s:literal, ($($a:expr),*)) => {{
+        use $run as run;
+        run::<$s>($($a),*)
+    }};
+}
+
+/// Premultiplied BGRA8 pixels to their results.
+fn compute_bgra8(w: &mut Worker, src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        unsafe { for_space!(w.job.space, avx2::bgra8, (w.job, src, dst)) };
+        return;
+    }
+    for (o, &px) in dst.iter_mut().zip(src) {
+        let [r, g, b, a] = from_bgra8(px);
+        let [r, g, b] = colour(w, [r, g, b]);
+        *o = to_bgra8([r, g, b, a]);
+    }
+}
+
+/// [`recall`] of a block of BGRA8 pixels.
+fn recall_bgra8(
+    entries: &[Entry<[u8; 4]>],
+    shift: u32,
+    pixels: (&[[u8; 4]], &mut [[u8; 4]]),
+    start: usize,
+    missed: &mut [u32; BLOCK + 8],
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        return unsafe { avx2::recall(entries, shift, pixels, start, missed) };
+    }
+    let end = (start + BLOCK).min(pixels.0.len());
+    recall(entries, shift, pixels, start..end, missed)
+}
+
+/// Bits of straight finite colours to those of their results.
+fn compute_f32(w: &mut Worker, src: &[[u32; 3]], dst: &mut [[u32; 3]]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        unsafe { for_space!(w.job.space, avx2::f32x3, (w, src, dst)) };
+        return;
+    }
+    for (o, p) in dst.iter_mut().zip(src) {
+        *o = colour(w, p.map(f32::from_bits)).map(f32::to_bits);
+    }
+}
+
+/// Threads for a `w` x `h` frame.
+pub fn workers(w: usize, h: usize) -> usize {
+    // Nonlinear spaces cost ~100 operations a pixel.
+    workers_for(
+        w.saturating_mul(h).saturating_mul(64),
+        DEFAULT_MIN_ELEMENTS,
+        DEFAULT_MAX_WORKERS,
+    )
 }
 
 pub fn render(settings: Settings, input: &Image) -> Image {
@@ -234,15 +453,7 @@ pub fn render(settings: Settings, input: &Image) -> Image {
 /// Renders `region` of the input (the output is `region`-sized). Per-pixel,
 /// so a region equals the same pixels of a full render.
 pub fn render_region(settings: Settings, input: &Image, region: Region) -> Image {
-    // Nonlinear spaces cost ~100 operations a pixel.
-    let workers = workers_for(
-        region
-            .width
-            .saturating_mul(region.height)
-            .saturating_mul(64),
-        DEFAULT_MIN_ELEMENTS,
-        DEFAULT_MAX_WORKERS,
-    );
+    let workers = workers(region.width, region.height);
     render_with_workers(settings, input, region, workers)
 }
 
@@ -253,37 +464,96 @@ pub fn render_with_workers(
     workers: usize,
 ) -> Image {
     let region = region.clipped(input.width, input.height);
-    let k = sanitize(
-        settings.saturation,
-        0.0,
-        MAX_SATURATION / 100.0,
-        DEFAULT_SATURATION / 100.0,
-    ) as f64;
-    if k == 1.0 {
-        return input.crop(region);
+    let mut out = input.crop(region);
+    render_in_place(settings, &mut out, workers);
+    out
+}
+
+/// [`render`] over the pixels themselves.
+pub fn render_in_place(settings: Settings, image: &mut Image, workers: usize) {
+    let width = image.width;
+    if factor(settings) == 1.0 || width == 0 {
+        return;
     }
-    let (space, tf) = (settings.space, settings.transfer);
-    let mut out = vec![[0.0f32; 4]; region.width * region.height];
-    if region.width == 0 {
-        return Image::new(region.width, region.height, out);
-    }
-    for_each_row_chunk(&mut out, region.width, workers, |y0, chunk| {
-        // Per worker: the caches change no result, only the time.
-        let mut dec = DecodeCache::new(tf);
-        let mut memo = expensive(space).then(|| Memo::new(space, k, &mut dec));
-        for (row, line) in chunk.chunks_mut(region.width).enumerate() {
-            let start = region.input_index(input.width, 0, y0 + row);
-            let src = &input.pixels[start..start + region.width];
-            for (o, &p) in line.iter_mut().zip(src) {
-                let c = match memo.as_mut() {
-                    Some(m) => m.get(space, k, p, &mut dec),
-                    None => colour(space, k, p, &mut dec),
+    let job = Job::new(settings);
+    for_each_row_chunk(&mut image.pixels, width, workers, |_, chunk| {
+        let mut worker = Worker {
+            job: &job,
+            dec: DecodeCache::new(job.tf),
+        };
+        let w = &mut worker;
+        let key = |p: Rgba| [p[0], p[1], p[2]].map(|c| finite_or_zero(c).to_bits());
+        let put = |p: &mut Rgba, v: [u32; 3]| {
+            let [r, g, b] = v.map(f32::from_bits);
+            *p = [r, g, b, p[3]];
+        };
+        let mut memo = expensive(job.space).then(|| {
+            let black = colour(w, [0.0; 3]).map(f32::to_bits);
+            Memo::new((chunk.len() / 8).min(1 << 14), black)
+        });
+        let (mut keys, mut values) = ([[0u32; 3]; BLOCK], [[0u32; 3]; BLOCK]);
+        for block in chunk.chunks_mut(BLOCK) {
+            for (k, p) in keys.iter_mut().zip(block.iter()) {
+                *k = key(*p);
+            }
+            let (keys, values) = (&keys[..block.len()], &mut values[..block.len()]);
+            if let Some(memo) = &mut memo {
+                let all = |e: &[_], shift, pixels: (&[_], &mut [_]), at, missed: &mut [_; _]| {
+                    recall(e, shift, pixels, at..block.len(), missed)
                 };
-                *o = [c[0], c[1], c[2], p[3]];
+                memo.map(keys, values, all, |k, v| compute_f32(w, k, v));
+            } else {
+                compute_f32(w, keys, values);
+            }
+            for (p, v) in block.iter_mut().zip(values) {
+                put(p, *v);
             }
         }
     });
-    Image::new(region.width, region.height, out)
+}
+
+/// A premultiplied BGRA8 frame of `w` pixels a row straight to the result:
+/// the bytes of decoding it, [`render`] and encoding that, without the f32
+/// images. Strides are in bytes; the last row may end after its pixels.
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    w: usize,
+) {
+    let job = Job::new(settings);
+    let h = out.len().div_ceil(out_stride);
+    let workers = workers(w, h).clamp(1, h.max(1));
+    // `for_each_row_chunk` wants whole rows, padding after the last included.
+    let block = h.div_ceil(pieces(workers));
+    par_rows(out, out_stride, block, workers, |y0, rows| {
+        let mut worker = Worker {
+            job: &job,
+            dec: DecodeCache::new(job.tf),
+        };
+        let same = job.k == 1.0;
+        // Transparent black stays what it is.
+        let mut memo = (expensive(job.space) && !same)
+            .then(|| Memo::new(w * rows.len().div_ceil(out_stride), [0u8; 4]));
+        for (y, row) in (y0..).zip(rows.chunks_mut(out_stride)) {
+            let src = input[y * in_stride..][..w * 4].as_chunks::<4>().0;
+            let dst = row[..w * 4].as_chunks_mut::<4>().0;
+            if same {
+                // Decoding and encoding BGRA8 keeps every pixel, except that
+                // transparent ones become 0.
+                for (d, s) in dst.iter_mut().zip(src) {
+                    let px = u32::from_le_bytes(*s);
+                    *d = (if px >> 24 == 0 { 0 } else { px }).to_le_bytes();
+                }
+            } else if let Some(memo) = &mut memo {
+                memo.map(src, dst, recall_bgra8, |k, v| {
+                    compute_bgra8(&mut worker, k, v);
+                });
+            } else {
+                compute_bgra8(&mut worker, src, dst);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -460,6 +730,31 @@ mod tests {
                     }
                     assert_eq!(o[3], p[3]);
                 }
+            }
+        }
+    }
+
+    /// Bytes to bytes equals decoding, `render` and encoding, for every byte
+    /// with every alpha, also the impossible ones above it.
+    #[test]
+    fn bgra8_frames_equal_the_f32_images() {
+        let mut bytes: Vec<u8> = (0..65536usize)
+            .flat_map(|i| [i as u8, (i * 7) as u8, (i / 3) as u8, (i >> 8) as u8])
+            .collect();
+        bytes.extend((0..3000usize).flat_map(|i| [(i / 9) as u8, (i * 5) as u8, 200, 255]));
+        let w = 509;
+        let h = bytes.len() / (w * 4);
+        bytes.truncate(w * h * 4);
+        let image = ae_plugin_kit::host_pixels::decode_bgra8(&bytes, w * 4, w, h);
+        for space in SPACES {
+            for saturation in [1.0, 0.0, 1.5] {
+                let s = with(space, saturation);
+                let mut want = vec![0; bytes.len()];
+                let img = render(s, &image);
+                ae_plugin_kit::host_pixels::encode_bgra8(&img, &mut want, w * 4);
+                let mut got = vec![0; bytes.len()];
+                render_bgra8(s, (&bytes, w * 4), (&mut got, w * 4), w);
+                assert!(got == want, "{space:?} {saturation}");
             }
         }
     }

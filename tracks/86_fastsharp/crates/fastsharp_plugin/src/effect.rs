@@ -94,15 +94,15 @@ pub const PASSTHROUGH_RADIUS: f32 = 0.05;
 /// Row blocks for the vertical pass: every block starts on a
 /// multiple of `RESTART` (see the module docs on worker
 /// invariance).
-const RESTART: usize = 256;
+pub(crate) const RESTART: usize = 256;
 
 /// Horizontal restarts only bound f32 drift (rows are never
 /// split across workers, so invariance does not need them);
 /// a longer interval is fine there.
-const RESTART_H: usize = 512;
+pub(crate) const RESTART_H: usize = 512;
 
 /// Rec.709 luma weights (the prototype's, on the stored values).
-const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+pub(crate) const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -268,21 +268,36 @@ fn box_row(src: &[[f32; 3]], dst: &mut [[f32; 3]], r: usize, inv: f32) {
             sum[2] += src[xi][2];
         }
     };
-    let mut sum = [0.0f32; 3];
-    direct(0, &mut sum);
-    for x in 0..w {
-        if x > 0 {
-            if x % RESTART_H == 0 {
-                direct(x, &mut sum);
-            } else {
-                let add = src[(x + r).min(w - 1)];
-                let sub = src[(x - 1).saturating_sub(r)];
-                sum[0] += add[0] - sub[0];
-                sum[1] += add[1] - sub[1];
-                sum[2] += add[2] - sub[2];
+    for (block, cells) in dst.chunks_mut(RESTART_H).enumerate() {
+        let start = block * RESTART_H;
+        let mut sum = [0.; 3];
+        direct(start, &mut sum);
+        cells[0] = sum.map(|v| v * inv);
+        let mut slide = |cell: &mut [f32; 3], add: [f32; 3], sub: [f32; 3]| {
+            for c in 0..3 {
+                sum[c] += add[c] - sub[c];
+                cell[c] = sum[c] * inv;
+            }
+        };
+        // Keep edge clamps out of the interior without changing restart points.
+        let end = start + cells.len();
+        let lo = (start + 1).max(r + 1).min(end);
+        let hi = w.saturating_sub(r).min(end).max(lo);
+        for x in start + 1..lo {
+            slide(&mut cells[x - start], src[(x + r).min(w - 1)], src[0]);
+        }
+        if lo < hi {
+            for ((cell, &a), &b) in cells[lo - start..hi - start]
+                .iter_mut()
+                .zip(&src[lo + r..hi + r])
+                .zip(&src[lo - 1 - r..hi - 1 - r])
+            {
+                slide(cell, a, b);
             }
         }
-        dst[x] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+        for x in hi..end {
+            slide(&mut cells[x - start], src[w - 1], src[x - 1 - r]);
+        }
     }
 }
 

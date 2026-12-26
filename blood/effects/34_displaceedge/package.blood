@@ -1,0 +1,5 @@
+Package {
+    name: "displaceedge"
+    ffi: Ffi { symbols: ["fx_*"] }
+    deps: [Dep { name: "shared", source: .Path { path: "../../shared" } }]
+}

@@ -1,0 +1,209 @@
+namespace sa_inshou
+
+// What the strokes ask the picture for: the direction of its structure, the
+// colour of the flat area they sit in and how much a spot draws the eye. All
+// of it are means over windows, so all of it comes from one summed-area table
+// with nine channels a pixel (a stroke's numbers share cache lines), built in
+// one pass over the picture.
+
+/// Channels: r g b a |gradient|, then gx gx, gx gy, gy gy and the squared
+/// luma. Fixed point with wrapping sums: a window's sum is exact.
+const CH: u64 = 9
+const SUM_ONE: f64 = 65536.0
+const TENSOR_ONE: f64 = 4294967296.0
+const MAGIC: f64 = 6755399441055744.0
+const LUMA2_ONE: f64 = 16777216.0
+
+@inline(always) fn wide(v: simd<f32, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+/// Clamped to +-`limit`, 0 where not finite.
+@inline(always) fn clamped(v: simd<f32, 4>, limit: f32) -> simd<f32, 4> {
+    let s = std.simd.f32x4.splat(limit)
+    let c = std.simd.f32x4.min(std.simd.f32x4.max(v, std.simd.f32x4.splat(0.0) - s), s)
+    std.simd.f32x4.select(v.abs() < std.simd.f32x4.splat(1.0 / 0.0), c, std.simd.f32x4.splat(0.0))
+}
+
+/// The whole numbers nearest to four of at most 2^51, half away from zero.
+@inline(always) @overflow(wrap) fn whole(v: simd<f64, 4>) -> [i64; 4] {
+    // Beside 1.5 * 2^52 the low bits are the number, ties to even; those that
+    // went towards zero are one off.
+    let m = d4(MAGIC)
+    let r = (v + m) - m
+    let d = v - r
+    let up = (d == d4(0.5)) & (v > d4(0.0))
+    let down = (d == d4(-0.5)) & (v < d4(0.0))
+    let r = std.simd.f64x4.select(up, r + d4(1.0), std.simd.f64x4.select(down, r - d4(1.0), r))
+    let a = (r + m).to_array()
+    let one = MAGIC.to_bits()
+    [(a[0].to_bits() - one).to_i64(), (a[1].to_bits() - one).to_i64(),
+     (a[2].to_bits() - one).to_i64(), (a[3].to_bits() - one).to_i64()]
+}
+
+@inline(always) fn fix4(v: simd<f32, 4>) -> [i64; 4] { whole(wide(clamped(v, 64.0)) * d4(SUM_ONE)) }
+
+/// A row of the table (`cur`, one entry more than pixels) from the row of the
+/// table above, the premultiplied pixels and the luma of the rows above,
+/// here and below. `here` has a copy of its ends on both sides.
+@export("fx_sum_row") @overflow(wrap) pub fn sum_row(px: [f32], up: [f32], here: [f32], down: [f32], above: [i64], mut cur: [i64]) -> i32 {
+    let w = px.len() / 4
+    let acc: [i64; 9] = [0; 9]
+    let half = std.simd.f32x4.splat(0.5)
+    for c in 0..CH { cur[c] = 0 }
+    let x: u64 = 0
+    while x < w {
+        // The last four again if there are fewer; what was done is not added.
+        let at = if x + 4 <= w { x } else { w - 4 }
+        let gx = (std.simd.f32x4.load_slice(here, at + 2) - std.simd.f32x4.load_slice(here, at)) * half
+        let gy = (std.simd.f32x4.load_slice(down, at) - std.simd.f32x4.load_slice(up, at)) * half
+        let size = fix4((gx * gx + gy * gy).sqrt())
+        let (gx, gy) = (wide(clamped(gx, 2.0)), wide(clamped(gy, 2.0)))
+        let l = wide(clamped(std.simd.f32x4.load_slice(here, at + 1), 64.0))
+        let xx = whole(gx * gx * d4(TENSOR_ONE))
+        let xy = whole(gx * gy * d4(TENSOR_ONE))
+        let yy = whole(gy * gy * d4(TENSOR_ONE))
+        let ll = whole(l * l * d4(LUMA2_ONE))
+        for i in (x - at)..4 {
+            let q = fix4(std.simd.f32x4.load_slice(px, 4 * (at + i)))
+            let v = [q[0], q[1], q[2], q[3], size[i], xx[i], xy[i], yy[i], ll[i]]
+            let to = CH * (at + i + 1)
+            let top = above[to..(to + CH)]
+            for c in 0..CH {
+                acc[c] = acc[c] + v[c]
+                cur[to + c] = acc[c] + top[c]
+            }
+        }
+        x = at + 4
+    }
+    0
+}
+
+/// The table, the picture and where they are.
+struct View { w: i64, h: i64, ox: i64, oy: i64 }
+
+/// Table entries of a window's corners, and its pixels.
+@derive(Copy) struct Window { a: u64, b: u64, c: u64, d: u64, n: f64 }
+
+@inline(always) fn cut(v: i64, len: i64) -> i64 { std.num.max(std.num.min(v, len), 0) }
+
+/// The pixels `[x0, x1] x [y0, y1]` cut to the buffer.
+@inline(always) @overflow(wrap) fn View.window(v: View, x0: i64, x1: i64, y0: i64, y1: i64) -> Window {
+    let (a, b) = (cut(x0 - v.ox, v.w), cut(x1 + 1 - v.ox, v.w))
+    let (c, d) = (cut(y0 - v.oy, v.h), cut(y1 + 1 - v.oy, v.h))
+    let row = v.w + 1
+    Window {
+        a: CH * (d * row + b).to_u64(), b: CH * (d * row + a).to_u64(),
+        c: CH * (c * row + b).to_u64(), d: CH * (c * row + a).to_u64(),
+        n: ((b - a) * (d - c)).to_f64()
+    }
+}
+
+@inline(always) @overflow(wrap) fn Window.sum(w: Window, t: [i64], k: u64) -> i64 {
+    t[w.a + k] - t[w.b + k] - t[w.c + k] + t[w.d + k]
+}
+
+/// Four channels from `k` on.
+@inline(always) fn Window.sums(w: Window, t: [i64], k: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([w.sum(t, k).to_f64(), w.sum(t, k + 1).to_f64(), w.sum(t, k + 2).to_f64(), w.sum(t, k + 3).to_f64()])
+}
+
+/// Structure tensor (xx xy yy) around a pixel, in full-resolution units.
+@inline(always) fn tensor(t: [i64], v: View, x: i64, y: i64, rx: i64, ry: i64, sx: f64, sy: f64) -> [f64; 3] {
+    let w = v.window(x - rx, x + rx, y - ry, y + ry)
+    let n = TENSOR_ONE * w.n
+    [w.sum(t, 5).to_f64() / n * sx * sx, w.sum(t, 6).to_f64() / n * sx * sy, w.sum(t, 7).to_f64() / n * sy * sy]
+}
+
+/// The colour under a stroke's centre, blended by `flatten` with the means of
+/// the four quadrants around it, of which the most uniform weigh the most.
+@inline(always) @overflow(wrap) fn colour(t: [i64], pre: [f32], v: View, x: i64, y: i64, rx: i64, ry: i64, flatten: f64) -> [f32; 4] {
+    let q = std.simd.f32x4.load_slice(pre, (4 * ((y - v.oy) * v.w + x - v.ox)).to_u64())
+    if flatten == 0.0 { return q.to_array() }
+    let (centre, fixed) = (wide(q), fix4(q))
+    let means = [d4(0.0); 4]
+    let vars: [f64; 4] = [0.0; 4]
+    for k in 0..4 {
+        let (x0, y0) = (if k % 2 == 0 { x - rx } else { x }, if k < 2 { y - ry } else { y })
+        let w = v.window(x0, x0 + rx, y0, y0 + ry)
+        // The centre plus the difference of the sums from n centres: a flat
+        // area gives exactly the centre.
+        let n = w.n.to_i64()
+        let d: [f64; 4] = [0.0; 4]
+        for c in 0..4 { d[c] = (w.sum(t, c) - n * fixed[c]).to_f64() }
+        means[k] = centre + std.simd.f64x4.from_array(d) / d4(SUM_ONE * w.n)
+        let m = means[k].to_array()
+        let l = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]
+        let var = w.sum(t, 8).to_f64() / (LUMA2_ONE * w.n) - l * l
+        vars[k] = if var > 0.0 && var < 1.0 / 0.0 { var } else { 0.0 }
+    }
+    let eps = 1.0e-5
+    let least = std.num.min(std.num.min(vars[0], vars[1]), std.num.min(vars[2], vars[3]))
+    let r = d4(least + eps) / (std.simd.f64x4.from_array(vars) + d4(eps))
+    let weights = (r * r * (r * r)).to_array()
+    let total = 0.0
+    let flat = d4(0.0)
+    for k in 0..4 {
+        total += weights[k]
+        flat = flat + means[k] * d4(weights[k])
+    }
+    let o = (centre + d4(flatten) * (flat / d4(total) - centre)).to_array()
+    [o[0].to_f32(), o[1].to_f32(), o[2].to_f32(), o[3].to_f32()]
+}
+
+/// Straight mean colour of a window; 0 where there is nothing.
+@inline(always) fn mean(t: [i64], w: Window) -> simd<f64, 4> {
+    let m = w.sums(t, 0) / d4(SUM_ONE * w.n)
+    let a = m.lane(3)
+    if w.n > 0.0 && a > 1.0e-4 { m / d4(a) } else { d4(0.0) }
+}
+
+/// How much a spot draws the eye: its colour against two surrounds and the
+/// detail around it.
+@inline(always) fn attention(t: [i64], v: View, x: i64, y: i64, eye: [i64], sx: f64, sy: f64) -> f64 {
+    let w = [v.window(x, x, y, y); 5]
+    for k in 0..5 { w[k] = v.window(x - eye[2 * k], x + eye[2 * k], y - eye[2 * k + 1], y + eye[2 * k + 1]) }
+    let e = mean(t, w[0]) - d4(0.5) * (mean(t, w[1]) + mean(t, w[2]))
+    let e = (e * e).to_array()
+    let dc = (e[0] + e[1] + e[2]).sqrt()
+    let g: [f64; 2] = [0.0; 2]
+    for k in 0..2 { if w[3 + k].n > 0.0 { g[k] = w[3 + k].sum(t, 4).to_f64() / (SUM_ONE * w[3 + k].n) } }
+    let de = 0.5 * (g[0] + g[1]) * std.num.min(sx, sy)
+    let a = dc / 0.10 + de / 0.015
+    if !(a.abs() < 1.0 / 0.0) { return 0.0 }
+    a * a / (1.0 + a * a)
+}
+
+/// Looks up a row of cells. `at`: three pixels each (the cell's centre, its
+/// two strokes); `out`: 15 numbers each (attention, two tensors, two
+/// colours). `layout`: size and origin of the buffer, half-sizes of the
+/// windows of tensor and colour, then of the five of the attention. `nums`:
+/// rendered pixels per full-resolution pixel (x, y), flatten, 0 if the
+/// attention is not wanted. With only the centres' tensors wanted (`what` =
+/// 1) `out` has three numbers a cell.
+@export("fx_look") pub fn look(t: [i64], pre: [f32], at: [i64], layout: [i64], nums: [f64], what: i32, mut out: [f64]) -> i32 {
+    let v = View { w: layout[0], h: layout[1], ox: layout[2], oy: layout[3] }
+    let (sx, sy) = (nums[0], nums[1])
+    let (x1, y1) = (v.ox + v.w - 1, v.oy + v.h - 1)
+    for i in 0..at.len() / 6 {
+        let p = at[(6 * i)..(6 * i + 6)]
+        if what == 1 {
+            let (x, y) = (std.num.max(std.num.min(p[0], x1), v.ox), std.num.max(std.num.min(p[1], y1), v.oy))
+            let e = tensor(t, v, x, y, layout[4], layout[5], sx, sy)
+            for c in 0..3 { out[3 * i + c] = e[c] }
+            continue
+        }
+        let to = 15 * i
+        out[to] = if nums[3] != 0.0 { attention(t, v, p[0], p[1], layout[8..18], sx, sy) } else { 0.0 }
+        for k in 0..2 {
+            let x = std.num.max(std.num.min(p[2 + 2 * k], x1), v.ox)
+            let y = std.num.max(std.num.min(p[3 + 2 * k], y1), v.oy)
+            let e = tensor(t, v, x, y, layout[4], layout[5], sx, sy)
+            for c in 0..3 { out[to + 1 + 3 * k + c] = e[c] }
+            let q = colour(t, pre, v, x, y, layout[6], layout[7], nums[2])
+            for c in 0..4 { out[to + 7 + 4 * k + c] = q[c].to_f64() }
+        }
+    }
+    0
+}

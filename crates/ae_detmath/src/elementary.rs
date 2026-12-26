@@ -13,9 +13,9 @@ use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 /// ln 2 split so that `k * LN2_HI` is exact for |k| < 2^21 (fdlibm; the
 /// low 21 bits of LN2_HI are zero).
-const LN2_HI: f64 = 0.6931471803691238;
-const LN2_LO: f64 = 1.9082149292705877e-10;
-const LOG2_E: f64 = std::f64::consts::LOG2_E;
+pub(crate) const LN2_HI: f64 = 0.6931471803691238;
+pub(crate) const LN2_LO: f64 = 1.9082149292705877e-10;
+pub(crate) const LOG2_E: f64 = std::f64::consts::LOG2_E;
 
 // ------------------------------------------------------------------ tables
 //
@@ -49,10 +49,10 @@ const fn exp_series(x: f64) -> f64 {
 
 /// ln uses the centres c = k / 128, k = LN_K0..LN_K0 + LN_N - 1, which cover
 /// mantissas in [sqrt(1/2), sqrt(2)).
-const LN_K0: usize = 90;
-const LN_N: usize = 93;
+pub(crate) const LN_K0: usize = 90;
+pub(crate) const LN_N: usize = 93;
 /// ln(k / 128).
-const LN_LOGC: [f64; LN_N] = {
+pub(crate) const LN_LOGC: [f64; LN_N] = {
     let mut t = [0.0; LN_N];
     let mut i = 0;
     while i < LN_N {
@@ -62,7 +62,7 @@ const LN_LOGC: [f64; LN_N] = {
     t
 };
 /// 128 / k.
-const LN_INVC: [f64; LN_N] = {
+pub(crate) const LN_INVC: [f64; LN_N] = {
     let mut t = [0.0; LN_N];
     let mut i = 0;
     while i < LN_N {
@@ -72,7 +72,7 @@ const LN_INVC: [f64; LN_N] = {
     t
 };
 /// ln(1 + r) = r * sum C[i] r^i, |r| <= 0.0056: the r^8 term is below 2e-19.
-const LN1P_C: [f64; 7] = [
+pub(crate) const LN1P_C: [f64; 7] = [
     1.0,
     -1.0 / 2.0,
     1.0 / 3.0,
@@ -83,9 +83,9 @@ const LN1P_C: [f64; 7] = [
 ];
 
 /// exp works in steps of ln2 / 128.
-const EXP_N: usize = 128;
+pub(crate) const EXP_N: usize = 128;
 /// 2^(j / 128).
-const EXP_T: [f64; EXP_N] = {
+pub(crate) const EXP_T: [f64; EXP_N] = {
     let mut t = [0.0; EXP_N];
     let mut j = 0;
     while j < EXP_N {
@@ -95,7 +95,7 @@ const EXP_T: [f64; EXP_N] = {
     t
 };
 /// e^r - 1 = r * sum C[i] r^i, |r| <= ln2 / 256: the r^7 term is below 3e-22.
-const EXPM1_C: [f64; 6] = [
+pub(crate) const EXPM1_C: [f64; 6] = [
     1.0,
     1.0 / 2.0,
     1.0 / 6.0,
@@ -105,7 +105,7 @@ const EXPM1_C: [f64; 6] = [
 ];
 
 /// `(-1)^k / (2k + 1)`, k = 0..13: atan x for |x| <= tan(pi/16).
-const ATAN_C: [f64; 13] = {
+pub(crate) const ATAN_C: [f64; 13] = {
     let mut c = [0.0; 13];
     let mut k = 0;
     while k < 13 {

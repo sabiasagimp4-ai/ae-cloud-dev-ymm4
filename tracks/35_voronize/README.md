@@ -178,3 +178,41 @@ AE パラメーター 25 個に対してスロットは 26 個：
   % 既定値は AE 登録式（f32 の割合 × 100.0）で組み立てるため、
   Min Density の既定はちょうど 10 になる（Track 67 型の f32 widening
   ズレは起きない）。
+
+<!-- speed:begin -->
+## 速度（書き直し前と後）
+
+1920×1080 の写真（`docs/images/original.jpg`）1 枚を BGRA8 で処理した時間（ms、中央値）。
+BGRA8 と内部形式の変換を含む DLL 呼び出し全体の時間で、Intel Xeon 2.3 GHz（Linux の仮想マシン）の 4 スレッドで計測。
+倍率は「旧 Rust ÷ 新 Rust」。出力は全パターンで旧版とバイト単位で同じ（BGRA8 と RGBA32F の計 7 入力で確認）。
+
+| パターン | 旧 Rust | Blood | 新 Rust | 倍率 |
+|---|--:|--:|--:|--:|
+| 既定値 | 110.05 | 16.28 | 8.59 | **12.82×** |
+| Density=Uniform,Sample=ApproxAverage | 120.97 | 16.82 | 8.73 | **13.85×** |
+| Density=Luminance,Sample=Center | 123.19 | 15.29 | 8.05 | **15.30×** |
+| Density=Luminance,Sample=ApproxAverage | 139.83 | 15.58 | 8.23 | **17.00×** |
+| Density=Saturation,Sample=Center | 131.29 | 15.62 | 8.47 | **15.50×** |
+| Density=Saturation,Sample=ApproxAverage | 141.32 | 15.37 | 8.11 | **17.42×** |
+| Density=Hue,Sample=Center | 123.42 | 15.58 | 8.17 | **15.10×** |
+| Density=Hue,Sample=ApproxAverage | 136.15 | 15.42 | 8.31 | **16.38×** |
+| Density=EdgeDetect,Sample=Center | 129.35 | 15.86 | 8.72 | **14.83×** |
+| Density=EdgeDetect,Sample=ApproxAverage | 141.71 | 16.05 | 8.65 | **16.38×** |
+| Output=Borders | 108.40 | 18.85 | 9.66 | **11.22×** |
+| Output=Distance | 103.44 | 23.68 | 11.15 | **9.28×** |
+| Output=Seeds | 104.72 | 17.00 | 8.29 | **12.63×** |
+| CellSize=4 | 145.93 | 31.38 | 21.03 | **6.94×** |
+| CellSize=120 | 99.37 | 13.05 | 7.02 | **14.16×** |
+| Independent 60x12 | 132.50 | 16.02 | 8.26 | **16.03×** |
+| Jitter=0 | 93.01 | 13.53 | 5.47 | **17.01×** |
+| InvertMap,Density=Luminance | 126.25 | 15.50 | 8.34 | **15.13×** |
+| EdgeWidth=2 | 105.86 | 18.78 | 10.50 | **10.09×** |
+| EdgeWidth=8 | 104.87 | 22.29 | 12.87 | **8.15×** |
+| EdgeWidth=2,HardEdge | 116.45 | 21.59 | 13.19 | **8.83×** |
+| EdgeWidth=2,ShowOutline=0 | 105.09 | 15.89 | 8.37 | **12.56×** |
+| EdgeWidth=2,CornerSmooth=0 | 73.06 | 16.22 | 7.56 | **9.66×** |
+| EdgeWidth=2,CornerSmooth=100 | 105.19 | 18.31 | 10.64 | **9.88×** |
+| Amount=0 | 102.99 | 17.17 | 9.68 | **10.64×** |
+| Amount=50 | 106.41 | 18.65 | 10.78 | **9.87×** |
+| CropToSource=1 | 100.31 | 15.51 | 8.20 | **12.24×** |
+<!-- speed:end -->

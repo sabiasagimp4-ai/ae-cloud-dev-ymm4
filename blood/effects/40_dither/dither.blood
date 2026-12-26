@@ -1,0 +1,169 @@
+namespace dither
+
+// Bayer dithering straight from premultiplied BGRA8 to premultiplied BGRA8.
+// Per pixel the arithmetic is that of the Rust core (decode, dither, encode);
+// `t` holds the row's thresholds: the matrix side divides 16, and the first eight
+// follow once more for a tail that starts in the middle (24 values).
+
+// c * K0 + c * K1 is c / 255 for every byte c (checked over all 256).
+const K0: f32 = 0.00390625
+const K1: f32 = 0.000015318627450980392
+const MAGIC: f32 = 8388608.0
+
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn u8s(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+@inline(always) fn unit(c: simd<u32, 8>) -> simd<f32, 8> {
+    let f = c.to_f32()
+    f * f8(K0) + f * f8(K1)
+}
+
+/// Like f32::clamp for lanes that are not NaN.
+@inline(always) fn clamp(v: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = sel(v < f8(0.0), f8(0.0), v)
+    sel(lo > hi, hi, lo)
+}
+
+/// floor of 0 <= x < 2^22.
+@inline(always) fn floor(x: simd<f32, 8>) -> simd<f32, 8> {
+    let r = (x + f8(MAGIC)) - f8(MAGIC)
+    sel(r > x, r - f8(1.0), r)
+}
+
+/// The byte of a premultiplied value; NaN is 0.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let lo = sel(v > f8(0.0), v, f8(0.0))
+    let q = sel(lo < f8(1.0), lo, f8(1.0)) * f8(255.0) + f8(0.5)
+    let m = q + f8(MAGIC)
+    let tmp: [u8; 32] = [0; 32]
+    sel(m - f8(MAGIC) > q, m - f8(1.0), m).store(mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0) & u8s(255)
+}
+
+@inline(always) fn quantize(v: simd<f32, 8>, t: simd<f32, 8>, steps: simd<f32, 8>) -> simd<f32, 8> {
+    clamp(floor(clamp(v, f8(1.0)) * steps + t), steps) / steps
+}
+
+@inline(always) fn lerp(a: simd<f32, 8>, b: simd<f32, 8>, k: simd<f32, 8>) -> simd<f32, 8> { a + (b - a) * k }
+
+/// Eight pixels, any alpha, either mode.
+@inline(always) fn dither8(px: simd<u32, 8>, t: simd<f32, 8>, steps: simd<f32, 8>, luma: bool, amount: simd<f32, 8>) -> simd<u32, 8> {
+    let a8 = px >> u8s(24)
+    let r = unit((px >> u8s(16)) & u8s(255))
+    let g = unit((px >> u8s(8)) & u8s(255))
+    let b = unit(px & u8s(255))
+    let a = f8(1.0)
+    let opaque = (a8 == u8s(255)).all()
+    if !opaque {
+        // Straight colour, premultiplied and divided once more as the core
+        // does; alpha at or below 1e-6 reads as black.
+        a = unit(a8)
+        let some = a > f8(0.000001)
+        let one = a == f8(1.0)
+        let z = f8(0.0)
+        r = r / a
+        g = g / a
+        b = b / a
+        r = sel(some, sel(one, r, r * a / a), z)
+        g = sel(some, sel(one, g, g * a / a), z)
+        b = sel(some, sel(one, b, b * a / a), z)
+    }
+    if luma {
+        let l = r * f8(0.2126) + g * f8(0.7152) + b * f8(0.0722)
+        let q = quantize(l, t, steps)
+        let s = sel(l > f8(0.00001), q / l, f8(0.0))
+        r = lerp(r, r * s, amount)
+        g = lerp(g, g * s, amount)
+        b = lerp(b, b * s, amount)
+    } else {
+        r = lerp(r, quantize(r, t, steps), amount)
+        g = lerp(g, quantize(g, t, steps), amount)
+        b = lerp(b, quantize(b, t, steps), amount)
+    }
+    if !opaque {
+        r = r * a
+        g = g * a
+        b = b * a
+    }
+    (a8 << u8s(24)) | (byte(r) << u8s(16)) | (byte(g) << u8s(8)) | byte(b)
+}
+
+@inline(always) @overflow(wrap) fn row(src: [u8], mut dst: [u8], t: [f32], steps: f32, luma: bool, amount: f32) {
+    let n = src.len()
+    let ts = [std.simd.f32x8.load_slice(t, 0), std.simd.f32x8.load_slice(t, 8)]
+    let i: u64 = 0
+    let half: u64 = 0
+    while i + 32 <= n {
+        dither8(std.simd.u32x8.load(src, i), ts[half], f8(steps), luma, f8(amount)).store(mut dst, i)
+        half ^= 1
+        i += 32
+    }
+    if i < n {
+        let tmp: [u8; 32] = [0; 32]
+        for k in 0..n - i { tmp[k] = src[i + k] }
+        dither8(std.simd.u32x8.load(tmp, 0), ts[half], f8(steps), luma, f8(amount)).store(mut tmp, 0)
+        for k in 0..n - i { dst[i + k] = tmp[k] }
+    }
+}
+
+@export("fx_dither_row") pub fn dither_row(src: [u8], mut dst: [u8], t: [f32], levels: i32, luma: bool, amount: f32) -> i32 {
+    let steps = (levels - 1).to_f32()
+    if luma { row(src, mut dst, t, steps, true, amount) } else { row(src, mut dst, t, steps, false, amount) }
+    0
+}
+
+@inline(always) fn w(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// k = floor((c * steps + 255 t) / 255) for sixteen channels.
+@inline(always) @overflow(wrap) fn level(c: simd<u8, 16>, steps: simd<i16, 16>, t: simd<i16, 16>) -> simd<i16, 16> {
+    let z = std.simd.i16x16.widen_u8(c) * steps + t
+    (z + w(1) + (z >> w(8))) >> w(8)
+}
+
+/// RGB at 100 %, in integers: for a byte c, floor(c / 255 * steps + t) is
+/// floor((c * steps + floor(255 t)) / 255), and the output byte depends on
+/// that level alone. `ti` holds floor(255 t) for four channels of eight
+/// pixels, twice (two halves of the 16-pixel period); `out` the byte of each
+/// level. A group that is not opaque is left to `fx_dither_row`.
+@export("fx_dither_row_opaque") @overflow(wrap) pub fn dither_row_opaque(src: [u8], mut dst: [u8], t: [f32], ti: [i16], out: [u8], levels: i32) -> i32 {
+    let n = src.len()
+    let steps = w((levels - 1).to_i16())
+    let t0 = [std.simd.i16x16.load_slice(ti, 0), std.simd.i16x16.load_slice(ti, 32)]
+    let t1 = [std.simd.i16x16.load_slice(ti, 16), std.simd.i16x16.load_slice(ti, 48)]
+    let lut: [simd<u8, 16>; 4] = [
+        std.simd.u8x16.load(out, 0), std.simd.u8x16.load(out, 16),
+        std.simd.u8x16.load(out, 32), std.simd.u8x16.load(out, 48)]
+    let few = levels <= 16
+    let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255])
+    let odd = std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14])
+    let alpha = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let i: u64 = 0
+    let half: u64 = 0
+    while i + 32 <= n {
+        let a = std.simd.u8x16.load(src, i)
+        let b = std.simd.u8x16.load(src, i + 16)
+        if (((a & b) | ~alpha) == std.simd.u8x16.splat(255)).all() {
+            let ks: [simd<i16, 16>; 2] = [level(a, steps, t0[half]), level(b, steps, t1[half])]
+            for j in 0..2 {
+                let tmp: [u8; 32] = [0; 32]
+                ks[j].store(mut tmp, 0)
+                let k = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0), even) | std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16), odd)
+                let v = std.simd.u8x16.swizzle(lut[0], k)
+                if !few {
+                    for q in 1..4 { v = v | std.simd.u8x16.swizzle(lut[q], k - std.simd.u8x16.splat((16 * q).to_u8())) }
+                }
+                (v | alpha).store(mut dst, i + 16 * j)
+            }
+        } else {
+            dither8(std.simd.u32x8.load(src, i), std.simd.f32x8.load_slice(t, 8 * half), f8((levels - 1).to_f32()), false, f8(1.0)).store(mut dst, i)
+        }
+        half ^= 1
+        i += 32
+    }
+    if i < n {
+        row(src[i..n], mut dst[i..n], t[8 * half..t.len()], (levels - 1).to_f32(), false, 1.0)
+    }
+    0
+}

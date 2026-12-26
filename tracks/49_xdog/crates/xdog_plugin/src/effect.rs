@@ -8,7 +8,7 @@ pub(crate) const K: f32 = 1.6;
 const SIGMA_MIN: f32 = 0.1;
 const SIGMA_MAX: f32 = 20.0;
 const MAX_RADIUS: usize = 64;
-const ALPHA_EPSILON: f32 = 1.0e-6;
+pub(crate) const ALPHA_EPSILON: f32 = 1.0e-6;
 const HDR_LIMIT: f32 = f32::MAX / 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +109,44 @@ pub(crate) fn kernel(sigma: f32) -> (Vec<f32>, usize) {
     (weights, r)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn convolve(src: &[f32], weights: &[f32], out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(src.len() >= out.len() + weights.len() - 1);
+    let mut x = 0;
+    while x + 96 <= out.len() {
+        let mut sums = [_mm256_setzero_ps(); 12];
+        for (i, &k) in weights.iter().enumerate() {
+            let weight = _mm256_set1_ps(k);
+            for (j, sum) in sums.iter_mut().enumerate() {
+                let v = unsafe { _mm256_loadu_ps(src.as_ptr().add(x + i + 8 * j)) };
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weight, v));
+            }
+        }
+        for (j, v) in sums.into_iter().enumerate() {
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(x + 8 * j), v) };
+        }
+        x += 96;
+    }
+    // Four independent vectors hide latency without regrouping taps.
+    while x + 32 <= out.len() {
+        let mut sums = [_mm256_setzero_ps(); 4];
+        for (i, &k) in weights.iter().enumerate() {
+            let weight = _mm256_set1_ps(k);
+            for (j, sum) in sums.iter_mut().enumerate() {
+                let v = unsafe { _mm256_loadu_ps(src.as_ptr().add(x + i + 8 * j)) };
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(weight, v));
+            }
+        }
+        for (j, v) in sums.into_iter().enumerate() {
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(x + 8 * j), v) };
+        }
+        x += 32;
+    }
+    x
+}
+
 fn blur_h(src: &[f32], width: usize, height: usize, weights: &[f32], workers: usize) -> Vec<f32> {
     let mut dst = vec![0.0; src.len()];
     if width == 0 || height == 0 {
@@ -116,21 +154,25 @@ fn blur_h(src: &[f32], width: usize, height: usize, weights: &[f32], workers: us
     }
     let r = weights.len() / 2;
     let padded_width = width + 2 * r;
-    let clamp_indices: Vec<usize> = (0..padded_width)
-        .map(|p| p.saturating_sub(r).min(width - 1))
-        .collect();
     for_each_row_chunk(&mut dst, width, workers, |y0, rows| {
         let mut padded = vec![0.0f32; padded_width];
         for (local_y, out_row) in rows.chunks_mut(width).enumerate() {
             let src_row = &src[(y0 + local_y) * width..(y0 + local_y + 1) * width];
-            for (slot, &sx) in padded.iter_mut().zip(&clamp_indices) {
-                *slot = src_row[sx];
-            }
-            // Keep tap-major accumulation and a zero-initialized destination.
-            // Each output pixel therefore sees exactly the legacy tap order.
+            padded[..r].fill(src_row[0]);
+            padded[r..r + width].copy_from_slice(src_row);
+            padded[r + width..].fill(src_row[width - 1]);
+            #[cfg(target_arch = "x86_64")]
+            let done = if std::is_x86_feature_detected!("avx2") {
+                // The row includes both halos.
+                unsafe { convolve(&padded, weights, out_row) }
+            } else {
+                0
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
             for (tap, &weight) in weights.iter().enumerate() {
-                for (x, out) in out_row.iter_mut().enumerate() {
-                    *out += weight * padded[x + tap];
+                for (out, &v) in out_row[done..].iter_mut().zip(&padded[done + tap..]) {
+                    *out += weight * v;
                 }
             }
         }
@@ -152,7 +194,7 @@ fn finite_hdr(v: f32) -> f32 {
     }
 }
 
-fn threshold(u: f32, epsilon: f32, phi: f32) -> f32 {
+pub(crate) fn threshold(u: f32, epsilon: f32, phi: f32) -> f32 {
     if u >= epsilon {
         return 1.0;
     }
@@ -190,7 +232,7 @@ fn premul_to_straight(p: [f32; 4]) -> [f32; 4] {
     }
 }
 
-fn composite(effect: [f32; 4], source: [f32; 4], amount: f32) -> [f32; 4] {
+pub(crate) fn composite(effect: [f32; 4], source: [f32; 4], amount: f32) -> [f32; 4] {
     let mut mixed = effect;
     if amount < 1.0 {
         let original = straight_to_premul(source);

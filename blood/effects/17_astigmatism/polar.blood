@@ -1,0 +1,134 @@
+namespace astigmatism
+
+// Polar space: rows are angles, columns are radii. A pixel has `ch` values,
+// 3 or 4; it is read as four, so an image must have one more pixel after its
+// end if `ch` is 3.
+
+@inline(always) fn v4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+@inline(always) fn at4(xs: [f32], i: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(xs, i) }
+
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always) fn limit(v: f32, most: f32) -> f32 { if v < 0.0 { 0.0 } else if v > most { most } else { v } }
+
+/// The four pixels around a place, `fx` between columns and `fy` between rows.
+@inline(always) fn bilinear(
+    f: [f32], i00: u64, i01: u64, i10: u64, i11: u64, fx: f32, fy: f32
+) -> simd<f32, 4> {
+    let t = v4(fx)
+    let u = v4(1.0 - fx)
+    let top = at4(f, i00) * u + at4(f, i01) * t
+    let bottom = at4(f, i10) * u + at4(f, i11) * t
+    top * v4(1.0 - fy) + bottom * v4(fy)
+}
+
+/// The ray from the centre (`cx`, `cy`) of a `w` x `h` frame in the direction
+/// (`cos`, `sin`), one pixel per unit of radius, edges extended.
+@inline(always) pub fn unwrap(
+    f: [f32], ch: u64, w: u64, h: u64, cx: f32, cy: f32, cos: f32, sin: f32, mut out: [f32]
+) {
+    let n = out.len() / ch
+    let xm = (w - 1).to_f32()
+    let ym = (h - 1).to_f32()
+    for i in 0..n {
+        let r = i.to_f32()
+        let x = limit(cx + r * cos, xm)
+        let y = limit(cy + r * sin, ym)
+        let x0 = x.to_u32()
+        let y0 = y.to_u32()
+        let right = if x0.to_u64() + 1 < w { ch } else { 0 }
+        let down = if y0.to_u64() + 1 < h { ch * w } else { 0 }
+        let i00 = ch * (y0.to_u64() * w + x0.to_u64())
+        let v = bilinear(f, i00, i00 + right, i00 + down, i00 + down + right, x - x0.to_f32(), y - y0.to_f32())
+        put(v, ch, mut out, ch * i)
+    }
+}
+
+@inline(always) pub fn put(v: simd<f32, 4>, ch: u64, mut out: [f32], at: u64) {
+    if at + 4 <= out.len() {
+        // With three channels the next pixel overwrites the fourth value.
+        v.store_slice(mut out, at)
+    } else {
+        let v = v.to_array()
+        for c in 0..ch { out[at + c] = v[c] }
+    }
+}
+
+/// `atan2` of `ae_detmath` for finite values.
+@inline(always) fn atan4(y: simd<f64, 4>, x: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = d4(0.0)
+    let one = d4(1.0)
+    let ax = std.simd.f64x4.select(x < zero, -x, x)
+    let ay = std.simd.f64x4.select(y < zero, -y, y)
+    let flat = ay <= ax
+    // Within [-1, 1]; 0 / 0 is replaced at the end.
+    let q = std.simd.f64x4.select(flat, y, x) / std.simd.f64x4.select(flat, x, y)
+    // atan q = 2 atan(q / (1 + sqrt(1 + q^2))), twice, then the series.
+    q = q / (one + (one + q * q).sqrt())
+    q = q / (one + (one + q * q).sqrt())
+    let z = q * q
+    let p = d4(ATAN_C[12])
+    let i: u64 = 12
+    while i > 0 {
+        i -= 1
+        p = d4(ATAN_C[i]) + z * p
+    }
+    let a = d4(4.0) * q * p
+    a = std.simd.f64x4.select(flat, a, -a)
+    let quarter = d4(1.5707963267948966)
+    let half = d4(3.141592653589793)
+    let steep = std.simd.f64x4.select(y > zero, a + quarter, a - quarter)
+    let turned = std.simd.f64x4.select(y >= zero, a + half, a - half)
+    let level = std.simd.f64x4.select(x > zero, a, turned)
+    let v = std.simd.f64x4.select(flat, level, steep)
+    std.simd.f64x4.select((ax + ay) == zero, zero, v)
+}
+
+fn atan_c() -> [f64; 13] {
+    let c: [f64; 13] = [0.0; 13]
+    for k in 0..13 {
+        let v = 1.0 / (2 * k + 1).to_f64()
+        c[k] = if k % 2 == 0 { v } else { -v }
+    }
+    c
+}
+
+const ATAN_C: [f64; 13] = atan_c()
+
+/// Where the pixels of row `y` lie in a polar image of `nt` angles around
+/// (`cx`, `cy`): the angle in rows and the radius.
+@inline(always) pub fn locate(y: f32, cx: f32, cy: f32, nt: f64, mut angle: [f32], mut radius: [f32]) {
+    let tau = d4(6.283185307179586)
+    let n = angle.len()
+    let dy = y - cy
+    let yy = d4(dy.to_f64())
+    let x: u64 = 0
+    while x < n {
+        let d: [f32; 4] = [0.0; 4]
+        for j in 0..4 { d[j] = (x + j).to_f32() - cx }
+        let xx = std.simd.f64x4.from_array([d[0].to_f64(), d[1].to_f64(), d[2].to_f64(), d[3].to_f64()])
+        let t = atan4(yy, xx)
+        t = std.simd.f64x4.select(t < d4(0.0), t + tau, t)
+        let t = (t / tau * d4(nt)).to_array()
+        for j in 0..std.num.min(n - x, 4u64) {
+            angle[x + j] = t[j].to_f32()
+            radius[x + j] = (d[j] * d[j] + dy * dy).sqrt()
+        }
+        x += 4
+    }
+}
+
+/// The polar image `f` of `nr` radii and `nt` angles at a place of [`locate`].
+@inline(always) pub fn sample(f: [f32], ch: u64, nr: u64, nt: u64, angle: f32, radius: f32) -> simd<f32, 4> {
+    let row = angle.to_u32()
+    let t0 = row.to_u64()
+    if t0 >= nt { t0 -= nt }
+    let t1 = if t0 + 1 < nt { t0 + 1 } else { 0 }
+    let r = limit(radius, (nr - 1).to_f32())
+    let r0 = r.to_u32()
+    let right = if r0.to_u64() + 1 < nr { ch } else { 0 }
+    let i0 = ch * (t0 * nr + r0.to_u64())
+    let i1 = ch * (t1 * nr + r0.to_u64())
+    bilinear(f, i0, i0 + right, i1, i1 + right, r - r0.to_f32(), angle - row.to_f32())
+}

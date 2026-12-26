@@ -266,7 +266,15 @@ unsafe fn process_inner(
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
     let settings = settings_from(params, params_len);
-    let decoded = match format {
+    let apart = in_ptr as usize + in_len <= out_ptr as usize
+        || out_ptr as usize + out_len <= in_ptr as usize;
+    if format == ONMK_FORMAT_BGRA8_PREMULT && apart {
+        // SAFETY: the caller guarantees the buffer, which is not `input`.
+        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        effect::render_bgra8(settings, (input, in_stride), (output, out_stride), w);
+        return ONMK_OK;
+    }
+    let mut image = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {
             // SAFETY: in_ptr is 4-byte aligned per the ABI contract for
@@ -277,15 +285,15 @@ unsafe fn process_inner(
             decode_rgba32f(floats, in_stride / 4, w, h)
         }
     };
-    let rendered = effect::render(settings, &decoded);
+    effect::render_in_place(settings, &mut image, effect::workers(w, h));
     // SAFETY: same guarantee as the input buffer.
     let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
     match format {
-        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&rendered, output, out_stride),
+        ONMK_FORMAT_BGRA8_PREMULT => encode_bgra8(&image, output, out_stride),
         _ => {
             // SAFETY: same alignment contract as the input side.
             let floats = unsafe { slice::from_raw_parts_mut(out_ptr.cast::<f32>(), out_len / 4) };
-            encode_rgba32f(&rendered, floats, out_stride / 4);
+            encode_rgba32f(&image, floats, out_stride / 4);
         }
     }
     ONMK_OK
@@ -523,6 +531,52 @@ mod tests {
                 ],
                 "premultiplied FFI output must equal premult(core output) bit-for-bit"
             );
+        }
+    }
+
+    /// Rows with padding, of which the last one has none, give the bytes of
+    /// rows without; the padding of the output is left alone.
+    #[test]
+    fn padded_rows_match_tight_rows() {
+        let run = |input: &[u8], (i, o): (usize, usize), w: usize, h: usize, p: &[f64]| {
+            let mut out = vec![0xAB; o * (h - 1) + w * 4];
+            // SAFETY: the buffers end with the last row's pixels.
+            let code = unsafe {
+                onmk_sa_saido_process(
+                    input.as_ptr(),
+                    i as i32,
+                    out.as_mut_ptr(),
+                    o as i32,
+                    w as i32,
+                    h as i32,
+                    ONMK_FORMAT_BGRA8_PREMULT,
+                    p.as_ptr(),
+                    p.len(),
+                )
+            };
+            assert_eq!(code, ONMK_OK);
+            out
+        };
+        for (w, h) in [(1, 1), (1, 7), (41, 4), (7, 90), (700, 301)] {
+            let row = w * 4;
+            let input: Vec<u8> = (0..row * h).map(|i| (i * 31 + i / 251) as u8).collect();
+            for params in [defaults(), [4.0, 150.0, 1.0], [2.0, 150.0, 1.0]] {
+                let tight = run(&input, (row, row), w, h, &params);
+                for (i, o) in [(row, row + 4), (row + 12, row), (row + 1, 3 * row + 7)] {
+                    let mut padded = vec![0x5C; i * (h - 1) + row];
+                    for (d, s) in padded.chunks_mut(i).zip(input.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    let mut want = vec![0xAB; o * (h - 1) + row];
+                    for (d, s) in want.chunks_mut(o).zip(tight.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    assert!(
+                        run(&padded, (i, o), w, h, &params) == want,
+                        "{w}x{h} {i} {o}"
+                    );
+                }
+            }
         }
     }
 

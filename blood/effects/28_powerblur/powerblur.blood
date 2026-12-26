@@ -1,0 +1,262 @@
+namespace powerblur
+
+// The hot loops of PowerBlur: the power curves on whole rows and the disc
+// sums, one channel after the other. Every pixel adds its own terms in the
+// same order as a pixel by pixel loop.
+//
+// Small discs (`fx_sum_direct`) run 64 neighbouring output pixels at a time:
+// they read neighbouring values, so all loads are contiguous. The rows
+// continue past both edges with `pad` zeros, which change no sum.
+//
+// Large discs (`fx_add_row`) add sums of blocks. Which ones depends on a
+// pixel's place in its block, so a vector holds the same place of eight
+// neighbouring blocks and all its lanes need the same terms. The loop runs
+// by input row: its tables stay in the L1 cache, and output rows at which the
+// disc is equally wide share every load.
+
+const STEP: u64 = 64
+
+@inline(always) fn sp(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn ld(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+/// sRGB to linear light, at least `floor`.
+@export("fx_linear") pub fn linear(mut xs: [f32], floor: f32) -> i32 {
+    let f = sp(floor)
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let v = shared.srgb_to_linear8(ld(xs, i))
+        let v = std.simd.f32x8.select(v > f, v, f)
+        std.simd.f32x8.min(v, sp(1.0e30)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+@inline(always) fn raise(v: simd<f32, 8>, p: f64) -> simd<f32, 8> {
+    if p == 1.0 { return v }
+    let x = v.to_array()
+    let lo = shared.pow4(std.simd.f64x4.from_array([x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()]), p).to_array()
+    let hi = shared.pow4(std.simd.f64x4.from_array([x[4].to_f64(), x[5].to_f64(), x[6].to_f64(), x[7].to_f64()]), p).to_array()
+    std.simd.f32x8.from_array([
+        lo[0].to_f32(), lo[1].to_f32(), lo[2].to_f32(), lo[3].to_f32(),
+        hi[0].to_f32(), hi[1].to_f32(), hi[2].to_f32(), hi[3].to_f32()])
+}
+
+/// Values to the power `p`; the results must be normal numbers.
+@export("fx_raise") pub fn raise_all(mut xs: [f32], p: f64) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        std.simd.f32x8.min(raise(ld(xs, i), p), sp(1.0e30)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Linear light to sRGB.
+@export("fx_encode") pub fn encode(mut xs: [f32]) -> i32 {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        shared.linear_to_srgb8(ld(xs, i)).store_slice(mut xs, i)
+        i += 8
+    }
+    0
+}
+
+/// Adds the first and the last pixel times the number of missing pixels.
+@inline(always) fn edges(acc: simd<f32, 8>, first: f32, last: f32, x: f32, half: f32, wm: f32) -> simd<f32, 8> {
+    let xs = sp(x) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let zero = sp(0.0)
+    let l = sp(half) - xs
+    let r = xs + sp(half - wm)
+    acc + std.simd.f32x8.select(l > zero, l, zero) * sp(first) + std.simd.f32x8.select(r > zero, r, zero) * sp(last)
+}
+
+/// Direct sums of the outputs from..to. `spans` holds, per disc row, the half
+/// width and the start of the padded value row.
+@export("fx_sum_direct") pub fn sum_direct(values: [f32], spans: [u64], pad: u64, w: u64, from: u64, to: u64, mut out: [f32]) -> i32 {
+    let x = from
+    while x < to {
+        let a0 = sp(0.0)
+        let a1 = a0
+        let a2 = a0
+        let a3 = a0
+        let a4 = a0
+        let a5 = a0
+        let a6 = a0
+        let a7 = a0
+        let s: u64 = 0
+        while s < spans.len() {
+            let half = spans[s]
+            let start = spans[s + 1] + pad
+            let row = values[start + x - half..start + x + half + STEP]
+            let k: u64 = 0
+            while k <= 2 * half {
+                a0 = a0 + ld(row, k)
+                a1 = a1 + ld(row, k + 8)
+                a2 = a2 + ld(row, k + 16)
+                a3 = a3 + ld(row, k + 24)
+                a4 = a4 + ld(row, k + 32)
+                a5 = a5 + ld(row, k + 40)
+                a6 = a6 + ld(row, k + 48)
+                a7 = a7 + ld(row, k + 56)
+                k += 1
+            }
+            if x < half || x + STEP + half > w {
+                let first = values[start]
+                let last = values[start + w - 1]
+                let xf = x.to_f32()
+                let h = half.to_f32()
+                let wm = (w - 1).to_f32()
+                a0 = edges(a0, first, last, xf, h, wm)
+                a1 = edges(a1, first, last, xf + 8.0, h, wm)
+                a2 = edges(a2, first, last, xf + 16.0, h, wm)
+                a3 = edges(a3, first, last, xf + 24.0, h, wm)
+                a4 = edges(a4, first, last, xf + 32.0, h, wm)
+                a5 = edges(a5, first, last, xf + 40.0, h, wm)
+                a6 = edges(a6, first, last, xf + 48.0, h, wm)
+                a7 = edges(a7, first, last, xf + 56.0, h, wm)
+            }
+            s += 2
+        }
+        a0.store_slice(mut out, x)
+        a1.store_slice(mut out, x + 8)
+        a2.store_slice(mut out, x + 16)
+        a3.store_slice(mut out, x + 24)
+        a4.store_slice(mut out, x + 32)
+        a5.store_slice(mut out, x + 40)
+        a6.store_slice(mut out, x + 48)
+        a7.store_slice(mut out, x + 56)
+        x += STEP
+    }
+    0
+}
+
+/// Blocks summed together.
+const TILE: u64 = 16
+
+/// Adds one input row to the sums it belongs to.
+///
+/// `values`: the row by place in the block, `width` blocks per place.
+/// `tables` receives them, then the sums from each place to the end of its
+/// block, then those from the start of the block to each place.
+/// `targets`: for every half width of the disc the number of output rows and
+/// where their sums start in `acc` (`TILE` per place).
+/// `runs`: for every half width the number of runs of places with the same
+/// kind of terms, and each run: first place, number of places, whether the
+/// terms are single pixels, number of terms, and their positions in `tables`
+/// for the first place. The first and the last term move on with the place,
+/// those between them only if they are pixels: whole blocks do not.
+@export("fx_add_row") pub fn add_row(values: [f32], mut tables: [f32], runs: [u32], targets: [u32], width: u64, bs: u64, mut acc: [f32]) -> i32 {
+    build(values, mut tables, width, bs)
+    let r: u64 = 0
+    let t: u64 = 0
+    while t < targets.len() {
+        let count = targets[t].to_u64()
+        let rows = targets[t + 1..t + 1 + count]
+        t += 1 + count
+        let n = runs[r]
+        r += 1
+        for i in 0..n {
+            let terms = runs[r + 3].to_u64()
+            let run = runs[r..r + 4 + terms]
+            r += 4 + terms
+            let k: u64 = 0
+            while k + 4 <= count {
+                add4(run, tables, width, rows[k..k + 4], mut acc)
+                k += 4
+            }
+            while k < count {
+                add1(run, tables, width, rows[k].to_u64(), mut acc)
+                k += 1
+            }
+        }
+    }
+    0
+}
+
+@inline(always) fn build(values: [f32], mut tables: [f32], width: u64, bs: u64) {
+    let size = bs * width
+    let b: u64 = 0
+    while b < width {
+        let up = sp(0.0)
+        let down = sp(0.0)
+        for i in 0..bs {
+            let first = i * width + b
+            let last = (bs - 1 - i) * width + b
+            let v = ld(values, first)
+            v.store_slice(mut tables, first)
+            up = up + v
+            up.store_slice(mut tables, 2 * size + first)
+            down = down + ld(values, last)
+            down.store_slice(mut tables, size + last)
+        }
+        b += 8
+    }
+}
+
+/// A run for four output rows.
+@inline(always) fn add4(run: [u32], tables: [f32], width: u64, rows: [u32], mut acc: [f32]) {
+    let first = run[0].to_u64()
+    let len = run[1].to_u64()
+    let step = if run[2] == 1 { width } else { 0 }
+    let terms = run[4..run.len()]
+    let n = terms.len()
+    let r0 = rows[0].to_u64() + first * TILE
+    let r1 = rows[1].to_u64() + first * TILE
+    let r2 = rows[2].to_u64() + first * TILE
+    let r3 = rows[3].to_u64() + first * TILE
+    for place in 0..len {
+        let v: u64 = 0
+        while v < TILE {
+            let at = place * TILE + v
+            let a = ld(acc, r0 + at)
+            let b = ld(acc, r1 + at)
+            let c = ld(acc, r2 + at)
+            let d = ld(acc, r3 + at)
+            if n > 1 {
+                let x = ld(tables, terms[0].to_u64() + place * width + v)
+                a = a + x
+                b = b + x
+                c = c + x
+                d = d + x
+                let i: u64 = 1
+                while i + 1 < n {
+                    let x = ld(tables, terms[i].to_u64() + place * step + v)
+                    a = a + x
+                    b = b + x
+                    c = c + x
+                    d = d + x
+                    i += 1
+                }
+            }
+            let x = ld(tables, terms[n - 1].to_u64() + place * width + v)
+            (a + x).store_slice(mut acc, r0 + at)
+            (b + x).store_slice(mut acc, r1 + at)
+            (c + x).store_slice(mut acc, r2 + at)
+            (d + x).store_slice(mut acc, r3 + at)
+            v += 8
+        }
+    }
+}
+
+/// A run for one output row.
+@inline(always) fn add1(run: [u32], tables: [f32], width: u64, row: u64, mut acc: [f32]) {
+    let first = run[0].to_u64()
+    let len = run[1].to_u64()
+    let step = if run[2] == 1 { width } else { 0 }
+    let terms = run[4..run.len()]
+    let n = terms.len()
+    for place in 0..len {
+        let at = row + (first + place) * TILE
+        let a = ld(acc, at)
+        let b = ld(acc, at + 8)
+        for i in 0..n {
+            let ends = i == 0 || i + 1 == n
+            let t = terms[i].to_u64() + place * (if ends { width } else { step })
+            a = a + ld(tables, t)
+            b = b + ld(tables, t + 8)
+        }
+        a.store_slice(mut acc, at)
+        b.store_slice(mut acc, at + 8)
+    }
+}

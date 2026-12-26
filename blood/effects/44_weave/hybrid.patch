@@ -1,0 +1,136 @@
+diff --git a/tracks/44_weave/crates/weave_ffi/src/lib.rs b/tracks/44_weave/crates/weave_ffi/src/lib.rs
+index c940601..9f07f97 100644
+--- a/tracks/44_weave/crates/weave_ffi/src/lib.rs
++++ b/tracks/44_weave/crates/weave_ffi/src/lib.rs
+@@ -253,6 +253,17 @@ unsafe fn process_inner(
+     // the buffers are at least this large (see the ABI contract).
+     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+     let settings = settings_from(params, params_len);
++    let (from, to) = (in_ptr as usize, out_ptr as usize);
++    let apart = from + in_len <= to || to + out_len <= from;
++    if format == ONMK_FORMAT_BGRA8_PREMULT
++        && apart
++        && ae_plugin_kit::host_pixels::is_opaque(input, in_stride, w, h)
++    {
++        // SAFETY: same guarantee as the input buffer, which it does not touch.
++        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
++        effect::render_bgra8(settings, input, in_stride, output, out_stride, (w, h));
++        return ONMK_OK;
++    }
+     let decoded = match format {
+         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
+         _ => {
+diff --git a/tracks/44_weave/crates/weave_plugin/src/effect.rs b/tracks/44_weave/crates/weave_plugin/src/effect.rs
+index 7b10cf0..131b9c6 100644
+--- a/tracks/44_weave/crates/weave_plugin/src/effect.rs
++++ b/tracks/44_weave/crates/weave_plugin/src/effect.rs
+@@ -383,6 +383,109 @@ fn render_pixel(
+     }
+ }
+ 
++/// What the position along one axis decides, for `n` columns (or rows)
++/// from buffer position `first`: the strips are separable, so nothing of
++/// this is computed per pixel.
++struct Axis {
++    /// The strip index is odd.
++    odd: Vec<bool>,
++    /// The shade of a strip running across this axis.
++    shade: Vec<f64>,
++    /// Edge-clamped lower and upper source position and the weight of the
++    /// upper one, for a strip along this axis with an even / odd index
++    /// (they slide opposite ways).
++    taps: [Taps; 2],
++}
++
++struct Taps {
++    lo: Vec<u32>,
++    hi: Vec<u32>,
++    t: Vec<f64>,
++}
++
++impl Axis {
++    fn new(wv: &Weave, origin: i32, first: usize, n: usize, source: usize) -> Self {
++        // The sample position is a layer position; the buffer sits at
++        // `origin` within the layer, and the original samples at
++        // (position − origin − 0.5) in buffer coordinates.
++        let centre = |k: usize| (origin + (first + k) as i32) as f64 + 0.5;
++        let strip = |k: usize| {
++            let g = centre(k) * wv.inv_pitch;
++            (g, g.floor())
++        };
++        let taps = |shift: f64| {
++            let at = |k: usize| centre(k) + shift - origin as f64 - 0.5;
++            let clamp = |v: i64| v.clamp(0, source as i64 - 1) as u32;
++            Taps {
++                lo: (0..n).map(|k| clamp(at(k).floor() as i64)).collect(),
++                hi: (0..n).map(|k| clamp(at(k).floor() as i64 + 1)).collect(),
++                t: (0..n).map(|k| at(k) - at(k).floor()).collect(),
++            }
++        };
++        Self {
++            odd: (0..n).map(|k| (strip(k).1 as i64) & 1 != 0).collect(),
++            shade: (0..n)
++                .map(|k| wv.shade(strip(k).0 - strip(k).1))
++                .collect(),
++            taps: [taps(-wv.shift), taps(wv.shift)],
++        }
++    }
++}
++
++#[link(name = "blood_weave")]
++extern "C" {
++    fn fx_weave_row(
++        src: *const u8, src_len: usize, stride: u64, y: u64,
++        dst: *mut u8, dst_len: usize,
++        runs: *const u32, runs_len: usize, first_odd: u64, row_odd: u64, row_shade: f64,
++        lo: *const u32, lo_len: usize, hi: *const u32, hi_len: usize,
++        xt: *const f64, xt_len: usize, shade: *const f64, shade_len: usize,
++        v_row: *const u32, v_row_len: usize, v_t: *const f64, v_t_len: usize,
++        amount: f64,
++    ) -> i32;
++}
++
++/// An opaque BGRA8 frame, rows drawn by `blood/effects/44_weave/weave.blood`.
++#[allow(dead_code)]
++pub fn render_bgra8(
++    settings: Settings,
++    src: &[u8],
++    src_stride: usize,
++    dst: &mut [u8],
++    dst_stride: usize,
++    (w, h): (usize, usize),
++) {
++    let s = settings.sanitized();
++    let wv = s.weave();
++    let x = Axis::new(&wv, 0, 0, w, w);
++    let y = Axis::new(&wv, 0, 0, h, h);
++    let runs: Vec<u32> = (0..=w)
++        .filter(|&k| k == 0 || k == w || x.odd[k] != x.odd[k - 1])
++        .map(|k| k as u32)
++        .collect();
++    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
++    ae_plugin_kit::parallel::par_rows(dst, dst_stride, 16, workers, |y0, rows| {
++        for (j, row) in (y0..h).zip(rows.chunks_mut(dst_stride)) {
++            let row = &mut row[..w * 4];
++            let taps = &x.taps[y.odd[j] as usize];
++            let v = [0, 1].map(|i: usize| &y.taps[i]);
++            let v_row = [v[0].lo[j], v[0].hi[j], v[1].lo[j], v[1].hi[j]];
++            let v_t = [v[0].t[j], v[1].t[j]];
++            // SAFETY: plain slices; Blood checks every access.
++            unsafe {
++                fx_weave_row(
++                    src.as_ptr(), src.len(), src_stride as u64, j as u64,
++                    row.as_mut_ptr(), row.len(),
++                    runs.as_ptr(), runs.len(), x.odd[0] as u64, y.odd[j] as u64, y.shade[j],
++                    taps.lo.as_ptr(), w, taps.hi.as_ptr(), w, taps.t.as_ptr(), w,
++                    x.shade.as_ptr(), w,
++                    v_row.as_ptr(), 4, v_t.as_ptr(), 2, s.amount as f64,
++                );
++            }
++        }
++    });
++}
++
+ /// The settings applied to `input` (whole frame), the weave
+ /// anchored at the layer origin.
+ pub fn render(settings: Settings, input: &Image) -> Image {

@@ -1,0 +1,327 @@
+diff --git a/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs b/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
+index 4d0c92d..7f01986 100644
+--- a/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
++++ b/tracks/31_centroidblur/crates/centroidblur_plugin/src/effect.rs
+@@ -74,9 +74,7 @@
+ pub use ae_plugin_kit::geometry::Region;
+ pub use ae_plugin_kit::image::Image;
+ use ae_plugin_kit::image::{finite_or_zero, sanitize};
+-use ae_plugin_kit::imaging::{
+-    blur_channels, gaussian_kernel, luma709, sample_bilinear, smoothstep32, srgb_to_linear, Edge,
+-};
++use ae_plugin_kit::imaging::{gaussian_kernel, luma709, sample_bilinear, smoothstep32};
+ use ae_plugin_kit::parallel::{
+     for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+ };
+@@ -259,42 +257,69 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     // coordinates directly. Half-res cell (bx, by) holds the field
+     // value at the full-res position (2 * bx + 0.5, 2 * by + 0.5).
+     let (hw, hh) = ((w + 1) / 2, (h + 1) / 2);
+-    let mut moments = vec![[0.0f32; 3]; hw * hh];
+-    for_each_row_chunk(&mut moments, hw, workers, |by0, chunk| {
+-        for (dy, row) in chunk.chunks_mut(hw).enumerate() {
++    // Planar: a row of m0, a row of m1, a row of m2, whole blocks of 32.
++    let stride = hw.next_multiple_of(32);
++    let kernel = gaussian_kernel(s.radius as f64 * SIGMA_PER_RADIUS * 0.5);
++    let kr = kernel.len() / 2;
++    let along: Vec<u64> = (0..kernel.len() as u64).collect();
++    let mut rows = vec![0.0f32; 3 * stride * hh];
++    for_each_row_chunk(&mut rows, 3 * stride, workers, |by0, chunk| {
++        let n = w.next_multiple_of(8);
++        let mut linear = vec![0.0f32; 3 * n];
++        let mut weights = vec![[0.0f32; 2]; w];
++        let mut cells = vec![[0.0f32; 3]; hw];
++        let mut padded = vec![0.0f32; stride + 2 * kr];
++        for (dy, rows) in chunk.chunks_mut(3 * stride).enumerate() {
+             let by = by0 + dy;
+-            for (bx, cell) in row.iter_mut().enumerate() {
++            let count = 2.min(h - 2 * by);
++            for ddy in 0..count {
++                let src = &clean.pixels[(2 * by + ddy) * w..][..w];
++                for (c, plane) in linear.chunks_exact_mut(n).enumerate() {
++                    plane.iter_mut().zip(src).for_each(|(v, p)| *v = p[c]);
++                }
++                blood::linear(&mut linear);
++                for (x, wt) in weights.iter_mut().enumerate() {
++                    let lum = luma709([linear[x], linear[n + x], linear[2 * n + x]]);
++                    wt[ddy] = (lum + WEIGHT_FLOOR).max(0.0);
++                }
++            }
++            for (bx, cell) in cells.iter_mut().enumerate() {
+                 let mut acc = [0.0f32; 3];
+                 let mut n = 0.0f32;
+-                for ddy in 0..2 {
+-                    for ddx in 0..2 {
+-                        let (x, y) = (2 * bx + ddx, 2 * by + ddy);
+-                        if x < w && y < h {
+-                            let p = clean.pixels[y * w + x];
+-                            let lum = luma709([
+-                                srgb_to_linear(p[0]),
+-                                srgb_to_linear(p[1]),
+-                                srgb_to_linear(p[2]),
+-                            ]);
+-                            let wt = (lum + WEIGHT_FLOOR).max(0.0);
+-                            acc[0] += wt;
+-                            acc[1] += x as f32 * wt;
+-                            acc[2] += y as f32 * wt;
+-                            n += 1.0;
+-                        }
++                for ddy in 0..count {
++                    for x in 2 * bx..w.min(2 * bx + 2) {
++                        let wt = weights[x][ddy];
++                        acc[0] += wt;
++                        acc[1] += x as f32 * wt;
++                        acc[2] += (2 * by + ddy) as f32 * wt;
++                        n += 1.0;
+                     }
+                 }
+                 *cell = [acc[0] / n, acc[1] / n, acc[2] / n];
+             }
++            for (c, row) in rows.chunks_exact_mut(stride).enumerate() {
++                for (i, v) in padded.iter_mut().enumerate() {
++                    *v = cells[i.saturating_sub(kr).min(hw - 1)][c];
++                }
++                blood::blur(&padded, &along, &kernel, stride, row);
++            }
+         }
+     });
+-    let kernel = gaussian_kernel(s.radius as f64 * SIGMA_PER_RADIUS * 0.5);
+-    let blurred = blur_channels::<3>(&moments, hw, hh, &kernel, &kernel, Edge::Clamp, workers);
+-    let mut centroid: Vec<[f32; 2]> = Vec::with_capacity(hw * hh);
+-    for by in 0..hh {
+-        for bx in 0..hw {
+-            let m = blurred[by * hw + bx];
+-            centroid.push(if m[0] > MIN_MASS {
++    let mut blurred = vec![0.0f32; 3 * stride * hh];
++    for_each_row_chunk(&mut blurred, 3 * stride, workers, |by0, chunk| {
++        let count = chunk.len() / (3 * stride);
++        let starts: Vec<u64> = (by0..by0 + count + 2 * kr)
++            .map(|i| (i.saturating_sub(kr).min(hh - 1) * 3 * stride) as u64)
++            .collect();
++        blood::blur(&rows, &starts, &kernel, 3 * stride, chunk);
++    });
++    // One column and one row more, the last ones again.
++    let mut cells: Vec<[f32; 2]> = Vec::with_capacity((hw + 1) * (hh + 1));
++    for by in 0..=hh {
++        for bx in 0..=hw {
++            let (bx, by) = (bx.min(hw - 1), by.min(hh - 1));
++            let m: [f32; 3] = std::array::from_fn(|c| blurred[(3 * by + c) * stride + bx]);
++            cells.push(if m[0] > MIN_MASS {
+                 [m[1] / m[0], m[2] / m[0]]
+             } else {
+                 // No mass anywhere near: the cell's own centre.
+@@ -302,6 +327,14 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+             });
+         }
+     }
++    // Overflowed moments: only the loops below follow their rules.
++    let tame = cells.iter().flatten().all(|v| v.abs() < 1e15);
++    let centroid: Vec<[f32; 2]> = if tame {
++        Vec::new()
++    } else {
++        let rows = cells.chunks_exact(hw + 1).take(hh);
++        rows.flat_map(|row| &row[..hw]).copied().collect()
++    };
+ 
+     // Advect the sampling positions. The centroid field is fixed,
+     // so each pixel's trajectory is independent: capped steps
+@@ -317,7 +350,29 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     let mut pos: Vec<[f32; 2]> = (0..w * h)
+         .map(|i| [(i % w) as f32, (i / w) as f32])
+         .collect();
+-    for _ in 0..s.iterations {
++    if tame {
++        let field = cells.as_flattened();
++        for_each_row_chunk(&mut pos, w, workers, |y0, chunk| {
++            let last = [(w - 1) as f32, (h - 1) as f32];
++            for (dy, row) in chunk.chunks_mut(w).enumerate() {
++                let pins = &pin[(y0 + dy) * w..][..w];
++                for (row, pins) in row.chunks_mut(64).zip(pins.chunks(64)) {
++                    let n = row.len().next_multiple_of(8);
++                    let (mut px, mut py, mut p) = ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64]);
++                    p[..pins.len()].copy_from_slice(pins);
++                    for (i, c) in row.iter().enumerate() {
++                        [px[i], py[i]] = *c;
++                    }
++                    let (qx, qy) = (&mut px[..n], &mut py[..n]);
++                    blood::walk(qx, qy, &p[..n], field, [hw, hh], last, cap, s.iterations);
++                    for (i, c) in row.iter_mut().enumerate() {
++                        *c = [px[i], py[i]];
++                    }
++                }
++            }
++        });
++    }
++    for _ in 0..if tame { 0 } else { s.iterations } {
+         for_each_row_chunk(&mut pos, w, workers, |y0, chunk| {
+             for (dy, row) in chunk.chunks_mut(w).enumerate() {
+                 let y = y0 + dy;
+@@ -351,18 +406,40 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     // never moved copies its own pixel — mathematically the same
+     // bilinear sample, but bit-exact (this is what makes pinned
+     // border pixels exact copies of the source).
+-    let src3: Vec<[f32; 3]> = clean.pixels.iter().map(|p| [p[0], p[1], p[2]]).collect();
++    let src3: Vec<[f32; 3]> = if tame {
++        Vec::new()
++    } else {
++        clean.pixels.iter().map(|p| [p[0], p[1], p[2]]).collect()
++    };
++    // The frame with its last column and row once more.
++    let mut padded: Vec<[f32; 4]> = Vec::with_capacity((w + 1) * (h + 1));
++    for y in 0..=h {
++        let row = &clean.pixels[y.min(h - 1) * w..][..w];
++        padded.extend(row);
++        padded.push(row[w - 1]);
++    }
+     let m = s.mix;
+     let mut out = vec![[0.0f32; 4]; w * h];
+     for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
++        let n = w.next_multiple_of(8);
++        let (mut px, mut py) = (vec![0.0f32; n], vec![0.0f32; n]);
++        let mut samples = vec![0.0f32; 3 * n];
+         for (dy, row) in chunk.chunks_mut(w).enumerate() {
+             let y = y0 + dy;
++            if tame {
++                for (i, p) in pos[y * w..][..w].iter().enumerate() {
++                    [px[i], py[i]] = *p;
++                }
++                blood::sample(padded.as_flattened(), [w, h], &px, &py, &mut samples);
++            }
+             for (x, cell) in row.iter_mut().enumerate() {
+                 let i = y * w + x;
+                 let sp = pos[i];
+                 let src = clean.pixels[i];
+                 let warped = if sp[0] == x as f32 && sp[1] == y as f32 {
+                     [src[0], src[1], src[2]]
++                } else if tame {
++                    [samples[x], samples[n + x], samples[2 * n + x]]
+                 } else {
+                     sample_bilinear::<3>(&src3, w, h, sp[0], sp[1])
+                 };
+@@ -378,6 +455,126 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+     Image::new(w, h, out)
+ }
+ 
++/// The kernels of `blood/effects/31_centroidblur`.
++mod blood {
++    extern "C" {
++        fn fx_linear(xs: *mut f32, xs_len: usize) -> i32;
++        fn fx_blur(
++            rows: *const f32,
++            rows_len: usize,
++            starts: *const u64,
++            starts_len: usize,
++            kernel: *const f32,
++            kernel_len: usize,
++            w: u64,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_walk(
++            px: *mut f32,
++            px_len: usize,
++            py: *mut f32,
++            py_len: usize,
++            pin: *const f32,
++            pin_len: usize,
++            cells: *const f32,
++            cells_len: usize,
++            fw: u64,
++            fh: u64,
++            x_max: f32,
++            y_max: f32,
++            cap: f32,
++            iterations: u32,
++        ) -> i32;
++        fn fx_sample(
++            src: *const f32,
++            src_len: usize,
++            stride: u64,
++            x_last: f32,
++            y_last: f32,
++            px: *const f32,
++            px_len: usize,
++            py: *const f32,
++            py_len: usize,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++    }
++
++    pub fn linear(xs: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe { fx_linear(xs.as_mut_ptr(), xs.len()) };
++    }
++
++    pub fn blur(rows: &[f32], starts: &[u64], kernel: &[f32], w: usize, out: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_blur(
++                rows.as_ptr(),
++                rows.len(),
++                starts.as_ptr(),
++                starts.len(),
++                kernel.as_ptr(),
++                kernel.len(),
++                w as u64,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn walk(
++        px: &mut [f32],
++        py: &mut [f32],
++        pin: &[f32],
++        cells: &[f32],
++        [fw, fh]: [usize; 2],
++        [x_max, y_max]: [f32; 2],
++        cap: f32,
++        iterations: u32,
++    ) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_walk(
++                px.as_mut_ptr(),
++                px.len(),
++                py.as_mut_ptr(),
++                py.len(),
++                pin.as_ptr(),
++                pin.len(),
++                cells.as_ptr(),
++                cells.len(),
++                fw as u64,
++                fh as u64,
++                x_max,
++                y_max,
++                cap,
++                iterations,
++            )
++        };
++    }
++
++    pub fn sample(src: &[f32], [w, h]: [usize; 2], px: &[f32], py: &[f32], out: &mut [f32]) {
++        // SAFETY: slices; the kernel checks its indices.
++        unsafe {
++            fx_sample(
++                src.as_ptr(),
++                src.len(),
++                w as u64 + 1,
++                (w - 1) as f32,
++                (h - 1) as f32,
++                px.as_ptr(),
++                px.len(),
++                py.as_ptr(),
++                py.len(),
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

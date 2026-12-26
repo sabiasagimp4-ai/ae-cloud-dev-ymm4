@@ -1,0 +1,60 @@
+namespace fastsharp
+
+@export("fx_box_row") pub fn box_row(src: [f32], mut dst: [f32], r: u64, inv: f32) -> i32 {
+    let w = src.len() / 3
+    let box_w = 2 * r + 1
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    for x in 0..w {
+        if x % 512 == 0 {
+            s0 = 0.0
+            s1 = 0.0
+            s2 = 0.0
+            for k in 0..box_w {
+                let i = x + k
+                let at = 3 * std.num.min(if i > r { i - r } else { 0 }, w - 1)
+                s0 += src[at]
+                s1 += src[at + 1]
+                s2 += src[at + 2]
+            }
+        } else {
+            let a = 3 * std.num.min(x + r, w - 1)
+            let b = 3 * (if x > r + 1 { x - 1 - r } else { 0 })
+            s0 += src[a] - src[b]
+            s1 += src[a + 1] - src[b + 1]
+            s2 += src[a + 2] - src[b + 2]
+        }
+        dst[3 * x] = s0 * inv
+        dst[3 * x + 1] = s1 * inv
+        dst[3 * x + 2] = s2 * inv
+    }
+    0
+}
+
+@export("fx_planar") pub fn planar(src: [f32], mut dst: [f32], r: u64, inv: f32) -> i32 {
+    let w = src.len() / 3
+    for c in 0..3 {
+        let base = c * w
+        let first: u64 = 0
+        while first < w {
+            let sum: f32 = 0.0
+            for k in 0..(2*r+1) {
+                let i = first + k
+                sum += src[base + std.num.min(if i > r { i-r } else { 0 }, w-1)]
+            }
+            dst[base+first] = sum * inv
+            let end = std.num.min(first+512, w)
+            let x = first+1
+            while x < end {
+                let a = std.num.min(x+r, w-1)
+                let b = if x>r { x-r-1 } else { 0 }
+                sum += src[base+a] - src[base+b]
+                dst[base+x] = sum * inv
+                x += 1
+            }
+            first = end
+        }
+    }
+    0
+}

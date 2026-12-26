@@ -1,0 +1,80 @@
+diff --git a/tracks/48_toon/crates/toon_plugin/src/effect.rs b/tracks/48_toon/crates/toon_plugin/src/effect.rs
+index b5af126..d9ec99a 100644
+--- a/tracks/48_toon/crates/toon_plugin/src/effect.rs
++++ b/tracks/48_toon/crates/toon_plugin/src/effect.rs
+@@ -171,6 +171,7 @@ fn luma_plane(input: &Image) -> Vec<f32> {
+ fn render_pixel(
+     settings: Settings,
+     luma_plane: &[f32],
++    mag: f32,
+     input: &Image,
+     x: usize,
+     y: usize,
+@@ -191,7 +192,6 @@ fn render_pixel(
+     );
+     let threshold = (s.edge_threshold / 100.0) as f32;
+     if threshold < 1.0 {
+-        let mag = sobel::magnitude(luma_plane, input.width, input.height, x, y);
+         let coverage = ink_coverage(mag, threshold, (s.edge_softness / 100.0) as f32);
+         for (v, ink) in color.iter_mut().zip(s.ink_color) {
+             *v = lerp(*v, ink, coverage);
+@@ -263,13 +263,56 @@ fn render_rect_at_with_workers(
+     let luma_plane = luma_plane(input);
+     let mut out = vec![[0.0f32; 4]; width * height];
+     for_each_row_chunk(&mut out, width, workers, |row0, rows| {
++        let w = input.width;
++        let mut mags = vec![0.; w];
+         for (local_y, row) in rows.chunks_mut(width).enumerate() {
+             let y = row0 + local_y;
++            let sy = output_origin.1 as i64 + y as i64 - input_origin.1 as i64;
++            if !(0..input.height as i64).contains(&sy) {
++                continue;
++            }
++            let sy = sy as usize;
++            if ((s.edge_threshold / 100.) as f32) < 1.0 {
++                let at = |y: usize| &luma_plane[y * w..(y + 1) * w];
++                let a = at(sy.saturating_sub(1));
++                let b = at(sy);
++                let c = at((sy + 1).min(input.height - 1));
++                extern "C" {
++                    fn fx_sobel(
++                        a: *const f32,
++                        n: usize,
++                        b: *const f32,
++                        m: usize,
++                        c: *const f32,
++                        l: usize,
++                        dst: *mut f32,
++                        k: usize,
++                    ) -> i32;
++                }
++                unsafe {
++                    assert_eq!(
++                        fx_sobel(
++                            a.as_ptr(),
++                            w,
++                            b.as_ptr(),
++                            w,
++                            c.as_ptr(),
++                            w,
++                            mags.as_mut_ptr(),
++                            w
++                        ),
++                        0
++                    );
++                }
++                let end = 1 + w.saturating_sub(2) / 8 * 8;
++                for x in std::iter::once(0).chain(end..w) {
++                    mags[x] = sobel::magnitude(&luma_plane, w, input.height, x, sy);
++                }
++            }
+             for (x, dst) in row.iter_mut().enumerate() {
+                 let sx = output_origin.0 as i64 + x as i64 - input_origin.0 as i64;
+-                let sy = output_origin.1 as i64 + y as i64 - input_origin.1 as i64;
+-                if sx >= 0 && sy >= 0 && sx < input.width as i64 && sy < input.height as i64 {
+-                    *dst = render_pixel(s, &luma_plane, input, sx as usize, sy as usize);
++                if (0..w as i64).contains(&sx) {
++                    *dst = render_pixel(s, &luma_plane, mags[sx as usize], input, sx as usize, sy);
+                 }
+             }
+         }

@@ -7,82 +7,59 @@
 //! gives the centre line; the distance transform gives the width. Every step is
 //! deterministic and works on the line's own bounding box.
 
-use ae_plugin_kit::image::Image;
-use ae_plugin_kit::parallel::for_each_row_chunk;
+use ae_plugin_kit::parallel::new_rows;
 
 use super::trace::{polygon_anchors, Anchor, Pt};
 
-fn luma(p: [f32; 4]) -> f32 {
-    0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+/// The label of dark lines in the components of [`line_bits`].
+pub const DARK: u16 = 1;
+/// The label of bright lines.
+pub const BRIGHT: u16 = 2;
+
+/// The pixels of thin lines, as bitmaps of whole words per row.
+pub struct LineBits {
+    pub dark: Vec<u64>,
+    pub bright: Vec<u64>,
 }
 
-/// A dark line pixel in [`line_mask`].
-pub const DARK: u8 = 1;
-/// A bright line pixel in [`line_mask`].
-pub const BRIGHT: u8 = 2;
-
-/// Thin lines, whatever colours the posterizing gave them: [`DARK`] where a
-/// pixel is darker than both sides of it, `k` pixels away, along some
-/// direction by at least `min_drop` (the valley test along the four main
-/// directions), [`BRIGHT`] where it is brighter by as much (the ridge test),
-/// 0 elsewhere. A pixel that passes both is dark.
-pub fn line_mask(input: &Image, k: usize, min_drop: f32, workers: usize) -> Vec<u8> {
-    let (w, h) = (input.width, input.height);
-    let mut mask = vec![0u8; w * h];
+/// Thin lines, whatever colours the posterizing gave them: dark where a pixel
+/// is darker than both sides of it, `k` pixels away, along some direction by at
+/// least `min_drop` (the valley test along the four main directions), bright
+/// where it is brighter by as much (the ridge test). A pixel that passes both
+/// is dark; transparent pixels (`luma` is NaN) are neither.
+pub fn line_bits(
+    luma: &[f32],
+    w: usize,
+    h: usize,
+    k: usize,
+    min_drop: f32,
+    workers: usize,
+) -> LineBits {
     let k = k.max(1);
-    let mut y = vec![0.0f32; w * h];
-    for_each_row_chunk(&mut y, w.max(1), workers, |first_row, chunk| {
-        for (v, p) in chunk.iter_mut().zip(&input.pixels[first_row * w..]) {
-            *v = if p[3] >= 0.5 { luma(*p) } else { f32::NAN };
-        }
-    });
-    // One direction: 2 if the pixel is darker than both sides by `min_drop`,
-    // else 1 if brighter than both by as much. NaN (transparent) sides fail
-    // both tests.
-    let test = |c: f32, a: f32, b: f32| -> u8 {
-        if a.min(b) - c >= min_drop {
-            2
-        } else {
-            u8::from(c - a.max(b) >= min_drop)
-        }
-    };
-    for_each_row_chunk(&mut mask, w, workers, |first_row, chunk| {
-        for (row, line) in chunk.chunks_mut(w).enumerate() {
-            let py = first_row + row;
-            let at = |yy: usize| &y[yy * w..][..w];
-            let mid = at(py);
-            // The rows `k` above and below, if inside the picture.
-            let up = (py >= k).then(|| at(py - k));
-            let down = (py + k < h).then(|| at(py + k));
-            for (px, out) in line.iter_mut().enumerate() {
-                let c = mid[px];
-                if c.is_nan() {
-                    continue;
-                }
-                // The four directions whose both sides are inside: along the
-                // row, the column and the two diagonals. Dark in any of them
-                // makes the pixel dark, else bright in any makes it bright.
-                let across = px >= k && px + k < w;
-                let mut code = 0u8;
-                if across {
-                    code = code.max(test(c, mid[px - k], mid[px + k]));
-                }
-                if let (Some(u), Some(d)) = (up, down) {
-                    code = code.max(test(c, u[px], d[px]));
-                    if across {
-                        code = code.max(test(c, u[px - k], d[px + k]));
-                        code = code.max(test(c, d[px - k], u[px + k]));
-                    }
-                }
-                *out = match code {
-                    2 => DARK,
-                    1 => BRIGHT,
-                    _ => 0,
-                };
+    let words = w.div_ceil(64);
+    let rows = h.div_ceil(ae_plugin_kit::pool::pieces(workers));
+    // One buffer with the two bitmaps of a row side by side, split below.
+    // SAFETY: every element is written, none is read.
+    let both: Vec<u64> = unsafe {
+        new_rows(2 * words * h, 2 * words, rows, workers, |first, chunk| {
+            for (y, row) in (first..).zip(chunk.chunks_mut(2 * words)) {
+                let (dark, bright) = row.split_at_mut(words);
+                // The rows `k` above and below, if both are inside.
+                let v = if y >= k && y + k < h { k * w } else { 0 };
+                super::kernels::line_row(luma, y * w, v, w, k, min_drop, dark, bright);
             }
-        }
-    });
-    mask
+        })
+    };
+    let half = |i: usize| {
+        let rows = both.chunks_exact(2 * words);
+        rows.flat_map(|r| &r[i * words..][..words])
+            .copied()
+            .collect()
+    };
+    LineBits {
+        dark: half(0),
+        bright: half(1),
+    }
 }
 
 const NB: [(i32, i32); 8] = [
@@ -96,52 +73,67 @@ const NB: [(i32, i32); 8] = [
     (-1, -1),
 ];
 
-/// Zhang-Suen thinning (in place). The mask must have an empty border. The
+/// Bit `s` of entry `code`: sub-step `s` of the thinning takes a pixel out
+/// whose neighbours are `code` (bit `i`: the one in direction `NB[i]`). The
 /// conditions are written as in the paper, hence the allow.
 #[allow(clippy::nonminimal_bool)]
-fn thin(mask: &mut [bool], w: usize, h: usize) {
-    let at = |m: &[bool], x: i32, y: i32| m[y as usize * w + x as usize];
+const THIN: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut code = 0usize;
+    while code < 256 {
+        // The number of neighbours, and of steps from none to one around it.
+        let b = (code as u8).count_ones();
+        let a = (!(code as u8) & (code as u8).rotate_right(1)).count_ones();
+        let n = code & 1 != 0;
+        let e = code & 4 != 0;
+        let s = code & 16 != 0;
+        let w = code & 64 != 0;
+        if b >= 2 && b <= 6 && a == 1 {
+            let first = !(n && e && s) && !(e && s && w);
+            let second = !(n && e && w) && !(n && s && w);
+            table[code] = first as u8 | (second as u8) << 1;
+        }
+        code += 1;
+    }
+    table
+};
+
+/// Offsets of the neighbours in an image `w` wide.
+fn around(w: usize) -> [isize; 8] {
+    NB.map(|(dx, dy)| dy as isize * w as isize + dx as isize)
+}
+
+/// Zhang-Suen thinning: the pixels of `pix` (indices, none at the border of
+/// the `w`-wide image of `cells`) that stay, in the same order.
+fn thin(mut pix: Vec<u32>, w: usize, cells: usize) -> Vec<u32> {
+    let nb = around(w);
+    // For every pixel the neighbours that are left, kept up to date.
+    let mut code = vec![0u8; cells];
+    for &p in &pix {
+        for (i, d) in nb.iter().enumerate() {
+            code[(p as isize + d) as usize] |= 1 << (i ^ 4);
+        }
+    }
+    let mut kill: Vec<u32> = Vec::new();
     loop {
-        let mut changed = false;
+        let before = pix.len();
         for step in 0..2 {
-            let mut kill: Vec<usize> = Vec::new();
-            for y in 1..h as i32 - 1 {
-                for x in 1..w as i32 - 1 {
-                    if !at(mask, x, y) {
-                        continue;
-                    }
-                    let p: Vec<bool> = NB
-                        .iter()
-                        .map(|&(dx, dy)| at(mask, x + dx, y + dy))
-                        .collect();
-                    let b = p.iter().filter(|&&v| v).count();
-                    if !(2..=6).contains(&b) {
-                        continue;
-                    }
-                    let a = (0..8).filter(|&i| !p[i] && p[(i + 1) % 8]).count();
-                    if a != 1 {
-                        continue;
-                    }
-                    // p[0]=N p[2]=E p[4]=S p[6]=W
-                    let ok = if step == 0 {
-                        !(p[0] && p[2] && p[4]) && !(p[2] && p[4] && p[6])
-                    } else {
-                        !(p[0] && p[2] && p[6]) && !(p[0] && p[4] && p[6])
-                    };
-                    if ok {
-                        kill.push(y as usize * w + x as usize);
-                    }
+            kill.clear();
+            pix.retain(|&p| {
+                let out = THIN[code[p as usize] as usize] >> step & 1 == 1;
+                if out {
+                    kill.push(p);
+                }
+                !out
+            });
+            for &p in &kill {
+                for (i, d) in nb.iter().enumerate() {
+                    code[(p as isize + d) as usize] &= !(1 << (i ^ 4));
                 }
             }
-            if !kill.is_empty() {
-                changed = true;
-            }
-            for i in kill {
-                mask[i] = false;
-            }
         }
-        if !changed {
-            break;
+        if pix.len() == before {
+            return pix;
         }
     }
 }
@@ -150,70 +142,74 @@ fn thin(mask: &mut [bool], w: usize, h: usize) {
 /// piece (found by two breadth-first searches), then the same on what is left
 /// once the pixels next to that path are set aside, so side branches become
 /// paths of their own. Short leftovers (corner pixels of the thinning) are
-/// dropped unless nothing else was found.
-fn branches(skel: &[bool], w: usize, h: usize) -> Vec<Vec<(i32, i32)>> {
-    let idx = |x: i32, y: i32| y as usize * w + x as usize;
-    let inside = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h;
-    let mut free: Vec<bool> = skel.to_vec();
-    // Breadth-first search over free pixels from `s` (parents go into the
-    // shared buffer); returns the visit order.
-    let bfs = |free: &[bool], parent: &mut [i32], s: (i32, i32)| -> Vec<(i32, i32)> {
-        let mut order = vec![s];
-        parent[idx(s.0, s.1)] = -1;
+/// dropped unless nothing else was found. `skel`: indices in raster order,
+/// none at the border.
+fn branches(skel: &[u32], w: usize, cells: usize) -> Vec<Vec<(i32, i32)>> {
+    let nb = around(w);
+    let mut free = vec![false; cells];
+    for &p in skel {
+        free[p as usize] = true;
+    }
+    // Parents of a search, plus two: 0 = not visited, 1 = the start.
+    let mut parent = vec![0u32; cells];
+    let mut order: Vec<u32> = Vec::new();
+    // Breadth-first search over free pixels from `s`; `order` is the visit
+    // order.
+    let bfs = |free: &[bool], parent: &mut [u32], order: &mut Vec<u32>, s: u32| {
+        order.clear();
+        order.push(s);
+        parent[s as usize] = 1;
         let mut i = 0;
         while i < order.len() {
-            let (x, y) = order[i];
+            let p = order[i];
             i += 1;
-            for (dx, dy) in NB {
-                let (nx, ny) = (x + dx, y + dy);
-                if inside(nx, ny) && free[idx(nx, ny)] && parent[idx(nx, ny)] == -2 {
-                    parent[idx(nx, ny)] = idx(x, y) as i32;
-                    order.push((nx, ny));
+            for d in nb {
+                let q = (p as isize + d) as usize;
+                if free[q] && parent[q] == 0 {
+                    parent[q] = p + 2;
+                    order.push(q as u32);
                 }
             }
         }
-        order
     };
-    let mut parent = vec![-2i32; w * h];
     let mut out: Vec<Vec<(i32, i32)>> = Vec::new();
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            if !free[idx(x, y)] {
-                continue;
+    for &s in skel {
+        if !free[s as usize] {
+            continue;
+        }
+        bfs(&free, &mut parent, &mut order, s);
+        let a = order[order.len() - 1];
+        for &p in &order {
+            parent[p as usize] = 0;
+        }
+        bfs(&free, &mut parent, &mut order, a);
+        let mut path = vec![order[order.len() - 1]];
+        while parent[path[path.len() - 1] as usize] >= 2 {
+            path.push(parent[path[path.len() - 1] as usize] - 2);
+        }
+        for &p in &order {
+            parent[p as usize] = 0;
+        }
+        // Take the path and its neighbours out of play; the rest of the
+        // piece is looked at again later.
+        for &p in &path {
+            free[p as usize] = false;
+            for d in nb {
+                free[(p as isize + d) as usize] = false;
             }
-            let order = bfs(&free, &mut parent, (x, y));
-            let a = *order.last().unwrap();
-            for &(ox, oy) in &order {
-                parent[idx(ox, oy)] = -2;
-            }
-            let order = bfs(&free, &mut parent, a);
-            let b = *order.last().unwrap();
-            let mut path = vec![b];
-            let mut cur = idx(b.0, b.1) as i32;
-            while parent[cur as usize] >= 0 {
-                cur = parent[cur as usize];
-                path.push(((cur as usize % w) as i32, (cur as usize / w) as i32));
-            }
-            for &(ox, oy) in &order {
-                parent[idx(ox, oy)] = -2;
-            }
-            // Take the path and its neighbours out of play; the rest of the
-            // piece is looked at again later.
-            for &(px, py) in &path {
-                free[idx(px, py)] = false;
-                for (dx, dy) in NB {
-                    let (nx, ny) = (px + dx, py + dy);
-                    if inside(nx, ny) {
-                        free[idx(nx, ny)] = false;
-                    }
-                }
-            }
-            if path.len() >= 4 || out.is_empty() {
-                out.push(path);
-            }
+        }
+        if path.len() >= 4 || out.is_empty() {
+            let at = |&p: &u32| ((p as usize % w) as i32, (p as usize / w) as i32);
+            out.push(path.iter().map(at).collect());
         }
     }
     out
+}
+
+/// `v.floor() as i64`, without the call that `floor` is on plain x86-64.
+fn floor(v: f64) -> i64 {
+    let i = v as i64;
+    i - i64::from(v < i as f64)
 }
 
 fn dist(a: Pt, b: Pt) -> f64 {
@@ -231,15 +227,9 @@ fn simplify(pts: &[Pt], eps: f64) -> Vec<usize> {
     keep[n - 1] = true;
     let mut stack = vec![(0usize, n - 1)];
     while let Some((a, b)) = stack.pop() {
-        let (mut far, mut at) = (0.0, a);
-        for (i, q) in pts.iter().enumerate().take(b).skip(a + 1) {
-            let d = super::trace::seg_dist(*q, pts[a], pts[b]);
-            if d > far {
-                far = d;
-                at = i;
-            }
-        }
+        let (far, at) = super::kernels::farthest(&pts[a + 1..b], pts[a], pts[b], 0.0);
         if far > eps {
+            let at = a + 1 + at.expect("farther than 0");
             keep[at] = true;
             stack.push((a, at));
             stack.push((at, b));
@@ -272,17 +262,21 @@ pub fn stroke_outlines(
     );
     let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let mut mask = vec![false; bw * bh];
-    for &(x, y) in &pix {
-        mask[(y - y0) as usize * bw + (x - x0) as usize] = true;
+    let mut inner: Vec<u32> = pix
+        .iter()
+        .map(|&(x, y)| (y - y0) as u32 * bw as u32 + (x - x0) as u32)
+        .collect();
+    inner.sort_unstable();
+    for &p in &inner {
+        mask[p as usize] = true;
     }
-    let mut skel = mask.clone();
-    thin(&mut skel, bw, bh);
-    let chains = branches(&skel, bw, bh);
+    let skel = thin(inner, bw, bw * bh);
+    let chains = branches(&skel, bw, bw * bh);
     // Across the line at a point: how far the mask extends on each side, in
     // steps of a quarter pixel. That centres the point and gives the half
     // width, whether the line is an odd or an even number of pixels wide.
     let cell = |x: f64, y: f64| {
-        let (cx, cy) = (x.floor() as i64, y.floor() as i64);
+        let (cx, cy) = (floor(x), floor(y));
         cx >= 0
             && cy >= 0
             && (cx as usize) < bw
@@ -329,8 +323,10 @@ pub fn stroke_outlines(
             half.push(half[0]);
         }
         // Smooth the stair steps of the skeleton and its width.
+        let (mut p0, mut h0) = (pts.clone(), half.clone());
         for _ in 0..6 {
-            let (p0, h0) = (pts.clone(), half.clone());
+            p0.copy_from_slice(&pts);
+            h0.copy_from_slice(&half);
             for i in 1..p0.len().saturating_sub(1) {
                 pts[i] = [
                     (p0[i - 1][0] + 2.0 * p0[i][0] + p0[i + 1][0]) / 4.0,

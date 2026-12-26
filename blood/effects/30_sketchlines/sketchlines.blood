@@ -1,0 +1,655 @@
+namespace sketchlines
+
+// The hot loops of the sketch effect: the darkness and its filters, the
+// structure tensor, the growth of the lines on the residual darkness, and
+// their pixels.
+
+@inline(always) fn s4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn u8x(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+@inline(always) fn ld(v: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, at) }
+@inline(always) fn lf(v: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, at) }
+
+@inline(always) fn to_bits(a: [f32; 8]) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits()])
+}
+
+/// `v` less than 2^31.
+@inline(always) fn float(v: simd<u32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.to_f32(std.simd.i32x8.from_array([
+        a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+        a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()]))
+}
+
+@inline(always) fn wide(v: simd<f32, 8>, at: u64) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[at].to_f64(), a[at + 1].to_f64(), a[at + 2].to_f64(), a[at + 3].to_f64()])
+}
+
+@inline(always) fn narrow(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f32, 8> {
+    let p = a.to_array()
+    let q = b.to_array()
+    std.simd.f32x8.from_array([
+        p[0].to_f32(), p[1].to_f32(), p[2].to_f32(), p[3].to_f32(),
+        q[0].to_f32(), q[1].to_f32(), q[2].to_f32(), q[3].to_f32()])
+}
+
+// ---------------------------------------------------------------------------
+// Darkness and filters
+
+struct Colors { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8> }
+
+/// Eight straight colours of premultiplied BGRA8.
+@inline(always) fn decode(bytes: [u8], at: u64) -> Colors {
+    let px = std.simd.u32x8.load(bytes, at)
+    let low = u8x(255)
+    let full = s8(255.0)
+    let b = float(px & low) / full
+    let g = float((px >> u8x(8)) & low) / full
+    let r = float((px >> u8x(16)) & low) / full
+    let alpha = px >> u8x(24)
+    if (alpha == low).all() { return Colors { r: r, g: g, b: b, a: s8(1.0) } }
+    let a = float(alpha) / full
+    let zero = s8(0.0)
+    let some = a > zero
+    Colors {
+        r: std.simd.f32x8.select(some, r / a, zero),
+        g: std.simd.f32x8.select(some, g / a, zero),
+        b: std.simd.f32x8.select(some, b / a, zero),
+        a: a,
+    }
+}
+
+/// 1 less the Rec. 601 luminance of a row. Returns how many pixels are done.
+@export("fx_darkness") pub fn darkness(bytes: [u8], mut row: [f64]) -> i32 {
+    let x: u64 = 0
+    while x + 8 <= row.len() {
+        let c = decode(bytes, 4 * x)
+        for half in 0..2 {
+            let at = 4 * half
+            let v = s4(0.299) * wide(c.r, at) + s4(0.587) * wide(c.g, at) + s4(0.114) * wide(c.b, at)
+            (s4(1.0) - v).store_slice(mut row, x + at)
+        }
+        x += 8
+    }
+    x.to_i32()
+}
+
+/// Splits a row into its values at even and at odd places.
+@export("fx_split") pub fn split(row: [f64], mut even: [f64], mut odd: [f64]) -> i32 {
+    let n = row.len() / 2
+    let from = row[0..2 * n]
+    for x in 0..n {
+        even[x] = from[2 * x]
+        odd[x] = from[2 * x + 1]
+    }
+    if row.len() > 2 * n { even[n] = row[2 * n] }
+    0
+}
+
+/// `out[x]` is the sum of `weights[tap] * from[taps[tap] + x]`, added up in
+/// the order of the taps. Eight sums at a time stay in registers.
+@export("fx_sums") pub fn sums(from: [f64], taps: [u64], weights: [f64], mut out: [f64]) -> i32 {
+    let n = out.len()
+    let count = weights.len()
+    let starts = taps[0..count]
+    let x: u64 = 0
+    while x + 8 <= n {
+        let a = s4(0.0)
+        let b = a
+        for tap in 0..count {
+            let w = s4(weights[tap])
+            let at = starts[tap] + x
+            a = a + w * ld(from, at)
+            b = b + w * ld(from, at + 4)
+        }
+        a.store_slice(mut out, x)
+        b.store_slice(mut out, x + 4)
+        x += 8
+    }
+    while x < n {
+        let sum: f64 = 0.0
+        for tap in 0..count { sum = sum + weights[tap] * from[starts[tap] + x] }
+        out[x] = sum
+        x += 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Structure tensor, in single precision
+
+/// The gradients are multiplied by this before their products are taken.
+const ENLARGED: f64 = 1152921504606846976.0
+
+/// Enlarged gradients below this, except 0, lose precision: 2^-40.
+const FAINT: f32 = 9.094947017729282e-13
+
+/// The products gx * gx, gx * gy and gy * gy of the enlarged gradient of
+/// `row` between `up` and `down`, which are `part` rows apart, but not at the
+/// ends. Returns whether one of the gradients is too small for them.
+@export("fx_products") pub fn products(up: [f64], row: [f64], down: [f64], mut xx: [f32], mut xy: [f32], mut yy: [f32], part: f64) -> i32 {
+    let n = row.len()
+    if n < 3 { return 0 }
+    let across = s4(ENLARGED / 2.0)
+    let along = s4(ENLARGED / part)
+    let least = s8(FAINT)
+    let zero = s8(0.0)
+    let faint: u32 = 0
+    let x: u64 = 1
+    while x + 9 <= n {
+        let gx = narrow((ld(row, x + 1) - ld(row, x - 1)) * across, (ld(row, x + 5) - ld(row, x + 3)) * across)
+        let gy = narrow((ld(down, x) - ld(up, x)) * along, (ld(down, x + 4) - ld(up, x + 4)) * along)
+        (gx * gx).store_slice(mut xx, x)
+        (gx * gy).store_slice(mut xy, x)
+        (gy * gy).store_slice(mut yy, x)
+        let small = ((gx != zero) & (std.simd.f32x8.abs(gx) < least)) | ((gy != zero) & (std.simd.f32x8.abs(gy) < least))
+        faint = faint | small.bitmask()
+        x += 8
+    }
+    while x + 1 < n {
+        let gx = ((row[x + 1] - row[x - 1]) * (ENLARGED / 2.0)).to_f32()
+        let gy = ((down[x] - up[x]) * (ENLARGED / part)).to_f32()
+        xx[x] = gx * gx
+        xy[x] = gx * gy
+        yy[x] = gy * gy
+        let ax = if gx < 0.0 { -gx } else { gx }
+        let ay = if gy < 0.0 { -gy } else { gy }
+        if (gx != 0.0 && ax < FAINT) || (gy != 0.0 && ay < FAINT) { faint = 1 }
+        x += 1
+    }
+    if faint != 0 { 1 } else { 0 }
+}
+
+/// The weighted sums of 17 taps, in any order. `weights` are those of the
+/// middle one and of the ones after it, which the ones before it share.
+@export("fx_sums_near") pub fn sums_near(from: [f32], taps: [u64], weights: [f32], mut out: [f32]) -> i32 {
+    let n = out.len()
+    let starts = taps[0..17]
+    let shares = weights[0..9]
+    let x: u64 = 0
+    while x + 16 <= n {
+        let a = s8(shares[0]) * lf(from, starts[8] + x)
+        let b = s8(shares[0]) * lf(from, starts[8] + x + 8)
+        for k in 1..9 {
+            let w = s8(shares[k])
+            let p = starts[8 - k] + x
+            let q = starts[8 + k] + x
+            a = a + w * (lf(from, p) + lf(from, q))
+            b = b + w * (lf(from, p + 8) + lf(from, q + 8))
+        }
+        a.store_slice(mut out, x)
+        b.store_slice(mut out, x + 8)
+        x += 16
+    }
+    while x < n {
+        let sum = shares[0] * from[starts[8] + x]
+        for k in 1..9 { sum = sum + shares[k] * (from[starts[8 - k] + x] + from[starts[8 + k] + x]) }
+        out[x] = sum
+        x += 1
+    }
+    0
+}
+
+/// The least trace that has a coherence, 1e-12, times the square of ENLARGED.
+const LEAST: f32 = 1.329227995784916e24
+
+/// Pairs of contour axis (less a quarter turn) and coherence for tensors of
+/// enlarged gradients. The axis is NaN where it is not precise enough. Where
+/// both are exact the coherence has a sign. The lengths are multiples of 8.
+@export("fx_orient") pub fn orient(xx: [f32], xy: [f32], yy: [f32], mut out: [f32]) -> i32 {
+    let zero = s8(0.0)
+    let one = s8(1.0)
+    let x: u64 = 0
+    while x + 8 <= xx.len() {
+        let a = lf(xx, x)
+        let b = lf(xy, x)
+        let c = lf(yy, x)
+        let trace = a + c
+        // (u, v) has the double angle and the length of the coherence.
+        let u = (a - c) / trace
+        let v = (b + b) / trace
+        let length = std.simd.f32x8.sqrt(u * u + v * v)
+        let coherence = length * (trace / (trace + s8(LEAST)))
+        coherence = std.simd.f32x8.select(coherence < one, coherence, one)
+
+        // The arc tangent of the smaller over the larger one, turned by an
+        // eighth if that is above tan(pi / 8).
+        let au = std.simd.f32x8.abs(u)
+        let av = std.simd.f32x8.abs(v)
+        let steep = av > au
+        let small = std.simd.f32x8.select(steep, au, av)
+        let large = std.simd.f32x8.select(steep, av, au)
+        let turned = small > large * s8(0.41421356)
+        let t = std.simd.f32x8.select(turned, small - large, small) / std.simd.f32x8.select(turned, small + large, large)
+        let t2 = t * t
+        let p = ((s8(8.0537445e-2) * t2 + s8(-1.3877686e-1)) * t2 + s8(1.9977711e-1)) * t2 + s8(-3.333295e-1)
+        let angle = p * t2 * t + t
+        angle = std.simd.f32x8.select(turned, angle + s8(0.7853982), angle)
+        angle = std.simd.f32x8.select(steep, s8(1.5707964) - angle, angle)
+        angle = std.simd.f32x8.select(u < zero, s8(3.1415927) - angle, angle)
+        angle = std.simd.f32x8.select(v < zero, -angle, angle)
+
+        // Not precise enough: a short (u, v), one whose angle can be half a
+        // turn either way, and a trace that can be on either side of the least
+        // one or is below it.
+        let doubt = (length < s8(0.01)) | (trace < s8(LEAST * 1.0001)) | ((u < zero) & (av < s8(5.0e-6)))
+        let none = trace == zero
+        let nan = s8(f32.from_bits(2143289344))
+        let axis = std.simd.f32x8.select(none, zero, std.simd.f32x8.select(doubt, nan, angle * s8(0.5)))
+        coherence = std.simd.f32x8.select(none, s8(-0.0), coherence)
+        let m = axis.to_array()
+        let n = coherence.to_array()
+        std.simd.f32x8.from_array([m[0], n[0], m[1], n[1], m[2], n[2], m[3], n[3]]).store_slice(mut out, 2 * x)
+        std.simd.f32x8.from_array([m[4], n[4], m[5], n[5], m[6], n[6], m[7], n[7]]).store_slice(mut out, 2 * x + 8)
+        x += 8
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Growth
+
+/// Side of the tiles that have a peak each.
+const TILE: u64 = 16
+
+/// The index of the first one of the largest values of the tile that starts
+/// at column `x0`, in rows of `fw` values. `near` has the same values in
+/// single precision, whose order is the same but for ties.
+@export("fx_peak") pub fn peak(rows: [f64], near: [f32], fw: u64, x0: u64) -> i32 {
+    let a = s8(0.0)
+    let b = a
+    let at = x0
+    while at < near.len() {
+        a = std.simd.f32x8.max(a, lf(near, at))
+        b = std.simd.f32x8.max(b, lf(near, at + 8))
+        at += fw
+    }
+    let all = s8(std.simd.f32x8.max(a, b).reduce_max())
+    let best: f64 = -1.0
+    let place: u64 = 0
+    at = x0
+    while at < near.len() {
+        let same = (lf(near, at) == all).bitmask() | ((lf(near, at + 8) == all).bitmask() << 8)
+        while same != 0 {
+            let i = at + same.trailing_zeros().to_u64()
+            same = same & (same - 1)
+            if rows[i] > best {
+                best = rows[i]
+                place = i
+            }
+        }
+        at += fw
+    }
+    place.to_i32()
+}
+
+/// How close two scores in single precision can be, apart from the axis, and
+/// what the axis adds to that times the least coherence.
+const MARGIN: f32 = 4.0e-5
+const MARGIN_OF_AXIS: f32 = 4.0e-6
+
+/// Scores below this are not good enough.
+const MIN_SCORE: f32 = 0.1
+
+/// The bilinear samples of `near` around the pixel `base`: at `y` and `x`
+/// from there.
+@inline(always) fn sample(near: [f32], base: i64, fw: i64, y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    // Beside 1.5 * 2^23 the low bits of the sum are the rounded number.
+    let magic = s8(12582912.0)
+    let one = s8(1.0)
+    let ry = y + magic - magic
+    let rx = x + magic - magic
+    let fy = std.simd.f32x8.select(ry > y, ry - one, ry)
+    let fx = std.simd.f32x8.select(rx > x, rx - one, rx)
+    let ty = y - fy
+    let tx = x - fx
+    let rows = to_bits((fy + magic).to_array()).to_array()
+    let columns = to_bits((fx + magic).to_array()).to_array()
+    // The bits of `magic` itself.
+    let zero = base - 1262485504 * (fw + 1)
+    let a: [f32; 8] = [0.0; 8]
+    let b: [f32; 8] = [0.0; 8]
+    let c: [f32; 8] = [0.0; 8]
+    let d: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let at = (zero + rows[i].to_i64() * fw + columns[i].to_i64()).to_u64()
+        let top = std.simd.f32x2.load_slice(near, at).to_array()
+        let below = std.simd.f32x2.load_slice(near, at + fw.to_u64()).to_array()
+        a[i] = top[0]
+        b[i] = top[1]
+        c[i] = below[0]
+        d[i] = below[1]
+    }
+    let left = std.simd.f32x8.from_array(a)
+    let up = left + tx * (std.simd.f32x8.from_array(b) - left)
+    let low = std.simd.f32x8.from_array(c)
+    let down = low + tx * (std.simd.f32x8.from_array(d) - low)
+    up + ty * (down - up)
+}
+
+/// The best heading of a fan around the one with the sine and cosine
+/// `state[2..4]` at the position `state[0..2]` (y, x), or -1 if none is good
+/// enough. -2 if an axis there is not precise enough, and -3 if scores are too
+/// close, with the bits of those in `state[4]`. `fan` has the sines and
+/// cosines of the turns and their costs, `lanes` of each.
+@export("fx_best") pub fn best(near: [f32], grain: [f32], fan: [f32], mut state: [f64], lanes: u64, fw: u64, fh: u64, plain: f64, aligned: f64) -> i32 {
+    let y0 = state[0].to_i64()
+    let x0 = state[1].to_i64()
+    let py = (state[0] - y0.to_f64()).to_f32()
+    let px = (state[1] - x0.to_f64()).to_f32()
+    let base = y0 * fw.to_i64() + x0
+    let along_sin: f32 = 0.0
+    let along_cos: f32 = 0.0
+    let lean: f32 = 0.0
+    let margin = MARGIN
+    if aligned > 0.0 {
+        // The contour axis and the coherence of the four pixels around.
+        let right: u64 = if x0 + 1 < fw.to_i64() { 2 } else { 0 }
+        let down: u64 = if y0 + 1 < fh.to_i64() { 2 * fw } else { 0 }
+        let at = 2 * base.to_u64()
+        let a = std.simd.f32x2.load_slice(grain, at).to_array()
+        let b = std.simd.f32x2.load_slice(grain, at + right).to_array()
+        let c = std.simd.f32x2.load_slice(grain, at + down).to_array()
+        let d = std.simd.f32x2.load_slice(grain, at + down + right).to_array()
+        let up = a[0] + px * (b[0] - a[0])
+        let low = c[0] + px * (d[0] - c[0])
+        let v = up + py * (low - up)
+        if v != v { return -2 }
+        let ca = std.f32.abs(a[1])
+        let cb = std.f32.abs(b[1])
+        let cc = std.f32.abs(c[1])
+        let cd = std.f32.abs(d[1])
+        let cup = ca + px * (cb - ca)
+        let clow = cc + px * (cd - cc)
+        lean = (aligned * (cup + py * (clow - cup)).to_f64()).to_f32()
+        let least: f32 = 1.0
+        if a[1].to_bits() < 2147483648 && ca < least { least = ca }
+        if b[1].to_bits() < 2147483648 && cb < least { least = cb }
+        if c[1].to_bits() < 2147483648 && cc < least { least = cc }
+        if d[1].to_bits() < 2147483648 && cd < least { least = cd }
+        margin = MARGIN + MARGIN_OF_AXIS / least
+        // Taylor series of the cosine and, times -v, the sine.
+        let v2 = v * v
+        let cos = 1.0 + v2 * (-0.5 + v2 * (0.041666668 + v2 * (-0.0013888889 + v2 * (2.4801588e-5 + v2 * (-2.755732e-7 + v2 * 2.0876757e-9)))))
+        let sin = 1.0 + v2 * (-0.16666667 + v2 * (0.008333334 + v2 * (-0.0001984127 + v2 * (2.7557319e-6 + v2 * (-2.5052108e-8 + v2 * 1.6059044e-10)))))
+        along_sin = cos
+        along_cos = -v * sin
+    }
+
+    let sin = s8(state[2].to_f32())
+    let cos = s8(state[3].to_f32())
+    let low_y = s8((-y0).to_f32())
+    let low_x = s8((-x0).to_f32())
+    let high_y = s8((fh.to_i64() - 1 - y0).to_f32())
+    let high_x = s8((fw.to_i64() - 1 - x0).to_f32())
+    // The probes ahead and their weights.
+    let far: [f32; 3] = [2.1, 4.2, 6.3]
+    let shares: [f32; 3] = [0.45, 0.33, 0.22]
+    let scores: [simd<f32, 8>; 3] = [s8(-1.0e9); 3]
+    let i: u64 = 0
+    while i < lanes {
+        let turn_sin = lf(fan, i)
+        let turn_cos = lf(fan, lanes + i)
+        let way_y = sin * turn_cos + cos * turn_sin
+        let way_x = cos * turn_cos - sin * turn_sin
+        let sum = s8(0.0)
+        for k in 0..3 {
+            let t = s8(far[k])
+            let w = s8(shares[k])
+            let y = std.simd.f32x8.min(std.simd.f32x8.max(s8(py) + t * way_y, low_y), high_y)
+            let x = std.simd.f32x8.min(std.simd.f32x8.max(s8(px) + t * way_x, low_x), high_x)
+            sum = sum + w * sample(near, base, fw.to_i64(), y, x)
+        }
+        let align = way_x * s8(along_cos) + way_y * s8(along_sin)
+        scores[i / 8] = sum * (s8(plain.to_f32()) + s8(lean) * (align * align)) - lf(fan, 2 * lanes + i)
+        i += 8
+    }
+
+    let top = std.simd.f32x8.max(std.simd.f32x8.max(scores[0], scores[1]), scores[2]).reduce_max()
+    if top < MIN_SCORE - margin { return -1 }
+    let near_top = s8(top - margin)
+    let close = (scores[0] >= near_top).bitmask()
+        | ((scores[1] >= near_top).bitmask() << 8)
+        | ((scores[2] >= near_top).bitmask() << 16)
+    if close & (close - 1) == 0 && top > MIN_SCORE + margin { return close.trailing_zeros().to_i32() }
+    state[4] = close.to_f64()
+    -3
+}
+
+@inline(always) fn round_away(v: f64) -> f64 {
+    let half: f64 = 0.49999999999999994
+    std.f64.trunc(v + if v < 0.0 { -half } else { half })
+}
+
+/// Moves the position `state[0..2]` by a step in the direction `heading`,
+/// whose sine and cosine go to `state[2..4]`, and erases the residual under
+/// the way: four stamps, one after the other, in a block of eight rows and
+/// columns. `blocks` has the stamp's weights for 11 rows of eight, for the
+/// four columns that it can start at. The old position goes to `state[5..7]`,
+/// the first row and column of the block to `state[7..9]`. Returns -1, and
+/// does nothing, if the way leaves the field, and -2 if only the block does.
+@export("fx_step") pub fn step(mut resid: [f64], mut near: [f32], blocks: [f64], mut state: [f64], heading: f64, fw: u64, fh: u64) -> i32 {
+    // Sine and cosine: Taylor series around the nearest quarter turn.
+    let k = round_away(heading * 0.6366197723675814)
+    let r = (heading - k * 1.5707963267948966) - k * 6.123233995736766e-17
+    let r2 = r * r
+    let s = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0 + r2 * (-1.0 / 39916800.0))))))
+    let c = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 + r2 * (1.0 / 479001600.0))))))
+    let turn = k.to_i64() & 3
+    let sin = if turn == 0 { s } else if turn == 1 { c } else if turn == 2 { -s } else { -c }
+    let cos = if turn == 0 { c } else if turn == 1 { -s } else if turn == 2 { -c } else { s }
+
+    let py = state[0]
+    let px = state[1]
+    let ny = py + 3.0 * sin
+    let nx = px + 3.0 * cos
+    if !(1.0 <= ny && ny < (fh.to_i64() - 1).to_f64() && 1.0 <= nx && nx < (fw.to_i64() - 1).to_f64()) { return -1 }
+    state[5] = py
+    state[6] = px
+    state[0] = ny
+    state[1] = nx
+    state[2] = sin
+    state[3] = cos
+
+    // The pixels in the middle of the stamps; halves are rounded to even.
+    let magic = s4(6755399441055744.0)
+    let t = std.simd.f64x4.from_array([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
+    let ys = (s4(py) + t * s4(ny - py) + magic - magic).to_array()
+    let xs = (s4(px) + t * s4(nx - px) + magic - magic).to_array()
+    // They go one way along each axis.
+    let y0 = std.num.min(ys[0], ys[3]) - 2.0
+    let x0 = std.num.min(xs[0], xs[3]) - 2.0
+    let y1 = std.num.max(ys[0], ys[3]) + 2.0
+    let x1 = std.num.max(xs[0], xs[3]) + 2.0
+    if y0 < 0.0 || x0 < 0.0 || y0 + 8.0 > fh.to_f64() || x0 + 8.0 > fw.to_f64() || y1 - y0 > 7.0 || x1 - x0 > 7.0 { return -2 }
+    state[7] = y0
+    state[8] = x0
+    let starts: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        let down = (ys[i] - 2.0 - y0).to_i64()
+        let right = (xs[i] - 2.0 - x0).to_i64()
+        starts[i] = (88 * right + 8 * (3 - down)).to_u64()
+    }
+    let at = y0.to_i64().to_u64() * fw + x0.to_i64().to_u64()
+    let zero = s4(0.0)
+    for row in 0..8 {
+        let a = ld(resid, at)
+        let b = ld(resid, at + 4)
+        for i in 0..4 {
+            a = a - ld(blocks, starts[i] + 8 * row)
+            b = b - ld(blocks, starts[i] + 8 * row + 4)
+        }
+        a = std.simd.f64x4.max(a, zero)
+        b = std.simd.f64x4.max(b, zero)
+        a.store_slice(mut resid, at)
+        b.store_slice(mut resid, at + 4)
+        narrow(a, b).store_slice(mut near, at)
+        at += fw
+    }
+    0
+}
+
+/// Erases one stamp, whose first pixel is `at`, with eight columns inside of
+/// the field.
+@export("fx_erase_stamp") pub fn erase_stamp(mut resid: [f64], mut near: [f32], blocks: [f64], at: u64, fw: u64) -> i32 {
+    let zero = s4(0.0)
+    for row in 0..5 {
+        let to = at + row * fw
+        let from = 8 * (3 + row)
+        let a = std.simd.f64x4.max(ld(resid, to) - ld(blocks, from), zero)
+        let b = std.simd.f64x4.max(ld(resid, to + 4) - ld(blocks, from + 4), zero)
+        a.store_slice(mut resid, to)
+        b.store_slice(mut resid, to + 4)
+        narrow(a, b).store_slice(mut near, to)
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+/// Whether the pixel is within `radius` of the segment.
+@inline(never) fn covers(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64, radius: f64) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    let t: f64 = 0.0
+    if len2 > 0.0 {
+        t = ((x - ax) * dx + (y - ay) * dy) / len2
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+    }
+    let ex = ax + t * dx - x
+    let ey = ay + t * dy - y
+    std.f64.sqrt(ex * ex + ey * ey) <= radius
+}
+
+/// Sets the bits of the pixels of `ink`, rows of the `w` x `h` frame from
+/// `first` on, that the segments `(ax, ay, bx, by)` cover with a pen of the
+/// given radius, and of the pixels along them.
+@export("fx_draw") pub fn draw(segments: [f64], mut ink: [u8], radius: f64, first: u64, w: u64, h: u64) -> i32 {
+    let stride = (w + 7) / 8
+    let start = first.to_i64()
+    let end = start + (ink.len() / stride).to_i64()
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let zero = s8(0.0)
+    let one = s8(1.0)
+    // The true distance decides where the squared one in single precision
+    // could be on either side.
+    let reach = radius + 16.0
+    let margin = 1.0e-5 * reach * reach
+    let sure = s8((radius * radius - margin).to_f32())
+    let maybe = s8((radius * radius + margin).to_f32())
+    for i in 0..segments.len() / 4 {
+        let ax = segments[4 * i]
+        let ay = segments[4 * i + 1]
+        let bx = segments[4 * i + 2]
+        let by = segments[4 * i + 3]
+        let x0 = std.num.max(std.num.min(ax, bx) - radius, 0.0).to_i64()
+        let y0 = std.num.max(std.num.max(std.num.min(ay, by) - radius, 0.0).to_i64(), start)
+        let x1 = std.num.min((std.num.max(ax, bx) + radius).to_i64() + 1, w.to_i64() - 1)
+        let y1 = std.num.min(std.num.min((std.num.max(ay, by) + radius).to_i64() + 1, h.to_i64() - 1), end - 1)
+        let dx = bx - ax
+        let dy = by - ay
+        let len2 = dx * dx + dy * dy
+        let part = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+        let along_x = s8((dx * part).to_f32())
+        let along_y = s8((dy * part).to_f32())
+        let vx = s8(dx.to_f32())
+        let vy = s8(dy.to_f32())
+        for block in x0 / 8..x1 / 8 + 1 {
+            let qx = s8(((8 * block).to_f64() - ax).to_f32()) + steps
+            let tx = qx * along_x
+            let at = (y0 - start) * stride.to_i64() + block
+            for y in y0..y1 + 1 {
+                let qy = s8((y.to_f64() - ay).to_f32())
+                let t = std.simd.f32x8.min(std.simd.f32x8.max(tx + qy * along_y, zero), one)
+                let ex = t * vx - qx
+                let ey = t * vy - qy
+                let d = ex * ex + ey * ey
+                let bits = (d <= sure).bitmask()
+                let unsure = (d <= maybe).bitmask() ^ bits
+                while unsure != 0 {
+                    let k = unsure.trailing_zeros().to_i64()
+                    unsure = unsure & (unsure - 1)
+                    if covers((8 * block + k).to_f64(), y.to_f64(), ax, ay, bx, by, radius) { bits = bits | (1 << k.to_u32()) }
+                }
+                let to = at.to_u64()
+                ink[to] = ink[to] | bits.to_u8()
+                at += stride.to_i64()
+            }
+        }
+        if radius >= 0.7072 { continue }
+        // Samples at least every half pixel. More than the last one is the
+        // last one again; halves are rounded to even.
+        let n = std.f64.ceil(std.f64.sqrt(len2) / 0.5)
+        let parts = s4(std.num.max(n, 1.0))
+        let magic = s4(6755399441055744.0)
+        let from: f64 = 0.0
+        while from <= n {
+            let t = std.simd.f64x4.min(s4(from) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0]), s4(n)) / parts
+            let xs = (s4(ax) + t * s4(dx) + magic - magic).to_array()
+            let ys = (s4(ay) + t * s4(dy) + magic - magic).to_array()
+            for k in 0..4 {
+                let x = xs[k].to_i64()
+                let y = ys[k].to_i64()
+                if x < 0 || x >= w.to_i64() || y >= h.to_i64() || y < start || y >= end { continue }
+                let to = ((y - start) * stride.to_i64() + x / 8).to_u64()
+                ink[to] = ink[to] | (1 << (x % 8)).to_u8()
+            }
+            from += 4.0
+        }
+    }
+    0
+}
+
+/// `v` clipped to 0..1 as a byte: `(v * 255 + 0.5)` without its fraction.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let q = std.simd.f32x8.min(std.simd.f32x8.max(v, s8(0.0)), s8(1.0)) * s8(255.0) + s8(0.5)
+    // Beside 2^23 the lowest bits are the rounded number, one too much where
+    // that is above `q`.
+    let m = q + s8(8388608.0)
+    let up = (m - s8(8388608.0)) > q
+    let whole = to_bits(m.to_array())
+    std.simd.u32x8.select(up, whole - u8x(1), whole) & u8x(255)
+}
+
+/// The sketched row over the premultiplied BGRA8 pixels: `paper` or, where
+/// the bit of `ink` is set, `inked`, times `share`, and the original times
+/// `rest`. No `ink` leaves the colours. Returns how many pixels are done.
+@export("fx_paint") pub fn paint(ink: [u8], mut row: [u8], rest: f64, share: f64, paper: f32, inked: f32) -> i32 {
+    let bits = std.simd.u32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
+    let n = row.len() / 32
+    let plain = ink.len() == 0
+    for i in 0..n {
+        let at = 32 * i
+        let some = if plain { u8x(0) } else { u8x(ink[i].to_u32()) & bits } != u8x(0)
+        if !plain && rest == 0.0 {
+            // Nothing of the colours is left.
+            let a = float(std.simd.u32x8.load(row, at) >> u8x(24)) / s8(255.0)
+            let v = byte(std.simd.f32x8.select(some, s8(inked), s8(paper)) * a)
+            std.simd.u32x8.store(v | (v << u8x(8)) | (v << u8x(16)) | (byte(a) << u8x(24)), mut row, at)
+            continue
+        }
+        let c = decode(row, at)
+        if !plain {
+            let grey = std.simd.f32x8.select(some, s8(inked), s8(paper))
+            let low = wide(grey, 0) * s4(share)
+            let high = wide(grey, 4) * s4(share)
+            let keep = s4(rest)
+            c = Colors {
+                r: narrow(wide(c.r, 0) * keep + low, wide(c.r, 4) * keep + high),
+                g: narrow(wide(c.g, 0) * keep + low, wide(c.g, 4) * keep + high),
+                b: narrow(wide(c.b, 0) * keep + low, wide(c.b, 4) * keep + high),
+                a: c.a,
+            }
+        }
+        let v = byte(c.b * c.a) | (byte(c.g * c.a) << u8x(8)) | (byte(c.r * c.a) << u8x(16)) | (byte(c.a) << u8x(24))
+        std.simd.u32x8.store(v, mut row, at)
+    }
+    (8 * n).to_i32()
+}

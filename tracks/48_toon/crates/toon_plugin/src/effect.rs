@@ -154,31 +154,59 @@ fn finite_alpha(a: f32) -> f32 {
     }
 }
 
-fn luma_plane(input: &Image) -> Vec<f32> {
-    input
-        .pixels
-        .iter()
-        .map(|p| {
+fn luma_plane(input: &Image, workers: usize) -> Vec<f32> {
+    let mut plane = vec![0.; input.pixels.len()];
+    for_each_row_chunk(&mut plane, input.width, workers, |first, rows| {
+        for (out, p) in rows.iter_mut().zip(&input.pixels[first * input.width..]) {
             if finite_alpha(p[3]) > ALPHA_EPSILON {
-                finite_hdr(luma([finite_hdr(p[0]), finite_hdr(p[1]), finite_hdr(p[2])]))
-            } else {
-                0.0
+                *out = finite_hdr(luma([finite_hdr(p[0]), finite_hdr(p[1]), finite_hdr(p[2])]));
             }
-        })
-        .collect()
+        }
+    });
+    plane
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn edges(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    let mut x = 1;
+    let two = _mm256_set1_ps(2.);
+    while x + 8 < out.len() {
+        let read = |line: &[f32], i: usize| unsafe { _mm256_loadu_ps(line[i..i + 8].as_ptr()) };
+        let triple = |l, m, r| _mm256_add_ps(_mm256_add_ps(l, _mm256_mul_ps(two, m)), r);
+        let tl = read(a, x - 1);
+        let tr = read(a, x + 1);
+        let bl = read(c, x - 1);
+        let br = read(c, x + 1);
+        let gx = _mm256_sub_ps(
+            triple(tr, read(b, x + 1), br),
+            triple(tl, read(b, x - 1), bl),
+        );
+        let gy = _mm256_sub_ps(triple(bl, read(c, x), br), triple(tl, read(a, x), tr));
+        let mag = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy)));
+        unsafe { _mm256_storeu_ps(out[x..x + 8].as_mut_ptr(), mag) };
+        x += 8;
+    }
+    x
 }
 
 fn render_pixel(
     settings: Settings,
     luma_plane: &[f32],
+    mag: f32,
     input: &Image,
     x: usize,
     y: usize,
 ) -> [f32; 4] {
     let s = settings;
-    let amount = (s.amount / 100.0) as f32;
     let idx = y * input.width + x;
     let source = input.pixels[idx];
+    shade_pixel(s, source, luma_plane[idx], mag)
+}
+
+pub(crate) fn shade_pixel(s: Settings, source: [f32; 4], level: f32, mag: f32) -> [f32; 4] {
+    let amount = (s.amount / 100.) as f32;
     let alpha = finite_alpha(source[3]);
     let mut color = shade(
         [
@@ -186,12 +214,11 @@ fn render_pixel(
             finite_hdr(source[1]),
             finite_hdr(source[2]),
         ],
-        band(luma_plane[idx], s.levels, (s.band_softness / 100.0) as f32),
+        band(level, s.levels, (s.band_softness / 100.0) as f32),
         (s.saturation / 100.0) as f32,
     );
     let threshold = (s.edge_threshold / 100.0) as f32;
     if threshold < 1.0 {
-        let mag = sobel::magnitude(luma_plane, input.width, input.height, x, y);
         let coverage = ink_coverage(mag, threshold, (s.edge_softness / 100.0) as f32);
         for (v, ink) in color.iter_mut().zip(s.ink_color) {
             *v = lerp(*v, ink, coverage);
@@ -260,16 +287,44 @@ fn render_rect_at_with_workers(
         }
         return Image::new(width, height, out);
     }
-    let luma_plane = luma_plane(input);
+    let luma_plane = luma_plane(input, workers);
     let mut out = vec![[0.0f32; 4]; width * height];
     for_each_row_chunk(&mut out, width, workers, |row0, rows| {
+        let w = input.width;
+        let mut mags = vec![0.; w];
         for (local_y, row) in rows.chunks_mut(width).enumerate() {
             let y = row0 + local_y;
+            let sy = output_origin.1 as i64 + y as i64 - input_origin.1 as i64;
+            if !(0..input.height as i64).contains(&sy) {
+                continue;
+            }
+            let sy = sy as usize;
+            if ((s.edge_threshold / 100.) as f32) < 1.0 {
+                #[cfg(target_arch = "x86_64")]
+                let end = if std::is_x86_feature_detected!("avx2") {
+                    let at = |y: usize| &luma_plane[y * w..(y + 1) * w];
+                    // The first and last columns require clamping.
+                    unsafe {
+                        edges(
+                            at(sy.saturating_sub(1)),
+                            at(sy),
+                            at((sy + 1).min(input.height - 1)),
+                            &mut mags,
+                        )
+                    }
+                } else {
+                    1
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let end = 1;
+                for x in std::iter::once(0).chain(end..w) {
+                    mags[x] = sobel::magnitude(&luma_plane, w, input.height, x, sy);
+                }
+            }
             for (x, dst) in row.iter_mut().enumerate() {
                 let sx = output_origin.0 as i64 + x as i64 - input_origin.0 as i64;
-                let sy = output_origin.1 as i64 + y as i64 - input_origin.1 as i64;
-                if sx >= 0 && sy >= 0 && sx < input.width as i64 && sy < input.height as i64 {
-                    *dst = render_pixel(s, &luma_plane, input, sx as usize, sy as usize);
+                if (0..w as i64).contains(&sx) {
+                    *dst = render_pixel(s, &luma_plane, mags[sx as usize], input, sx as usize, sy);
                 }
             }
         }

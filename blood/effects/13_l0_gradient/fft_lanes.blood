@@ -1,0 +1,288 @@
+namespace l0_gradient
+
+// Eight complex FFTs side by side: element j of the eight sequences is
+// x[16 j .. 16 j + 8] (real parts) and x[16 j + 8 .. 16 j + 16] (imaginary
+// parts). Every lane does the operations of the scalar `ae_l0::fft32` in the
+// same order, so the bits are the same; what is left out below (x * 1, a
+// product whose factor only changes sign) cannot change them.
+
+@derive(Copy) pub struct C { re: simd<f32, 8>, im: simd<f32, 8> }
+
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn get(x: [f32], j: u64) -> C {
+    let e = x[16 * j..16 * j + 16]
+    C { re: std.simd.f32x8.load_slice(e, 0), im: std.simd.f32x8.load_slice(e, 8) }
+}
+@inline(always) fn put(mut x: [f32], j: u64, v: C) {
+    std.simd.f32x8.store_slice(v.re, mut x, 16 * j)
+    std.simd.f32x8.store_slice(v.im, mut x, 16 * j + 8)
+}
+@inline(always) fn add(a: C, b: C) -> C { C { re: a.re + b.re, im: a.im + b.im } }
+@inline(always) fn sub(a: C, b: C) -> C { C { re: a.re - b.re, im: a.im - b.im } }
+/// a * (wr, wi)
+@inline(always) fn mul(a: C, wr: f32, wi: f32) -> C {
+    let r = s8(wr)
+    let i = s8(wi)
+    C { re: a.re * r - a.im * i, im: a.re * i + a.im * r }
+}
+/// a * (1, wi): wi is a zero that still decides the sign of a zero result.
+@inline(always) fn mul1(a: C, wi: f32) -> C {
+    let i = s8(wi)
+    C { re: a.re - a.im * i, im: a.re * i + a.im }
+}
+/// The twiddle: in the first pass (ns = 1) every one is exp(0) = (1, wi).
+@inline(always) fn twiddle(one: bool, a: C, tw: [f32], q: u64) -> C {
+    if one { mul1(a, tw[2 * q - 1]) } else { mul(a, tw[2 * q - 2], tw[2 * q - 1]) }
+}
+
+@derive(Copy) pub struct C3 { a: C, b: C, c: C }
+@inline(always) fn dft3(a: C, b: C, c: C) -> C3 {
+    let s = add(b, c)
+    let h = s8(0.5)
+    let k = s8(0.8660254)
+    let m = C { re: a.re - s.re * h, im: a.im - s.im * h }
+    // d = i k (b - c) = (-y, x)
+    let e = sub(b, c)
+    let x = e.re * k
+    let y = e.im * k
+    C3 { a: add(a, s), b: C { re: m.re + y, im: m.im - x }, c: C { re: m.re - y, im: m.im + x } }
+}
+
+@derive(Copy) pub struct C4 { a: C, b: C, c: C, d: C }
+@inline(always) fn dft4(a: C, b: C, c: C, d: C) -> C4 {
+    let s0 = add(a, c)
+    let d0 = sub(a, c)
+    let s1 = add(b, d)
+    let e = sub(b, d)
+    C4 {
+        a: add(s0, s1),
+        b: C { re: d0.re + e.im, im: d0.im - e.re },
+        c: sub(s0, s1),
+        d: C { re: d0.re - e.im, im: d0.im + e.re },
+    }
+}
+
+/// v times w, w', conj(w'), conj(w) for w = (c1, s1), w' = (c2, s2): the
+/// products of a conjugate pair differ only in signs.
+@inline(always) fn mul_pairs(v: C, c1: simd<f32, 8>, s1: simd<f32, 8>, c2: simd<f32, 8>, s2: simd<f32, 8>) -> C4 {
+    let rc = v.re * c1
+    let is = v.im * s1
+    let rs = v.re * s1
+    let ic = v.im * c1
+    let rc2 = v.re * c2
+    let is2 = v.im * s2
+    let rs2 = v.re * s2
+    let ic2 = v.im * c2
+    C4 {
+        a: C { re: rc - is, im: rs + ic },
+        b: C { re: rc2 - is2, im: rs2 + ic2 },
+        c: C { re: rc2 + is2, im: ic2 - rs2 },
+        d: C { re: rc + is, im: ic - rs },
+    }
+}
+
+/// One Stockham pass of radix r after sub-transforms of length ns:
+/// element j + q n / r goes to block r ns + k + q ns.
+@inline(always) fn pass(one: bool, r: u64, ns: u64, n: u64, tw: [f32], dft: [f32], src: [f32], mut dst: [f32]) {
+    let stride = n / r
+    let m = 16 * stride
+    let s0 = src[0..m]
+    let s1 = src[m..2 * m]
+    for block in 0..stride / ns {
+        for k in 0..ns {
+            let j = block * ns + k
+            let t = tw[2 * k * (r - 1)..2 * (k + 1) * (r - 1)]
+            let o = block * ns * r + k
+            let v0 = get(s0, j)
+            let v1 = twiddle(one, get(s1, j), t, 1)
+            if r == 2 {
+                put(mut dst, o, add(v0, v1))
+                put(mut dst, o + ns, sub(v0, v1))
+            } else {
+                let s2 = src[2 * m..3 * m]
+                let v2 = twiddle(one, get(s2, j), t, 2)
+                if r == 3 {
+                    let x = dft3(v0, v1, v2)
+                    put(mut dst, o, x.a)
+                    put(mut dst, o + ns, x.b)
+                    put(mut dst, o + 2 * ns, x.c)
+                } else {
+                    let s3 = src[3 * m..4 * m]
+                    let v3 = twiddle(one, get(s3, j), t, 3)
+                    if r == 4 {
+                        let x = dft4(v0, v1, v2, v3)
+                        put(mut dst, o, x.a)
+                        put(mut dst, o + ns, x.b)
+                        put(mut dst, o + 2 * ns, x.c)
+                        put(mut dst, o + 3 * ns, x.d)
+                    } else {
+                        let s4 = src[4 * m..5 * m]
+                        let v4 = twiddle(one, get(s4, j), t, 4)
+                        if r == 5 {
+                            let c1 = s8(dft[2])
+                            let i1 = s8(dft[3])
+                            let c2 = s8(dft[4])
+                            let i2 = s8(dft[5])
+                            let z = dft[1]
+                            // p.x = v1 w^x and so on; w^4 = conj(w), w^3 = conj(w^2)
+                            let p = mul_pairs(v1, c1, i1, c2, i2)
+                            let q = mul_pairs(v2, c1, i1, c2, i2)
+                            let s = mul_pairs(v3, c1, i1, c2, i2)
+                            let u = mul_pairs(v4, c1, i1, c2, i2)
+                            put(mut dst, o, add(add(add(add(v0, mul1(v1, z)), mul1(v2, z)), mul1(v3, z)), mul1(v4, z)))
+                            put(mut dst, o + ns, add(add(add(add(v0, p.a), q.b), s.c), u.d))
+                            put(mut dst, o + 2 * ns, add(add(add(add(v0, p.b), q.d), s.a), u.c))
+                            put(mut dst, o + 3 * ns, add(add(add(add(v0, p.c), q.a), s.d), u.b))
+                            put(mut dst, o + 4 * ns, add(add(add(add(v0, p.d), q.c), s.b), u.a))
+                        } else {
+                            let s5 = src[5 * m..6 * m]
+                            let v5 = twiddle(one, get(s5, j), t, 5)
+                            if r == 6 {
+                                let g = dft3(v0, v2, v4)
+                                let h = dft3(v1, v3, v5)
+                                let w1 = mul(h.b, dft[2], dft[3])
+                                let w2 = mul(h.c, dft[4], dft[5])
+                                put(mut dst, o, add(g.a, h.a))
+                                put(mut dst, o + ns, add(g.b, w1))
+                                put(mut dst, o + 2 * ns, add(g.c, w2))
+                                put(mut dst, o + 3 * ns, sub(g.a, h.a))
+                                put(mut dst, o + 4 * ns, sub(g.b, w1))
+                                put(mut dst, o + 5 * ns, sub(g.c, w2))
+                            } else {
+                                let s6 = src[6 * m..7 * m]
+                                let s7 = src[7 * m..8 * m]
+                                let v6 = twiddle(one, get(s6, j), t, 6)
+                                let v7 = twiddle(one, get(s7, j), t, 7)
+                                if r == 8 {
+                                    let g = dft4(v0, v2, v4, v6)
+                                    let h = dft4(v1, v3, v5, v7)
+                                    let w1 = mul(h.b, dft[2], dft[3])
+                                    let w3 = mul(h.d, dft[6], dft[7])
+                                    put(mut dst, o, add(g.a, h.a))
+                                    put(mut dst, o + 4 * ns, sub(g.a, h.a))
+                                    put(mut dst, o + ns, add(g.b, w1))
+                                    put(mut dst, o + 5 * ns, sub(g.b, w1))
+                                    // times -i: (im, -re)
+                                    put(mut dst, o + 2 * ns, C { re: g.c.re + h.c.im, im: g.c.im - h.c.re })
+                                    put(mut dst, o + 6 * ns, C { re: g.c.re - h.c.im, im: g.c.im + h.c.re })
+                                    put(mut dst, o + 3 * ns, add(g.d, w3))
+                                    put(mut dst, o + 7 * ns, sub(g.d, w3))
+                                } else {
+                                    let s8_ = src[8 * m..9 * m]
+                                    let v8 = twiddle(one, get(s8_, j), t, 8)
+                                    let g0 = dft3(v0, v3, v6)
+                                    let g1 = dft3(v1, v4, v7)
+                                    let g2 = dft3(v2, v5, v8)
+                                    let x = dft3(g0.a, g1.a, g2.a)
+                                    put(mut dst, o, x.a)
+                                    put(mut dst, o + 3 * ns, x.b)
+                                    put(mut dst, o + 6 * ns, x.c)
+                                    let y = dft3(g0.b, mul(g1.b, dft[2], dft[3]), mul(g2.b, dft[4], dft[5]))
+                                    put(mut dst, o + ns, y.a)
+                                    put(mut dst, o + 4 * ns, y.b)
+                                    put(mut dst, o + 7 * ns, y.c)
+                                    let z = dft3(g0.c, mul(g1.c, dft[4], dft[5]), mul(g2.c, dft[8], dft[9]))
+                                    put(mut dst, o + 2 * ns, z.a)
+                                    put(mut dst, o + 5 * ns, z.b)
+                                    put(mut dst, o + 8 * ns, z.c)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Any radix up to 31, straight from the definition.
+@inline(never) fn pass_any(r: u64, ns: u64, n: u64, tw: [f32], dft: [f32], src: [f32], mut dst: [f32]) {
+    let stride = n / r
+    let zero = C { re: s8(0.0), im: s8(0.0) }
+    let v: [C; 32] = [zero; 32]
+    for block in 0..stride / ns {
+        for k in 0..ns {
+            let j = block * ns + k
+            let t = tw[2 * k * (r - 1)..2 * (k + 1) * (r - 1)]
+            v[0] = get(src, j)
+            for q in 1..r { v[q] = mul(get(src, j + q * stride), t[2 * q - 2], t[2 * q - 1]) }
+            for p in 0..r {
+                let acc = v[0]
+                for q in 1..r {
+                    let d = 2 * ((q * p) % r)
+                    acc = add(acc, mul(v[q], dft[d], dft[d + 1]))
+                }
+                put(mut dst, (block * r + p) * ns + k, acc)
+            }
+        }
+    }
+}
+
+// The first pass has its own copy: its twiddles are all exp(0).
+@inline(never) fn pass_known(r: u64, ns: u64, n: u64, tw: [f32], dft: [f32], src: [f32], mut dst: [f32]) {
+    if r == 8 { if ns == 1 { pass(true, 8, 1, n, tw, dft, src, mut dst) } else { pass(false, 8, ns, n, tw, dft, src, mut dst) } }
+    if r == 9 { if ns == 1 { pass(true, 9, 1, n, tw, dft, src, mut dst) } else { pass(false, 9, ns, n, tw, dft, src, mut dst) } }
+    if r == 6 { pass(false, 6, ns, n, tw, dft, src, mut dst) }
+    if r == 5 { pass(false, 5, ns, n, tw, dft, src, mut dst) }
+    if r == 4 { pass(false, 4, ns, n, tw, dft, src, mut dst) }
+    if r == 3 { pass(false, 3, ns, n, tw, dft, src, mut dst) }
+    if r == 2 { pass(false, 2, ns, n, tw, dft, src, mut dst) }
+}
+
+/// A mixed-radix plan: `rad` holds r and whether the radix-5 roots are
+/// conjugate pairs for each pass, `tw` and `dft` the passes' (re, im) tables
+/// one after the other.
+fn stockham(n: u64, rad: [u32], tw: [f32], dft: [f32], mut x: [f32], mut y: [f32]) -> bool {
+    let ns: u64 = 1
+    let t: u64 = 0
+    let d: u64 = 0
+    let in_x = true
+    for p in 0..rad.len() / 2 {
+        let r = rad[2 * p].to_u64()
+        let twp = tw[t..t + 2 * ns * (r - 1)]
+        let dp = dft[d..d + 2 * r]
+        let known = r <= 9 && r != 7 && (r != 5 || rad[2 * p + 1] == 1)
+        if in_x {
+            if known { pass_known(r, ns, n, twp, dp, x[0..16 * n], mut y) } else { pass_any(r, ns, n, twp, dp, x[0..16 * n], mut y) }
+        } else {
+            if known { pass_known(r, ns, n, twp, dp, y[0..16 * n], mut x) } else { pass_any(r, ns, n, twp, dp, y[0..16 * n], mut x) }
+        }
+        t += 2 * ns * (r - 1)
+        d += 2 * r
+        ns *= r
+        in_x = !in_x
+    }
+    in_x
+}
+
+/// The plan of one length n. Mixed radix when m = n; else Bluestein over a
+/// power of two m with `chirp` (n) and `kernel` (m).
+@derive(Copy) @repr(C) pub struct Shape { n: u64, m: u64 }
+
+/// Forward transform of the eight sequences in x (x and y hold 16 max(n, 2 m)
+/// values for Bluestein); returns whether the result is in x.
+fn fft(shape: Shape, rad: [u32], tw: [f32], dft: [f32], chirp: [f32], mut x: [f32], mut y: [f32]) -> bool {
+    let n = shape.n
+    let m = shape.m
+    if m == n { return stockham(n, rad, tw, dft, mut x, mut y) }
+    // chirp: n values, then the kernel's m
+    for k in 0..n { put(mut x, k, mul(get(x, k), chirp[2 * k], chirp[2 * k + 1])) }
+    let zero = C { re: s8(0.0), im: s8(0.0) }
+    for k in n..m { put(mut x, k, zero) }
+    let in_x = stockham(m, rad, tw, dft, mut x, mut y)
+    if in_x { by_kernel(n, m, chirp, mut x) } else { by_kernel(n, m, chirp, mut y) }
+    // The same number of passes again: the result is back in x.
+    if in_x { stockham(m, rad, tw, dft, mut x, mut y) } else { stockham(m, rad, tw, dft, mut y, mut x) }
+    for k in 0..n {
+        let a = get(x, k)
+        put(mut x, k, mul(C { re: a.re, im: -a.im }, chirp[2 * k], chirp[2 * k + 1]))
+    }
+    true
+}
+
+fn by_kernel(n: u64, m: u64, chirp: [f32], mut a: [f32]) {
+    for k in 0..m {
+        let v = mul(get(a, k), chirp[2 * (n + k)], chirp[2 * (n + k) + 1])
+        put(mut a, k, C { re: v.re, im: -v.im })
+    }
+}

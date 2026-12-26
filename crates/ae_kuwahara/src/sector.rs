@@ -20,8 +20,9 @@
 
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::kuwahara::{blend, Sat};
-use ae_plugin_kit::parallel::for_each_row_chunk;
+use crate::kuwahara::blend;
+use crate::squares::Rows;
+use crate::tensor::Field;
 
 /// Offset of the sector parabolas (unit-disc units): how much the sectors
 /// overlap around the centre.
@@ -123,6 +124,11 @@ impl Shape {
     /// Largest offset reached, per axis (input margin a render needs).
     pub fn reach(&self) -> (isize, isize) {
         (self.bx, self.by)
+    }
+
+    /// Pixels from one tap to the next.
+    pub(crate) fn step(&self) -> usize {
+        self.step as usize
     }
 }
 
@@ -292,20 +298,29 @@ impl OrientedKernels {
     /// The kernel for an orientation (`None`: the window reaches no
     /// neighbour).
     pub fn get(&self, o: Orientation) -> Option<&Kernel> {
+        let bin = self.bin(o);
+        self.bins[bin]
+            .get_or_init(|| self.shape(bin).map(|sh| Kernel::new(&sh)))
+            .as_ref()
+    }
+
+    /// The number of the kernel for an orientation, below
+    /// `DIRECTIONS * ANISOTROPY_LEVELS`.
+    pub fn bin(&self, o: Orientation) -> usize {
         let d = ((half_turn(o.c, o.s) * DIRECTIONS as f64).round() as usize) % DIRECTIONS;
         let levels = (ANISOTROPY_LEVELS - 1) as f64;
-        let l = (o.anisotropy.clamp(0.0, 1.0) * levels).round() as usize;
-        self.bins[d * ANISOTROPY_LEVELS + l]
-            .get_or_init(|| {
-                let (c, s) = direction(d);
-                let o = Orientation {
-                    c,
-                    s,
-                    anisotropy: l as f64 / levels,
-                };
-                Shape::oriented(self.size, o, self.ds).map(|sh| Kernel::new(&sh))
-            })
-            .as_ref()
+        d * ANISOTROPY_LEVELS + (o.anisotropy.clamp(0.0, 1.0) * levels).round() as usize
+    }
+
+    /// The window of a bin.
+    pub fn shape(&self, bin: usize) -> Option<Shape> {
+        let (c, s) = direction(bin / ANISOTROPY_LEVELS);
+        let o = Orientation {
+            c,
+            s,
+            anisotropy: (bin % ANISOTROPY_LEVELS) as f64 / (ANISOTROPY_LEVELS - 1) as f64,
+        };
+        Shape::oriented(self.size, o, self.ds)
     }
 }
 
@@ -329,6 +344,27 @@ impl CircleKernels {
             ds,
             bins: (0..bins).map(|_| std::sync::OnceLock::new()).collect(),
         }
+    }
+
+    /// Number of different kernels, see [`Self::number`].
+    pub fn count(&self) -> usize {
+        self.bins.len()
+    }
+
+    /// The number of the kernel for radius `size`; 0, whose window reaches no
+    /// neighbour, for sizes that are not above 0.
+    #[inline]
+    pub fn number(&self, size: f64) -> usize {
+        if size > 0.0 {
+            Self::bin(size).min(self.bins.len() - 1)
+        } else {
+            0
+        }
+    }
+
+    /// The window of a kernel.
+    pub fn shape(&self, number: usize) -> Option<Shape> {
+        Shape::circle(Self::radius(number), self.ds)
     }
 
     fn bin(r: f64) -> usize {
@@ -548,55 +584,29 @@ pub fn orientations<const CH: usize>(
     workers: usize,
     value: impl Fn(usize) -> [f64; CH] + Sync,
 ) -> Vec<Orientation> {
-    let (rx, ry, rw, rh) = region;
-    if width == 0 || height == 0 || rw == 0 || rh == 0 {
-        return vec![Orientation::NONE; rw * rh];
-    }
-    let (w, h) = (width as isize, height as isize);
-    let at = |x: isize, y: isize| value((y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize);
-    let tensor = |i: usize| -> [f64; 3] {
-        let (x, y) = ((i % width) as isize, (i / width) as isize);
-        let (mut e, mut f, mut g) = (0.0, 0.0, 0.0);
-        let p = [
-            at(x - 1, y - 1),
-            at(x, y - 1),
-            at(x + 1, y - 1),
-            at(x - 1, y),
-            at(x + 1, y),
-            at(x - 1, y + 1),
-            at(x, y + 1),
-            at(x + 1, y + 1),
-        ];
-        for c in 0..CH {
-            let gx = (p[2][c] + 2.0 * p[4][c] + p[7][c]) - (p[0][c] + 2.0 * p[3][c] + p[5][c]);
-            let gy = (p[5][c] + 2.0 * p[6][c] + p[7][c]) - (p[0][c] + 2.0 * p[1][c] + p[2][c]);
-            let (gx, gy) = (gx * 0.25, gy * 0.25);
-            e += gx * gx;
-            f += gx * gy;
-            g += gy * gy;
+    struct Values<F>(usize, F);
+    impl<const CH: usize, F: Fn(usize) -> [f64; CH] + Sync> Rows for Values<F> {
+        fn planes(&self) -> usize {
+            CH
         }
-        [e, f, g]
-    };
-    let r = radius as isize;
-    let first = Sat::<3>::build_with_workers(width, height, workers, tensor);
-    let box_mean = |sat: &Sat<3>, x: isize, y: isize| {
-        let (s, n) = sat.sum(x - r, y - r, x + r, y + r);
-        s.map(|v| v / n)
-    };
-    let second = Sat::<3>::build_with_workers(width, height, workers, |i| {
-        box_mean(&first, (i % width) as isize, (i / width) as isize)
-    });
-    let mut out = vec![Orientation::NONE; rw * rh];
-    for_each_row_chunk(&mut out, rw, workers, |first_row, chunk| {
-        for (j, row) in chunk.chunks_exact_mut(rw).enumerate() {
-            let y = (ry + first_row + j) as isize;
-            for (i, o) in row.iter_mut().enumerate() {
-                let t = box_mean(&second, (rx + i) as isize, y);
-                *o = Orientation::from_tensor(t[0], t[1], t[2]);
+        fn row(&self, y: usize, x: usize, n: usize, out: &mut [f64], stride: usize) {
+            for i in 0..n {
+                for (c, v) in (self.1)(y * self.0 + x + i).iter().enumerate() {
+                    out[c * stride + i] = *v;
+                }
             }
         }
-    });
-    out
+    }
+    let (x, y, w, h) = region;
+    Field {
+        width,
+        height,
+        region: [x, y, w, h],
+        rows: &Values(width, value),
+        radius,
+        workers,
+    }
+    .orientations()
 }
 
 #[cfg(test)]

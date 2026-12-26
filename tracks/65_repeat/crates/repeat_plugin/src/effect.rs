@@ -53,11 +53,13 @@
 //! in the track README.
 
 pub use ae_plugin_kit::geometry::{EdgeMargins, Rect, Region};
+use ae_plugin_kit::host_pixels;
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+use ae_plugin_kit::simd::with_avx2;
 
 /// Copies valid range (SA_REPEAT_COPIES_MIN / MAX). The
 /// AE slider travels only to 64; the field accepts the
@@ -577,22 +579,29 @@ pub fn under(bot: [f64; 4], acc: &mut [f64; 4]) {
 /// past the delivered buffer as empty, not as a smeared
 /// edge pixel — clamping there would paint a streak along
 /// every copy's border.
-fn sample_zero(px: &[[f64; 4]], w: i32, h: i32, x: i64, y: i64) -> [f64; 4] {
+#[inline(always)]
+fn sample_zero(
+    fetch: &impl Fn(usize, usize) -> [f64; 4],
+    (w, h): (usize, usize),
+    x: i64,
+    y: i64,
+) -> [f64; 4] {
     if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
         return [0.0; 4];
     }
-    px[y as usize * w as usize + x as usize]
+    fetch(x as usize, y as usize)
 }
 
 /// Bilinear fetch at a continuous buffer coordinate,
 /// transparent outside — the original's
-/// `sa_sample_bilinear_zero`, split the same way: an
-/// interior fast path (no per-tap bounds test) and an
-/// edge path through [`sample_zero`]. Only the FETCH
-/// differs between the branches; the interpolation is
-/// written once per branch with identical arithmetic, so
-/// the result is the same by construction.
-fn sample_bilinear_zero(px: &[[f64; 4]], w: i32, h: i32, x: f64, y: f64) -> [f64; 4] {
+/// `sa_sample_bilinear_zero`.
+#[inline(always)]
+fn sample_bilinear_zero(
+    fetch: &impl Fn(usize, usize) -> [f64; 4],
+    size: (usize, usize),
+    x: f64,
+    y: f64,
+) -> [f64; 4] {
     let fx = x.floor();
     let fy = y.floor();
     let tx = x - fx;
@@ -604,37 +613,21 @@ fn sample_bilinear_zero(px: &[[f64; 4]], w: i32, h: i32, x: f64, y: f64) -> [f64
     reads as zero below. */
     let x0 = fx as i64;
     let y0 = fy as i64;
-
-    if x0 >= 0 && y0 >= 0 && x0 + 1 < w as i64 && y0 + 1 < h as i64 {
-        let (x0, y0) = (x0 as usize, y0 as usize);
-        let wu = w as usize;
-        let p00 = px[y0 * wu + x0];
-        let p10 = px[y0 * wu + x0 + 1];
-        let p01 = px[(y0 + 1) * wu + x0];
-        let p11 = px[(y0 + 1) * wu + x0 + 1];
-        let mut out = [0.0f64; 4];
-        for i in 0..4 {
-            out[i] = lerp(lerp(p00[i], p10[i], tx), lerp(p01[i], p11[i], tx), ty);
-        }
-        return out;
-    }
-
-    /* Wholly outside (including the one-pixel bleed a
-    bilinear tap reaches). */
-    if x0 < -1 || y0 < -1 || x0 >= w as i64 || y0 >= h as i64 {
-        return [0.0; 4];
-    }
-
-    let p00 = sample_zero(px, w, h, x0, y0);
-    let p10 = sample_zero(px, w, h, x0 + 1, y0);
-    let p01 = sample_zero(px, w, h, x0, y0 + 1);
-    let p11 = sample_zero(px, w, h, x0 + 1, y0 + 1);
+    let p00 = sample_zero(fetch, size, x0, y0);
+    let p10 = sample_zero(fetch, size, x0 + 1, y0);
+    let p01 = sample_zero(fetch, size, x0, y0 + 1);
+    let p11 = sample_zero(fetch, size, x0 + 1, y0 + 1);
     let mut out = [0.0f64; 4];
     for i in 0..4 {
         out[i] = lerp(lerp(p00[i], p10[i], tx), lerp(p01[i], p11[i], tx), ty);
     }
     out
 }
+
+/// `c / 255 == c * UNIT[0] + c * UNIT[1]` in f32 for every byte `c`: the first
+/// product is exact, so there is one rounding, as in the division.
+#[cfg(any(test, target_arch = "x86_64"))]
+const UNIT: [f32; 2] = [0.003_921_509, 5.983839e-8];
 
 // ---------------------------------------------------------------------------
 // Decode / encode (the original works on AE's
@@ -683,6 +676,802 @@ fn encode(acc: [f64; 4]) -> [f32; 4] {
 
 // ---------------------------------------------------------------------------
 // Render entry points
+
+/// The copies that can show, front-most first, and the source they read:
+/// what one frame needs to draw any of its rows.
+///
+/// A copy only matters inside the stretch of a row where its source pixel can
+/// lie on the source at all (elsewhere it is empty, and an empty sample changes
+/// nothing), and only for the pixels that are still open: not yet covered by
+/// the copies before it. Those are bits, so finished pixels cost nothing.
+struct Walk {
+    copies: Vec<Copy>,
+    bilinear: bool,
+    source: (usize, usize),
+    /// Layer position of the source's top left pixel.
+    origin: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct Copy {
+    /// Output to source.
+    inv: Aff2,
+    opacity: f64,
+    /// The copy is only moved, by whole pixels: source = output + this.
+    shift: Option<(i64, i64)>,
+}
+
+/// One copy seen from one row: `u = a * lx + bu + e`, `v = c * lx + bv + f`.
+#[derive(Clone, Copy)]
+struct Line {
+    copy: Copy,
+    bu: f64,
+    bv: f64,
+    y: usize,
+}
+
+impl Walk {
+    fn new(s: &Settings, source: (usize, usize), origin: (i32, i32)) -> Self {
+        let stack = build_stack(s);
+        let mut copies: Vec<Copy> = stack
+            .inv
+            .iter()
+            .zip(&stack.op)
+            .filter(|(_, &o)| o > 0.0)
+            .map(|(&inv, &opacity)| {
+                let whole = |v: f64| v.fract() == 0.0 && v.abs() < 1e9;
+                let moved = inv.a == 1.0 && inv.b == 0.0 && inv.c == 0.0 && inv.d == 1.0;
+                Copy {
+                    inv,
+                    opacity,
+                    shift: (moved && whole(inv.e) && whole(inv.f) && origin == (0, 0))
+                        .then_some((inv.e as i64, inv.f as i64)),
+                }
+            })
+            .collect();
+        /* Walk the stack front-to-back so the "under"
+        composite can stop early. Which end is the front
+        depends on the stacking order. */
+        if s.order == Stacking::InFront {
+            copies.reverse();
+        }
+        Self {
+            copies,
+            bilinear: s.sampling == Sampling::Bilinear,
+            source,
+            origin: (origin.0 as f64, origin.1 as f64),
+        }
+    }
+
+    /// Source position of a layer column, rebased into the source buffer's own
+    /// indices. For bilinear, -0.5 puts the interpolation weights on tap
+    /// centres.
+    #[inline(always)]
+    fn at(&self, l: &Line, lx: f64) -> (f64, f64) {
+        let m = &l.copy.inv;
+        let u = m.a * lx + l.bu + m.e - self.origin.0;
+        let v = m.c * lx + l.bv + m.f - self.origin.1;
+        if self.bilinear {
+            (u - 0.5, v - 0.5)
+        } else {
+            (u, v)
+        }
+    }
+
+    /// Goes through the rows `ys` in tiles of up to 64 columns, so that a copy
+    /// reads one small part of the source at a time whatever its angle.
+    ///
+    /// Calls `run(line, first, n, fresh)` for every stretch of open columns that
+    /// a copy can reach, front-most copy first; `fresh` stretches were not
+    /// reached by any before. `run` returns which of its columns are covered now
+    /// and which of them it left for the caller to encode, as bits.
+    /// `out(y, first, n, touched)` gets the columns no copy finished by itself.
+    ///
+    /// Column 0 lies at layer x `x0 + 0.5`, a row at `ly(y)`.
+    #[inline(always)]
+    fn tiles(
+        &self,
+        x0: f64,
+        w: usize,
+        ys: std::ops::Range<usize>,
+        ly: impl Fn(usize) -> f64,
+        mut run: impl FnMut(&Line, usize, usize, bool) -> (u64, u64),
+        mut out: impl FnMut(usize, usize, usize, bool),
+    ) {
+        // Of the copies looked at so far; those behind are often covered.
+        let mut lines = Vec::new();
+        let mut masks = vec![[0u64; 2]; ys.len()];
+        for x in (0..w).step_by(TILE) {
+            let end = w.min(x + TILE);
+            masks.fill([bits(0, end - x), 0]);
+            for (k, copy) in self.copies.iter().enumerate() {
+                if lines.len() == k * ys.len() {
+                    lines.extend(ys.clone().map(|y| {
+                        let line = Line {
+                            copy: *copy,
+                            bu: copy.inv.b * ly(y),
+                            bv: copy.inv.d * ly(y),
+                            y,
+                        };
+                        (self.reach(&line, x0, w), line)
+                    }));
+                }
+                let lines = &lines[k * ys.len()..][..ys.len()];
+                let mut left = 0;
+                for ((reach, line), [open, touched]) in lines.iter().zip(&mut masks) {
+                    let from = reach.start.max(x);
+                    let to = reach.end.min(end);
+                    if *open != 0 && from < to {
+                        let here = *open & bits(from - x, to - from);
+                        for (fresh, part) in [(true, here & !*touched), (false, here & *touched)] {
+                            each_run(part, |at, n| {
+                                let (covered, kept) = run(line, x + at, n, fresh);
+                                *open &= !(covered << at);
+                                *touched |= kept << at;
+                            });
+                        }
+                    }
+                    left |= *open;
+                }
+                if left == 0 {
+                    break;
+                }
+            }
+            for (y, [open, touched]) in ys.clone().zip(&masks) {
+                each_run(*touched, |at, n| out(y, x + at, n, true));
+                each_run(*open & !*touched, |at, n| out(y, x + at, n, false));
+            }
+        }
+    }
+
+    /// The columns whose source pixel is not certain to be empty. Both source
+    /// coordinates only rise or only fall along a row, also after rounding.
+    #[inline(always)]
+    fn reach(&self, l: &Line, x0: f64, w: usize) -> std::ops::Range<usize> {
+        let lx = |x: usize| x0 + x as f64 + 0.5;
+        let low = if self.bilinear { -1.0 } else { 0.0 };
+        let within = |slope: f64, size: usize, at: &dyn Fn(usize) -> f64| {
+            let high = size as f64;
+            let first = |bound: f64, rising: bool| {
+                let near = (bound - at(0)) / slope;
+                first(w, near, |x| {
+                    if rising {
+                        at(x) >= bound
+                    } else {
+                        at(x) < bound
+                    }
+                })
+            };
+            if slope > 0.0 {
+                first(low, true)..first(high, true)
+            } else if slope < 0.0 {
+                first(high, false)..first(low, false)
+            } else if (low..high).contains(&at(0)) {
+                0..w
+            } else {
+                0..0
+            }
+        };
+        let a = within(l.copy.inv.a, self.source.0, &|x| self.at(l, lx(x)).0);
+        let b = within(l.copy.inv.c, self.source.1, &|x| self.at(l, lx(x)).1);
+        a.start.max(b.start)..a.end.min(b.end)
+    }
+}
+
+/// The first of `0..n` for which `is` holds (it holds from there on), else `n`.
+/// `near` is a guess.
+#[inline(always)]
+fn first(n: usize, near: f64, is: impl Fn(usize) -> bool) -> usize {
+    let g = (near.ceil().max(0.0) as usize).min(n);
+    if (g == n || is(g)) && (g == 0 || !is(g - 1)) {
+        return g;
+    }
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if is(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// Columns of a tile: as many as a mask has bits.
+const TILE: usize = 64;
+/// Rows that are drawn together.
+const ROWS: usize = 16;
+
+/// `n` ones (0..=64) from bit `at`.
+#[inline(always)]
+fn bits(at: usize, n: usize) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        (u64::MAX >> (64 - n)) << at
+    }
+}
+
+/// `f(first bit, length)` for every run of ones.
+#[inline(always)]
+fn each_run(mut v: u64, mut f: impl FnMut(usize, usize)) {
+    while v != 0 {
+        let at = v.trailing_zeros() as usize;
+        let n = (!(v >> at)).trailing_zeros() as usize;
+        let n = n.min(64 - at);
+        f(at, n);
+        v &= !bits(at, n);
+    }
+}
+
+/// A run of [`Walk::tiles`] for any source; `acc` collects its columns.
+#[inline(always)]
+fn composite(
+    walk: &Walk,
+    l: &Line,
+    x0: f64,
+    x: usize,
+    acc: &mut [[f64; 4]],
+    fresh: bool,
+    fetch: &impl Fn(usize, usize) -> [f64; 4],
+) -> (u64, u64) {
+    let mut covered = 0;
+    for (i, acc) in acc.iter_mut().enumerate() {
+        let (u, v) = walk.at(l, x0 + (x + i) as f64 + 0.5);
+        let mut smp = if walk.bilinear {
+            sample_bilinear_zero(fetch, walk.source, u, v)
+        } else {
+            sample_zero(fetch, walk.source, u.floor() as i64, v.floor() as i64)
+        };
+        if l.copy.opacity < 1.0 {
+            for c in smp.iter_mut() {
+                *c *= l.copy.opacity;
+            }
+        }
+        if fresh {
+            *acc = [0.0; 4];
+        }
+        under(smp, acc);
+        covered |= ((acc[3] >= OPAQUE_EPS) as u64) << i;
+    }
+    (covered, bits(0, acc.len()))
+}
+
+/// [`render`] from a premultiplied BGRA8 frame straight into another one, the
+/// bytes that decoding, rendering and encoding give. (Only for hosts with such
+/// frames; the After Effects build has none.)
+#[allow(dead_code)]
+pub fn render_bgra8(
+    settings: Settings,
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (w, h): (usize, usize),
+) {
+    let walk = Walk::new(&settings.sanitized(), (w, h), (0, 0));
+    let workers = workers_for(w * h, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    par_rows(dst, dst_stride, ROWS, workers, |y0, rows| {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present, the frame has the walk's size.
+            unsafe { avx2::rows(&walk, src, src_stride, y0, rows, dst_stride) };
+            return;
+        }
+        let fetch = |x: usize, y: usize| {
+            let at = y * src_stride + x * 4;
+            decode_premul(host_pixels::from_bgra8([
+                src[at],
+                src[at + 1],
+                src[at + 2],
+                src[at + 3],
+            ]))
+        };
+        let acc = std::cell::RefCell::new([[0.0f64; 4]; TILE * ROWS]);
+        let at = |y: usize, x: usize| (y - y0) * TILE + x % TILE;
+        walk.tiles(
+            0.0,
+            w,
+            y0..h.min(y0 + rows.len().div_ceil(dst_stride)),
+            |y| y as f64 + 0.5,
+            |l, x, n, fresh| {
+                let acc = &mut acc.borrow_mut()[at(l.y, x)..][..n];
+                composite(&walk, l, 0.0, x, acc, fresh, &fetch)
+            },
+            |y, x, n, touched| {
+                let row = &mut rows[(y - y0) * dst_stride + x * 4..][..n * 4];
+                if !touched {
+                    row.fill(0);
+                    return;
+                }
+                for (d, a) in row.chunks_exact_mut(4).zip(&acc.borrow()[at(y, x)..]) {
+                    d.copy_from_slice(&host_pixels::to_bgra8(encode(*a)));
+                }
+            },
+        );
+    });
+}
+
+/// [`composite`] over BGRA8, designed in `blood/effects/65_repeat/repeat.blood`.
+/// A pixel whose taps are all opaque needs no compositing when it is the first
+/// thing seen at full opacity: it goes to the frame directly.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Line, Walk, OPAQUE_EPS, ROWS, TILE};
+    use std::arch::x86_64::*;
+
+    const AHEAD: f64 = 8.0;
+
+    struct Frame<'a> {
+        src: &'a [u8],
+        stride: usize,
+        w: i32,
+        h: i32,
+    }
+
+    impl Frame<'_> {
+        /// Two neighbouring pixels, empty outside the frame.
+        #[inline(always)]
+        unsafe fn pair(&self, x: i32, y: i32) -> u64 {
+            if y < 0 || y >= self.h {
+                return 0;
+            }
+            // SAFETY: only pixels inside the frame are read.
+            let at = |x: i32| {
+                self.src
+                    .as_ptr()
+                    .add(y as usize * self.stride + x as usize * 4)
+            };
+            if x >= 0 && x + 1 < self.w {
+                return at(x).cast::<u64>().read_unaligned();
+            }
+            let one = |x: i32| {
+                if x >= 0 && x < self.w {
+                    at(x).cast::<u32>().read_unaligned() as u64
+                } else {
+                    0
+                }
+            };
+            one(x) | one(x + 1) << 32
+        }
+    }
+
+    /// # Safety
+    /// AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn rows(
+        walk: &Walk,
+        src: &[u8],
+        stride: usize,
+        y0: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) {
+        let (w, h) = walk.source;
+        assert!(src.len() >= stride * (h - 1) + w * 4);
+        let frame = Frame {
+            src,
+            stride,
+            w: w as i32,
+            h: h as i32,
+        };
+        let mut acc = [0.0f64; 4 * TILE * ROWS];
+        let acc = Acc(acc.as_mut_ptr());
+        let ys = y0..h.min(y0 + dst.len().div_ceil(dst_stride));
+        assert!(ys.len() <= ROWS && dst.len() >= dst_stride * (ys.len() - 1) + w * 4);
+        let to = dst.as_mut_ptr();
+        let to = |y: usize, x: usize| to.add((y - y0) * dst_stride + x * 4);
+        walk.tiles(
+            0.0,
+            w,
+            ys,
+            |y| y as f64 + 0.5,
+            |l, x, n, fresh| {
+                let (acc, to) = (acc.at(l.y - y0, x), to(l.y, x));
+                if let (true, Some(shift)) = (fresh && l.copy.opacity >= 1.0, l.copy.shift) {
+                    if moved(&frame, l.y, shift, x, n, to) {
+                        return (super::bits(0, n), 0);
+                    }
+                }
+                if walk.bilinear {
+                    run::<true>(walk, &frame, l, x, n, acc, to, fresh)
+                } else {
+                    run::<false>(walk, &frame, l, x, n, acc, to, fresh)
+                }
+            },
+            |y, x, n, touched| {
+                if touched {
+                    encode(acc.at(y - y0, x), n, to(y, x));
+                } else {
+                    std::ptr::write_bytes(to(y, x), 0, n * 4);
+                }
+            },
+        );
+    }
+
+    /// Copies a run that is only moved by whole pixels, if it is opaque. The
+    /// round trip through floats returns such pixels unchanged.
+    #[target_feature(enable = "avx2")]
+    unsafe fn moved(
+        frame: &Frame,
+        y: usize,
+        shift: (i64, i64),
+        x: usize,
+        n: usize,
+        to: *mut u8,
+    ) -> bool {
+        let (sx, sy) = (x as i64 + shift.0, y as i64 + shift.1);
+        if sy < 0 || sy >= frame.h as i64 || sx < 0 || sx + n as i64 > frame.w as i64 {
+            return false;
+        }
+        let from = &frame.src[sy as usize * frame.stride + sx as usize * 4..][..n * 4];
+        if from.chunks_exact(4).fold(255, |m, p| m & p[3]) != 255 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(from.as_ptr(), to, n * 4);
+        true
+    }
+
+    /// `c / 255`, rounded like the division for every byte: the first factor has
+    /// few bits, so only the sum rounds (see the tests).
+    #[inline(always)]
+    unsafe fn unit(c: __m256) -> __m256 {
+        _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(super::UNIT[0])),
+            _mm256_mul_ps(c, _mm256_set1_ps(super::UNIT[1])),
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn halves(v: __m256) -> [__m256d; 2] {
+        [
+            _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+            _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+        ]
+    }
+
+    /// Two pixels as premultiplied f64, channels in memory order.
+    #[inline(always)]
+    unsafe fn two<const OPAQUE: bool>(px: u64) -> [__m256d; 2] {
+        let c = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(px as i64));
+        let c = unit(_mm256_cvtepi32_ps(c));
+        if OPAQUE {
+            return halves(c);
+        }
+        let a = _mm256_permute_ps::<0xff>(c);
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let s = halves(_mm256_and_ps(_mm256_div_ps(c, a), some));
+        let (c, a) = (halves(c), halves(a));
+        let one = |i: usize| _mm256_blend_pd::<8>(_mm256_mul_pd(s[i], a[i]), c[i]);
+        [one(0), one(1)]
+    }
+
+    #[inline(always)]
+    unsafe fn mix(a: __m256d, b: __m256d, t: __m256d) -> __m256d {
+        _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), t))
+    }
+
+    /// Bilinear value from the pairs of the upper and the lower row.
+    #[inline(always)]
+    unsafe fn sample<const OPAQUE: bool>(p: u64, q: u64, tx: f64, ty: f64) -> __m256d {
+        let (p, q) = (two::<OPAQUE>(p), two::<OPAQUE>(q));
+        let tx = _mm256_set1_pd(tx);
+        mix(mix(p[0], p[1], tx), mix(q[0], q[1], tx), _mm256_set1_pd(ty))
+    }
+
+    /// Straight f32 of premultiplied pixels, premultiplied again and as 8-bit
+    /// integers.
+    #[inline(always)]
+    unsafe fn bytes<const OPAQUE: bool>(p: __m256d) -> __m128i {
+        let one = _mm_set1_ps(1.0);
+        let v = if OPAQUE {
+            _mm256_cvtpd_ps(p)
+        } else {
+            let a = _mm256_permute4x64_pd::<0xff>(p);
+            let some = _mm256_cmp_pd::<_CMP_GT_OQ>(a, _mm256_setzero_pd());
+            let v = _mm256_and_pd(_mm256_div_pd(p, a), some);
+            let v = _mm256_cvtpd_ps(_mm256_blend_pd::<8>(v, p));
+            _mm_mul_ps(v, _mm_blend_ps::<8>(_mm_permute_ps::<0xff>(v), one))
+        };
+        let v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), one);
+        let v = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0)), _mm_set1_ps(0.5));
+        _mm_cvttps_epi32(v)
+    }
+
+    #[inline(always)]
+    unsafe fn put(v: __m128i, to: *mut u8) {
+        let v = _mm_packs_epi32(v, v);
+        let v = _mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+        to.cast::<i32>().write_unaligned(v);
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode(acc: Acc, n: usize, to: *mut u8) {
+        let zero = _mm256_setzero_pd();
+        let whole = n / 4 * 4;
+        for i in (0..whole).step_by(4) {
+            // The same as `bytes` for four pixels.
+            let a = _mm256_loadu_pd(acc.plane(3, i));
+            let some = _mm256_cmp_pd::<_CMP_GT_OQ>(a, zero);
+            let alpha = _mm256_cvtpd_ps(a);
+            let one = _mm_set1_ps(1.0);
+            let whole = |v: __m128| {
+                let v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), one);
+                let v = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0)), _mm_set1_ps(0.5));
+                _mm_cvttps_epi32(v)
+            };
+            let mut px = _mm_slli_epi32::<24>(whole(alpha));
+            for (c, shift) in [0, 8, 16].into_iter().enumerate() {
+                let v = _mm256_div_pd(_mm256_loadu_pd(acc.plane(c, i)), a);
+                let v = _mm256_cvtpd_ps(_mm256_and_pd(v, some));
+                let v = whole(_mm_mul_ps(v, alpha));
+                px = _mm_or_si128(px, _mm_sll_epi32(v, _mm_cvtsi32_si128(shift)));
+            }
+            _mm_storeu_si128(to.add(i * 4).cast(), px);
+        }
+        for i in whole..n {
+            put(bytes::<false>(acc.get(i)), to.add(i * 4));
+        }
+    }
+
+    /// The two pixels at each address.
+    #[inline(always)]
+    unsafe fn pairs(at: [*const u8; 4]) -> __m256i {
+        let two = |a: *const u8, b: *const u8| {
+            _mm_unpacklo_epi64(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast()))
+        };
+        _mm256_set_m128i(two(at[2], at[3]), two(at[0], at[1]))
+    }
+
+    /// The pixels at (x, y) and, for `BILINEAR`, those below them, each with its
+    /// right neighbour, if all of them are opaque and in the frame. Else only
+    /// the lower halves of the first count.
+    #[inline(always)]
+    unsafe fn taps<const BILINEAR: bool>(
+        frame: &Frame,
+        x: __m128i,
+        y: __m128i,
+        ahead: isize,
+    ) -> Option<[__m256i; 2]> {
+        if frame.src.len() > i32::MAX as usize {
+            return None;
+        }
+        let last = |n: i32| _mm_set1_epi32(n - 1 - BILINEAR as i32);
+        let x_out = _mm_or_si128(x, _mm_sub_epi32(last(frame.w), x));
+        let y_out = _mm_or_si128(y, _mm_sub_epi32(last(frame.h), y));
+        if _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(x_out, y_out))) != 0 {
+            return None;
+        }
+        let stride = _mm_set1_epi32(frame.stride as i32);
+        let at = _mm_add_epi32(_mm_mullo_epi32(y, stride), _mm_slli_epi32::<2>(x));
+        let base = frame.src.as_ptr();
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        // Loads one by one: gathers are slow on many CPUs since their microcode
+        // keeps them from leaking data.
+        let mut ats = [0i32; 4];
+        _mm_storeu_si128(ats.as_mut_ptr().cast(), at);
+        let ats = ats.map(|at| base.add(at as usize));
+        for at in ats {
+            _mm_prefetch::<_MM_HINT_T0>(at.wrapping_offset(ahead).cast());
+        }
+        // SAFETY: all of them are pixels of the frame, see above.
+        let (p, q) = if BILINEAR {
+            let down = ats.map(|at| at.add(frame.stride));
+            (pairs(ats), pairs(down))
+        } else {
+            let one = |k: usize| ats[k].cast::<i32>().read_unaligned();
+            let p = _mm256_cvtepu32_epi64(_mm_setr_epi32(one(0), one(1), one(2), one(3)));
+            // Nothing to the right.
+            (_mm256_or_si256(p, _mm256_slli_epi64::<32>(alpha)), alpha)
+        };
+        let both = _mm256_and_si256(_mm256_and_si256(p, q), alpha);
+        let opaque = _mm256_movemask_epi8(_mm256_cmpeq_epi32(both, alpha)) == -1;
+        opaque.then_some([p, q])
+    }
+
+    /// The lowest byte of each pixel of four pairs, as straight values mixed.
+    #[inline(always)]
+    unsafe fn across<const BILINEAR: bool>(pairs: __m256i, tx: __m256d) -> __m256d {
+        let c = _mm256_and_si256(pairs, _mm256_set1_epi32(255));
+        let c = unit(_mm256_cvtepi32_ps(c));
+        let order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        let c = _mm256_permutevar8x32_ps(c, order);
+        let left = _mm256_cvtps_pd(_mm256_castps256_ps128(c));
+        if !BILINEAR {
+            return left;
+        }
+        mix(left, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(c)), tx)
+    }
+
+    /// [`sample`] for one channel of four opaque pixels.
+    #[inline(always)]
+    unsafe fn channel<const BILINEAR: bool>(
+        p: __m256i,
+        q: __m256i,
+        tx: __m256d,
+        ty: __m256d,
+    ) -> __m256d {
+        let p = across::<BILINEAR>(p, tx);
+        if !BILINEAR {
+            return p;
+        }
+        mix(p, across::<BILINEAR>(q, tx), ty)
+    }
+
+    /// Straight f64 within 0..=1 to 8-bit integers.
+    #[inline(always)]
+    unsafe fn byte(v: __m256d) -> __m128i {
+        let v = _mm_mul_ps(_mm256_cvtpd_ps(v), _mm_set1_ps(255.0));
+        _mm_cvttps_epi32(_mm_add_ps(v, _mm_set1_ps(0.5)))
+    }
+
+    /// The premultiplied sum of what is in front for one tile, a plane per
+    /// channel in every row.
+    #[derive(Clone, Copy)]
+    struct Acc(*mut f64);
+
+    impl Acc {
+        #[inline(always)]
+        unsafe fn at(&self, row: usize, x: usize) -> Self {
+            Self(self.0.add(row * 4 * TILE + x % TILE))
+        }
+
+        #[inline(always)]
+        unsafe fn plane(&self, c: usize, i: usize) -> *mut f64 {
+            self.0.add(c * TILE + i)
+        }
+
+        #[inline(always)]
+        unsafe fn get(&self, x: usize) -> __m256d {
+            let v = |c| *self.plane(c, x);
+            _mm256_setr_pd(v(0), v(1), v(2), v(3))
+        }
+
+        #[inline(always)]
+        unsafe fn set(&self, x: usize, v: __m256d) {
+            let mut lanes = [0.0; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), v);
+            for (c, v) in lanes.into_iter().enumerate() {
+                *self.plane(c, x) = v;
+            }
+        }
+    }
+
+    /// Composites one run; see [`Walk::tiles`] for the result.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run<const BILINEAR: bool>(
+        walk: &Walk,
+        frame: &Frame,
+        l: &Line,
+        x: usize,
+        n: usize,
+        acc: Acc,
+        to: *mut u8,
+        fresh: bool,
+    ) -> (u64, u64) {
+        let all = |v: f64| _mm256_set1_pd(v);
+        let m = &l.copy.inv;
+        let direct = fresh && l.copy.opacity >= 1.0;
+        let (mut covered, mut kept) = (0u64, 0u64);
+        let place = |lx: __m256d, k: f64, b: f64, e: f64, o: f64| {
+            let u = _mm256_add_pd(_mm256_mul_pd(all(k), lx), all(b));
+            let u = _mm256_sub_pd(_mm256_add_pd(u, all(e)), all(o));
+            let u = if BILINEAR {
+                _mm256_sub_pd(u, all(0.5))
+            } else {
+                u
+            };
+            let f = _mm256_floor_pd(u);
+            // Inside the reach of the copy, so it fits.
+            (_mm256_cvttpd_epi32(f), _mm256_sub_pd(u, f))
+        };
+        // Where the pixels some rows below are read: for a turned copy, no
+        // hardware sees that coming.
+        let ahead = (m.d * AHEAD).round() as isize * frame.stride as isize
+            + (m.b * AHEAD).round() as isize * 4;
+        for i in (0..n).step_by(4) {
+            let lx = _mm256_add_pd(all((x + i) as f64), _mm256_setr_pd(0.5, 1.5, 2.5, 3.5));
+            let (sx, tx) = place(lx, m.a, l.bu, m.e, walk.origin.0);
+            let (sy, ty) = place(lx, m.c, l.bv, m.f, walk.origin.1);
+            if i + 4 <= n {
+                if let Some([p, q]) = taps::<BILINEAR>(frame, sx, sy, ahead) {
+                    if direct && !BILINEAR {
+                        let low = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+                        let px = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(p, low));
+                        _mm_storeu_si128(to.add(i * 4).cast(), px);
+                        covered |= 15 << i;
+                        continue;
+                    }
+                    let (p1, q1) = (_mm256_srli_epi32::<8>(p), _mm256_srli_epi32::<8>(q));
+                    let (p2, q2) = (_mm256_srli_epi32::<16>(p), _mm256_srli_epi32::<16>(q));
+                    let colour = [
+                        channel::<BILINEAR>(p, q, tx, ty),
+                        channel::<BILINEAR>(p1, q1, tx, ty),
+                        channel::<BILINEAR>(p2, q2, tx, ty),
+                    ];
+                    if direct {
+                        let px =
+                            _mm_or_si128(byte(colour[0]), _mm_slli_epi32::<8>(byte(colour[1])));
+                        let px = _mm_or_si128(px, _mm_slli_epi32::<16>(byte(colour[2])));
+                        let px = _mm_or_si128(px, _mm_set1_epi32(0xff00_0000u32 as i32));
+                        _mm_storeu_si128(to.add(i * 4).cast(), px);
+                        covered |= 15 << i;
+                        continue;
+                    }
+                    let opacity = all(l.copy.opacity.min(1.0));
+                    let behind = acc.plane(3, i);
+                    let rest = _mm256_sub_pd(all(1.0), _mm256_loadu_pd(behind));
+                    let under = |v: __m256d, to: *mut f64| {
+                        if fresh {
+                            v
+                        } else {
+                            _mm256_add_pd(_mm256_loadu_pd(to), _mm256_mul_pd(v, rest))
+                        }
+                    };
+                    for (c, v) in colour.into_iter().enumerate() {
+                        let to = acc.plane(c, i);
+                        _mm256_storeu_pd(to, under(_mm256_mul_pd(v, opacity), to));
+                    }
+                    let a = _mm256_min_pd(under(opacity, behind), all(1.0));
+                    _mm256_storeu_pd(behind, a);
+                    kept |= 15 << i;
+                    let full = _mm256_cmp_pd::<_CMP_GE_OQ>(a, all(OPAQUE_EPS));
+                    covered |= (_mm256_movemask_pd(full) as u64) << i;
+                    continue;
+                }
+            }
+            let ints = |v: __m128i| std::mem::transmute::<__m128i, [i32; 4]>(v);
+            let doubles = |v: __m256d| std::mem::transmute::<__m256d, [f64; 4]>(v);
+            let (sx, sy, tx, ty) = (ints(sx), ints(sy), doubles(tx), doubles(ty));
+            for k in 0..(n - i).min(4) {
+                let bit = 1u64 << (i + k);
+                let smp = if BILINEAR {
+                    let p = frame.pair(sx[k], sy[k]);
+                    let q = frame.pair(sx[k], sy[k] + 1);
+                    const ALPHA: u64 = 0xff00_0000_ff00_0000;
+                    if direct && p & q & ALPHA == ALPHA {
+                        let v = sample::<true>(p, q, tx[k], ty[k]);
+                        put(bytes::<true>(v), to.add((i + k) * 4));
+                        covered |= bit;
+                        continue;
+                    }
+                    sample::<false>(p, q, tx[k], ty[k])
+                } else {
+                    let p = frame.pair(sx[k], sy[k]) as u32;
+                    if direct && p >> 24 == 255 {
+                        to.add((i + k) * 4).cast::<u32>().write_unaligned(p);
+                        covered |= bit;
+                        continue;
+                    }
+                    two::<false>(p as u64)[0]
+                };
+                let smp = if l.copy.opacity < 1.0 {
+                    _mm256_mul_pd(smp, all(l.copy.opacity))
+                } else {
+                    smp
+                };
+                // See `under`: the accumulated alpha is within 0..=1 already.
+                let one = all(1.0);
+                let sum = if fresh {
+                    smp
+                } else {
+                    let acc = acc.get(i + k);
+                    let ia = _mm256_sub_pd(one, _mm256_permute4x64_pd::<0xff>(acc));
+                    _mm256_add_pd(acc, _mm256_mul_pd(smp, ia))
+                };
+                // The colour is not below 0 and must not be cut above 1.
+                let sum = _mm256_blend_pd::<8>(sum, _mm256_min_pd(sum, one));
+                acc.set(i + k, sum);
+                kept |= bit;
+                let a = _mm256_cmp_pd::<_CMP_GE_OQ>(sum, all(OPAQUE_EPS));
+                covered |= ((_mm256_movemask_pd(a) >> 3) as u64) << (i + k);
+            }
+        }
+        (covered, kept)
+    }
+}
 
 /// The settings applied to `input` (whole frame).
 pub fn render(settings: Settings, input: &Image) -> Image {
@@ -748,84 +1537,36 @@ fn render_inner(
     if w == 0 || h == 0 || input.width == 0 || input.height == 0 {
         return Image::new(w, h, vec![[0.0; 4]; w * h]);
     }
-    let stack = build_stack(&s);
-    let n = stack.op.len();
-    let (iw, ih) = (input.width, input.height);
-
-    /* Decode the whole checkout (the grown halo
-    included — the copies read all of it). */
-    let mut plane = vec![[0.0f64; 4]; iw * ih];
-    for_each_row_chunk(&mut plane, iw, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(iw).enumerate() {
-            let by = y0 + dy;
-            for (dx, cell) in row.iter_mut().enumerate() {
-                *cell = decode_premul(input.pixels[by * iw + dx]);
-            }
-        }
-    });
-
-    /* Walk the stack front-to-back so the "under"
-    composite can stop early. Which end is the front
-    depends on the stacking order. */
-    let (first, step): (i32, i32) = match s.order {
-        Stacking::InFront => (n as i32 - 1, -1),
-        Stacking::Behind => (0, 1),
+    let size = (input.width, input.height);
+    let walk = Walk::new(&s, size, origin);
+    let fetch = |x: usize, y: usize| decode_premul(input.pixels[y * input.width + x]);
+    /* Layer coordinate of the output's left edge. */
+    let x0 = origin.0 as f64 + region.x as f64;
+    // SAFETY: every pixel of every row is written.
+    let out = unsafe {
+        new_rows(w * h, w, ROWS, workers, |y0, rows| {
+            with_avx2(|| {
+                let acc = std::cell::RefCell::new([[0.0f64; 4]; TILE * ROWS]);
+                let at = |y: usize, x: usize| y * TILE + x % TILE;
+                walk.tiles(
+                    x0,
+                    w,
+                    0..rows.len() / w,
+                    |y| origin.1 as f64 + (region.y + y0 + y) as f64 + 0.5,
+                    |l, x, n, fresh| {
+                        let acc = &mut acc.borrow_mut()[at(l.y, x)..][..n];
+                        composite(&walk, l, x0, x, acc, fresh, &fetch)
+                    },
+                    |y, x, n, touched| {
+                        let row = &mut rows[y * w + x..][..n];
+                        for (d, a) in row.iter_mut().zip(&acc.borrow()[at(y, x)..]) {
+                            *d = encode(if touched { *a } else { [0.0; 4] });
+                        }
+                    },
+                );
+            })
+        })
     };
-    let (sox, soy) = (origin.0 as f64, origin.1 as f64);
-    let sampling = s.sampling;
-
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let by = region.y + y0 + dy;
-            /* Layer coordinate of this output row's pixel
-            centres. */
-            let ly = origin.1 as f64 + by as f64 + 0.5;
-            for (dx, cell) in row.iter_mut().enumerate() {
-                let bx = region.x + dx;
-                let lx = origin.0 as f64 + bx as f64 + 0.5;
-
-                let mut acc = [0.0f64; 4];
-                let mut k = first;
-                for _ in 0..n {
-                    let o = stack.op[k as usize];
-                    if o > 0.0 {
-                        let m = stack.inv[k as usize];
-                        /* Layer coords of this output pixel,
-                        seen by copy k, rebased into the
-                        source buffer's own indices. */
-                        let u = m.a * lx + m.b * ly + m.e - sox;
-                        let v = m.c * lx + m.d * ly + m.f - soy;
-                        let mut smp = match sampling {
-                            Sampling::Nearest => sample_zero(
-                                &plane,
-                                iw as i32,
-                                ih as i32,
-                                u.floor() as i64,
-                                v.floor() as i64,
-                            ),
-                            /* -0.5 puts the interpolation
-                            weights on tap centres. */
-                            Sampling::Bilinear => {
-                                sample_bilinear_zero(&plane, iw as i32, ih as i32, u - 0.5, v - 0.5)
-                            }
-                        };
-                        if o < 1.0 {
-                            for c in smp.iter_mut() {
-                                *c *= o;
-                            }
-                        }
-                        under(smp, &mut acc);
-                        if acc[3] >= OPAQUE_EPS {
-                            break;
-                        }
-                    }
-                    k += step;
-                }
-                *cell = encode(acc);
-            }
-        }
-    });
     Image::new(w, h, out)
 }
 
@@ -854,6 +1595,60 @@ mod tests {
     }
 
     /* -- 1. copy 0 is always the untouched original ------- */
+    #[test]
+    fn unit_is_the_division_for_every_byte() {
+        for c in 0..=255u8 {
+            let c = c as f32;
+            assert_eq!(c * UNIT[0] + c * UNIT[1], c / 255.0);
+        }
+    }
+
+    /// The 8-bit path writes what decoding, rendering and encoding write, for
+    /// opaque, transparent and not premultiplied pixels.
+    #[test]
+    fn bgra8_frames_equal_the_float_path() {
+        for (w, h) in [(1, 1), (7, 5), (3, 40), (131, 61)] {
+            for opaque in [true, false] {
+                let stride = w * 4 + 12;
+                let src: Vec<u8> = (0..stride * h)
+                    .map(|i| match (i % stride % 4, opaque) {
+                        (3, true) => 255,
+                        (3, false) if i % 7 < 2 => 0,
+                        _ => (i as u32).wrapping_mul(0x9E37_79B1).to_be_bytes()[0],
+                    })
+                    .collect();
+                let mut cases = Vec::new();
+                for (rot, scale, off_x) in [(0.0, 1.0, 6.0), (0.4, 0.9, 6.3), (-1.9, 1.3, 0.0)] {
+                    for (op_end, sampling) in [(1.0, Sampling::Bilinear), (0.2, Sampling::Nearest)]
+                    {
+                        for order in [Stacking::Behind, Stacking::InFront] {
+                            cases.push(Settings {
+                                copies: 9,
+                                off_x,
+                                rot,
+                                scale,
+                                anchor_x: 20.0,
+                                anchor_y: 11.5,
+                                op_end,
+                                order,
+                                sampling,
+                                ..Settings::default()
+                            });
+                        }
+                    }
+                }
+                for s in cases {
+                    let img = host_pixels::decode_bgra8(&src, stride, w, h);
+                    let mut want = vec![7u8; src.len()];
+                    host_pixels::encode_bgra8(&render(s, &img), &mut want, stride);
+                    let mut got = vec![7u8; src.len()];
+                    render_bgra8(s, &src, stride, &mut got, stride, (w, h));
+                    assert_eq!(got, want, "{w}x{h} opaque {opaque} {s:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn copy0_is_identity() {
         let p = defaults();

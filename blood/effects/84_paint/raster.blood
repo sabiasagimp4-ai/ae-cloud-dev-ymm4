@@ -1,0 +1,276 @@
+namespace paint
+
+// Opaque strokes onto a band of 16 rows. They come from the last to the first
+// and a bit per pixel says whether it has been painted, so that each one is
+// painted once. A row of a shape reaches from the first to the last pixel
+// that its test accepts; the geometry tells them unless one is next to a
+// whole number, where the test itself decides.
+
+const BAND: u64 = 16
+/// Closer to a pixel centre than this, the test decides.
+const CLOSE: f64 = 0.00001
+const INF: f64 = 1.0 / 0.0
+
+@inline(always) fn min(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline(always) fn max(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+@inline(always) fn floor(v: f64) -> f64 { v.floor() }
+@inline(always) fn ceil(v: f64) -> f64 { 0.0 - (0.0 - v).floor() }
+@inline(always) fn clear(v: f64) -> bool { (v - floor(v + 0.5)).abs() > CLOSE }
+
+/// The bits `a..=b` of the word that starts with column `at`.
+@inline(always) @overflow(wrap) fn mask(at: u64, a: u64, b: u64) -> u64 {
+    let a = if a > at { a - at } else { 0 }
+    let b = std.num.min(b - at, 63)
+    (0xffffffffffffffff << a) & (0xffffffffffffffff >> (63 - b))
+}
+
+/// Squared distance from a point to the segment a-b.
+@inline(always) fn dist2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let (dx, dy) = (bx - ax, by - ay)
+    let len2 = dx * dx + dy * dy
+    let t = if len2 > 0.0 { ((px - ax) * dx + (py - ay) * dy) / len2 } else { 0.0 }
+    let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let (qx, qy) = (ax + t * dx - px, ay + t * dy - py)
+    qx * qx + qy * qy
+}
+
+/// `kind`: 0 the capsule between the first two points, 1 a disc, 2 a convex
+/// quadrilateral.
+struct Shape { kind: u64, r: f64, p: [f64; 8] }
+
+fn Shape.covers(s: Shape, x: f64, y: f64) -> bool {
+    let p = s.p
+    if s.kind == 0 { return dist2(x, y, p[0], p[1], p[2], p[3]) <= s.r * s.r }
+    if s.kind == 1 {
+        let (dx, dy) = ((x - p[0]) / s.r, (y - p[1]) / s.r)
+        return dx * dx + dy * dy <= 1.0
+    }
+    let sign: f64 = 0.0
+    for i in 0..4 {
+        let (a, b) = (2 * i, 2 * ((i + 1) % 4))
+        let cross = (p[b] - p[a]) * (y - p[a + 1]) - (p[b + 1] - p[a + 1]) * (x - p[a])
+        if cross != 0.0 {
+            if sign == 0.0 { sign = cross } else if (cross < 0.0) != (sign < 0.0) { return false }
+        }
+    }
+    true
+}
+
+/// Where the row `y` enters and leaves the shape, good to a millionth of a
+/// pixel.
+@inline(always) fn Shape.outline(s: Shape, y: f64) -> (f64, f64) {
+    let (p, r) = (s.p, s.r)
+    if s.kind == 1 {
+        let d = y - p[1]
+        let e2 = r * r - d * d
+        if e2 < -1.0e-9 * r * r { return (INF, -INF) }
+        let e = max(e2, 0.0).sqrt()
+        return (p[0] - e, p[0] + e)
+    }
+    let (lo, hi) = (INF, -INF)
+    if s.kind == 2 {
+        for i in 0..4 {
+            let (a, b) = (2 * i, 2 * ((i + 1) % 4))
+            let (ax, ay, bx, by) = (p[a], p[a + 1], p[b], p[b + 1])
+            if y < min(ay, by) || y > max(ay, by) { continue }
+            if ay == by {
+                lo = min(lo, min(ax, bx))
+                hi = max(hi, max(ax, bx))
+            } else {
+                let x = ax + (y - ay) / (by - ay) * (bx - ax)
+                lo = min(lo, x)
+                hi = max(hi, x)
+            }
+        }
+        return (lo, hi)
+    }
+    let down = p[1] <= p[3]
+    let (tx, ty) = if down { (p[0], p[1]) } else { (p[2], p[3]) }
+    let (lx, ly) = if down { (p[2], p[3]) } else { (p[0], p[1]) }
+    let (dx, dy) = (lx - tx, ly - ty)
+    let len = (dx * dx + dy * dy).sqrt()
+    let (nx, ny): (f64, f64) = if len > 0.0 { (dy / len * r, -dx / len * r) } else { (r, 0.0) }
+    if y < ty - r * (1.0 + 1.0e-9) || y > ly + r * (1.0 + 1.0e-9) { return (lo, hi) }
+    let ends = [0.0f64; 2]
+    for k in 0..2 {
+        let sign = if k == 0 { -1.0 } else { 1.0 }
+        let (y0, y1) = (ty + sign * ny, ly + sign * ny)
+        if !(y < y0) && !(y > y1) && y1 > y0 {
+            ends[k] = tx + sign * nx + (y - y0) / dy * dx
+            continue
+        }
+        let first = y < y0 || (!(y > y1) && !(sign * dx > 0.0))
+        let (cx, cy) = if first { (tx, ty) } else { (lx, ly) }
+        let d = y - cy
+        ends[k] = cx + sign * max(r * r - d * d, 0.0).sqrt()
+    }
+    (ends[0], ends[1])
+}
+
+/// First and last pixel of the row; the first after the last if there is
+/// none.
+fn Shape.span(s: Shape, y: f64, w: u64) -> (i64, i64) {
+    let (lo, hi) = s.outline(y)
+    if !(lo <= hi) { return (0, -1) }
+    let last = w.to_f64() - 1.0
+    if hi - lo > 1.0e-3 && clear(lo) && clear(hi) {
+        let (a, b) = (max(ceil(lo), 0.0), min(floor(hi), last))
+        return if a <= b { (a.to_i64(), b.to_i64()) } else { (0, -1) }
+    }
+    let a = max(floor(lo) - 1.0, 0.0)
+    let b = min(ceil(hi) + 1.0, last)
+    while a <= b && !s.covers(a, y) { a = a + 1.0 }
+    while b > a && !s.covers(b, y) { b = b - 1.0 }
+    if a <= b { (a.to_i64(), b.to_i64()) } else { (0, -1) }
+}
+
+/// The band and what a stroke paints on it.
+struct Brush { w: u64, colour: u32, keep: i32 }
+
+/// Paints the pixels x0..=x1 of a row that still show; returns how many.
+@inline(always) @overflow(wrap) fn Brush.fill(b: Brush, row: u64, x0: u64, x1: u64, mut done: [u64], labels: [i32], mut px: [u32]) -> u64 {
+    let count: u64 = 0
+    let c8 = w8(b.colour)
+    let each = std.simd.u32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
+    for word in (x0 / 64)..=(x1 / 64) {
+        let open = mask(64 * word, x0, x1) & (done[BAND * word + row] ^ 0xffffffffffffffff)
+        if open == 0 { continue }
+        let start = row * b.w + 64 * word
+        let put: u64 = 0
+        while open != 0 {
+            let at = open.trailing_zeros() & 56
+            let some = (open >> at) & 255
+            open = open & ((255u64 << at) ^ 0xffffffffffffffff)
+            let to = start + at
+            if to + 8 <= px.len() {
+                if labels.len() == 0 && some == 255 {
+                    c8.store_slice(mut px, to)
+                    put = put | (some << at)
+                    continue
+                }
+                let on = (w8(some.to_u32()) & each) == each
+                if labels.len() != 0 { on = on & (std.simd.i32x8.load_slice(labels, to) == std.simd.i32x8.splat(b.keep)) }
+                std.simd.u32x8.select(on, c8, std.simd.u32x8.load_slice(px, to)).store_slice(mut px, to)
+                put = put | (on.bitmask().to_u64() << at)
+            } else {
+                for i in 0..8 {
+                    if (some >> i) & 1 == 0 { continue }
+                    if labels.len() != 0 && labels[to + i] != b.keep { continue }
+                    px[to + i] = b.colour
+                    put = put | (1u64 << (at + i))
+                }
+            }
+        }
+        done[BAND * word + row] = done[BAND * word + row] | put
+        count = count + std.simd.u32x4.from_array([(put & 0xffffffff).to_u32(), (put >> 32).to_u32(), 0, 0]).popcount().reduce_add().to_u64()
+    }
+    count
+}
+
+/// Whether anything of the columns lo..=hi in some rows still shows.
+@inline(always) @overflow(wrap) fn shows(lo: f64, hi: f64, w: u64, row0: u64, row1: u64, done: [u64]) -> bool {
+    let (lo, hi) = (max(floor(lo), 0.0), min(ceil(hi), w.to_f64() - 1.0))
+    if !(lo <= hi) { return false }
+    let (x0, x1) = (lo.to_u64(), hi.to_u64())
+    for word in (x0 / 64)..=(x1 / 64) {
+        let all: u64 = 0xffffffffffffffff
+        for row in row0..row1 { all = all & done[BAND * word + row] }
+        if mask(64 * word, x0, x1) & (all ^ 0xffffffffffffffff) != 0 { return true }
+    }
+    false
+}
+
+/// Paints a stroke's part in a band of rows: capsules of radius `r` along the
+/// points, or a shape of another kind. `layout`: kind, width, first row, rows
+/// and the rows the shape is in (first and last). `done`: 16 words, one a
+/// row, for each 64 columns. Returns the number of pixels painted.
+@export("fx_paint") @overflow(wrap) pub fn paint(points: [f64], r: f64, colour: u32, keep: i32, layout: [i64], mut done: [u64], labels: [i32], mut px: [u32]) -> i32 {
+    let (w, first) = (layout[1].to_u64(), layout[2])
+    let last = first + layout[3] - 1
+    let b = Brush { w: w, colour: colour, keep: keep }
+    let count: u64 = 0
+    if layout[0] != 0 {
+        let s = Shape { kind: layout[0].to_u64(), r: r, p: [0.0; 8] }
+        let (lo, hi) = (points[0] - r, points[0] + r)
+        for i in 0..points.len() { s.p[i] = points[i] }
+        if s.kind == 2 {
+            lo = min(min(points[0], points[2]), min(points[4], points[6]))
+            hi = max(max(points[0], points[2]), max(points[4], points[6]))
+        }
+        let (y0, y1) = (std.num.max(layout[4], first), std.num.min(layout[5], last))
+        if y0 > y1 { return 0 }
+        if !shows(lo, hi, w, (y0 - first).to_u64(), (y1 + 1 - first).to_u64(), done) { return 0 }
+        for y in y0..=y1 {
+            let (x0, x1) = s.span(y.to_f64(), w)
+            if x0 <= x1 { count = count + b.fill((y - first).to_u64(), x0.to_u64(), x1.to_u64(), mut done, labels, mut px) }
+        }
+        return count.to_i32()
+    }
+    let step = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    for i in 0..points.len() / 2 - 1 {
+        let (ax, ay, bx, by) = (points[2 * i], points[2 * i + 1], points[2 * i + 2], points[2 * i + 3])
+        let y0 = max(floor(min(ay, by) - r), first.to_f64())
+        let y1 = min(ceil(max(ay, by) + r), last.to_f64())
+        if !(y0 <= y1) { continue }
+        let (y0, y1) = (y0.to_i64(), y1.to_i64())
+        let row0 = (y0 - first).to_u64()
+        let n = (y1 - y0 + 1).to_u64()
+        if !shows(min(ax, bx) - r, max(ax, bx) + r, w, row0, row0 + n, done) { continue }
+
+        // Each side is a straight edge between two tangent points and the
+        // arcs of the end discs beyond them: four rows at a time.
+        let (tx, ty, lx, ly) = if ay <= by { (ax, ay, bx, by) } else { (bx, by, ax, ay) }
+        let (dx, dy) = (lx - tx, ly - ty)
+        let len = (dx * dx + dy * dy).sqrt()
+        let steep = dy > 1.0e-9 * r && dy > 0.0
+        let (nx, ny): (f64, f64) = if steep { (dy / len * r, -dx / len * r) } else { (r, 0.0) }
+        let slope = d4(if steep { dx / dy } else { 0.0 })
+        let (r2, zero) = (d4(r * r), d4(0.0))
+        let (in0, in1) = (d4(ty - r * (1.0 - 1.0e-9)), d4(ly + r * (1.0 - 1.0e-9)))
+        let ends: [f64; 32] = [0.0; 32]
+        let sure: u32 = 0
+        if steep {
+            for g in 0..(n + 3) / 4 {
+                let y = d4((y0 + (4 * g).to_i64()).to_f64()) + step
+                let (d0, d1) = (y - d4(ty), y - d4(ly))
+                let (h0, h1) = (r2 - d0 * d0, r2 - d1 * d1)
+                let s0 = std.simd.f64x4.select(h0 > zero, h0, zero).sqrt()
+                let s1 = std.simd.f64x4.select(h1 > zero, h1, zero).sqrt()
+                let v = [zero; 2]
+                let good = (y > in0) & (y < in1)
+                for k in 0..2 {
+                    let sign = if k == 0 { -1.0 } else { 1.0 }
+                    let (e0, e1) = (d4(ty + sign * ny), d4(ly + sign * ny))
+                    let edge = d4(tx + sign * nx) + (y - e0) * slope
+                    let e = std.simd.f64x4.select(y > e1, d4(lx) + s1 * d4(sign), edge)
+                    let e = std.simd.f64x4.select(y < e0, d4(tx) + s0 * d4(sign), e)
+                    v[k] = e
+                    // Beyond the picture it does not matter where.
+                    let e = std.simd.f64x4.select(e > d4(-0.5), e, d4(-0.5))
+                    let e = std.simd.f64x4.select(e < d4(w.to_f64() + 0.5), e, d4(w.to_f64() + 0.5))
+                    // To the nearest whole number, and from there up or down.
+                    let whole = (e + d4(6755399441055744.0)) - d4(6755399441055744.0)
+                    good = good & ((e - whole).abs() > d4(CLOSE))
+                    if k == 0 {
+                        std.simd.f64x4.select(whole < e, whole + d4(1.0), whole).store_slice(mut ends, 4 * g)
+                    } else {
+                        std.simd.f64x4.select(whole > e, whole - d4(1.0), whole).store_slice(mut ends, 16 + 4 * g)
+                    }
+                }
+                good = good & ((v[1] - v[0]) > d4(1.0e-3))
+                sure = sure | (good.bitmask() << (4 * g).to_u32())
+            }
+        }
+        for k in 0..n {
+            let (x0, x1) = (ends[k].to_i64(), std.num.min(ends[16 + k].to_i64(), w.to_i64() - 1))
+            if (sure >> k.to_u32()) & 1 == 0 {
+                let s = Shape { kind: 0, r: r, p: [ax, ay, bx, by, 0.0, 0.0, 0.0, 0.0] }
+                let (a, b) = s.span((y0 + k.to_i64()).to_f64(), w)
+                x0 = a
+                x1 = b
+            }
+            if x0 <= x1 { count = count + b.fill(row0 + k, x0.to_u64(), x1.to_u64(), mut done, labels, mut px) }
+        }
+    }
+    count.to_i32()
+}

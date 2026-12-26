@@ -39,6 +39,8 @@
 pub mod matrix;
 pub mod space;
 pub mod transfer;
+#[cfg(target_arch = "x86_64")]
+pub mod x4;
 
 pub use space::{convert, saturate_rgb, Space, REFERENCE_WHITE_NITS};
 pub use transfer::{pq_decode, pq_encode, DecodeCache, Transfer};
@@ -49,16 +51,19 @@ pub const LUMA_709: [f64; 3] = [KR, KG, KB];
 const KR: f64 = 0.2126;
 const KG: f64 = 0.7152;
 const KB: f64 = 0.0722;
-const CB_SCALE: f64 = 1.8556; // 2 (1 - KB)
-const CR_SCALE: f64 = 1.5748; // 2 (1 - KR)
+/// Range of B - Y, `2 (1 - KB)`.
+pub const CB_SCALE: f64 = 1.8556;
+/// Range of R - Y, `2 (1 - KR)`.
+pub const CR_SCALE: f64 = 1.5748;
 
-/// Linear sRGB (D65) to XYZ, and its inverse.
-pub(crate) const RGB_TO_XYZ: [[f64; 3]; 3] = [
+/// Linear sRGB (D65) to XYZ.
+pub const RGB_TO_XYZ: [[f64; 3]; 3] = [
     [0.4124564, 0.3575761, 0.1804375],
     [0.2126729, 0.7151522, 0.0721750],
     [0.0193339, 0.1191920, 0.9503041],
 ];
-const XYZ_TO_RGB: [[f64; 3]; 3] = [
+/// XYZ to linear sRGB (D65).
+pub const XYZ_TO_RGB: [[f64; 3]; 3] = [
     [
         3.240_454_836_021_408_7,
         -1.537_138_850_102_575_1,
@@ -76,8 +81,9 @@ const XYZ_TO_RGB: [[f64; 3]; 3] = [
     ],
 ];
 /// White point: the rows' sums, so RGB white has a = b = 0.
-pub(crate) const WHITE: [f64; 3] = [0.95047, 1.0000001, 1.08883];
-const DELTA: f64 = 6.0 / 29.0;
+pub const WHITE: [f64; 3] = [0.95047, 1.0000001, 1.08883];
+/// Lab is linear below the cube of this.
+pub const DELTA: f64 = 6.0 / 29.0;
 
 /// BT.709 luma of straight RGB.
 #[inline]

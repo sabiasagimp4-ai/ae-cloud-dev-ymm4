@@ -47,10 +47,11 @@
 //! alpha contract); alpha is clipped to 0..1.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8, to_u8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
 
 /// Smallest matrix order (2x2). The original's SA_DITHER_ORDER_MIN.
@@ -230,7 +231,11 @@ pub fn dither_rgb(
     mode: Mode,
     strength: f32,
 ) -> [f32; 3] {
-    let t = bayer_threshold(x, y, order);
+    dither_with(rgb, bayer_threshold(x, y, order), levels, mode, strength)
+}
+
+/// [`dither_rgb`] for a given threshold.
+fn dither_with(rgb: [f32; 3], t: f32, levels: i32, mode: Mode, strength: f32) -> [f32; 3] {
     if mode == Mode::Luminance {
         let l = luminance(rgb);
         let q = dither_quantize(l, t, levels);
@@ -296,11 +301,21 @@ impl Settings {
 
 /// One pixel, exactly the original's inner loop: unpremultiply
 /// (alpha 1 is exact, alpha <= 1e-6 reads black), dither the
-/// straight colour at the pixel's LAYER coordinates, and hand
-/// the straight result back (a fully transparent pixel outputs
-/// rgb 0, per the repo's alpha contract — its colour read as
-/// black and dithers to black anyway).
-fn render_pixel(s: &Settings, p: [f32; 4], lx: i32, ly: i32) -> [f32; 4] {
+/// straight colour with the threshold `t` of the pixel's LAYER
+/// coordinates, and hand the straight result back (a fully
+/// transparent pixel outputs rgb 0, per the repo's alpha contract
+/// — its colour read as black and dithers to black anyway).
+///
+/// Finite values first (NaN is 0); alpha clipped to 0..1, colour
+/// kept raw (the quantiser clamps into the display range, as in
+/// the original).
+fn render_pixel(s: &Settings, p: [f32; 4], t: f32) -> [f32; 4] {
+    let p = [
+        finite_or_zero(p[0]),
+        finite_or_zero(p[1]),
+        finite_or_zero(p[2]),
+        sanitize(p[3], 0.0, 1.0, 0.0),
+    ];
     let a = p[3];
     let straight = if a == 1.0 {
         [p[0], p[1], p[2]]
@@ -309,15 +324,7 @@ fn render_pixel(s: &Settings, p: [f32; 4], lx: i32, ly: i32) -> [f32; 4] {
     } else {
         [p[0] * a / a, p[1] * a / a, p[2] * a / a]
     };
-    let rgb = dither_rgb(
-        straight,
-        lx,
-        ly,
-        s.matrix.order(),
-        s.levels,
-        s.mode,
-        s.amount,
-    );
+    let rgb = dither_with(straight, t, s.levels, s.mode, s.amount);
     [rgb[0], rgb[1], rgb[2], a]
 }
 
@@ -362,35 +369,427 @@ pub fn render_with_workers(
     origin: (i32, i32),
     workers: usize,
 ) -> Image {
-    let s = settings.sanitized();
     let r = region.clipped(input.width, input.height);
     if r.is_empty() || input.width == 0 || input.height == 0 {
         return Image::new(r.width, r.height, Vec::new());
     }
     let (w, h) = (r.width, r.height);
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let iy = r.y + y0 + dy;
-            let ly = origin.1 + iy as i32;
-            let src = &input.pixels[iy * input.width + r.x..iy * input.width + r.x + w];
-            for (ox, (cell, p)) in row.iter_mut().zip(src).enumerate() {
-                let lx = origin.0 + (r.x + ox) as i32;
-                // Finite values first (NaN is 0); alpha clipped
-                // to 0..1, colour kept raw (the quantiser
-                // clamps into the display range, as in the
-                // original).
-                let clean = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                    sanitize(p[3], 0.0, 1.0, 0.0),
-                ];
-                *cell = render_pixel(&s, clean, lx, ly);
+    let screen = Screen::new(settings);
+    // SAFETY: `row` writes every pixel of its row.
+    let out = unsafe {
+        new_rows(w * h, w, 32, workers, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+                let iy = r.y + y0 + dy;
+                let src = &input.pixels[iy * input.width + r.x..][..w];
+                let t = screen.thresholds(origin.0 + r.x as i32, origin.1 + iy as i32);
+                screen.row(&t, src, row);
             }
+        })
+    };
+    Image::new(w, h, out)
+}
+
+/// [`render`] of a premultiplied BGRA8 frame (`stride` bytes per row)
+/// straight into another one: the bytes of decoding, rendering and
+/// encoding it with `ae_plugin_kit::host_pixels`, without the images in
+/// between.
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    width: usize,
+    height: usize,
+) {
+    let screen = Screen::new(settings);
+    let workers = workers_for(width * height, 65_536, DEFAULT_MAX_WORKERS);
+    par_rows(out, out_stride, 32, workers, |y0, rows| {
+        for (y, row) in (y0..height).zip(rows.chunks_mut(out_stride)) {
+            let src = &input[y * in_stride..][..width * 4];
+            let t = screen.thresholds(0, y as i32);
+            screen.row_bgra8(&t, src, &mut row[..width * 4]);
         }
     });
-    Image::new(w, h, out)
+}
+
+/// A row's thresholds: the matrix side divides 16.
+type Thresholds = [f32; 16];
+
+/// The settings prepared for rows of pixels.
+struct Screen {
+    settings: Settings,
+    /// The output byte of each level, when opaque BGRA8 at 100 % in RGB
+    /// mode may be dithered in integers (see `avx2::levels`).
+    bytes: Option<[u8; MAX_LEVELS as usize]>,
+}
+
+impl Screen {
+    fn new(settings: Settings) -> Self {
+        let s = settings.sanitized();
+        let whole = s.mode == Mode::Rgb && s.amount == 1.0 && !INEXACT_LEVELS.contains(&s.levels);
+        let steps = (s.levels - 1) as f32;
+        Self {
+            settings: s,
+            bytes: whole.then(|| std::array::from_fn(|k| to_u8(k as f32 / steps))),
+        }
+    }
+
+    /// The thresholds of the row at layer height `ly` from `lx` on.
+    fn thresholds(&self, lx: i32, ly: i32) -> Thresholds {
+        std::array::from_fn(|x| bayer_threshold(lx + x as i32, ly, self.settings.matrix.order()))
+    }
+
+    fn row(&self, t: &Thresholds, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe { avx2::row(&self.settings, t, src, dst) };
+        }
+        self.row_scalar(t, src, dst);
+    }
+
+    fn row_scalar(&self, t: &Thresholds, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        for (x, (d, p)) in dst.iter_mut().zip(src).enumerate() {
+            *d = render_pixel(&self.settings, *p, t[x % 16]);
+        }
+    }
+
+    fn row_bgra8(&self, t: &Thresholds, src: &[u8], dst: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is present.
+            return unsafe {
+                match &self.bytes {
+                    Some(bytes) => avx2::row_levels(&self.settings, bytes, t, src, dst),
+                    None => avx2::row_bgra8(&self.settings, t, src, dst),
+                }
+            };
+        }
+        self.row_bgra8_scalar(t, src, dst);
+    }
+
+    fn row_bgra8_scalar(&self, t: &Thresholds, src: &[u8], dst: &mut [u8]) {
+        for (x, (d, p)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
+            let p = from_bgra8([p[0], p[1], p[2], p[3]]);
+            d.copy_from_slice(&to_bgra8(render_pixel(&self.settings, p, t[x % 16])));
+        }
+    }
+}
+
+/// Level counts whose output byte is not a function of the level alone:
+/// `v + (q - v) * 1` can miss `q` by one ulp, and here some levels lie on
+/// the edge between two bytes. All others are exact (tested).
+const INEXACT_LEVELS: [i32; 2] = [11, 35];
+
+/// Eight pixels per step, designed in `blood/effects/40_dither/dither.blood`;
+/// the arithmetic per value is that of [`render_pixel`], `from_bgra8` and
+/// `to_bgra8`.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Mode, Settings, Thresholds, ALPHA_EPSILON, LUMA_EPSILON, LUMA_WEIGHTS};
+    use std::arch::x86_64::*;
+
+    /// R, G, B and A of eight pixels.
+    type Px = [__m256; 4];
+
+    /// `c / 255` of bytes: rounding `c / 256 + c * (1 / 255 - 1 / 256)`,
+    /// whose first term is exact, gives the quotient for every byte (tested).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn unit(c: __m256i) -> __m256 {
+        let c = _mm256_cvtepi32_ps(c);
+        _mm256_add_ps(
+            _mm256_mul_ps(c, _mm256_set1_ps(1.0 / 256.0)),
+            _mm256_mul_ps(c, _mm256_set1_ps((1.0f64 / 255.0 - 1.0 / 256.0) as f32)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn decode(px: __m256i, opaque: bool) -> Px {
+        let byte = _mm256_set1_epi32(255);
+        let rgb = [
+            unit(_mm256_and_si256(_mm256_srli_epi32::<16>(px), byte)),
+            unit(_mm256_and_si256(_mm256_srli_epi32::<8>(px), byte)),
+            unit(_mm256_and_si256(px, byte)),
+        ];
+        if opaque {
+            return [rgb[0], rgb[1], rgb[2], _mm256_set1_ps(1.0)];
+        }
+        let a = unit(_mm256_srli_epi32::<24>(px));
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_setzero_ps());
+        let [r, g, b] = rgb.map(|c| _mm256_and_ps(_mm256_div_ps(c, a), some));
+        [r, g, b, a]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn encode([r, g, b, a]: Px, opaque: bool) -> __m256i {
+        let one = _mm256_set1_ps(1.0);
+        let byte = |v: __m256| {
+            // `max` gives its second operand for NaN: 0.
+            let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), one);
+            let v = _mm256_mul_ps(v, _mm256_set1_ps(255.0));
+            _mm256_cvttps_epi32(_mm256_add_ps(v, _mm256_set1_ps(0.5)))
+        };
+        let [r, g, b] = [r, g, b].map(|c| byte(if opaque { c } else { _mm256_mul_ps(c, a) }));
+        let bg = _mm256_or_si256(b, _mm256_slli_epi32::<8>(g));
+        let ra = _mm256_or_si256(r, _mm256_slli_epi32::<8>(byte(a)));
+        _mm256_or_si256(bg, _mm256_slli_epi32::<16>(ra))
+    }
+
+    /// Eight pixels, R G B A R G B A .. to planes, and back.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn planes(p: [__m256; 4]) -> Px {
+        // Pixels 0 4 | 1 5 | 2 6 | 3 7 in registers of two.
+        let (lo01, hi01) = (
+            _mm256_unpacklo_ps(p[0], p[1]),
+            _mm256_unpackhi_ps(p[0], p[1]),
+        );
+        let (lo23, hi23) = (
+            _mm256_unpacklo_ps(p[2], p[3]),
+            _mm256_unpackhi_ps(p[2], p[3]),
+        );
+        [
+            _mm256_shuffle_ps::<0x44>(lo01, lo23),
+            _mm256_shuffle_ps::<0xee>(lo01, lo23),
+            _mm256_shuffle_ps::<0x44>(hi01, hi23),
+            _mm256_shuffle_ps::<0xee>(hi01, hi23),
+        ]
+    }
+
+    /// Runs `f(x, pixels at x..x + 8)` over a row; a short tail goes through
+    /// a buffer.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn map_bgra8(src: &[u8], dst: &mut [u8], f: impl Fn(usize, __m256i) -> __m256i) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [0u8; 32];
+        for i in (0..src.len()).step_by(32) {
+            let left = (src.len() - i).min(32);
+            // SAFETY: `left` bytes are inside both slices, 32 in `tail`.
+            unsafe {
+                let mut from = src.as_ptr().add(i);
+                if left < 32 {
+                    tail[..left].copy_from_slice(&src[i..]);
+                    from = tail.as_ptr();
+                }
+                let v = f(i / 4, _mm256_loadu_si256(from.cast()));
+                if left == 32 {
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), v);
+                } else {
+                    _mm256_storeu_si256(tail.as_mut_ptr().cast(), v);
+                    dst[i..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
+
+    /// `dither_quantize`; `max(lo, v)` and `min(hi, v)` keep `v` when it is
+    /// equal or NaN, as `clamp01` and `clampf` do.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn quantize(v: __m256, t: __m256, steps: __m256) -> __m256 {
+        let zero = _mm256_setzero_ps();
+        let v = _mm256_min_ps(_mm256_set1_ps(1.0), _mm256_max_ps(zero, v));
+        let k = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(v, steps), t));
+        _mm256_div_ps(_mm256_min_ps(steps, _mm256_max_ps(zero, k)), steps)
+    }
+
+    /// `dither_rgb`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn dither<const LUMA: bool>(s: &Settings, [r, g, b, a]: Px, t: __m256) -> Px {
+        let steps = _mm256_set1_ps((s.levels - 1) as f32);
+        let amount = _mm256_set1_ps(s.amount);
+        let fade =
+            |v: __m256, to: __m256| _mm256_add_ps(v, _mm256_mul_ps(_mm256_sub_ps(to, v), amount));
+        if LUMA {
+            let [wr, wg, wb] = LUMA_WEIGHTS.map(|w| _mm256_set1_ps(w));
+            let l = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(r, wr), _mm256_mul_ps(g, wg)),
+                _mm256_mul_ps(b, wb),
+            );
+            let some = _mm256_cmp_ps::<_CMP_GT_OQ>(l, _mm256_set1_ps(LUMA_EPSILON));
+            let k = _mm256_and_ps(_mm256_div_ps(quantize(l, t, steps), l), some);
+            let to = |v: __m256| fade(v, _mm256_mul_ps(v, k));
+            [to(r), to(g), to(b), a]
+        } else {
+            let to = |v: __m256| fade(v, quantize(v, t, steps));
+            [to(r), to(g), to(b), a]
+        }
+    }
+
+    /// The clean-up and unpremultiply of `render_pixel`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn straight([r, g, b, a]: Px) -> Px {
+        let one = _mm256_set1_ps(1.0);
+        let finite = |v: __m256| {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+            _mm256_and_ps(
+                v,
+                _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(f32::INFINITY)),
+            )
+        };
+        let a = _mm256_min_ps(one, _mm256_max_ps(_mm256_setzero_ps(), finite(a)));
+        let full = _mm256_cmp_ps::<_CMP_EQ_OQ>(a, one);
+        let some = _mm256_cmp_ps::<_CMP_GT_OQ>(a, _mm256_set1_ps(ALPHA_EPSILON));
+        let [r, g, b] = [r, g, b].map(|c| {
+            let c = finite(c);
+            let back = _mm256_div_ps(_mm256_mul_ps(c, a), a);
+            _mm256_and_ps(_mm256_blendv_ps(back, c, full), some)
+        });
+        [r, g, b, a]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn bgra8<const LUMA: bool>(s: &Settings, px: __m256i, t: __m256) -> __m256i {
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        if _mm256_testc_si256(px, alpha) == 1 {
+            encode(dither::<LUMA>(s, decode(px, true), t), true)
+        } else if _mm256_testz_si256(px, alpha) == 1 {
+            _mm256_setzero_si256()
+        } else {
+            encode(dither::<LUMA>(s, straight(decode(px, false)), t), false)
+        }
+    }
+
+    /// The thresholds of pixels `x..x + 8`, `x` a multiple of eight.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn at(t: &Thresholds, x: usize) -> __m256 {
+        // SAFETY: `x & 8` is 0 or 8.
+        unsafe { _mm256_loadu_ps(t.as_ptr().add(x & 8)) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row_bgra8(s: &Settings, t: &Thresholds, src: &[u8], dst: &mut [u8]) {
+        if s.mode == Mode::Luminance {
+            map_bgra8(src, dst, |x, px| bgra8::<true>(s, px, at(t, x)));
+        } else {
+            map_bgra8(src, dst, |x, px| bgra8::<false>(s, px, at(t, x)));
+        }
+    }
+
+    /// RGB mode at 100 % in integers: for a byte `c` the level
+    /// `floor(c / 255 * steps + t)` is `floor((c * steps + floor(255 t)) / 255)`,
+    /// and `bytes` has the output of each level. Exact for every matrix, byte
+    /// and level count but `INEXACT_LEVELS` (tested).
+    #[target_feature(enable = "avx2")]
+    pub fn row_levels(s: &Settings, bytes: &[u8; 64], t: &Thresholds, src: &[u8], dst: &mut [u8]) {
+        if s.levels <= 16 {
+            levels::<1>(s, bytes, t, src, dst);
+        } else {
+            levels::<4>(s, bytes, t, src, dst);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn levels<const TABLES: usize>(
+        s: &Settings,
+        bytes: &[u8; 64],
+        t: &Thresholds,
+        src: &[u8],
+        dst: &mut [u8],
+    ) {
+        let steps = _mm256_set1_epi16((s.levels - 1) as i16);
+        let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+        // floor(255 t) + 1 for the 16-bit channels of `unpacklo`/`unpackhi`:
+        // pixels 0 1 4 5 and 2 3 6 7.
+        let t16 = |first: usize| {
+            let v: [i16; 16] =
+                std::array::from_fn(|i| (t[first + [0, 1, 4, 5][i / 4]] * 255.0) as i16 + 1);
+            // SAFETY: 32 bytes.
+            unsafe { _mm256_loadu_si256(v.as_ptr().cast()) }
+        };
+        let lo = [t16(0), t16(8)];
+        let hi = [t16(2), t16(10)];
+        let tables: [__m256i; TABLES] = std::array::from_fn(|i| {
+            // SAFETY: 16 bytes at 16 i, i < 4.
+            _mm256_broadcastsi128_si256(unsafe {
+                _mm_loadu_si128(bytes.as_ptr().add(16 * i).cast())
+            })
+        });
+        map_bgra8(src, dst, |x, px| {
+            if _mm256_testc_si256(px, alpha) == 0 {
+                return bgra8::<false>(s, px, at(t, x));
+            }
+            let zero = _mm256_setzero_si256();
+            let level = |c: __m256i, t: __m256i| {
+                // n / 255 for 0 <= n < 16320 is (n + 1) * 257 >> 16.
+                let n = _mm256_add_epi16(_mm256_mullo_epi16(c, steps), t);
+                _mm256_mulhi_epu16(n, _mm256_set1_epi16(257))
+            };
+            let half = x / 8 % 2;
+            let k = _mm256_packus_epi16(
+                level(_mm256_unpacklo_epi8(px, zero), lo[half]),
+                level(_mm256_unpackhi_epi8(px, zero), hi[half]),
+            );
+            let mut v = _mm256_shuffle_epi8(tables[0], k);
+            for (i, table) in tables.iter().enumerate().skip(1) {
+                // Levels under 16 i become negative (0), those from 16 i + 16
+                // on are replaced by a later table.
+                let k = _mm256_sub_epi8(k, _mm256_set1_epi8(16 * i as i8));
+                let there = _mm256_cmpgt_epi8(k, _mm256_set1_epi8(-1));
+                v = _mm256_blendv_epi8(v, _mm256_shuffle_epi8(*table, k), there);
+            }
+            _mm256_or_si256(v, alpha)
+        });
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn row(s: &Settings, t: &Thresholds, src: &[[f32; 4]], dst: &mut [[f32; 4]]) {
+        if s.mode == Mode::Luminance {
+            row_of::<true>(s, t, src, dst);
+        } else {
+            row_of::<false>(s, t, src, dst);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn row_of<const LUMA: bool>(
+        s: &Settings,
+        t: &Thresholds,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+    ) {
+        assert_eq!(src.len(), dst.len());
+        let mut tail = [[0.0f32; 4]; 8];
+        for x in (0..src.len()).step_by(8) {
+            let left = (src.len() - x).min(8);
+            // SAFETY: `left` pixels are inside both slices, eight in `tail`.
+            unsafe {
+                let (mut from, mut to) = (src.as_ptr().add(x), dst.as_mut_ptr().add(x));
+                if left < 8 {
+                    tail[..left].copy_from_slice(&src[x..]);
+                    (from, to) = (tail.as_ptr(), tail.as_mut_ptr());
+                }
+                let from: *const f32 = from.cast();
+                let two = |i: usize| _mm256_loadu2_m128(from.add(4 * i + 16), from.add(4 * i));
+                let p = planes([two(0), two(1), two(2), two(3)]);
+                let [r, g, b, a] = dither::<LUMA>(s, straight(p), at(t, x));
+                let (lrg, hrg) = (_mm256_unpacklo_ps(r, g), _mm256_unpackhi_ps(r, g));
+                let (lba, hba) = (_mm256_unpacklo_ps(b, a), _mm256_unpackhi_ps(b, a));
+                let out = [
+                    _mm256_shuffle_ps::<0x44>(lrg, lba),
+                    _mm256_shuffle_ps::<0xee>(lrg, lba),
+                    _mm256_shuffle_ps::<0x44>(hrg, hba),
+                    _mm256_shuffle_ps::<0xee>(hrg, hba),
+                ];
+                let to: *mut f32 = to.cast();
+                for (i, v) in out.into_iter().enumerate() {
+                    _mm256_storeu2_m128(to.add(4 * i + 16), to.add(4 * i), v);
+                }
+                if left < 8 {
+                    dst[x..].copy_from_slice(&tail[..left]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -909,6 +1308,89 @@ mod tests {
             let p = out.pixels[1]; // (1,0): the HDR pixel
             if s.amount == 1.0 {
                 assert_eq!(&p[..3], &[1.0, 1.0, 0.0]);
+            }
+        }
+    }
+
+    /// Every matrix, level count, byte and threshold: the integer path has
+    /// the bytes of the pixel formula.
+    #[test]
+    fn integer_levels_equal_the_pixel_formula() {
+        for matrix in 1..=4 {
+            for levels in MIN_LEVELS..=MAX_LEVELS {
+                let screen = Screen::new(Settings {
+                    matrix: MatrixSize::from_popup(matrix),
+                    levels,
+                    ..Default::default()
+                });
+                assert_eq!(screen.bytes.is_none(), INEXACT_LEVELS.contains(&levels));
+                for y in 0..1 << matrix {
+                    let src: Vec<u8> = (0..4 * 16 * 86)
+                        .map(|i| {
+                            if i % 4 == 3 {
+                                255
+                            } else {
+                                (i / 64 * 3 + i % 4) as u8
+                            }
+                        })
+                        .collect();
+                    let (mut a, mut b) = (vec![0; src.len()], vec![0; src.len()]);
+                    let t = screen.thresholds(0, y);
+                    screen.row_bgra8(&t, &src, &mut a);
+                    screen.row_bgra8_scalar(&t, &src, &mut b);
+                    assert_eq!(a, b, "matrix {matrix} levels {levels} y {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_rows_equal_the_pixel_formula_for_any_value() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            -0.0,
+            0.0,
+            1e-7,
+            3e30,
+            -2.0,
+            1.0,
+        ];
+        let src: Vec<[f32; 4]> = (0..1003usize)
+            .map(|i| {
+                std::array::from_fn(|c| match (i * 7 + c * 3) % 13 {
+                    k @ 0..=8 if i % 3 == 0 => odd[k],
+                    _ => (i * 13 + c * 101) as f32 % 1021.0 / 900.0,
+                })
+            })
+            .collect();
+        let bytes: Vec<u8> = (0..4012usize)
+            .map(|i| match i / 32 % 4 {
+                0 if i % 4 == 3 => 255,
+                1 if i % 4 == 3 => 0,
+                _ => (i * 31 + i / 251) as u8,
+            })
+            .collect();
+        for mode in [Mode::Rgb, Mode::Luminance] {
+            for (levels, amount) in [(2, 1.0), (11, 1.0), (7, 0.3), (64, 0.0)] {
+                let screen = Screen::new(Settings {
+                    levels,
+                    mode,
+                    amount,
+                    ..Default::default()
+                });
+                let t = screen.thresholds(-5, 3);
+                let (mut a, mut b) = (vec![[9.0; 4]; src.len()], vec![[0.0; 4]; src.len()]);
+                screen.row(&t, &src, &mut a);
+                screen.row_scalar(&t, &src, &mut b);
+                let bits =
+                    |v: &[[f32; 4]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+                assert_eq!(bits(&a), bits(&b), "{mode:?} {levels} {amount}");
+                let (mut a, mut b) = (vec![9; bytes.len()], vec![0; bytes.len()]);
+                screen.row_bgra8(&t, &bytes, &mut a);
+                screen.row_bgra8_scalar(&t, &bytes, &mut b);
+                assert_eq!(a, b, "{mode:?} {levels} {amount}");
             }
         }
     }

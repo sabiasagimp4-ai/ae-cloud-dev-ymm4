@@ -1,0 +1,834 @@
+diff --git a/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs b/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
+index bf66c79..3f1da8e 100644
+--- a/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
++++ b/tracks/08_sa_inshou/crates/sa_inshou_plugin/src/effect.rs
+@@ -54,7 +54,6 @@
+ #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
+ 
+ use ae_detmath::{mix64, sin_cos, to_radians, unit, Lattice1};
+-use ae_kuwahara::kuwahara::blend;
+ use ae_plugin_kit::alpha::TRANSPARENT_EPSILON;
+ pub use ae_plugin_kit::geometry::{Downsample, Region};
+ pub use ae_plugin_kit::image::Image;
+@@ -355,88 +354,21 @@ struct Canvas<'a> {
+     ox: i64,
+     oy: i64,
+     pre: &'a [Rgba],
+-    /// Second table of the structure tensor's gradient products
+-    /// (gx gx, gx gy, gy gy, at `SAT_SQ`) and the squared luma (at
+-    /// `SAT_L2`), for the stroke direction and the Kuwahara colour.
+-    sat2: Vec<[i64; 4]>,
+-    /// Summed-area table ((w + 1) x (h + 1)) of the premultiplied colour and
+-    /// the gradient magnitude, in fixed point: integer sums are exact, so a
+-    /// window's sum does not depend on where the buffer starts.
+-    sat: Vec<[i64; 5]>,
++    /// Summed-area table ((w + 1) x (h + 1)): premultiplied r g b a and the
++    /// gradient magnitude, the gradient products and the squared luma, in
++    /// fixed point: a window's sum does not depend on where the buffer starts.
++    sums: Vec<[i64; 9]>,
+ }
+ 
+ impl<'a> Canvas<'a> {
+     fn new(w: usize, h: usize, origin: (i32, i32), pre: &'a [Rgba], workers: usize) -> Self {
+-        let mut luma = vec![0.0f32; w * h];
+-        for_each_row_chunk(&mut luma, w.max(1), workers, |y0, chunk| {
+-            let src = &pre[y0 * w..y0 * w + chunk.len()];
+-            for (l, p) in chunk.iter_mut().zip(src) {
+-                *l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+-            }
+-        });
+-        let mut g = vec![(0.0f32, 0.0f32); w * h];
+-        for_each_row_chunk(&mut g, w.max(1), workers, |y0, chunk| {
+-            for (r, row) in chunk.chunks_mut(w).enumerate() {
+-                let y = y0 + r;
+-                let (yu, yd) = (y.saturating_sub(1), (y + 1).min(h - 1));
+-                for x in 0..w {
+-                    let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
+-                    let gx = (luma[y * w + xr] - luma[y * w + xl]) * 0.5;
+-                    let gy = (luma[yd * w + x] - luma[yu * w + x]) * 0.5;
+-                    row[x] = (gx, gy);
+-                }
+-            }
+-        });
+-        let sat = build_sat(w, h, workers, |i| {
+-            let q = pre[i];
+-            let (gx, gy) = g[i];
+-            [
+-                fix(q[0]),
+-                fix(q[1]),
+-                fix(q[2]),
+-                fix((gx * gx + gy * gy).sqrt()),
+-                fix(q[3]),
+-            ]
+-        });
+-        let fix_at = |v: f64, unit: f64| -> i64 {
+-            if v.is_finite() {
+-                (v * unit).round() as i64
+-            } else {
+-                0
+-            }
+-        };
+-        let sat2 = build_sat(w, h, workers, |i| {
+-            let (gx, gy) = g[i];
+-            let gx = if gx.is_finite() {
+-                gx.clamp(-GRAD_CLAMP, GRAD_CLAMP)
+-            } else {
+-                0.0
+-            } as f64;
+-            let gy = if gy.is_finite() {
+-                gy.clamp(-GRAD_CLAMP, GRAD_CLAMP)
+-            } else {
+-                0.0
+-            } as f64;
+-            let l = if luma[i].is_finite() {
+-                luma[i].clamp(-64.0, 64.0)
+-            } else {
+-                0.0
+-            } as f64;
+-            [
+-                fix_at(gx * gx, SAT_SQ),
+-                fix_at(gx * gy, SAT_SQ),
+-                fix_at(gy * gy, SAT_SQ),
+-                fix_at(l * l, SAT_L2),
+-            ]
+-        });
+         Self {
+             w,
+             h,
+             ox: origin.0 as i64,
+             oy: origin.1 as i64,
+             pre,
+-            sat,
+-            sat2,
++            sums: build_sums(w, h, pre, workers),
+         }
+     }
+ 
+@@ -451,31 +383,15 @@ impl<'a> Canvas<'a> {
+         if n == 0.0 {
+             return [0.0; 5];
+         }
+-        let t = rect_sum(&self.sat, self.w + 1, (x0, x1), (y0, y1));
+-        std::array::from_fn(|k| t[k] as f64 / (SAT_ONE * n))
+-    }
+-
+-    /// The layer pixel (lx, ly) moved into the buffer (which only happens at
+-    /// the layer's real edges).
+-    fn clamp_px(&self, lx: i64, ly: i64) -> (i64, i64) {
+-        (
+-            lx.clamp(self.ox, self.ox + self.w as i64 - 1),
+-            ly.clamp(self.oy, self.oy + self.h as i64 - 1),
+-        )
+-    }
+-
+-    /// Sums of both tables over the layer pixels `[x0, x1] x [y0, y1]`
+-    /// (inclusive) cut to the buffer, and their pixel count.
+-    fn rect(&self, (x0, x1): (i64, i64), (y0, y1): (i64, i64)) -> ([i64; 5], [i64; 4], f64) {
+-        let cx = |v: i64| (v - self.ox).clamp(0, self.w as i64) as usize;
+-        let cy = |v: i64| (v - self.oy).clamp(0, self.h as i64) as usize;
+-        let (a0, a1, b0, b1) = (cx(x0), cx(x1 + 1), cy(y0), cy(y1 + 1));
+-        let n = ((a1 - a0) * (b1 - b0)) as f64;
+-        (
+-            rect_sum(&self.sat, self.w + 1, (a0, a1), (b0, b1)),
+-            rect_sum(&self.sat2, self.w + 1, (a0, a1), (b0, b1)),
+-            n,
+-        )
++        let s = |x: usize, y: usize| &self.sums[y * (self.w + 1) + x];
++        let (a, b, c, d) = (s(x1, y1), s(x0, y1), s(x1, y0), s(x0, y0));
++        [0, 1, 2, 4, 3].map(|k| {
++            let t = a[k]
++                .wrapping_sub(b[k])
++                .wrapping_sub(c[k])
++                .wrapping_add(d[k]);
++            t as f64 / (SAT_ONE * n)
++        })
+     }
+ 
+     /// Buffer index of the layer pixel `(lx, ly)` (rendered pixels), clamped
+@@ -488,109 +404,188 @@ impl<'a> Canvas<'a> {
+     }
+ }
+ 
+-/// A value in the first table's fixed point.
+-#[inline]
+-fn fix(v: f32) -> i64 {
+-    if v.is_finite() {
+-        (v.clamp(-64.0, 64.0) as f64 * SAT_ONE).round() as i64
+-    } else {
+-        0
+-    }
+-}
+-
+-/// Sum of a summed-area table (row length `stride`) over the buffer pixels
+-/// `[x0, x1) x [y0, y1)`. Wrapping arithmetic: the window's sum is exact
+-/// even if the table's running totals overflow.
+-#[inline]
+-fn rect_sum<const N: usize>(
+-    sat: &[[i64; N]],
+-    stride: usize,
+-    (x0, x1): (usize, usize),
+-    (y0, y1): (usize, usize),
+-) -> [i64; N] {
+-    let s = |x: usize, y: usize| sat[y * stride + x];
+-    let (a, b, c, d) = (s(x1, y1), s(x0, y1), s(x1, y0), s(x0, y0));
+-    std::array::from_fn(|k| {
+-        a[k].wrapping_sub(b[k])
+-            .wrapping_sub(c[k])
+-            .wrapping_add(d[k])
+-    })
+-}
+-
+-/// Summed-area table ((w + 1) x (h + 1)) of `f(pixel index)` over a w x h
+-/// buffer, built by up to `workers` threads: row prefix sums and column sums
+-/// within bands of rows, then each band's carry from the bands above. The
+-/// sums are integers, so the table is the same for every split.
+-fn build_sat<const N: usize>(
+-    w: usize,
+-    h: usize,
+-    workers: usize,
+-    f: impl Fn(usize) -> [i64; N] + Sync,
+-) -> Vec<[i64; N]> {
++/// The table, by up to `workers` threads: bands of rows, then what the bands
++/// above add up to.
++fn build_sums(w: usize, h: usize, pre: &[Rgba], workers: usize) -> Vec<[i64; 9]> {
+     let stride = w + 1;
+-    let mut sat = vec![[0i64; N]; stride * (h + 1)];
++    let mut sums = vec![[0i64; 9]; stride * (h + 1)];
+     if w == 0 || h == 0 {
+-        return sat;
++        return sums;
+     }
+-    let bands = workers.clamp(1, h);
+-    let per = h.div_ceil(bands);
+-    let body = &mut sat[stride..];
+-    let f = &f;
++    // The kernel wants four pixels.
++    let wide = w.max(4);
++    let band = h.div_ceil(workers.clamp(1, h));
++    let zero = vec![0i64; 9 * (wide + 1)];
+     ae_plugin_kit::scoped::scope(|scope| {
+-        for (b, band) in body.chunks_mut(per * stride).enumerate() {
++        for (b, rows) in sums[stride..].chunks_mut(band * stride).enumerate() {
++            let zero = &zero;
+             scope.spawn(move || {
+-                for r in 0..band.len() / stride {
+-                    let y = b * per + r;
+-                    let (above, cur) = band.split_at_mut(r * stride);
+-                    let row = &mut cur[..stride];
+-                    let mut acc = [0i64; N];
+-                    for x in 0..w {
+-                        let v = f(y * w + x);
+-                        for k in 0..N {
+-                            acc[k] = acc[k].wrapping_add(v[k]);
+-                        }
+-                        row[x + 1] = acc;
++                // The luma of a row, its ends once more on both sides.
++                let luma = |y: usize| -> Vec<f32> {
++                    let row = &pre[y * w..(y + 1) * w];
++                    let mut l = vec![0.0f32; wide + 2];
++                    for (l, p) in l[1..].iter_mut().zip(row) {
++                        *l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
++                    }
++                    (l[0], l[w + 1]) = (l[1], l[w]);
++                    l
++                };
++                let y0 = b * band;
++                let mut l = [luma(y0.saturating_sub(1)), luma(y0), Vec::new()];
++                let mut padded = (vec![[0.0f32; 4]; 4], vec![0i64; 9 * 5]);
++                for r in 0..rows.len() / stride {
++                    let y = y0 + r;
++                    l[2] = luma((y + 1).min(h - 1));
++                    let (above, cur) = rows.split_at_mut(r * stride);
++                    let cur = &mut cur[..stride];
++                    let mut px = &pre[y * w..(y + 1) * w];
++                    if w < 4 {
++                        padded.0[..w].copy_from_slice(px);
++                        px = &padded.0;
+                     }
+-                    if r > 0 {
+-                        let up = &above[(r - 1) * stride..];
+-                        for x in 1..stride {
+-                            for k in 0..N {
+-                                row[x][k] = row[x][k].wrapping_add(up[x][k]);
++                    let above = if r > 0 && w >= 4 {
++                        above[(r - 1) * stride..].as_ptr().cast()
++                    } else {
++                        zero.as_ptr()
++                    };
++                    let to = if w < 4 {
++                        padded.1.as_mut_ptr()
++                    } else {
++                        cur.as_mut_ptr().cast()
++                    };
++                    // SAFETY: rows of `wide` pixels and one sum more.
++                    unsafe {
++                        fx_sum_row(
++                            px.as_ptr().cast(),
++                            4 * wide,
++                            l[0][1..].as_ptr(),
++                            wide,
++                            l[1].as_ptr(),
++                            wide + 2,
++                            l[2][1..].as_ptr(),
++                            wide,
++                            above,
++                            9 * (wide + 1),
++                            to,
++                            9 * (wide + 1),
++                        );
++                    }
++                    if w < 4 {
++                        for x in 0..stride {
++                            for k in 0..9 {
++                                let up = if r > 0 { rows[(r - 1) * stride + x][k] } else { 0 };
++                                rows[r * stride + x][k] = padded.1[9 * x + k].wrapping_add(up);
+                             }
+                         }
+                     }
++                    l.rotate_left(1);
+                 }
+             });
+         }
+     });
+-    // Carry of each band: the sum of the last rows of the bands above.
+-    let nb = h.div_ceil(per);
+-    let mut carry = vec![vec![[0i64; N]; stride]; nb];
+-    for b in 1..nb {
+-        let last = (b * per).min(h); // last row of band b - 1 (1-based)
+-        let (prev, cur) = carry.split_at_mut(b);
++    let bands = h.div_ceil(band);
++    let mut carry = vec![[0i64; 9]; stride * bands];
++    for b in 1..bands {
+         for x in 0..stride {
+-            for k in 0..N {
+-                cur[0][x][k] = prev[b - 1][x][k].wrapping_add(sat[last * stride + x][k]);
++            for k in 0..9 {
++                carry[b * stride + x][k] = carry[(b - 1) * stride + x][k]
++                    .wrapping_add(sums[b * band * stride + x][k]);
+             }
+         }
+     }
+-    let body = &mut sat[stride..];
+     let carry = &carry;
+     ae_plugin_kit::scoped::scope(|scope| {
+-        for (b, band) in body.chunks_mut(per * stride).enumerate().skip(1) {
++        for (b, rows) in sums[stride..].chunks_mut(band * stride).enumerate().skip(1) {
+             scope.spawn(move || {
+-                for row in band.chunks_mut(stride) {
+-                    for x in 1..stride {
+-                        for k in 0..N {
+-                            row[x][k] = row[x][k].wrapping_add(carry[b][x][k]);
++                for row in rows.chunks_mut(stride) {
++                    for (s, c) in row.iter_mut().zip(&carry[b * stride..]) {
++                        for k in 0..9 {
++                            s[k] = s[k].wrapping_add(c[k]);
+                         }
+                     }
+                 }
+             });
+         }
+     });
+-    sat
++    sums
++}
++
++#[link(name = "blood_sa_inshou")]
++unsafe extern "C" {
++    fn fx_sum_row(
++        px: *const f32,
++        px_n: usize,
++        up: *const f32,
++        up_n: usize,
++        here: *const f32,
++        here_n: usize,
++        down: *const f32,
++        down_n: usize,
++        above: *const i64,
++        above_n: usize,
++        cur: *mut i64,
++        cur_n: usize,
++    ) -> i32;
++    fn fx_look(
++        table: *const i64,
++        table_n: usize,
++        pre: *const f32,
++        pre_n: usize,
++        at: *const i64,
++        at_n: usize,
++        layout: *const i64,
++        layout_n: usize,
++        nums: *const f64,
++        nums_n: usize,
++        what: i32,
++        out: *mut f64,
++        out_n: usize,
++    ) -> i32;
++}
++
++/// Asks the picture about a row of cells; see `strokes.blood`.
++fn look(c: &Canvas, p: &Plan, layer: usize, at: &[[i64; 6]], what: i32) -> Vec<f64> {
++    let half = |r: f64| [window(r, p.sx), window(r, p.sy)];
++    let eye = |r: f64| {
++        [
++            (r * p.sx).round().max(1.0) as i64,
++            (r * p.sy).round().max(1.0) as i64,
++        ]
++    };
++    let layout: Vec<i64> = [
++        [c.w as i64, c.h as i64],
++        [c.ox, c.oy],
++        half(p.tensor_radius(layer)),
++        half(p.color_radius(layer)),
++        eye(ATTN_CENTRE),
++        eye(ATTN_SURROUND[0]),
++        eye(ATTN_SURROUND[1]),
++        eye(ATTN_DETAIL[0]),
++        eye(ATTN_DETAIL[1]),
++    ]
++    .concat();
++    let plain = p.split == 0.0 && p.lightness == 0.0;
++    let nums = [p.sx, p.sy, p.flatten, if plain { 0.0 } else { 1.0 }];
++    let mut out = vec![0.0; at.len() * if what == 1 { 3 } else { 15 }];
++    // SAFETY: live slices, `out` as large as said in the kernel.
++    unsafe {
++        fx_look(
++            c.sums.as_ptr().cast(),
++            9 * c.sums.len(),
++            c.pre.as_ptr().cast(),
++            4 * c.pre.len(),
++            at.as_ptr().cast(),
++            6 * at.len(),
++            layout.as_ptr(),
++            layout.len(),
++            nums.as_ptr(),
++            nums.len(),
++            what,
++            out.as_mut_ptr(),
++            out.len(),
++        );
++    }
++    out
+ }
+ 
+ /// Rendered layer pixel containing the full-resolution point `(fx, fy)`.
+@@ -604,65 +599,6 @@ fn window(radius: f64, s: f64) -> i64 {
+     (radius * s).ceil().max(0.0) as i64
+ }
+ 
+-/// Structure tensor around a point: the mean (Jxx, Jxy, Jyy) over the
+-/// window, in full-resolution gradient units.
+-fn tensor(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> (f64, f64, f64) {
+-    let (px, py) = pixel_of(p, fx, fy);
+-    let (px, py) = c.clamp_px(px, py);
+-    let rt = p.tensor_radius(layer);
+-    let (rx, ry) = (window(rt, p.sx), window(rt, p.sy));
+-    let (_, t, n) = c.rect((px - rx, px + rx), (py - ry, py + ry));
+-    let m = |v: i64| v as f64 / (SAT_SQ * n);
+-    (
+-        m(t[0]) * p.sx * p.sx,
+-        m(t[1]) * p.sx * p.sy,
+-        m(t[2]) * p.sy * p.sy,
+-    )
+-}
+-
+-/// Colour of a stroke: the premultiplied colour under its centre, blended
+-/// by `flatten` with a Kuwahara colour of its surroundings (the four
+-/// quadrants around the centre, weighted towards the most uniform one), so
+-/// strokes take the colour of the flat area they sit in and thin lines melt.
+-fn sample_color(c: &Canvas, p: &Plan, layer: usize, fx: f64, fy: f64) -> Rgba {
+-    let (px, py) = pixel_of(p, fx, fy);
+-    let centre = c.pre[c.index(px, py)];
+-    if p.flatten == 0.0 {
+-        return centre;
+-    }
+-    let (px, py) = c.clamp_px(px, py);
+-    let rc = p.color_radius(layer);
+-    let (rx, ry) = (window(rc, p.sx), window(rc, p.sy));
+-    // Quadrant q: x on the left (q & 1 == 0) or right, y above (q < 2) or
+-    // below; the centre row and column count for both sides.
+-    let mut means = [[0.0f64; 4]; 4];
+-    let mut vars = [0.0f64; 4];
+-    for k in 0..4 {
+-        let xs = if k & 1 == 0 {
+-            (px - rx, px)
+-        } else {
+-            (px, px + rx)
+-        };
+-        let ys = if k < 2 { (py - ry, py) } else { (py, py + ry) };
+-        let (t, t2, n) = c.rect(xs, ys);
+-        // The mean as the centre plus the integer difference of the sums
+-        // from n centres: a flat area gives exactly the centre colour.
+-        let ni = n as i64;
+-        let sums = [t[0], t[1], t[2], t[4]];
+-        let m: [f64; 4] = std::array::from_fn(|ch| {
+-            let d = sums[ch].wrapping_sub(ni.wrapping_mul(fix(centre[ch])));
+-            centre[ch] as f64 + d as f64 / (SAT_ONE * n)
+-        });
+-        let l = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+-        let v = (t2[3] as f64 / (SAT_L2 * n) - l * l).max(0.0);
+-        means[k] = m;
+-        vars[k] = if v.is_finite() { v } else { 0.0 };
+-    }
+-    let flat = blend(&means, &vars, 4);
+-    let f = p.flatten;
+-    std::array::from_fn(|ch| (centre[ch] as f64 + f * (flat[ch] - centre[ch] as f64)) as f32)
+-}
+-
+ /// Gradient energy below which a region counts as flat (value units per
+ /// full-resolution pixel).
+ const FLAT_ENERGY: f64 = 0.004;
+@@ -892,62 +828,16 @@ fn value_noise(seed: u64, x: f64, y: f64) -> f64 {
+     top + v * (bot - top)
+ }
+ 
+-/// How much a spot draws the eye, in [0, 1]: its colour against the
+-/// surround (centre-surround contrast) plus how much detail is around it.
+-/// Only pixels within `attention_radius` are read, so it stays local and a
+-/// partial render gets the same value.
+-fn attention(c: &Canvas, p: &Plan, x: f64, y: f64) -> f64 {
+-    let (px, py) = pixel_of(p, x, y);
+-    let mean = |r: f64| {
+-        let rx = (r * p.sx).round().max(1.0) as i64;
+-        let ry = (r * p.sy).round().max(1.0) as i64;
+-        c.box_mean(px, py, rx, ry)
+-    };
+-    // Straight colour of a window (premultiplied sums / alpha), so the edge
+-    // of a cut-out does not count as a colour change.
+-    let straight = |m: [f64; 5]| -> [f64; 3] {
+-        if m[4] > 1e-4 {
+-            [m[0] / m[4], m[1] / m[4], m[2] / m[4]]
+-        } else {
+-            [0.0; 3]
+-        }
+-    };
+-    let centre = straight(mean(ATTN_CENTRE));
+-    let (s0, s1) = (
+-        straight(mean(ATTN_SURROUND[0])),
+-        straight(mean(ATTN_SURROUND[1])),
+-    );
+-    let dc = (0..3)
+-        .map(|k| {
+-            let d = centre[k] - 0.5 * (s0[k] + s1[k]);
+-            d * d
+-        })
+-        .sum::<f64>()
+-        .sqrt();
+-    // Gradients are per rendered pixel; per full-resolution pixel they are
+-    // smaller by the scale.
+-    let g = 0.5 * (mean(ATTN_DETAIL[0])[3] + mean(ATTN_DETAIL[1])[3]);
+-    let de = g * p.sx.min(p.sy);
+-    let a = dc / ATTN_COLOUR + de / ATTN_EDGES;
+-    if !a.is_finite() {
+-        return 0.0;
+-    }
+-    // a^2 / (1 + a^2): plain areas stay near 0, a face or a coloured object
+-    // against its background near 1.
+-    let a2 = a * a;
+-    a2 / (1.0 + a2)
+-}
+-
+ /// Multiplier of the split for a pair at (x, y) (layer coordinates) whose
+ /// strokes see the mean squared gradient `energy`: from `ATTN_MIN` where
+ /// nothing draws the eye up to `ATTN_MAX`, varied a little by patches of
+ /// noise, and less on the lines themselves.
+-fn split_amount(c: &Canvas, p: &Plan, x: f64, y: f64, energy: f64) -> f64 {
++fn split_amount(p: &Plan, x: f64, y: f64, energy: f64, seen: f64) -> f64 {
+     let size = p.width(0) * PATCH_SCALE;
+     let n = 0.65 * value_noise(p.seed, x / size, y / size)
+         + 0.35 * value_noise(p.seed ^ 0x5bd1_e995, x / size * 2.7, y / size * 2.7);
+     let patch = 0.75 + 0.5 * n;
+-    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * attention(c, p, x, y);
++    let base = ATTN_MIN + (ATTN_MAX - ATTN_MIN) * seen;
+     let r = energy.max(0.0) / (EDGE_ENERGY * EDGE_ENERGY);
+     let edge = EDGE_FLOOR + (1.0 - EDGE_FLOOR) / (1.0 + r);
+     (base * patch * edge).clamp(0.0, 2.0)
+@@ -972,22 +862,52 @@ fn cell_strokes(
+ ) {
+     let g = p.cell(layer);
+     let w = p.width(layer);
+-    for i in i0..i1 {
+-        let h = cell_hash(p.seed, layer, i, j);
+-        let keep = unit(h, 0);
+-        if layer == 0 {
+-            if !(keep < p.density) {
+-                continue;
+-            }
+-        } else {
+-            if !(keep < p.density) {
+-                continue;
+-            }
+-            let t = tensor(c, p, layer, (i as f64 + 0.5) * g, (j as f64 + 0.5) * g);
+-            if !(unit(h, 1) < detail_probability(p, t)) {
+-                continue;
+-            }
+-        }
++    let plain = p.split == 0.0 && p.lightness == 0.0;
++    let mut cells: Vec<(i64, u64)> = (i0..i1)
++        .map(|i| (i, cell_hash(p.seed, layer, i, j)))
++        .filter(|&(_, h)| unit(h, 0) < p.density)
++        .collect();
++    let centre = |i: i64| ((i as f64 + 0.5) * g, (j as f64 + 0.5) * g);
++    if layer > 0 {
++        let at: Vec<[i64; 6]> = cells
++            .iter()
++            .map(|&(i, _)| {
++                let (x, y) = pixel_of(p, centre(i).0, centre(i).1);
++                [x, y, 0, 0, 0, 0]
++            })
++            .collect();
++        let t = look(c, p, layer, &at, 1);
++        let mut t = t.chunks_exact(3);
++        cells.retain(|&(_, h)| {
++            let t = t.next().map_or((0.0, 0.0, 0.0), |t| (t[0], t[1], t[2]));
++            unit(h, 1) < detail_probability(p, t)
++        });
++    }
++    let places: Vec<[(f64, f64); STROKES_PER_CELL]> = cells
++        .iter()
++        .map(|&(i, h)| {
++            [8, 16].map(|b| {
++                (
++                    (i as f64 + unit(h, b)) * g,
++                    (j as f64 + unit(h, b + 1)) * g,
++                )
++            })
++        })
++        .collect();
++    let at: Vec<[i64; 6]> = cells
++        .iter()
++        .zip(&places)
++        .map(|(&(i, _), s)| {
++            let (a, b, d) = (
++                pixel_of(p, centre(i).0, centre(i).1),
++                pixel_of(p, s[0].0, s[0].1),
++                pixel_of(p, s[1].0, s[1].1),
++            );
++            [a.0, a.1, b.0, b.1, d.0, d.1]
++        })
++        .collect();
++    let seen = look(c, p, layer, &at, 0);
++    for ((&(i, h), places), seen) in cells.iter().zip(&places).zip(seen.chunks_exact(15)) {
+         // Shared by the pair: the colour turn (a neighbouring hue on one side,
+         // its opposite on the other) and the lightness push.
+         let turn_sign = if unit(h, 2) < 0.5 { -1.0 } else { 1.0 };
+@@ -997,8 +917,7 @@ fn cell_strokes(
+         let mut geo = [(0.0, 0.0, 1.0, 0.0, (0.0, 0.0, 0.0)); STROKES_PER_CELL];
+         for (k, gk) in geo.iter_mut().enumerate() {
+             let base = 8 + 8 * k as u64;
+-            let cx = (i as f64 + unit(h, base)) * g;
+-            let cy = (j as f64 + unit(h, base + 1)) * g;
++            let (cx, cy) = places[k];
+             let scale = 1.0 + SIZE_VARIATION * (2.0 * unit(h, base + 2) - 1.0);
+             // A slow drift of the angle across the picture, so flat areas
+             // are not hatched in one direction everywhere.
+@@ -1008,20 +927,25 @@ fn cell_strokes(
+             let drift =
+                 drift_amp * (2.0 * value_noise(p.seed ^ 0x2545_f491, cx / ds, cy / ds) - 1.0);
+             let jitter = p.jitter * (2.0 * unit(h, base + 3) - 1.0) + drift;
+-            *gk = (cx, cy, scale, jitter, tensor(c, p, layer, cx, cy));
++            let t = &seen[1 + 3 * k..];
++            *gk = (cx, cy, scale, jitter, (t[0], t[1], t[2]));
+         }
+         // How strongly this pair is split: patches of stronger and weaker
+         // split across the picture, and less along lines and fine structure.
+         let energy =
+             geo.iter().map(|q| (q.4 .0 + q.4 .2).max(0.0)).sum::<f64>() / STROKES_PER_CELL as f64;
+-        let amount = split_amount(c, p, (i as f64 + 0.5) * g, (j as f64 + 0.5) * g, energy);
++        let amount = if plain {
++            0.0
++        } else {
++            split_amount(p, centre(i).0, centre(i).1, energy, seen[0])
++        };
+         for (k, &(cx, cy, scale, jitter, t)) in geo.iter().enumerate() {
+             let base = 8 + 8 * k as u64;
+             let dir = direction(p, t, jitter);
+             let radius = 0.5 * w * scale;
+             let half = (0.5 * w * scale * p.length - radius).max(0.0);
+             let sign = if k == 0 { first } else { -first };
+-            let sampled = sample_color(c, p, layer, cx, cy);
++            let sampled = std::array::from_fn(|c| seen[7 + 4 * k + c] as f32);
+             out.push(Stroke {
+                 layer: layer as u8,
+                 order: (mix64(h ^ (base + 4)) >> 32) as u32,
+@@ -1155,7 +1079,7 @@ pub fn render_with_workers(
+         (ly0 as f64 / p.sy, (ly0 + r.height as i64) as f64 / p.sy),
+         workers,
+     );
+-    paint_strokes(&p, &canvas, &strokes, &mut out, r, (lx0, ly0), workers);
++    paint_strokes(&p, &strokes, &mut out, r, (lx0, ly0), workers);
+     keep_lines(&p, &canvas, &mut out, r, (lx0, ly0), workers);
+     // Mix (premultiplied) and divide.
+     let mix = p.mix;
+@@ -1298,13 +1222,43 @@ fn row_span(p: &Plan, s: &Stroke, fy: f64, rr: f64, ll: f64, (bx0, bx1): (i64, i
+     (a, b)
+ }
+ 
++#[link(name = "blood_sa_inshou")]
++extern "C" {
++    #[allow(clippy::too_many_arguments)]
++    fn fx_paint_tile(
++        strokes: *const f64,
++        strokes_n: usize,
++        colours: *const f32,
++        colours_n: usize,
++        grains: *const u64,
++        grains_n: usize,
++        ids: *const u32,
++        ids_n: usize,
++        q: *const f32,
++        q_n: usize,
++        geom: *const f64,
++        geom_n: usize,
++        o: *mut f32,
++        o_n: usize,
++        first: *mut u32,
++        first_n: usize,
++        next: *mut u32,
++        next_n: usize,
++        ranges: *mut u8,
++        ranges_n: usize,
++        pieces: *mut u32,
++        pieces_n: usize,
++        spans: *mut u32,
++        spans_n: usize,
++    ) -> i32;
++}
++
+ /// Paints the sorted strokes into `out` (the region, premultiplied), whose
+ /// top-left pixel is the layer pixel `origin` (rendered pixels). The region
+ /// is split into tiles painted in parallel; every pixel applies its strokes
+ /// in list order, so the result does not depend on the split.
+ fn paint_strokes(
+     p: &Plan,
+-    canvas: &Canvas,
+     strokes: &[Stroke],
+     out: &mut [Rgba],
+     r: Region,
+@@ -1342,33 +1296,109 @@ fn paint_strokes(
+             }
+         }
+     }
++    // What the Blood kernel reads: numbers side by side.
++    let mut flat = Vec::with_capacity(strokes.len() * 12);
++    let mut colours = Vec::with_capacity(strokes.len() * 8);
++    for (s, b) in strokes.iter().zip(&boxes) {
++        let pa = s.paint[3];
++        let tex = if pa > TRANSPARENT_EPSILON {
++            let y = (0.2126 * s.paint[0] + 0.7152 * s.paint[1] + 0.0722 * s.paint[2]) / pa;
++            p.texture * highlight_fade(y as f64)
++        } else {
++            p.texture
++        };
++        let (x0, y0, x1, y1) = (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64);
++        flat.extend([
++            s.cx, s.cy, s.dir.0, s.dir.1, s.half, s.radius, x0, y0, x1, y1, tex, 0.0,
++        ]);
++        colours.extend(s.paint);
++        colours.extend(s.sampled);
++    }
++    let grains: Vec<u64> = strokes.iter().map(|s| s.grain).collect();
+     let src: &[Rgba] = out;
+     let tiles = par_map(tw * th, workers, |ti| {
+         let (tx, ty) = (ti % tw, ti / tw);
+         let (x0, y0) = (tx * TILE, ty * TILE);
+         let (wt, ht) = (TILE.min(r.width - x0), TILE.min(r.height - y0));
+-        let mut buf = Vec::with_capacity(wt * ht);
++        let stride = wt.next_multiple_of(8);
++        let n = stride * ht;
++        let mut q = vec![0.0f32; 4 * n];
+         for y in 0..ht {
+-            let row = (y0 + y) * r.width + x0;
+-            buf.extend_from_slice(&src[row..row + wt]);
++            let row = &src[(y0 + y) * r.width + x0..][..wt];
++            for (x, v) in row.iter().enumerate() {
++                for c in 0..4 {
++                    q[c * n + y * stride + x] = v[c];
++                }
++            }
+         }
+-        let rect = (
+-            origin.0 + x0 as i64,
+-            origin.1 + y0 as i64,
+-            origin.0 + (x0 + wt) as i64 - 1,
+-            origin.1 + (y0 + ht) as i64 - 1,
+-        );
+-        for &i in &bins[ti] {
+-            paint_one(
+-                p,
+-                canvas,
+-                &strokes[i as usize],
+-                boxes[i as usize],
+-                &mut buf,
+-                wt,
+-                rect,
++        let mut o = q.clone();
++        let (mut first, mut next) = (vec![0u32; n], vec![0u32; n]);
++        let mut ranges = vec![0u8; 8 * n];
++        let geom = [
++            (origin.0 + x0 as i64) as f64,
++            (origin.1 + y0 as i64) as f64,
++            wt as f64,
++            ht as f64,
++            stride as f64,
++            1.0 / p.sx,
++            1.0 / p.sy,
++            p.aa,
++        ];
++        let ids = &bins[ti];
++        let mut spans = vec![0u32; 2 * ids.len()];
++        // A number for every group of eight pixels a stroke's box covers.
++        let groups: i64 = ids
++            .iter()
++            .map(|&i| {
++                let b = &boxes[i as usize];
++                let (ox, oy) = (geom[0] as i64, geom[1] as i64);
++                let x = ((b.2 - ox).min(wt as i64 - 1) / 8 - (b.0 - ox).max(0) / 8 + 1).max(0);
++                let y = ((b.3 - oy).min(ht as i64 - 1) - (b.1 - oy).max(0) + 1).max(0);
++                x * y
++            })
++            .sum();
++        let mut pieces = Vec::with_capacity(groups as usize + 1);
++        // SAFETY: only written numbers are read.
++        #[allow(clippy::uninit_vec)]
++        unsafe {
++            pieces.set_len(groups as usize + 1)
++        };
++        // SAFETY: pointers and lengths of live slices; the mutable ones are
++        // this tile's own.
++        unsafe {
++            fx_paint_tile(
++                flat.as_ptr(),
++                flat.len(),
++                colours.as_ptr(),
++                colours.len(),
++                grains.as_ptr(),
++                grains.len(),
++                ids.as_ptr(),
++                ids.len(),
++                q.as_ptr(),
++                q.len(),
++                geom.as_ptr(),
++                geom.len(),
++                o.as_mut_ptr(),
++                o.len(),
++                first.as_mut_ptr(),
++                first.len(),
++                next.as_mut_ptr(),
++                next.len(),
++                ranges.as_mut_ptr(),
++                ranges.len(),
++                pieces.as_mut_ptr(),
++                pieces.len(),
++                spans.as_mut_ptr(),
++                spans.len(),
+             );
+         }
++        let mut buf = Vec::with_capacity(wt * ht);
++        for y in 0..ht {
++            for x in 0..wt {
++                buf.push(std::array::from_fn(|c| o[c * n + y * stride + x]));
++            }
++        }
+         buf
+     });
+     for (ti, buf) in tiles.into_iter().enumerate() {

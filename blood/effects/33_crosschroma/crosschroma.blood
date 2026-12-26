@@ -1,0 +1,290 @@
+namespace crosschroma
+
+// A row of the effect, eight pixels at once, for opaque frames. There every bilinear alpha is exactly 1 (1 - f + f rounds to 1 for
+// all f in 0..1), so the taps need neither alpha nor a division.
+//
+// `data` holds for every row the R, G and B rows of `stride` values and one
+// unused, with the edge repeated: 3 columns left, 12 right, 3 rows above and
+// below, so `line` (from row to row) is 4 `stride`. Channel 3 is luma, 4 none.
+// A position far outside reads the same values once its block is moved to
+// that border.
+
+@inline(always) fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(m, a, b)
+}
+@inline(always) fn mix(a: simd<f32, 8>, b: simd<f32, 8>, f: simd<f32, 8>) -> simd<f32, 8> {
+    a * (splat(1.0) - f) + b * f
+}
+
+/// For |x| < 2^22: to the nearest integer, then down.
+@inline(always) fn floor(x: simd<f32, 8>) -> simd<f32, 8> {
+    let magic = splat(12582912.0)
+    let t = (x + magic) - magic
+    pick(t > x, t - splat(1.0), t)
+}
+
+/// Columns 0..3 of eight rows of four values.
+@inline(always) fn columns(plane: [f32], at: [u64; 8], add: u64) -> [simd<f32, 8>; 3] {
+    let a = std.simd.f32x4.load_slice(plane, at[0] + add).to_array()
+    let b = std.simd.f32x4.load_slice(plane, at[1] + add).to_array()
+    let c = std.simd.f32x4.load_slice(plane, at[2] + add).to_array()
+    let d = std.simd.f32x4.load_slice(plane, at[3] + add).to_array()
+    let e = std.simd.f32x4.load_slice(plane, at[4] + add).to_array()
+    let f = std.simd.f32x4.load_slice(plane, at[5] + add).to_array()
+    let g = std.simd.f32x4.load_slice(plane, at[6] + add).to_array()
+    let h = std.simd.f32x4.load_slice(plane, at[7] + add).to_array()
+    [
+        std.simd.f32x8.from_array([a[0], b[0], c[0], d[0], e[0], f[0], g[0], h[0]]),
+        std.simd.f32x8.from_array([a[1], b[1], c[1], d[1], e[1], f[1], g[1], h[1]]),
+        std.simd.f32x8.from_array([a[2], b[2], c[2], d[2], e[2], f[2], g[2], h[2]]),
+    ]
+}
+
+/// Index of the texels (x, y), whole numbers, moved to the border if outside.
+@inline(always) @overflow(wrap) fn index(x: simd<f32, 8>, y: simd<f32, 8>, w: u64, h: u64, stride: u64) -> [u64; 8] {
+    let lo = splat(-3.0)
+    // 1.5 * 2^23: the low bits of the sum are the integer.
+    let magic = splat(12582912.0)
+    let cx = std.simd.f32x8.min(std.simd.f32x8.max(x, lo), splat(w.to_f32()))
+    let cy = std.simd.f32x8.min(std.simd.f32x8.max(y, lo), splat(h.to_f32()))
+    let xs = (cx + splat(3.0) + magic).to_array()
+    let ys = (cy + splat(3.0) + magic).to_array()
+    let at: [u64; 8] = [0; 8]
+    for i in 0..8 {
+        at[i] = (ys[i].to_bits() & 0x3fffff).to_u64() * stride + (xs[i].to_bits() & 0x3fffff).to_u64()
+    }
+    at
+}
+
+@inline(always) fn luma(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    r * splat(0.2126) + g * splat(0.7152) + b * splat(0.0722)
+}
+
+@inline(always) fn bilinear(data: [f32], at: [u64; 8], fx: simd<f32, 8>, fy: simd<f32, 8>, add: u64, line: u64) -> simd<f32, 8> {
+    let r0 = columns(data, at, add)
+    let r1 = columns(data, at, add + line)
+    mix(mix(r0[0], r0[1], fx), mix(r1[0], r1[1], fx), fy)
+}
+
+/// A channel's value at (x, y).
+@inline(always) fn sample(data: [f32], x: simd<f32, 8>, y: simd<f32, 8>, c: u64, f: Frame) -> simd<f32, 8> {
+    let x0 = floor(x)
+    let y0 = floor(y)
+    let at = index(x0, y0, f.w, f.h, f.line)
+    let fx = x - x0
+    let fy = y - y0
+    if c < 3 {
+        bilinear(data, at, fx, fy, c * f.stride, f.line)
+    } else {
+        luma(
+            bilinear(data, at, fx, fy, 0, f.line),
+            bilinear(data, at, fx, fy, f.stride, f.line),
+            bilinear(data, at, fx, fy, 2 * f.stride, f.line))
+    }
+}
+
+@derive(Copy) struct Frame { w: u64, h: u64, stride: u64, line: u64 }
+
+/// Tap positions of the short gradient within the block all four share.
+@derive(Copy) struct Near {
+    sx: simd<bool, 8>, sy: simd<bool, 8>, apart: bool,
+    fxm: simd<f32, 8>, fxp: simd<f32, 8>, fym: simd<f32, 8>, fyp: simd<f32, 8>
+}
+
+/// A component at (x - r, y - r), (x + r, y - r), (x - r, y + r), (x + r, y + r).
+@inline(always) fn near_taps(data: [f32], at: [u64; 8], n: Near, add: u64, line: u64) -> [simd<f32, 8>; 4] {
+    let r0 = columns(data, at, add)
+    let r1 = columns(data, at, add + line)
+    let r2 = columns(data, at, add + 2 * line)
+    let m0 = mix(r0[0], r0[1], n.fxm)
+    let m1 = mix(r1[0], r1[1], n.fxm)
+    let m2 = mix(r2[0], r2[1], n.fxm)
+    if n.apart {
+        // The usual case at radius 1: nothing to select.
+        let p0 = mix(r0[1], r0[2], n.fxp)
+        let p1 = mix(r1[1], r1[2], n.fxp)
+        let p2 = mix(r2[1], r2[2], n.fxp)
+        return [mix(m0, m1, n.fym), mix(p0, p1, n.fym), mix(m1, m2, n.fyp), mix(p1, p2, n.fyp)]
+    }
+    let p0 = mix(pick(n.sx, r0[1], r0[0]), pick(n.sx, r0[2], r0[1]), n.fxp)
+    let p1 = mix(pick(n.sx, r1[1], r1[0]), pick(n.sx, r1[2], r1[1]), n.fxp)
+    let p2 = mix(pick(n.sx, r2[1], r2[0]), pick(n.sx, r2[2], r2[1]), n.fxp)
+    [
+        mix(m0, m1, n.fym), mix(p0, p1, n.fym),
+        mix(pick(n.sy, m1, m0), pick(n.sy, m2, m1), n.fyp),
+        mix(pick(n.sy, p1, p0), pick(n.sy, p2, p1), n.fyp),
+    ]
+}
+
+/// The gradient of channel `c` at (x, y).
+@inline(always) fn gradient(data: [f32], x: simd<f32, 8>, y: simd<f32, 8>, c: u64, radius: f32, f: Frame) -> [simd<f32, 8>; 2] {
+    let one = splat(1.0)
+    if radius > 1.0 {
+        // Sobel in the order of the taps, row by row.
+        let r = splat(radius)
+        let t0 = sample(data, x - r, y - r, c, f)
+        let t1 = sample(data, x, y - r, c, f)
+        let t2 = sample(data, x + r, y - r, c, f)
+        let t3 = sample(data, x - r, y, c, f)
+        let t5 = sample(data, x + r, y, c, f)
+        let t6 = sample(data, x - r, y + r, c, f)
+        let t7 = sample(data, x, y + r, c, f)
+        let t8 = sample(data, x + r, y + r, c, f)
+        let two = splat(2.0)
+        let gx = ((((splat(0.0) - t0) + t2) - two * t3) + two * t5) - t6 + t8
+        let gy = ((((splat(0.0) - t0) - two * t1) - t2) + t6) + two * t7 + t8
+        return [gx * splat(0.25), gy * splat(0.25)]
+    }
+    let r = splat(0.5 * radius)
+    let xm = x - r
+    let xp = x + r
+    let ym = y - r
+    let yp = y + r
+    let x0 = floor(xm)
+    let x1 = floor(xp)
+    let y0 = floor(ym)
+    let y1 = floor(yp)
+    let t = [one, one, one, one]
+    if ((x1 - x0 > one) | (y1 - y0 > one)).any() {
+        // Rounding spread the floors by 2: no common block.
+        t = [sample(data, xm, ym, c, f), sample(data, xp, ym, c, f), sample(data, xm, yp, c, f), sample(data, xp, yp, c, f)]
+    } else {
+        let sx = x1 > x0
+        let sy = y1 > y0
+        let n = Near { sx: sx, sy: sy, apart: (sx & sy).all(), fxm: xm - x0, fxp: xp - x1, fym: ym - y0, fyp: yp - y1 }
+        let at = index(x0, y0, f.w, f.h, f.line)
+        if c < 3 {
+            t = near_taps(data, at, n, c * f.stride, f.line)
+        } else {
+            let p = near_taps(data, at, n, 0, f.line)
+            let q = near_taps(data, at, n, f.stride, f.line)
+            let s = near_taps(data, at, n, 2 * f.stride, f.line)
+            t = [luma(p[0], q[0], s[0]), luma(p[1], q[1], s[1]), luma(p[2], q[2], s[2]), luma(p[3], q[3], s[3])]
+        }
+    }
+    [(t[1] + t[3]) - (t[0] + t[2]), (t[2] + t[3]) - (t[0] + t[1])]
+}
+
+@derive(Copy) struct Path { x: simd<f32, 8>, y: simd<f32, 8>, going: simd<bool, 8> }
+
+/// One step along the gradient of `driver`.
+@inline(always) fn step(data: [f32], b: Path, first: bool, driver: u64, p: [f32], f: Frame) -> Path {
+    let one = splat(1.0)
+    let g = gradient(data, b.x, b.y, driver, p[0], f)
+    let len = (g[0] * g[0] + g[1] * g[1]).sqrt()
+    let going = b.going & (len > splat(0.00001))
+    let inv = one / len
+    let dir_x = g[0] * inv
+    let dir_y = g[1] * inv
+    let amount = std.simd.f32x8.min(std.simd.f32x8.max(len * splat(p[2]), splat(0.0)), one)
+    if p[3] != 1.0 {
+        let v = amount.to_array()
+        let e = p[3].to_f64()
+        let lo = shared.pow4(std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()]), e).to_array()
+        let hi = shared.pow4(std.simd.f64x4.from_array([v[4].to_f64(), v[5].to_f64(), v[6].to_f64(), v[7].to_f64()]), e).to_array()
+        amount = std.simd.f32x8.from_array([
+            lo[0].to_f32(), lo[1].to_f32(), lo[2].to_f32(), lo[3].to_f32(),
+            hi[0].to_f32(), hi[1].to_f32(), hi[2].to_f32(), hi[3].to_f32()])
+    }
+    let far = amount * splat(p[1])
+    let sin = splat(p[4])
+    let cos = splat(p[5])
+    let nx = b.x + (dir_x * cos - dir_y * sin) * far
+    let ny = b.y + (dir_x * sin + dir_y * cos) * far
+    // A later step that moves nothing would repeat for ever.
+    if !first { going = going & ((nx < b.x) | (nx > b.x) | (ny < b.y) | (ny > b.y)) }
+    Path { x: pick(going, nx, b.x), y: pick(going, ny, b.y), going: going }
+}
+
+@inline(always) fn clamp(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(v, splat(0.0)), splat(1.0))
+}
+
+/// Eight pixels of the row `y` from `x` on, as they are: channel `c`.
+@inline(always) fn own(data: [f32], x: u64, y: u64, c: u64, f: Frame) -> simd<f32, 8> {
+    if c == 4 { return splat(1.0) }
+    let at = (y + 3) * f.line + 3 + x
+    if c == 3 {
+        return luma(load(data, at), load(data, at + f.stride), load(data, at + 2 * f.stride))
+    }
+    load(data, at + c * f.stride)
+}
+@inline(always) fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+/// Row `y` of the output: `out` has a row each for R, G and B, the width
+/// rounded up to eight. `p` is edge radius, distance per step, gain, gamma,
+/// sin, cos, blur, morphology, filter radius, mix; `q` the three drivers,
+/// the three modulation channels, whether to filter, whether to invert.
+///
+/// Eight blocks take each step in turn: one block's step has to wait for the
+/// one before, those of the others fill the gap.
+@export("fx_row") pub fn row(data: [f32], mut out: [f32], p: [f32], q: [u64], w: u64, h: u64, stride: u64, y: u64, steps: u64) -> i32 {
+    let f = Frame { w: w, h: h, stride: stride, line: 4 * stride }
+    let first = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let one = splat(1.0)
+    let long = out.len() / 3
+    let none = Path { x: one, y: one, going: one < one }
+    let x0: u64 = 0
+    while x0 < w {
+        let n = std.num.min((w - x0 + 7) / 8, 8u64)
+        let paths: [[Path; 8]; 3] = [[none; 8]; 3]
+        for c in 0..3 {
+            let driver = q[c]
+            let same: u64 = c
+            for k in 0..c { if same == c && q[k] == driver { same = k } }
+            if same < c {
+                paths[c] = paths[same]
+            } else {
+                let b: [Path; 8] = [none; 8]
+                for i in 0..n {
+                    b[i] = Path { x: first + splat((x0 + 8 * i).to_f32()), y: splat(y.to_f32()), going: one > splat(0.0) }
+                }
+                let k: u64 = 0
+                while k < steps && driver < 4 {
+                    let any = false
+                    for i in 0..n {
+                        if b[i].going.any() {
+                            b[i] = step(data, b[i], k == 0, driver, p, f)
+                            any = true
+                        }
+                    }
+                    if !any { break }
+                    k += 1
+                }
+                paths[c] = b
+            }
+            for i in 0..n {
+                let x = paths[c][i].x
+                let py = paths[c][i].y
+                let v = sample(data, x, py, c, f)
+                if q[6] == 1 {
+                    let sum = splat(0.0)
+                    let high = v
+                    let low = v
+                    let r = splat(p[8])
+                    for j in 0..9 {
+                        let t = v
+                        if j != 4 {
+                            let ox = if j % 3 == 0 { x - r } else if j % 3 == 1 { x } else { x + r }
+                            let oy = if j < 3 { py - r } else if j < 6 { py } else { py + r }
+                            t = sample(data, ox, oy, c, f)
+                        }
+                        sum = sum + t
+                        high = pick(t > high, t, high)
+                        low = pick(t < low, t, low)
+                    }
+                    let m = own(data, x0 + 8 * i, y, q[3 + c], f)
+                    if q[7] == 1 { m = one - m }
+                    v = v + (sum / splat(9.0) - v) * clamp(splat(p[6]) * m)
+                    v = v + (high - v) * clamp(splat(p[7]) * m)
+                    v = v + (low - v) * clamp(splat(0.0 - p[7]) * m)
+                }
+                let centre = own(data, x0 + 8 * i, y, c, f)
+                clamp(centre + (v - centre) * splat(p[9])).store_slice(mut out, c * long + x0 + 8 * i)
+            }
+        }
+        x0 += 64
+    }
+    0
+}

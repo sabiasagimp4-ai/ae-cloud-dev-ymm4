@@ -1,0 +1,223 @@
+namespace vector_warp
+
+// Label images: bitmaps of equal neighbours, the vote that smooths the borders
+// between labels, and the corners of the regions.
+
+@inline(always) fn same16(a: [u16], x: u64, b: [u16], y: u64) -> u64 {
+    (std.simd.u16x16.load_slice(a, x) == std.simd.u16x16.load_slice(b, y)).bitmask().to_u64()
+}
+
+/// Bit x: `a[x] == b[x]`. The bits past the end are set.
+@export("fx_equal_bits") pub fn equal_bits(a: [u16], b: [u16], mut out: [u64]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    let av = a[0..n]
+    let bv = b[0..n]
+    for w in 0..out.len() {
+        let at = 64 * w
+        let bits: u64 = 0
+        if at + 64 <= n {
+            bits = same16(av, at, bv, at) | (same16(av, at + 16, bv, at + 16) << 16)
+            bits = bits | (same16(av, at + 32, bv, at + 32) << 32) | (same16(av, at + 48, bv, at + 48) << 48)
+        } else {
+            for i in 0..64 {
+                if at + i >= n || av[at + i] == bv[at + i] { bits = bits | (1u64 << i) }
+            }
+        }
+        out[w] = bits
+    }
+    0
+}
+
+/// The votes for each of 16 pixels' `label`. `first` is the first pixel of the
+/// window of the first one.
+@inline(always) @overflow(wrap) fn count(
+    src: [u16], first: u64, stride: u64, weight: [u16], side: u64, label: simd<u16, 16>,
+) -> simd<u16, 16> {
+    let zero = std.simd.u16x16.splat(0)
+    let sum = zero
+    for dy in 0..side {
+        let row = src[first + dy * stride..first + dy * stride + side + 16]
+        let k = weight[dy * side..dy * side + side]
+        for dx in 0..side {
+            let hit = std.simd.u16x16.load_slice(row, dx) == label
+            sum = sum + std.simd.u16x16.select(hit, std.simd.u16x16.splat(k[dx]), zero)
+        }
+    }
+    sum
+}
+
+@inline(always) fn most16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+@inline(always) fn least16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+
+/// The pixels of one row (first one at `at`) with a bit in `active`: those where
+/// one of the labels at or next to them surely has the most votes get that label
+/// in `line`; the others stay in `active`. `src` is the label image with pads of
+/// `clear` (which has no vote), `weight` the window's whole-number weights,
+/// `side` squared of them with the sum `total`; `margin` is by how many votes a
+/// label must lead to surely lead in the real weights.
+@export("fx_majority_row") @overflow(wrap) pub fn majority_row(
+    src: [u16], at: u64, stride: u64, weight: [u16], side: u64, total: u32, margin: u32, clear: u32,
+    mut active: [u64], mut line: [u16],
+) -> i32 {
+    let r = side / 2
+    let none = std.simd.u16x16.splat(clear.to_u16())
+    let lead = std.simd.u16x16.splat(margin.to_u16())
+    let zero = std.simd.u16x16.splat(0)
+    for w in 0..active.len() {
+        if active[w] == 0 { continue }
+        for q in 0..4 {
+            let left = (active[w] >> (16 * q)) & 0xffff
+            if left == 0 { continue }
+            let c = at + 64 * w + 16 * q
+            let near: [u64; 8] = [c + 1, c - 1, c + stride, c - stride, c + stride + 1, c + stride - 1, c + 1 - stride, c - 1 - stride]
+            let first = c - r * stride - r
+            let own = std.simd.u16x16.load_slice(src, c)
+            left = left & ~(own == none).bitmask().to_u64()
+            // The leading label with its votes, the most votes of another one,
+            // and those of the labels not looked at yet.
+            let label = own
+            let best = count(src, first, stride, weight, side, own)
+            let second = zero
+            let rest = std.simd.u16x16.splat(total.to_u16()) - best
+            let k: u64 = 0
+            while true {
+                let need = most16(second, rest).sat_add(lead)
+                let won = left & (best >= need).bitmask().to_u64()
+                left = left & ~won
+                if won != 0 {
+                    let to = label.to_array()
+                    while won != 0 {
+                        let i = won.trailing_zeros()
+                        won = won & (won - 1)
+                        line[64 * w + 16 * q + i] = to[i]
+                    }
+                }
+                // The next label that some pixel left has not looked at.
+                let more = false
+                let next = own
+                let old = own == own
+                while left != 0 && k < 8 && !more {
+                    next = std.simd.u16x16.load_slice(src, near[k])
+                    old = next == own
+                    for j in 0..k { old = old | (next == std.simd.u16x16.load_slice(src, near[j])) }
+                    k += 1
+                    more = left & ~old.bitmask().to_u64() != 0
+                }
+                if !more { break }
+                let votes = std.simd.u16x16.select(old, zero, count(src, first, stride, weight, side, next))
+                rest = rest - votes
+                votes = std.simd.u16x16.select(next == none, zero, votes)
+                let ahead = votes > best
+                second = most16(second, least16(votes, best))
+                best = most16(best, votes)
+                label = std.simd.u16x16.select(ahead, next, label)
+            }
+            active[w] = (active[w] & ~(0xffffu64 << (16 * q))) | (left << (16 * q))
+        }
+    }
+    0
+}
+
+/// The vote for one pixel: eight label slots, each adding the weights of the
+/// pixels with its label in window order. Returns the label with the largest
+/// vote (the lowest one on a tie), or 0x10000 if there are more than eight.
+/// The window's rows are `n` pixels long, `stride` apart; its weights `side` apart.
+@export("fx_vote") pub fn vote(
+    src: [u16], at: u64, stride: u64, weight: [f32], wat: u64, side: u64, n: u64, rows: u64, clear: u32,
+) -> u32 {
+    let lab: [u32; 8] = [0xffffffff; 8]
+    let labels = std.simd.u32x8.from_array(lab)
+    let sum = std.simd.f32x8.splat(0.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let used: u64 = 0
+    for y in 0..rows {
+        let s = src[at + y * stride..at + y * stride + n]
+        let k = weight[wat + y * side..wat + y * side + n]
+        for x in 0..n {
+            let l = s[x].to_u32()
+            if l == clear { continue }
+            let hit = labels == std.simd.u32x8.splat(l)
+            if !hit.any() {
+                if used == 8 { return 0x10000 }
+                lab[used] = l
+                used += 1
+                labels = std.simd.u32x8.from_array(lab)
+                hit = labels == std.simd.u32x8.splat(l)
+            }
+            sum = sum + std.simd.f32x8.select(hit, std.simd.f32x8.splat(k[x]), zero)
+        }
+    }
+    let votes = sum.to_array()
+    let best: u64 = 0
+    for i in 1..used {
+        if votes[i] > votes[best] || (votes[i] == votes[best] && lab[i] < lab[best]) { best = i }
+    }
+    lab[best]
+}
+
+/// The boundary edges at one row of pixel corners, from the region ids of the
+/// pixel rows above (`up`) and below (`dn`); both have an extra NONE at either
+/// end. Per corner: bit d, a boundary edge leaves it in direction d (with the
+/// smaller id on its left; 0 = +x, 1 = +y, 2 = -x, 3 = -y); bit 4, three or
+/// more edges meet there.
+@export("fx_corner_row") @overflow(wrap) pub fn corner_row(up: [u32], dn: [u32], mut out: [u8]) -> i32 {
+    let n = out.len()
+    let u = up[0..n + 1]
+    let d = dn[0..n + 1]
+    let x: u64 = 0
+    while x < n {
+        if x + 8 <= n {
+            let tl = std.simd.u32x8.load_slice(u, x)
+            let tr = std.simd.u32x8.load_slice(u, x + 1)
+            let bl = std.simd.u32x8.load_slice(d, x)
+            let br = std.simd.u32x8.load_slice(d, x + 1)
+            // Most corners lie inside a region.
+            if ((tl == tr) & (bl == br) & (tl == bl)).all() {
+                for i in 0..8 { out[x + i] = 0 }
+                x += 8
+                continue
+            }
+            let e0 = (tr != br).bitmask()
+            let e1 = (bl != br).bitmask()
+            let e2 = (tl != bl).bitmask()
+            let e3 = (tl != tr).bitmask()
+            let o0 = (tr < br).bitmask()
+            let o1 = (br < bl).bitmask()
+            let o2 = (tl > bl).bitmask()
+            let o3 = (tr > tl).bitmask()
+            for i in 0..8 {
+                let s = i.to_u32()
+                let deg = ((e0 >> s) & 1) + ((e1 >> s) & 1) + ((e2 >> s) & 1) + ((e3 >> s) & 1)
+                let o = ((o0 >> s) & 1) | (((o1 >> s) & 1) << 1) | (((o2 >> s) & 1) << 2) | (((o3 >> s) & 1) << 3)
+                out[x + i] = (o | (if deg >= 3 { 16 } else { 0 })).to_u8()
+            }
+            x += 8
+        } else {
+            let tl = u[x]
+            let tr = u[x + 1]
+            let bl = d[x]
+            let br = d[x + 1]
+            let deg: u32 = 0
+            let o: u32 = 0
+            if tr != br {
+                deg += 1
+                if tr < br { o = o | 1 }
+            }
+            if bl != br {
+                deg += 1
+                if br < bl { o = o | 2 }
+            }
+            if tl != bl {
+                deg += 1
+                if tl > bl { o = o | 4 }
+            }
+            if tl != tr {
+                deg += 1
+                if tr > tl { o = o | 8 }
+            }
+            out[x] = (o | (if deg >= 3 { 16 } else { 0 })).to_u8()
+            x += 1
+        }
+    }
+    0
+}

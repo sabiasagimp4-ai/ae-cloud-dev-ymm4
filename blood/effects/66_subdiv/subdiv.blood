@@ -1,0 +1,141 @@
+namespace subdiv
+
+// One root of the quadtree at a time, straight from an opaque BGRA8 frame. The
+// colours are multiples of 2^-31 up to 1, so the colour sums of a cell are
+// exact and may run down the columns first; the detail moments are not, and
+// keep their reading order.
+
+fn unit() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256 { t[i] = (i.to_f32() / 255.0).to_f64() }
+    t
+}
+
+const UNIT: [f64; 256] = unit()
+
+@inline(always) fn s4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always) fn min4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(a < b, a, b) }
+
+@inline(always) fn max4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(a > b, a, b) }
+
+@inline(always) fn four(p: [u8], c: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([
+        UNIT[p[c].to_u64()], UNIT[p[c + 4].to_u64()], UNIT[p[c + 8].to_u64()], UNIT[p[c + 12].to_u64()]])
+}
+
+/// Luminance (0) or HSV saturation (1), both within 0..=1.
+@inline(always) fn detail(from: u64, b: simd<f64, 4>, g: simd<f64, 4>, r: simd<f64, 4>) -> simd<f64, 4> {
+    if from == 0 {
+        return min4(r * s4(0.2126) + g * s4(0.7152) + b * s4(0.0722), s4(1.0))
+    }
+    let hi = max4(max4(r, g), b)
+    let lo = min4(min4(r, g), b)
+    std.simd.f64x4.select(hi > s4(1.0e-6), min4((hi - lo) / hi, s4(1.0)), s4(0.0))
+}
+
+/// The finest level, one row of cells: `w` columns by `rows` rows of `src`,
+/// divided by the whole `cell * cell`. `sums` holds 3 * (w + 3) and `line`
+/// w + 3 values of scratch. Colours are BGRA quadruples, moments pairs.
+@export("fx_subdiv_cells") pub fn cells(
+    src: [u8], stride: u64, w: u64, rows: u64, cell: u64, from: u64,
+    mut sums: [f64], mut line: [f64], mut colour: [f64], mut moments: [f64]) -> i32 {
+    let pad = w + 3
+    let whole = w & ~3
+    let inv = 1.0 / (cell * cell).to_f64()
+    let nodes = moments.len() / 2
+    for x in 0..3 * pad { sums[x] = 0.0 }
+    for i in 0..2 * nodes { moments[i] = 0.0 }
+    for y in 0..rows {
+        let row = src[y * stride..y * stride + 4 * w]
+        let x: u64 = 0
+        while x < w {
+            let px: [u8; 16] = [0; 16]
+            if x < whole {
+                std.simd.u8x16.load(row, 4 * x).store(mut px, 0)
+            } else {
+                for k in 0..4 * (w - x) { px[k] = row[4 * x + k] }
+            }
+            let b = four(px, 0)
+            let g = four(px, 1)
+            let r = four(px, 2)
+            (std.simd.f64x4.load_slice(sums, x) + b).store_slice(mut sums, x)
+            (std.simd.f64x4.load_slice(sums, pad + x) + g).store_slice(mut sums, pad + x)
+            (std.simd.f64x4.load_slice(sums, 2 * pad + x) + r).store_slice(mut sums, 2 * pad + x)
+            if from != 2 { detail(from, b, g, r).store_slice(mut line, x) }
+            x += 4
+        }
+        if from != 2 {
+            for i in 0..nodes {
+                let part = line[std.num.min(i * cell, w)..std.num.min((i + 1) * cell, w)]
+                let q = moments[2 * i]
+                let q2 = moments[2 * i + 1]
+                for v in part {
+                    q += v
+                    q2 += v * v
+                }
+                moments[2 * i] = q
+                moments[2 * i + 1] = q2
+            }
+        }
+    }
+    for i in 0..nodes {
+        let a = std.num.min(i * cell, w)
+        let b = std.num.min((i + 1) * cell, w)
+        let count = ((b - a) * rows).to_f64()
+        for c in 0..3 {
+            let sum = 0.0
+            for v in sums[c * pad + a..c * pad + b] { sum += v }
+            colour[4 * i + c] = sum * inv
+        }
+        colour[4 * i + 3] = count * inv
+        if from == 2 {
+            moments[2 * i] = count
+            moments[2 * i + 1] = count
+        }
+        moments[2 * i] *= inv
+        moments[2 * i + 1] *= inv
+    }
+    0
+}
+
+/// The next level, `n` x `n` nodes from 2n x 2n.
+@export("fx_subdiv_halve") pub fn halve(
+    n: u64, colour: [f64], moments: [f64], mut colour_up: [f64], mut moments_up: [f64]) -> i32 {
+    let quarter = s4(0.25)
+    for j in 0..n {
+        for i in 0..n {
+            let k = 4 * j * n + 2 * i
+            let c = std.simd.f64x4.load_slice(colour, 4 * k)
+            let c = c + std.simd.f64x4.load_slice(colour, 4 * k + 4)
+            let c = c + std.simd.f64x4.load_slice(colour, 4 * (k + 2 * n))
+            let c = c + std.simd.f64x4.load_slice(colour, 4 * (k + 2 * n) + 4)
+            (quarter * c).store_slice(mut colour_up, 4 * (j * n + i))
+            for m in 0..2 {
+                let sum = moments[2 * k + m] + moments[2 * k + 2 + m] + moments[2 * (k + 2 * n) + m]
+                    + moments[2 * (k + 2 * n) + 2 + m]
+                moments_up[2 * (j * n + i) + m] = 0.25 * sum
+            }
+        }
+    }
+    0
+}
+
+/// `h` rows of a leaf whose pixels do not depend on the original: `rings[k]`
+/// is the pixel k away from the edge, the last one also of all further in.
+@export("fx_subdiv_leaf") pub fn leaf(
+    rings: [u32], size: u64, w: u64, h: u64, mut dst: [u8], stride: u64) -> i32 {
+    let last = rings.len() - 1
+    for y in 0..h {
+        let row = y * stride
+        let inner = std.num.min(std.num.min(y, size - 1 - y), last)
+        for x in 0..w {
+            let v = rings[std.num.min(std.num.min(x, size - 1 - x), inner)]
+            dst[row + 4 * x] = v.to_u8()
+            dst[row + 4 * x + 1] = (v >> 8).to_u8()
+            dst[row + 4 * x + 2] = (v >> 16).to_u8()
+            dst[row + 4 * x + 3] = (v >> 24).to_u8()
+        }
+    }
+    0
+}

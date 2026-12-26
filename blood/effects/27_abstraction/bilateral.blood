@@ -1,0 +1,242 @@
+namespace abstraction
+
+// One bilateral pass (9x9 window) over a strip of columns.
+//
+// The weight of a pair of pixels is the same seen from both ends: the range
+// weight depends on the squared difference, the spatial one on the squared
+// distance. So only the 40 offsets after the centre are weighed, 8 pixels at
+// a time. Going down the rows, the nine offsets that lead `dy` rows down are
+// taps of the row itself and, turned around, of the row below: both add them
+// right away. Every row still gets its window's taps from top to bottom and
+// from left to right, and all working rows stay in the first-level cache.
+
+/// Columns per strip.
+const STRIP: u64 = 128
+/// Padding on both sides of the strip's rows.
+const PAD: u64 = 16
+const STRIDE: u64 = STRIP + 2 * PAD
+/// Source rows kept: the pairs reach 4 rows down, and so do the windows there.
+const RING: u64 = 13
+/// Pixels weighed with the same code.
+const BLOCK: u64 = 16
+/// Blocks of a row, from 8 columns left of the strip on.
+const BLOCKS: u64 = 9
+
+/// 1 / (2 sigma^2) of the range weight.
+const RANGE_SCALE: f64 = 1.0 / (2.0 * 0.15 * 0.15)
+/// Table coordinate per squared difference.
+const RANGE_X: f32 = (RANGE_SCALE * 64.0).to_f32()
+
+@inline(always) fn v8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn ld(s: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s, at) }
+@inline(always) fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Values and steps to the next one of the range weight at `x`.
+@inline(always) @overflow(wrap) fn entry(x: simd<f32, 8>, values: [f32], steps: [f32]) -> simd<f32, 8> {
+    let one = v8(1.0)
+    let magic = v8(8388608.0)
+    // NaN fails the comparison and becomes 1024, as in `f32::min`.
+    let t = std.simd.f32x8.select(x < v8(1024.0), x, v8(1024.0))
+    // The integer part by rounding beside 2^23 and correcting it.
+    let r = (t + magic) - magic
+    let down = std.simd.f32x8.select(r > t, r - one, r)
+    let k = std.simd.f32x8.select(down < v8(1023.0), down, v8(1023.0))
+    let at = (k + magic).to_array()
+    let i0 = (at[0].to_bits() & 1023).to_u64()
+    let i1 = (at[1].to_bits() & 1023).to_u64()
+    let i2 = (at[2].to_bits() & 1023).to_u64()
+    let i3 = (at[3].to_bits() & 1023).to_u64()
+    let i4 = (at[4].to_bits() & 1023).to_u64()
+    let i5 = (at[5].to_bits() & 1023).to_u64()
+    let i6 = (at[6].to_bits() & 1023).to_u64()
+    let i7 = (at[7].to_bits() & 1023).to_u64()
+    let v = std.simd.f32x8.from_array([
+        values[i0], values[i1], values[i2], values[i3], values[i4], values[i5], values[i6], values[i7]])
+    let s = std.simd.f32x8.from_array([
+        steps[i0], steps[i1], steps[i2], steps[i3], steps[i4], steps[i5], steps[i6], steps[i7]])
+    v + s * (t - k)
+}
+
+/// Weighs a block of pixels at `x` in the row `a` with their partners in `b`,
+/// for the offsets `first..9` (4: straight down). `near`: every pair is in the
+/// first segment of the table.
+@inline(always) @overflow(wrap) fn weigh(
+    a: [f32], b: [f32], x: u64, first: u64, spatial: [f32], lut: [f32], near: bool, mut to: [f32],
+) {
+    let scale = v8(RANGE_X)
+    let values = lut[0..1024]
+    let steps = lut[1024..2048]
+    let a0 = ld(a, x)
+    let a1 = ld(a, x + 8)
+    let v0 = v8(values[0])
+    let s0 = v8(steps[0])
+    for c in first..9 {
+        let w = v8(spatial[c])
+        let d0 = ld(b, x + c - 4) - a0
+        let d1 = ld(b, x + c + 4) - a1
+        let x0 = d0 * d0 * scale
+        let x1 = d1 * d1 * scale
+        let at = c * STRIDE + x
+        if near {
+            (w * (v0 + s0 * x0)).store_slice(mut to, at)
+            (w * (v0 + s0 * x1)).store_slice(mut to, at + 8)
+        } else {
+            (w * entry(x0, values, steps)).store_slice(mut to, at)
+            (w * entry(x1, values, steps)).store_slice(mut to, at + 8)
+        }
+    }
+}
+
+/// Adds nine taps to the sums of a row: `v0 + dv i` and `k0 + dk i` are where
+/// the samples and the weights of tap `i` start; tap `ones` has weight 1.
+@inline(always) @overflow(wrap) fn add(
+    ring: [f32], kept: [f32], v0: u64, first: u64, end: u64, back: bool, groups: u64, ones: u64, mut sums: [f32],
+) {
+    for g in 0..groups {
+        let x = 32 * g
+        let a0 = ld(sums, x)
+        let a1 = ld(sums, x + 8)
+        let a2 = ld(sums, x + 16)
+        let a3 = ld(sums, x + 24)
+        let t0 = ld(sums, STRIP + x)
+        let t1 = ld(sums, STRIP + x + 8)
+        let t2 = ld(sums, STRIP + x + 16)
+        let t3 = ld(sums, STRIP + x + 24)
+        for i in first..end {
+            let v = ring[v0 + i + x..v0 + i + x + 32]
+            // Seen from below, the pair is stored at its upper pixel.
+            let at: u64 = if back { (8 - i) * STRIDE + PAD + i + x - 4 } else { (if i == ones { 9 } else { i }) * STRIDE + PAD + x }
+            let k = kept[at..at + 32]
+            let w0 = ld(k, 0)
+            let w1 = ld(k, 8)
+            let w2 = ld(k, 16)
+            let w3 = ld(k, 24)
+            a0 = a0 + w0 * ld(v, 0)
+            a1 = a1 + w1 * ld(v, 8)
+            a2 = a2 + w2 * ld(v, 16)
+            a3 = a3 + w3 * ld(v, 24)
+            t0 = t0 + w0
+            t1 = t1 + w1
+            t2 = t2 + w2
+            t3 = t3 + w3
+        }
+        a0.store_slice(mut sums, x)
+        a1.store_slice(mut sums, x + 8)
+        a2.store_slice(mut sums, x + 16)
+        a3.store_slice(mut sums, x + 24)
+        t0.store_slice(mut sums, STRIP + x)
+        t1.store_slice(mut sums, STRIP + x + 8)
+        t2.store_slice(mut sums, STRIP + x + 16)
+        t3.store_slice(mut sums, STRIP + x + 24)
+    }
+}
+
+/// Lowest and highest value within 4 columns of every block; no limits if a
+/// value of the row is not finite.
+@inline(always) @overflow(wrap) fn spread(row: [f32], mut to: [f32]) {
+    let zero = v8(0.0)
+    let fine = v8(0.0)
+    let x: u64 = 0
+    while x < STRIDE {
+        // 0, or NaN for infinities and NaN.
+        fine = fine + (ld(row, x) - ld(row, x))
+        x += 8
+    }
+    let finite = (fine == zero).all()
+    for i in 0..BLOCKS {
+        let v = row[4 + i * BLOCK..4 + i * BLOCK + 24]
+        let a = ld(v, 0)
+        let b = ld(v, 8)
+        let c = ld(v, 16)
+        let lo = std.simd.f32x8.select(a < b, a, b)
+        let hi = std.simd.f32x8.select(a > b, a, b)
+        let l = std.simd.f32x8.select(lo < c, lo, c).to_array()
+        let h = std.simd.f32x8.select(hi > c, hi, c).to_array()
+        to[2 * i] = least(least(least(l[0], l[1]), least(l[2], l[3])), least(least(l[4], l[5]), least(l[6], l[7])))
+        to[2 * i + 1] = most(most(most(h[0], h[1]), most(h[2], h[3])), most(most(h[4], h[5]), most(h[6], h[7])))
+        if !finite {
+            to[2 * i] = -1.0 / 0.0
+            to[2 * i + 1] = 1.0 / 0.0
+        }
+    }
+}
+
+@inline(always) fn clamped(i: u64, back: u64, n: u64) -> u64 {
+    std.num.min(if i > back { i - back } else { 0 }, n - 1)
+}
+
+/// Rows `y0..` (`out.len() / w` of them), columns `x0..x0 + cols` of one pass
+/// over the `w x h` plane `src`. `lut`: 1024 values, then the 1024 steps to the
+/// next one. `ws`: the 81 spatial weights. Scratch: `ring` 13 * 160 numbers,
+/// `kept` 10 * 160, `sums` 5 * 256, `ends` 13 * 18.
+@export("fx_bilateral") @overflow(wrap) pub fn bilateral(
+    src: [f32], mut out: [f32], w: u64, h: u64, y0: u64, x0: u64, cols: u64,
+    ws: [f32], lut: [f32], mut ring: [f32], mut kept: [f32], mut sums: [f32], mut ends: [f32],
+) -> i32 {
+    let rows = out.len() / w
+    let groups = (cols + 31) / 32
+    let blocks = 2 * groups + 1
+    let fill = 0u64
+    // The centre's weights.
+    for x in 0..STRIDE { kept[9 * STRIDE + x] = 1.0 }
+    // Row t of the strip is source row y0 + t - 4 (clamped).
+    for t in 0..rows + 4 {
+        while fill < t + 5 {
+            let sy = clamped(y0 + fill, 4, h)
+            let line = src[sy * w..sy * w + w]
+            let at = (fill % RING) * STRIDE
+            for x in 0..STRIDE {
+                ring[at + x] = line[clamped(x0 + x, PAD, w)]
+            }
+            let own = (fill % RING) * 2 * BLOCKS
+            spread(ring[at..at + STRIDE], mut ends[own..own + 2 * BLOCKS])
+            fill += 1
+        }
+        let own = t % RING
+        // The rows before the first one only serve the windows below them.
+        let from: u64 = if t < 4 { 4 - t } else { 0 }
+        for dy in from..5 {
+            let below = (t + dy) % RING
+            let here = ring[own * STRIDE..own * STRIDE + STRIDE]
+            let there = ring[below * STRIDE..below * STRIDE + STRIDE]
+            let first: u64 = if dy == 0 { 5 } else { 0 }
+            let spatial = ws[(dy + 4) * 9..(dy + 4) * 9 + 9]
+            for i in 0..blocks {
+                let lo = least(ends[2 * (own * BLOCKS + i)], ends[2 * (below * BLOCKS + i)])
+                let hi = most(ends[2 * (own * BLOCKS + i) + 1], ends[2 * (below * BLOCKS + i) + 1])
+                // Every operation rounds monotonically: a bound for all pairs.
+                let near = (hi - lo) * (hi - lo) * RANGE_X < 1.0
+                if near {
+                    weigh(here, there, 8 + i * BLOCK, first, spatial, lut, true, mut kept)
+                } else {
+                    weigh(here, there, 8 + i * BLOCK, first, spatial, lut, false, mut kept)
+                }
+            }
+            let next = (t + dy) % 5 * 2 * STRIP
+            if dy == 4 {
+                for x in 0..2 * STRIP { sums[next + x] = 0.0 }
+            }
+            let mine = t % 5 * 2 * STRIP
+            let v = own * STRIDE + PAD - 4
+            if dy == 0 {
+                if t >= 4 {
+                    add(ring, kept, v, 0, 4, true, groups, 9, mut sums[mine..mine + 2 * STRIP])
+                    add(ring, kept, v, 4, 9, false, groups, 4, mut sums[mine..mine + 2 * STRIP])
+                }
+            } else {
+                if t >= 4 {
+                    add(ring, kept, below * STRIDE + PAD - 4, 0, 9, false, groups, 9, mut sums[mine..mine + 2 * STRIP])
+                }
+                add(ring, kept, v, 0, 9, true, groups, 9, mut sums[next..next + 2 * STRIP])
+            }
+        }
+        if t >= 4 {
+            let mine = t % 5 * 2 * STRIP
+            let to = (t - 4) * w + x0
+            // The sum of the weights is at least the pixel's own 1.
+            for x in 0..cols { out[to + x] = sums[mine + x] / sums[mine + STRIP + x] }
+        }
+    }
+    0
+}

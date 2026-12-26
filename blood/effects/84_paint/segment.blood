@@ -1,0 +1,166 @@
+namespace paint
+
+// Flat regions: colours to keys, keys to runs, and the merging of the many
+// small regions into their most similar neighbours.
+
+/// Five bits a channel; 0 if a colour has steps beyond.
+@export("fx_quantise") @overflow(wrap) pub fn quantise(px: [f32], step: f32, mut out: [u32]) -> i32 {
+    let (s, m) = (f8(step), f8(12582912.0))
+    let fits: u32 = 255
+    for g in 0..out.len() / 8 {
+        let c = colours(px, 24 * g)
+        let key = w8(0)
+        for i in 0..3 {
+            // To the nearest, ties to even.
+            let q = (c[i] / s + m) - m
+            let ok = (q >= f8(0.0)) & (q <= f8(31.0))
+            fits = fits & ok.bitmask()
+            key = (key << w8(5)) | std.simd.f32x8.to_u32(std.simd.f32x8.select(ok, q, f8(0.0)))
+        }
+        key.store_slice(mut out, 8 * g)
+    }
+    if fits == 255 { 1 } else { 0 }
+}
+
+/// Cuts a row that starts at pixel `at` into runs of equal keys, three
+/// numbers each (start, end, 0). Returns how many.
+@export("fx_cut") @overflow(wrap) pub fn cut(keys: [u32], at: u32, mut runs: [u32]) -> i32 {
+    let w = keys.len()
+    let n: u64 = 0
+    let start = at
+    let x: u64 = 1
+    while x < w {
+        let ends: u64 = 0
+        let step: u64 = 1
+        if x + 32 <= w {
+            step = 32
+            for g in 0..4 {
+                let here = std.simd.u32x8.load_slice(keys, x + 8 * g)
+                let same = (here == std.simd.u32x8.load_slice(keys, x + 8 * g - 1)).bitmask()
+                ends = ends | ((same ^ 255).to_u64() << (8 * g))
+            }
+        } else if keys[x] != keys[x - 1] {
+            ends = 1
+        }
+        while ends != 0 {
+            let end = at + (x + ends.trailing_zeros()).to_u32()
+            ends = ends & (ends - 1)
+            runs[3 * n] = start
+            runs[3 * n + 1] = end
+            runs[3 * n + 2] = 0
+            n += 1
+            start = end
+        }
+        x = x + step
+    }
+    runs[3 * n] = start
+    runs[3 * n + 1] = at + w.to_u32()
+    runs[3 * n + 2] = 0
+    (n + 1).to_i32()
+}
+
+/// The end of a chain, or of a list.
+const END: u32 = 0xffffffff
+// Eight numbers a region: mean (r g b as bits), size, link, next, key, list.
+const RE: u64 = 8
+const SIZE: u64 = 3
+const LINK: u64 = 4
+const NEXT: u64 = 5
+const KEY: u64 = 6
+const LIST: u64 = 7
+
+/// The region that `i` is part of now: one with a size.
+@inline(always) fn root(mut regions: [u32], i: u32) -> u32 {
+    let i = i
+    while true {
+        let at = RE * i.to_u64()
+        if regions[at + SIZE] != 0 { break }
+        let up = regions[at + LINK]
+        let above = RE * up.to_u64()
+        if regions[above + SIZE] == 0 { regions[at + LINK] = regions[above + LINK] }
+        i = up
+    }
+    i
+}
+
+/// A round of merging: the regions `small` that are still below `least`
+/// pixels, each into the neighbour with the closest colour (ties: the first
+/// by key and place). `seen` has who has seen a region last, `near` room for
+/// all regions. `state`: the next of `small`, how much of `lists` is in use,
+/// whether any have merged. Returns 1 if `lists` has to grow first.
+@export("fx_merge") @overflow(wrap) pub fn merge(mut regions: [u32], mut lists: [u32], small: [u32], least: f64, mut seen: [u32], mut near: [u32], mut state: [u64]) -> i32 {
+    let used = state[1]
+    for k in state[0]..small.len() {
+        let r = small[k]
+        let own = RE * r.to_u64()
+        let size = regions[own + SIZE]
+        if size == 0 || size.to_f64() >= least { continue }
+        let mean = [0.0f64; 3]
+        for c in 0..3 { mean[c] = std.f32.from_bits(regions[own + c]).to_f64() }
+        seen[r.to_u64()] = r
+        let n: u64 = 0
+        let (best, key, t) = (0.0f64, END, END)
+        let part = r
+        while part != END {
+            let at = regions[RE * part.to_u64() + LIST].to_u64()
+            while lists[at] != END {
+                let o = root(mut regions, lists[at])
+                at += 1
+                if seen[o.to_u64()] == r { continue }
+                seen[o.to_u64()] = r
+                near[n] = o
+                n += 1
+                let to = RE * o.to_u64()
+                let d: f64 = 0.0
+                for c in 0..3 {
+                    let e = mean[c] - std.f32.from_bits(regions[to + c]).to_f64()
+                    d = d + e * e
+                }
+                let k = regions[to + KEY]
+                if t == END || d < best || (d == best && (k < key || (k == key && o < t))) {
+                    best = d
+                    key = k
+                    t = o
+                }
+            }
+            part = regions[RE * part.to_u64() + NEXT]
+        }
+        if t == END { continue }
+        if regions[own + NEXT] != END {
+            // One short list instead of the whole chain.
+            if used + n > lists.len() {
+                for i in 0..n { seen[near[i].to_u64()] = END }
+                state[0] = k
+                state[1] = used
+                return 1
+            }
+            regions[own + LIST] = used.to_u32()
+            regions[own + NEXT] = END
+            regions[own + LINK] = r
+            for i in 0..n {
+                if near[i] != t {
+                    lists[used] = near[i]
+                    used += 1
+                }
+            }
+            lists[used] = END
+            used += 1
+        }
+        let to = RE * t.to_u64()
+        let (a, b) = (regions[to + SIZE].to_f64(), size.to_f64())
+        for c in 0..3 {
+            let v = std.f32.from_bits(regions[to + c]).to_f64()
+            regions[to + c] = ((v * a + mean[c] * b) / (a + b)).to_f32().to_bits()
+        }
+        // The chain of r goes to the end of that of t.
+        regions[to + SIZE] = regions[to + SIZE] + size
+        let end = regions[to + LINK]
+        regions[to + LINK] = regions[own + LINK]
+        regions[RE * end.to_u64() + NEXT] = r
+        regions[own + SIZE] = 0
+        regions[own + LINK] = t
+        state[2] = 1
+    }
+    state[1] = used
+    0
+}

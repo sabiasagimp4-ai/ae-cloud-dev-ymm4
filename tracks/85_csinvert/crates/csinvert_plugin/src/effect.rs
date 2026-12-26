@@ -41,7 +41,8 @@
 //!   use a division-free f32 reciprocal-cube-root iteration
 //!   (~4e-7 relative error). The fast path deviates from the
 //!   f64 reference by ~1e-5 at most (the test suite sweeps
-//!   random pixels and requires 1e-4 per channel).
+//!   random pixels and requires 1e-4 per channel). With AVX2 it
+//!   runs on eight pixels at once (`effect_avx2.rs`, the same bits).
 //!
 //! Identity shortcut: with no channel inverted, or Mix = 0,
 //! the conversion round trip is mathematically the identity,
@@ -63,11 +64,16 @@
 //! pixel is computed independently of the row chunking.
 
 pub use ae_plugin_kit::geometry::Region;
+use ae_plugin_kit::host_pixels::{from_bgra8, to_bgra8};
 pub use ae_plugin_kit::image::Image;
 use ae_plugin_kit::image::{finite_or_zero, sanitize};
 use ae_plugin_kit::parallel::{
-    for_each_row_chunk, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
+    new_rows, par_rows, workers_for, DEFAULT_MAX_WORKERS, DEFAULT_MIN_ELEMENTS,
 };
+
+#[cfg(target_arch = "x86_64")]
+#[path = "effect_avx2.rs"]
+mod avx2;
 
 /// The six colour spaces, in the popup's order. Discriminants
 /// are the 1-based AE popup values.
@@ -530,10 +536,10 @@ const GAMMA_LUT_HI_STEPS: usize = 1024;
 /// HDR highlights stay on the fast path too.
 const GAMMA_LUT_MAX: f32 = 4.0;
 
-/// One transfer function's two tables.
+/// One transfer function's two tables: the nodes over [0, 1], then
+/// those over [1, GAMMA_LUT_MAX].
 struct GammaLut {
-    lo: [f32; GAMMA_LUT_LO_STEPS + 1],
-    hi: [f32; GAMMA_LUT_HI_STEPS + 1],
+    values: [f32; GAMMA_LUT_LO_STEPS + 1 + GAMMA_LUT_HI_STEPS + 1],
 }
 
 /// Both transfer functions' tables, built once from the exact
@@ -546,10 +552,16 @@ struct GammaTables {
 fn gamma_tables() -> &'static GammaTables {
     static TABLES: std::sync::OnceLock<GammaTables> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
+        let lo = |i: usize| i as f64 / GAMMA_LUT_LO_STEPS as f64;
+        let hi =
+            |i: usize| 1.0 + i as f64 * (GAMMA_LUT_MAX as f64 - 1.0) / GAMMA_LUT_HI_STEPS as f64;
         let build = |f: fn(f64) -> f64| GammaLut {
-            lo: core::array::from_fn(|i| f(i as f64 / GAMMA_LUT_LO_STEPS as f64) as f32),
-            hi: core::array::from_fn(|i| {
-                f(1.0 + i as f64 * (GAMMA_LUT_MAX as f64 - 1.0) / GAMMA_LUT_HI_STEPS as f64) as f32
+            values: core::array::from_fn(|i| {
+                f(if i <= GAMMA_LUT_LO_STEPS {
+                    lo(i)
+                } else {
+                    hi(i - GAMMA_LUT_LO_STEPS - 1)
+                }) as f32
             }),
         };
         GammaTables {
@@ -563,16 +575,17 @@ fn gamma_tables() -> &'static GammaTables {
 /// [0, GAMMA_LUT_MAX].
 #[inline(always)]
 fn lut_lookup(lut: &GammaLut, x: f32) -> f32 {
+    let (lo, hi) = lut.values.split_at(GAMMA_LUT_LO_STEPS + 1);
     if x <= 1.0 {
         let pos = x * GAMMA_LUT_LO_STEPS as f32;
         let idx = (pos as usize).min(GAMMA_LUT_LO_STEPS - 1);
         let frac = pos - idx as f32;
-        lut.lo[idx] + (lut.lo[idx + 1] - lut.lo[idx]) * frac
+        lo[idx] + (lo[idx + 1] - lo[idx]) * frac
     } else {
         let pos = (x - 1.0) * (GAMMA_LUT_HI_STEPS as f32 / (GAMMA_LUT_MAX - 1.0));
         let idx = (pos as usize).min(GAMMA_LUT_HI_STEPS - 1);
         let frac = pos - idx as f32;
-        lut.hi[idx] + (lut.hi[idx + 1] - lut.hi[idx]) * frac
+        hi[idx] + (hi[idx + 1] - hi[idx]) * frac
     }
 }
 
@@ -877,9 +890,9 @@ fn apply_fast_any(settings: &Settings, tables: &GammaTables, rgb: [f32; 3]) -> [
 }
 
 // ---------------------------------------------------------------------------
-// 3D LUT path (CIELAB / Oklab, in-gamut pixels)
+// 3D LUT path (CIELAB / Oklab, in-gamut pixels; evaluation only)
 //
-// The renderer's third implementation of the same formulas,
+// A third implementation of the same formulas,
 // for the two spaces whose exact conversions dominate the
 // frame cost: two 3D lookup tables per space with tetrahedral
 // interpolation —
@@ -913,11 +926,10 @@ fn apply_fast_any(settings: &Settings, tables: &GammaTables, rgb: [f32; 3]) -> [
 //   interpolation error at 48^3 before this split; the linear
 //   map (cubes + a matrix) is smooth.
 //
-// Whether the LUT path is used at all is decided per process
-// by [`lut_is_faster`]: the exact path is bottlenecked by
-// serial arithmetic, the LUT path by scattered loads from
-// ~13 MB of tables, and which wins is a property of the
-// machine, not of the code.
+// The renderer does not use this path: the exact path computes eight
+// pixels at once and beats the scattered loads from ~13 MB of tables,
+// and one path gives the same pixels on every machine. The preview's
+// error sweep still measures it.
 //
 // - HSV / HSL (`LutKind::HueVec`, evaluated, not shipped): a
 //   plain (H, S, V) table cannot work — H wraps 1 -> 0 on the
@@ -1306,26 +1318,19 @@ fn in_gamut(rgb: [f32; 3]) -> bool {
 }
 
 /// What the renderer computes for one pixel (settings already
-/// sanitized): the LUT path for in-gamut pixels of the heavy
-/// spaces when the LUTs win on this machine (see
-/// [`lut_is_faster`]), the exact fast path otherwise. Exposed
-/// for the preview's error sweep and the tests; the render
-/// loops use the const-generic internals directly.
+/// sanitized): the exact fast path. Exposed for the preview's error
+/// sweep and the tests.
 #[allow(dead_code)]
 pub fn render_pixel(settings: &Settings, rgb: [f32; 3]) -> [f32; 3] {
     if settings.is_identity() {
         return rgb;
-    }
-    if settings.space.lut_kind().is_some() && lut_is_faster(settings.space) && in_gamut(rgb) {
-        return apply_lut(space_luts(settings.space), gamma_tables(), settings, rgb);
     }
     apply_fast_any(settings, gamma_tables(), rgb)
 }
 
 /// One pixel through the LUT path unconditionally (when the
 /// space has LUTs and the pixel is in gamut; the exact path
-/// otherwise). The preview's `--lut-error` report measures
-/// this, independent of the machine-dependent dispatch.
+/// otherwise), for the preview's `--lut-error` report.
 #[allow(dead_code)]
 pub fn render_pixel_lut(settings: &Settings, rgb: [f32; 3]) -> [f32; 3] {
     if settings.is_identity() {
@@ -1335,74 +1340,6 @@ pub fn render_pixel_lut(settings: &Settings, rgb: [f32; 3]) -> [f32; 3] {
         return apply_lut(space_luts(settings.space), gamma_tables(), settings, rgb);
     }
     apply_fast_any(settings, gamma_tables(), rgb)
-}
-
-/// Whether the LUT path beats the exact path for `space` ON
-/// THIS MACHINE, measured once per process (min of 5 runs over
-/// 65 536 deterministic pixels per path; the LUT must win by
-/// more than 20 %).
-///
-/// Why adaptive: the two paths' costs are dominated by
-/// different resources — the exact path by serial
-/// transcendental chains (cbrt Newton iterations, gamma
-/// interpolation), the LUT path by scattered loads from
-/// ~13 MB of tables. Which wins depends on the machine's
-/// cache size and memory latency, and the development VM
-/// (2 shared vCPUs, small caches, heavy co-tenancy) measures
-/// the LUT path ~1.6x SLOWER than exact, while a desktop CPU
-/// with tens of MB of L3 to itself should invert that.
-/// Rather than guess per target, the renderer measures: the
-/// decision is cached, and both hosts of a parity comparison
-/// run the same code on the same machine, so they decide the
-/// same way (the 20 % margin keeps the decision off the
-/// noise floor unless the paths are truly tied, where either
-/// choice costs the same).
-fn lut_is_faster(space: Space) -> bool {
-    static LAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static OKLAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let cell = match space {
-        Space::Lab => &LAB,
-        _ => &OKLAB,
-    };
-    *cell.get_or_init(|| {
-        let settings = Settings {
-            space,
-            invert: [true, true, true],
-            amount: [1.0; 3],
-            mix: 1.0,
-        };
-        let tables = gamma_tables();
-        let luts = space_luts(space);
-        // Deterministic in-gamut pixels (same LCG family as
-        // the timing sweep).
-        let mut state: u32 = 0x85_1abe;
-        let mut next = move || {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            (state >> 8) as f32 / (1 << 24) as f32
-        };
-        let px: Vec<[f32; 3]> = (0..65_536).map(|_| [next(), next(), next()]).collect();
-        let bench = |lut: bool| {
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                let mut acc = 0.0f32;
-                for &p in &px {
-                    let r = if lut {
-                        apply_lut(luts, tables, &settings, p)
-                    } else {
-                        apply_fast_any(&settings, tables, p)
-                    };
-                    acc += r[0];
-                }
-                best = best.min(t.elapsed().as_secs_f64());
-                std::hint::black_box(acc);
-            }
-            best
-        };
-        let lut_t = bench(true);
-        let exact_t = bench(false);
-        lut_t < 0.8 * exact_t
-    })
 }
 
 /// Error of the LUT path against the f64 reference over
@@ -1515,104 +1452,131 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
     if w == 0 || h == 0 {
         return input.clone();
     }
-    let mut out = vec![[0.0f32; 4]; w * h];
-    if s.is_identity() {
-        // Mathematically the identity (no inversion, or Mix 0):
-        // copy the finite-sanitized input verbatim, so the
-        // output is exactly the input for every finite pixel.
-        for_each_row_chunk(&mut out, w, workers, |y0, chunk| {
-            for (dy, row) in chunk.chunks_mut(w).enumerate() {
-                let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-                for (cell, p) in row.iter_mut().zip(src) {
-                    *cell = [
-                        finite_or_zero(p[0]),
-                        finite_or_zero(p[1]),
-                        finite_or_zero(p[2]),
-                        finite_or_zero(p[3]),
-                    ];
-                }
-            }
-        });
-        return Image::new(w, h, out);
-    }
+    let identity = s.is_identity();
     let tables = gamma_tables();
-    match s.space {
-        Space::Rgb => render_rows::<1>(&s, tables, input, &mut out, workers),
-        Space::Hsv => render_rows::<2>(&s, tables, input, &mut out, workers),
-        Space::Hsl => render_rows::<3>(&s, tables, input, &mut out, workers),
-        Space::Yiq => render_rows::<4>(&s, tables, input, &mut out, workers),
-        // Lab/Oklab take the LUT rows only when the LUT path
-        // measured faster on this machine (see lut_is_faster);
-        // otherwise they take the same exact rows as the other
-        // spaces.
-        Space::Lab if lut_is_faster(s.space) => {
-            render_rows_mixed::<5>(&s, tables, space_luts(s.space), input, &mut out, workers)
-        }
-        Space::Lab => render_rows::<5>(&s, tables, input, &mut out, workers),
-        Space::Oklab if lut_is_faster(s.space) => {
-            render_rows_mixed::<6>(&s, tables, space_luts(s.space), input, &mut out, workers)
-        }
-        Space::Oklab => render_rows::<6>(&s, tables, input, &mut out, workers),
-    }
+    // SAFETY: both branches write every pixel of every row.
+    let out = unsafe {
+        new_rows(w * h, w, BLOCK, workers, |y0, rows| {
+            let src = &input.pixels[y0 * w..][..rows.len()];
+            if identity {
+                // Mathematically the identity (no inversion, or Mix 0):
+                // copy the finite-sanitized input verbatim, so the
+                // output is exactly the input for every finite pixel.
+                for (o, p) in rows.iter_mut().zip(src) {
+                    *o = p.map(finite_or_zero);
+                }
+                return;
+            }
+            match s.space {
+                Space::Rgb => row_f32::<1>(&s, tables, src, rows),
+                Space::Hsv => row_f32::<2>(&s, tables, src, rows),
+                Space::Hsl => row_f32::<3>(&s, tables, src, rows),
+                Space::Yiq => row_f32::<4>(&s, tables, src, rows),
+                Space::Lab => row_f32::<5>(&s, tables, src, rows),
+                Space::Oklab => row_f32::<6>(&s, tables, src, rows),
+            }
+        })
+    };
     Image::new(w, h, out)
 }
 
-/// The row-parallel render loop for one colour space (const
-/// generic, matching [`apply_fast`]).
-fn render_rows<const SPACE: u8>(
-    s: &Settings,
-    tables: &GammaTables,
-    input: &Image,
-    out: &mut Vec<[f32; 4]>,
-    workers: usize,
+/// Rows a thread takes at a time.
+const BLOCK: usize = 16;
+
+/// A premultiplied BGRA8 frame straight to the result: the bytes of decoding
+/// it, [`render`] and encoding that, without the two f32 images. Strides are
+/// in bytes; the last row may end after its pixels.
+#[allow(dead_code)] // the After Effects plug-in has f32 images only
+pub fn render_bgra8(
+    settings: Settings,
+    (input, in_stride): (&[u8], usize),
+    (out, out_stride): (&mut [u8], usize),
+    w: usize,
 ) {
-    let w = input.width;
-    for_each_row_chunk(out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                let rgb = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                ];
-                let o = apply_fast::<SPACE>(s, tables, rgb);
-                *cell = [o[0], o[1], o[2], finite_or_zero(p[3])];
+    let s = settings.sanitized();
+    let identity = s.is_identity();
+    let tables = gamma_tables();
+    let h = out.len().div_ceil(out_stride);
+    // An eighth of the usual minimum: threads of the pool start fast.
+    let workers = workers_for(w * h * 8, DEFAULT_MIN_ELEMENTS, DEFAULT_MAX_WORKERS);
+    par_rows(out, out_stride, BLOCK, workers, |y0, rows| {
+        for (y, row) in (y0..).zip(rows.chunks_mut(out_stride)) {
+            let src = &input[y * in_stride..][..w * 4];
+            let dst = &mut row[..w * 4];
+            if identity {
+                same_bgra8(src, dst);
+                continue;
+            }
+            match s.space {
+                Space::Rgb => row_bgra8::<1>(&s, tables, src, dst),
+                Space::Hsv => row_bgra8::<2>(&s, tables, src, dst),
+                Space::Hsl => row_bgra8::<3>(&s, tables, src, dst),
+                Space::Yiq => row_bgra8::<4>(&s, tables, src, dst),
+                Space::Lab => row_bgra8::<5>(&s, tables, src, dst),
+                Space::Oklab => row_bgra8::<6>(&s, tables, src, dst),
             }
         }
     });
 }
 
-/// The render loop of the LUT spaces: in-gamut pixels take
-/// [`apply_lut`], everything else (HDR, negative) falls back
-/// to the exact [`apply_fast`] of the same space.
-fn render_rows_mixed<const SPACE: u8>(
+/// Decoding and encoding BGRA8 keeps every pixel, except that transparent
+/// ones become 0.
+fn same_bgra8(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        d.copy_from_slice(&(if px >> 24 == 0 { 0 } else { px }).to_le_bytes());
+    }
+}
+
+/// [`apply_fast`] of premultiplied BGRA8 pixels.
+fn row_bgra8<const SPACE: u8>(s: &Settings, tables: &GammaTables, src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        unsafe { avx2::row_bgra8::<SPACE>(s, tables, src, dst) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    let pixels = src.chunks_exact(4).zip(dst.chunks_exact_mut(4));
+    for (px, d) in pixels.skip(done) {
+        let [r, g, b, a] = from_bgra8([px[0], px[1], px[2], px[3]]);
+        let [r, g, b] = apply_fast::<SPACE>(s, tables, [r, g, b]);
+        d.copy_from_slice(&to_bgra8([r, g, b, a]));
+    }
+}
+
+/// [`apply_fast`] of straight pixels, which are made finite first.
+fn row_f32<const SPACE: u8>(
     s: &Settings,
     tables: &GammaTables,
-    luts: &SpaceLuts,
-    input: &Image,
-    out: &mut Vec<[f32; 4]>,
-    workers: usize,
+    src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
 ) {
-    let w = input.width;
-    for_each_row_chunk(out, w, workers, |y0, chunk| {
-        for (dy, row) in chunk.chunks_mut(w).enumerate() {
-            let src = &input.pixels[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (cell, p) in row.iter_mut().zip(src) {
-                let rgb = [
-                    finite_or_zero(p[0]),
-                    finite_or_zero(p[1]),
-                    finite_or_zero(p[2]),
-                ];
-                let o = if in_gamut(rgb) {
-                    apply_lut(luts, tables, s, rgb)
-                } else {
-                    apply_fast::<SPACE>(s, tables, rgb)
-                };
-                *cell = [o[0], o[1], o[2], finite_or_zero(p[3])];
-            }
-        }
-    });
+    #[cfg(target_arch = "x86_64")]
+    let done = if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        unsafe { avx2::row_f32::<SPACE>(s, tables, src, dst) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    row_scalar::<SPACE>(s, tables, &src[done..], &mut dst[done..]);
+}
+
+fn row_scalar<const SPACE: u8>(
+    s: &Settings,
+    tables: &GammaTables,
+    src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+) {
+    for (cell, p) in dst.iter_mut().zip(src) {
+        let [r, g, b, a] = p.map(finite_or_zero);
+        let [r, g, b] = apply_fast::<SPACE>(s, tables, [r, g, b]);
+        *cell = [r, g, b, a];
+    }
 }
 
 #[cfg(test)]
@@ -1941,6 +1905,72 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Every pixel of rows of any length equals the scalar path, also for
+    /// values outside the tables and huge or non-finite ones.
+    #[test]
+    fn lanes_equal_the_scalar_path() {
+        let mut rng = Rng(7);
+        let odd = [0.0, -0.0, 1.0, 4.0, 4.1, 300.0, 2.0e4, 3.0e38, f32::NAN];
+        let src: Vec<[f32; 4]> = (0..4001usize)
+            .map(|i| {
+                std::array::from_fn(|c| match i % 5 {
+                    0 => odd[(i / 5 + c * 4) % odd.len()],
+                    1 => (i % 256) as f32 / 255.0,
+                    2 => rng.next(-1.0, 6.0),
+                    _ => rng.next(0.0, 1.0),
+                })
+            })
+            .collect();
+        // Every colour byte with every alpha, also the impossible ones.
+        let bytes: Vec<u8> = (0..65536usize + 3)
+            .flat_map(|i| [i as u8, (i * 7) as u8, (i / 3) as u8, (i >> 8) as u8])
+            .collect();
+        let tables = gamma_tables();
+        for space in Space::ALL {
+            for (invert, amount, mix) in [
+                ([true; 3], [1.0; 3], 1.0),
+                ([true, false, true], [0.4, 1.0, 0.7], 0.6),
+            ] {
+                let s = Settings {
+                    space,
+                    invert,
+                    amount,
+                    mix,
+                };
+                let img = Image::new(4001, 1, src.clone());
+                for (o, p) in render(s, &img).pixels.iter().zip(&src) {
+                    let [r, g, b, a] = p.map(finite_or_zero);
+                    let [r, g, b] = apply_fast_any(&s, tables, [r, g, b]);
+                    let bits = |p: [f32; 4]| p.map(|v| if v.is_nan() { 0 } else { v.to_bits() });
+                    assert_eq!(bits(*o), bits([r, g, b, a]), "{space:?} {p:?}");
+                }
+                let mut out = vec![0; bytes.len()];
+                let stride = bytes.len();
+                render_bgra8(s, (&bytes, stride), (&mut out, stride), stride / 4);
+                for (o, p) in out.chunks_exact(4).zip(bytes.chunks_exact(4)) {
+                    let [r, g, b, a] = from_bgra8([p[0], p[1], p[2], p[3]]);
+                    let [r, g, b] = apply_fast_any(&s, tables, [r, g, b]);
+                    assert_eq!(o, to_bgra8([r, g, b, a]), "{space:?} {p:?}");
+                }
+            }
+        }
+        // The identity: the bytes of decoding and encoding.
+        let mut out = vec![0; bytes.len()];
+        let s = Settings {
+            mix: 0.0,
+            ..Settings::default()
+        };
+        render_bgra8(
+            s,
+            (&bytes, bytes.len()),
+            (&mut out, bytes.len()),
+            bytes.len() / 4,
+        );
+        for (o, p) in out.chunks_exact(4).zip(bytes.chunks_exact(4)) {
+            assert_eq!(o, to_bgra8(from_bgra8([p[0], p[1], p[2], p[3]])));
         }
     }
 

@@ -1,0 +1,552 @@
+namespace displaceedge
+
+// The effect for opaque frames, eight pixels at once: lumas of the edge taps,
+// Scharr field, box blur, and the flow, dispersion sweep and glint.
+// The field has for every row a line of `stride` values (the width rounded up
+// to eight) for gx, gy and mag.
+
+@inline(always) fn set(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn dbl(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+@inline(always) fn clamp(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(v, set(0.0)), set(1.0))
+}
+@inline(always) fn halves(v: simd<f32, 8>) -> [simd<f64, 4>; 2] {
+    let a = v.to_array()
+    [
+        std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+        std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]),
+    ]
+}
+@inline(always) fn single(lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f32, 8> {
+    let a = lo.to_array()
+    let b = hi.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()])
+}
+/// Down to a whole number, for |x| < 2^22.
+@inline(always) fn floor(x: simd<f32, 8>) -> simd<f32, 8> {
+    let magic = set(12582912.0)
+    let t = (x + magic) - magic
+    pick(t > x, t - set(1.0), t)
+}
+/// The whole numbers `v`, 0 <= v < 2^22, as integers.
+@inline(always) fn whole(v: simd<f32, 8>) -> [u64; 8] {
+    let a = (v + set(12582912.0)).to_array()
+    let n: [u64; 8] = [0; 8]
+    for i in 0..8 { n[i] = (a[i].to_bits() & 0x3fffff).to_u64() }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Powers of f32 values: a cheap f64 result with a known error is rounded a
+// little below and above. Where that differs, `shared.pow4` decides.
+
+@cold fn exact(v: simd<f32, 8>, y: f64) -> simd<f32, 8> {
+    let d = halves(v)
+    single(shared.pow4(d[0], y), shared.pow4(d[1], y))
+}
+@inline(always) fn rounded(lo: simd<f64, 4>, hi: simd<f64, 4>, margin: f64, odd: simd<bool, 8>, v: simd<f32, 8>, y: f64) -> simd<f32, 8> {
+    let less = dbl(1.0 - margin)
+    let more = dbl(1.0 + margin)
+    let a = single(lo * less, hi * less)
+    let b = single(lo * more, hi * more)
+    if (odd | (a < b) | (a > b)).any() { return exact(v, y) }
+    a
+}
+/// `magic` minus an n-th of the bits: x^(-1/n) within a few percent.
+@inline(always) @overflow(wrap) fn guess(x: simd<f32, 8>, magic: i32, n: f32) -> simd<f32, 8> {
+    let b = x.to_array()
+    let k: [i32; 8] = [0; 8]
+    for i in 0..8 { k[i] = b[i].to_bits().to_i32() }
+    // 1.5 * 2^23 rounds the quotient, 2^7 too large for it, in steps of 2^7.
+    let part = std.simd.i32x8.to_f32(std.simd.i32x8.from_array(k)) * set(1.0 / n)
+    let q = (part + set(1610612736.0)).to_array()
+    let w: [f32; 8] = [0.0; 8]
+    for i in 0..8 { w[i] = std.f32.from_bits((magic - ((q[i].to_bits() & 0x3fffff) << 7).to_i32()).to_u32()) }
+    std.simd.f32x8.from_array(w)
+}
+@inline(always) fn cbrt(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.max(v, set(0.0))
+    let odd = (x < set(1.17549435e-38)) & (x > set(0.0))
+    let w = guess(x, 0x54a2fa8c, 3.0)
+    for _ in 0..2 {
+        let r = set(1.0) - x * w * w * w
+        w = w + w * (r * (set(1.0 / 3.0) + r * set(2.0 / 9.0)))
+    }
+    let xs = halves(x)
+    let ws = halves(w)
+    let y = [xs[0], xs[1]]
+    for i in 0..2 {
+        let r = dbl(1.0) - xs[i] * ws[i] * ws[i] * ws[i]
+        let u = ws[i] + ws[i] * (r * dbl(1.0 / 3.0))
+        y[i] = xs[i] * (u * u)
+    }
+    rounded(y[0], y[1], 1e-12, odd, x, 1.0 / 3.0)
+}
+/// sRGB to linear, for 0 <= c <= 1.
+@inline(always) fn decode(c: simd<f32, 8>) -> simd<f32, 8> {
+    let z = (c + set(0.055)) / set(1.055)
+    let w = guess(z, 0x4c2f0000, 5.0)
+    for _ in 0..2 {
+        let r = set(1.0) - z * w * w * w * w * w
+        w = w + w * (r * (set(0.2) + r * set(0.12)))
+    }
+    let zs = halves(z)
+    let ws = halves(w)
+    let y = [zs[0], zs[1]]
+    for i in 0..2 {
+        let r = dbl(1.0) - zs[i] * ws[i] * ws[i] * ws[i] * ws[i] * ws[i]
+        let v = zs[i] * (ws[i] + ws[i] * (r * dbl(0.2)))
+        y[i] = v * v * v
+    }
+    let none = z < z
+    pick(c <= set(0.04045), c / set(12.92), rounded(y[0], y[1], 2e-12, none, z, 2.4))
+}
+@inline(always) fn pow8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let y = halves(v)
+    for i in 0..2 {
+        let a = y[i] * y[i]
+        let b = a * a
+        y[i] = b * b
+    }
+    rounded(y[0], y[1], 1e-13, v < v, v, 8.0)
+}
+/// `ae_detmath::sin_cos(x).1` for |x| < 1e9.
+@inline(always) @overflow(wrap) fn cos4(x: simd<f64, 4>) -> simd<f64, 4> {
+    // Half away from zero, by magnitude.
+    let magic = dbl(4503599627370496.0)
+    let t = x * dbl(0.6366197723675814)
+    let m = std.simd.f64x4.abs(t) + dbl(0.49999999999999994)
+    let near = (m + magic) - magic
+    let n = std.simd.f64x4.select(near > m, near - dbl(1.0), near)
+    let k = std.simd.f64x4.select(t < dbl(0.0), dbl(0.0) - n, n)
+    let r = (x - k * dbl(1.5707963267948966)) - k * dbl(6.123233995736766e-17)
+    let r2 = r * r
+    let s = dbl(-1.0 / 39916800.0)
+    s = s * r2 + dbl(1.0 / 362880.0)
+    s = s * r2 + dbl(-1.0 / 5040.0)
+    s = s * r2 + dbl(1.0 / 120.0)
+    s = s * r2 + dbl(-1.0 / 6.0)
+    s = r * (s * r2 + dbl(1.0))
+    let c = dbl(1.0 / 479001600.0)
+    c = c * r2 + dbl(-1.0 / 3628800.0)
+    c = c * r2 + dbl(1.0 / 40320.0)
+    c = c * r2 + dbl(-1.0 / 720.0)
+    c = c * r2 + dbl(1.0 / 24.0)
+    c = c * r2 + dbl(-0.5)
+    c = c * r2 + dbl(1.0)
+    let q = (n + magic).to_array()
+    let sa = s.to_array()
+    let ca = c.to_array()
+    let ka = k.to_array()
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        let mag = q[i].to_bits() & 3
+        let quad = if ka[i] < 0.0 { (4 - mag) & 3 } else { mag }
+        let v = if quad & 1 == 1 { sa[i] } else { ca[i] }
+        out[i] = std.f64.from_bits(v.to_bits() ^ (((quad + 1) >> 1 & 1) << 63))
+    }
+    std.simd.f64x4.from_array(out)
+}
+
+// ---------------------------------------------------------------------------
+// Edge field
+
+/// Pixels from the pairs (i, i + 4) to components.
+@inline(always) fn planes(p: [[f32; 8]; 4]) -> [simd<f32, 8>; 3] {
+    let v: [simd<f32, 8>; 3] = [set(0.0); 3]
+    for c in 0..3 {
+        v[c] = std.simd.f32x8.from_array([
+            p[0][c], p[1][c], p[2][c], p[3][c], p[0][c + 4], p[1][c + 4], p[2][c + 4], p[3][c + 4]])
+    }
+    v
+}
+@inline(always) fn pair(px: [f32], a: u64, b: u64) -> simd<f32, 8> {
+    let p = std.simd.f32x4.load_slice(px, a).to_array()
+    let q = std.simd.f32x4.load_slice(px, b).to_array()
+    std.simd.f32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]])
+}
+/// Lane i of `v` for all components of pixel i, as pairs.
+@inline(always) fn spread(v: simd<f32, 8>) -> [simd<f32, 8>; 4] {
+    let a = v.to_array()
+    let o: [simd<f32, 8>; 4] = [v; 4]
+    for i in 0..4 {
+        o[i] = std.simd.f32x8.from_array([a[i], a[i], a[i], a[i], a[i + 4], a[i + 4], a[i + 4], a[i + 4]])
+    }
+    o
+}
+
+/// The components of the row `src` at the positions `x0`, `x1` (values into
+/// the row) weighted by `fx`: three lines of `fx.len()`, a multiple of eight.
+@export("fx_source_row") pub fn source_row(src: [f32], x0: [u64], x1: [u64], fx: [f32], mut out: [f32]) -> i32 {
+    let n = fx.len()
+    let x: u64 = 0
+    while x < n {
+        let f = load(fx, x)
+        let fs = spread(f)
+        let gs = spread(set(1.0) - f)
+        let p: [[f32; 8]; 4] = [[0.0; 8]; 4]
+        for i in 0..4 {
+            let a = pair(src, x0[x + i], x0[x + i + 4])
+            let b = pair(src, x1[x + i], x1[x + i + 4])
+            p[i] = (a * gs[i] + b * fs[i]).to_array()
+        }
+        let v = planes(p)
+        for c in 0..3 { v[c].store_slice(mut out, c * n + x) }
+        x += 8
+    }
+    0
+}
+
+/// OKLab L between two such rows.
+@export("fx_luma_row") pub fn luma_row(top: [f32], bottom: [f32], fy: f32, mut out: [f32]) -> i32 {
+    let n = out.len()
+    let f = set(fy)
+    let g = set(1.0) - f
+    let x: u64 = 0
+    while x < n {
+        let r = decode(clamp(load(top, x) * g + load(bottom, x) * f))
+        let gr = decode(clamp(load(top, n + x) * g + load(bottom, n + x) * f))
+        let b = decode(clamp(load(top, 2 * n + x) * g + load(bottom, 2 * n + x) * f))
+        let l = cbrt(r * set(0.4122214708) + gr * set(0.5363325363) + b * set(0.0514459929))
+        let m = cbrt(r * set(0.2119034982) + gr * set(0.6806995451) + b * set(0.1073969566))
+        let s = cbrt(r * set(0.0883024619) + gr * set(0.2817188376) + b * set(0.6299787005))
+        (l * set(0.2104542553) + m * set(0.7936177850) - s * set(0.0040720468)).store_slice(mut out, x)
+        x += 8
+    }
+    0
+}
+
+/// A row of the field from the lumas `l`, whose value at `at[t] + x` is that
+/// of tap t (rows above, beside and below, without the centre) of pixel x.
+@export("fx_field_row") pub fn field_row(l: [f32], at: [u64], mut out: [f32]) -> i32 {
+    let stride = out.len() / 3
+    let x: u64 = 0
+    while x < stride {
+        let a = load(l, at[0] + x)
+        let c = load(l, at[2] + x)
+        let f = load(l, at[5] + x)
+        let h = load(l, at[7] + x)
+        let gx = set(0.0) + a * set(-3.0) + c * set(3.0)
+        gx = gx + load(l, at[3] + x) * set(-10.0) + load(l, at[4] + x) * set(10.0)
+        gx = (gx + f * set(-3.0) + h * set(3.0)) * set(0.0625)
+        let gy = set(0.0) + a * set(-3.0) + load(l, at[1] + x) * set(-10.0) + c * set(-3.0)
+        gy = (gy + f * set(3.0) + load(l, at[6] + x) * set(10.0) + h * set(3.0)) * set(0.0625)
+        gx.store_slice(mut out, x)
+        gy.store_slice(mut out, stride + x)
+        (gx * gx + gy * gy).sqrt().store_slice(mut out, 2 * stride + x)
+        x += 8
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Box blur
+
+/// A vertical pass of `n` columns (a multiple of eight) in place; the field
+/// has `stride` values per row. `ring` keeps the 2r + 2 sums in reach.
+@export("fx_box_v") pub fn box_v(mut p: [f32], stride: u64, n: u64, h: u64, r: u64, mut ring: [f32]) -> i32 {
+    let rows = 2 * r + 2
+    let size = set((2 * r + 1).to_f32())
+    for x in 0..n { ring[x] = 0.0 }
+    let k: u64 = 0
+    while k < h + 2 * r {
+        let from = if k < r { 0u64 } else { k - r }
+        let src = std.num.min(from, h - 1) * stride
+        let last = k % rows * n
+        let next = (k + 1) % rows * n
+        let x: u64 = 0
+        if k < 2 * r {
+            while x < n {
+                (load(ring, last + x) + load(p, src + x)).store_slice(mut ring, next + x)
+                x += 8
+            }
+        } else {
+            let y = k - 2 * r
+            let first = y % rows * n
+            let to = y * stride
+            while x < n {
+                let sum = load(ring, last + x) + load(p, src + x)
+                ((sum - load(ring, first + x)) / size).store_slice(mut p, to + x)
+                sum.store_slice(mut ring, next + x)
+                x += 8
+            }
+        }
+        k += 1
+    }
+    0
+}
+
+@inline(always) fn transpose(v: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    // Pairs, quads, halves: what compiles to the usual 24 shuffles.
+    let a: [[f32; 8]; 8] = v
+    for i in 0..4 {
+        let p = v[2 * i]
+        let q = v[2 * i + 1]
+        a[2 * i] = [p[0], q[0], p[1], q[1], p[4], q[4], p[5], q[5]]
+        a[2 * i + 1] = [p[2], q[2], p[3], q[3], p[6], q[6], p[7], q[7]]
+    }
+    let b: [[f32; 8]; 8] = a
+    for i in 0..2 {
+        let p0 = a[4 * i]
+        let p1 = a[4 * i + 1]
+        let q0 = a[4 * i + 2]
+        let q1 = a[4 * i + 3]
+        b[4 * i] = [p0[0], p0[1], q0[0], q0[1], p0[4], p0[5], q0[4], q0[5]]
+        b[4 * i + 1] = [p0[2], p0[3], q0[2], q0[3], p0[6], p0[7], q0[6], q0[7]]
+        b[4 * i + 2] = [p1[0], p1[1], q1[0], q1[1], p1[4], p1[5], q1[4], q1[5]]
+        b[4 * i + 3] = [p1[2], p1[3], q1[2], q1[3], p1[6], p1[7], q1[6], q1[7]]
+    }
+    let c: [[f32; 8]; 8] = b
+    for i in 0..4 {
+        let p = b[i]
+        let q = b[i + 4]
+        c[i] = [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]
+        c[i + 4] = [p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]]
+    }
+    c
+}
+
+/// A horizontal pass of eight rows in place. `p` holds the rows, each of
+/// three lines of `stride`; `sums` eight times `stride + 2r + 1` values.
+@export("fx_box_h") pub fn box_h(mut p: [f32], w: u64, stride: u64, r: u64, mut sums: [f32]) -> i32 {
+    let size = set((2 * r + 1).to_f32())
+    for line in 0..3 {
+        let sum = set(0.0)
+        sum.store_slice(mut sums, 0)
+        let k: u64 = 8
+        let x: u64 = 0
+        while x < w {
+            let v: [[f32; 8]; 8] = [[0.0; 8]; 8]
+            for i in 0..8 { v[i] = load(p, (3 * i + line) * stride + x).to_array() }
+            let c = transpose(v)
+            if x == 0 {
+                for _ in 0..r {
+                    sum = sum + std.simd.f32x8.from_array(c[0])
+                    sum.store_slice(mut sums, k)
+                    k += 8
+                }
+            }
+            let n = std.num.min(w - x, 8u64)
+            for i in 0..8 {
+                // Past the end the last column goes on.
+                sum = sum + std.simd.f32x8.from_array(c[std.num.min(i, n - 1)])
+                sum.store_slice(mut sums, k)
+                k += 8
+            }
+            if x + 8 >= w {
+                for _ in 0..r {
+                    sum = sum + std.simd.f32x8.from_array(c[n - 1])
+                    sum.store_slice(mut sums, k)
+                    k += 8
+                }
+            }
+            x += 8
+        }
+        x = 0
+        while x < w {
+            let v: [[f32; 8]; 8] = [[0.0; 8]; 8]
+            for i in 0..8 {
+                v[i] = ((load(sums, 8 * (x + i + 2 * r + 1)) - load(sums, 8 * (x + i))) / size).to_array()
+            }
+            let c = transpose(v)
+            for i in 0..8 { std.simd.f32x8.from_array(c[i]).store_slice(mut p, (3 * i + line) * stride + x) }
+            x += 8
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Render
+
+/// v / |v|, or `short` for a length up to 1e-5.
+@inline(always) fn unit(x: simd<f32, 8>, y: simd<f32, 8>, short: simd<f32, 8>) -> [simd<f32, 8>; 2] {
+    let len = (x * x + y * y).sqrt()
+    let long = len > set(0.00001)
+    [pick(long, x / len, short), pick(long, y / len, set(0.0))]
+}
+
+/// Folds a coordinate into 0..=end, mirrored at both ends.
+@inline(always) fn reflect(v: simd<f32, 8>, end: f32) -> simd<f32, 8> {
+    if end == 0.0 { return set(0.0) }
+    let period = set(2.0 * end)
+    let folded = v - period * floor(v / period)
+    std.simd.f32x8.min(folded, period - folded)
+}
+
+/// Row `y` of the composite. `field` is its row of the blurred field; `p`
+/// cutoff, 1 / contrast, turbulence, strength, iridescence, noise scale,
+/// noise offset, time offset of x, warp cos and sin, light x and y, phase
+/// offset; `taps` weights and distance per dispersion tap; `octaves` per
+/// octave freq, amp, two axes; `grid` its first cell x, y, columns, rows and
+/// place in `cells`, whose entries are the hashes at a cell's four corners.
+@export("fx_row") pub fn row(
+    px: [f32], field: [f32], mut out: [f32], p: [f32], taps: [f32], octaves: [f32], grid: [f32],
+    cells: [f32], w: u64, h: u64, y: u64, curl: u64
+) -> i32 {
+    let stride = field.len() / 3
+    let zero = set(0.0)
+    let one = set(1.0)
+    let half = set(0.5)
+    let endx = (w - 1).to_f32()
+    let endy = (h - 1).to_f32()
+    let line = 4 * w
+    let n_oct = octaves.len() / 6
+    let n_tap = taps.len() / 4
+    let first = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let strength = set(p[3])
+    let x: u64 = 0
+    // The last seven pixels of a row are the caller's.
+    while x + 8 <= w {
+        let mag = load(field, 2 * stride + x)
+        let m = clamp((mag - set(p[0])) / set(0.05)) + zero
+        if p[1] != 1.0 {
+            let d = halves(m)
+            m = single(shared.pow4(d[0], p[1].to_f64()), shared.pow4(d[1], p[1].to_f64()))
+        }
+        let on = m > zero
+        let at = (y * w + x) * 4
+        let result: [simd<f32, 8>; 4] = [zero; 4]
+        for i in 0..4 { result[i] = pair(px, at + 4 * i, at + 4 * i + 16) }
+        if on.any() {
+            let inv = pick(mag > set(0.00001), one / mag, zero)
+            let nx = load(field, x) * inv
+            let ny = load(field, stride + x) * inv
+            let sx = set(x.to_f32()) + first
+            let sy = set(y.to_f32())
+            let curl_x = zero
+            let dir = [one, zero]
+            if curl == 1 {
+                let qx = sx / set(p[5]) + set(p[6]) + set(p[7])
+                let qy = sy / set(p[5]) + set(p[6])
+                let gradx = zero
+                let grady = zero
+                for o in 0..n_oct {
+                    let freq = set(octaves[6 * o])
+                    let px8 = qx * freq
+                    let py8 = qy * freq
+                    let ix = floor(px8)
+                    let iy = floor(py8)
+                    let fx = px8 - ix
+                    let fy = py8 - iy
+                    let columns = grid[5 * o + 2]
+                    let cx = whole(std.simd.f32x8.min(std.simd.f32x8.max(ix - set(grid[5 * o]), zero), set(columns - 1.0)))
+                    let cy = whole(std.simd.f32x8.min(std.simd.f32x8.max(iy - set(grid[5 * o + 1]), zero), set(grid[5 * o + 3] - 1.0)))
+                    let base = grid[5 * o + 4].to_u64()
+                    let c: [[f32; 8]; 4] = [[0.0; 8]; 4]
+                    for i in 0..4 {
+                        let a = base + cy[i] * columns.to_u64() + cx[i]
+                        let b = base + cy[i + 4] * columns.to_u64() + cx[i + 4]
+                        c[i] = pair(cells, 4 * a, 4 * b).to_array()
+                    }
+                    let abc = planes(c)
+                    let hd = std.simd.f32x8.from_array([c[0][3], c[1][3], c[2][3], c[3][3], c[0][7], c[1][7], c[2][7], c[3][7]])
+                    let ux = fx * fx * (set(3.0) - set(2.0) * fx)
+                    let uy = fy * fy * (set(3.0) - set(2.0) * fy)
+                    let ba = abc[1] - abc[0]
+                    let dc = hd - abc[2]
+                    let gx = ((one - uy) * ba + uy * dc) * (set(6.0) * fx * (one - fx)) * freq
+                    let gy = ((abc[2] + dc * ux) - (abc[0] + ba * ux)) * (set(6.0) * fy * (one - fy)) * freq
+                    let amp = set(octaves[6 * o + 1])
+                    gradx = gradx + amp * (gx * set(octaves[6 * o + 2]) + gy * set(octaves[6 * o + 3]))
+                    grady = grady + amp * (gx * set(octaves[6 * o + 4]) + gy * set(octaves[6 * o + 5]))
+                    let next = set(0.8) * qx + set(0.6) * qy
+                    qy = set(-0.6) * qx + set(0.8) * qy
+                    qx = next
+                }
+                curl_x = grady
+                dir = unit(grady, -gradx, one)
+            }
+            let turb = set(p[2])
+            let rest = one - turb
+            let flow = unit(nx * rest + dir[0] * turb, ny * rest + dir[1] * turb, zero)
+            let rgb = result
+            if n_tap > 0 {
+                let bx = pick(on, sx + flow[0] * strength * m, zero)
+                let by = pick(on, sy + flow[1] * strength * m, zero)
+                let far = strength * m
+                let cx = pick(on, (nx * set(p[8]) - ny * set(p[9])) * far, zero)
+                let cy = pick(on, (nx * set(p[9]) + ny * set(p[8])) * far, zero)
+                rgb = [zero; 4]
+                for t in 0..n_tap {
+                    let reach = set(taps[4 * t + 3])
+                    let tx = bx + cx * reach
+                    let ty = by + cy * reach
+                    // Usually all lie before the last row and column, where
+                    // `reflect` returns them as they are.
+                    let easy = ((tx >= zero) & (tx < set(endx)) & (ty >= zero) & (ty < set(endy))).all()
+                    if !easy {
+                        // A fold may round to a hair outside.
+                        tx = reflect(tx, endx)
+                        ty = reflect(ty, endy)
+                    }
+                    let x0 = floor(tx)
+                    let y0 = floor(ty)
+                    let fx = tx - x0
+                    let fy = ty - y0
+                    let f = spread(fx)
+                    let g = spread(one - fx)
+                    let v = spread(fy)
+                    let u = spread(one - fy)
+                    let weights = std.simd.f32x8.from_array([
+                        taps[4 * t], taps[4 * t + 1], taps[4 * t + 2], 0.0,
+                        taps[4 * t], taps[4 * t + 1], taps[4 * t + 2], 0.0])
+                    let ax = whole(std.simd.f32x8.max(x0, zero))
+                    let ay = whole(std.simd.f32x8.max(y0, zero))
+                    let ex = ax
+                    let ey = ay
+                    if easy {
+                        for i in 0..8 {
+                            ex[i] = ax[i] + 1
+                            ey[i] = ay[i] + 1
+                        }
+                    } else {
+                        ex = whole(std.simd.f32x8.min(std.simd.f32x8.max(x0 + one, zero), set(endx)))
+                        ey = whole(std.simd.f32x8.min(std.simd.f32x8.max(y0 + one, zero), set(endy)))
+                    }
+                    for i in 0..4 {
+                        let j = i + 4
+                        let a = pair(px, ay[i] * line + 4 * ax[i], ay[j] * line + 4 * ax[j])
+                        let b = pair(px, ay[i] * line + 4 * ex[i], ay[j] * line + 4 * ex[j])
+                        let c = pair(px, ey[i] * line + 4 * ax[i], ey[j] * line + 4 * ax[j])
+                        let d = pair(px, ey[i] * line + 4 * ex[i], ey[j] * line + 4 * ex[j])
+                        let top = a * g[i] + b * f[i]
+                        let bottom = c * g[i] + d * f[i]
+                        rgb[i] = rgb[i] + (top * u[i] + bottom * v[i]) * weights
+                    }
+                }
+            }
+            let c = planes([rgb[0].to_array(), rgb[1].to_array(), rgb[2].to_array(), rgb[3].to_array()])
+            if p[4] > 0.00001 {
+                let spec = pow8(clamp((nx * set(p[10]) + ny * set(p[11])) * half + half))
+                let phase = halves(mag * set(10.0) + set(p[12]) + curl_x * set(0.6))
+                let k = spec * m * set(p[4])
+                let offsets: [f64; 3] = [0.0, 0.33, 0.67]
+                for i in 0..3 {
+                    let tau = dbl(6.283185307179586)
+                    let cos = single(cos4(tau * (phase[0] + dbl(offsets[i]))), cos4(tau * (phase[1] + dbl(offsets[i]))))
+                    c[i] = c[i] + (half + half * cos) * k
+                }
+            }
+            let ms = on
+            let old = planes([result[0].to_array(), result[1].to_array(), result[2].to_array(), result[3].to_array()])
+            let r = pick(ms, clamp(c[0]), old[0]).to_array()
+            let gg = pick(ms, clamp(c[1]), old[1]).to_array()
+            let b = pick(ms, clamp(c[2]), old[2]).to_array()
+            for i in 0..4 {
+                result[i] = std.simd.f32x8.from_array([r[i], gg[i], b[i], 1.0, r[i + 4], gg[i + 4], b[i + 4], 1.0])
+            }
+        }
+        for i in 0..4 {
+            let v = result[i].to_array()
+            std.simd.f32x4.from_array([v[0], v[1], v[2], v[3]]).store_slice(mut out, 4 * (x + i))
+            std.simd.f32x4.from_array([v[4], v[5], v[6], v[7]]).store_slice(mut out, 4 * (x + i + 4))
+        }
+        x += 8
+    }
+    0
+}

@@ -35,9 +35,13 @@
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 #![allow(clippy::len_without_is_empty)]
 
-use ae_plugin_kit::parallel::for_each_row_chunk;
+use ae_plugin_kit::parallel::{for_each_row_chunk, new_rows};
 use ae_plugin_kit::simd::with_avx2;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod kernels;
+pub use kernels::Projector;
 
 /// A dense row-major f64 matrix.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,10 +157,15 @@ fn gram_with(a: &Mat, workers: usize, simd: bool) -> Mat {
     let m = a.rows;
     let rp = m.div_ceil(TILE) * TILE;
     let cp = a.cols.div_ceil(LANES) * LANES;
-    let mut pad = vec![0.0f64; rp * cp];
-    for r in 0..m {
-        pad[r * cp..r * cp + a.cols].copy_from_slice(a.row(r));
-    }
+    let pad: Cow<[f64]> = if (rp, cp) == (m, a.cols) {
+        Cow::Borrowed(&a.data)
+    } else {
+        let mut pad = vec![0.0f64; rp * cp];
+        for r in 0..m {
+            pad[r * cp..r * cp + a.cols].copy_from_slice(a.row(r));
+        }
+        Cow::Owned(pad)
+    };
     let blocks = rp / TILE;
     // Upper-triangle tiles of block row b: blocks - b. Split the block rows
     // into contiguous chunks of about equal work.
@@ -175,7 +184,7 @@ fn gram_with(a: &Mat, workers: usize, simd: bool) -> Mat {
     }
     let mut g = vec![0.0f64; rp * rp];
     {
-        let pad = &pad;
+        let pad: &[f64] = &pad;
         let mut rest: &mut [f64] = &mut g;
         let mut chunks = Vec::new();
         for w in bounds.windows(2) {
@@ -404,8 +413,9 @@ impl SpinBarrier {
     }
 }
 
-/// Below this many remaining rows, the rest runs on one thread.
-const PARALLEL_MIN_ROWS: usize = 96;
+/// Below this many remaining rows, the rest runs on one thread: a step is too
+/// short for its two barriers, which take far longer on a busy machine.
+const PARALLEL_MIN_ROWS: usize = if cfg!(test) { 96 } else { 512 };
 
 pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
     let m = g.rows;
@@ -446,28 +456,32 @@ pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
     let ep = Shared(e.as_mut_ptr());
     let bp = Shared(beta.as_mut_ptr());
 
-    // Rows `rows` (all >= first): optional rank-2 update of columns
-    // `k1..` with (v_k, w) (v_k in row k), then p[r] = beta_n * row[n+1..] . v_n
-    // with v_n in row n. `k1 = None` skips the update (step 0).
+    // Rows `rows`: optional rank-2 update with (v_k, w) (v_k in row k), then
+    // p[r] = beta_n * row[n+1..] . v_n with v_n in row n. `k = None` skips the
+    // update (step 0).
     //
     // SAFETY (for all raw accesses below): rows r in `rows` are written by
     // this call only; rows k and n and the vector w are only read, and were
     // completed before the barrier that precedes this phase.
     let pass = move |rows: std::ops::Range<usize>, k: Option<usize>, n: usize| unsafe {
-        let len = m - n - 1;
-        let vn = std::slice::from_raw_parts(a.get().add(n * m + n + 1), len);
+        let next = a.get().add(n * m);
         let bn = *bp.get().add(n);
+        if let Some(k) = k {
+            let u = kernels::Update {
+                v: a.get().add(k * m),
+                w: wp.get(),
+                next,
+                from: n + 1,
+                m,
+            };
+            let (r, p) = (rows.start, pp.get().add(rows.start));
+            kernels::update_dot(u, a.get().add(r * m), r, rows.len(), bn, p);
+            return;
+        }
+        let vn = std::slice::from_raw_parts(next.add(n + 1), m - n - 1);
         with_avx2(|| {
             for r in rows {
-                let row = std::slice::from_raw_parts_mut(a.get().add(r * m), m);
-                if let Some(k) = k {
-                    let vk = std::slice::from_raw_parts(a.get().add(k * m), m);
-                    let wv = std::slice::from_raw_parts(wp.get(), m);
-                    let (vr, wr) = (vk[r], wv[r]);
-                    for j in k + 1..m {
-                        row[j] -= vr * wv[j] + wr * vk[j];
-                    }
-                }
+                let row = std::slice::from_raw_parts(a.get().add(r * m), m);
                 *pp.get().add(r) = bn * dot(&row[n + 1..], vn);
             }
         })
@@ -476,7 +490,7 @@ pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
     // Serial part of step k (v_k, p ready): w, update row k+1, v_{k+1}.
     // Returns false when the reduction is complete.
     let serial = move |k: usize| -> bool {
-        unsafe {
+        with_avx2(|| unsafe {
             let vk = std::slice::from_raw_parts_mut(a.get().add(k * m), m);
             let p = std::slice::from_raw_parts(pp.get(), m);
             let w = std::slice::from_raw_parts_mut(wp.get(), m);
@@ -498,7 +512,7 @@ pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
             *ep.get().add(k + 1) = alpha;
             *bp.get().add(k + 1) = b;
             true
-        }
+        })
     };
 
     let split = |lo: usize, hi: usize, t: usize, n: usize| {
@@ -568,20 +582,6 @@ pub fn tridiagonalize(mut g: Mat, workers: usize) -> Tridiagonal {
 impl Tridiagonal {
     pub fn len(&self) -> usize {
         self.d.len()
-    }
-
-    /// y <- Q y.
-    fn apply_q(&self, y: &mut [f64]) {
-        let m = self.len();
-        for k in (0..m.saturating_sub(1)).rev() {
-            let b = self.beta[k];
-            if b == 0.0 {
-                continue;
-            }
-            let v = &self.h.row(k)[k + 1..];
-            let s = b * dot(v, &y[k + 1..]);
-            axpy(&mut y[k + 1..], -s, v);
-        }
     }
 }
 
@@ -800,7 +800,7 @@ impl Eigen {
         let cluster = 1e-3 * norm;
         // Inverse iteration in the tridiagonal basis (serial: clusters need
         // the earlier vectors).
-        let mut ys: Vec<Vec<f64>> = Vec::with_capacity(count);
+        let mut ys: Vec<f64> = Vec::with_capacity(count * n);
         for j in 0..count {
             let lambda = self.lambda[j];
             let lu = TriLu::new(d, e, lambda, tiny);
@@ -812,28 +812,20 @@ impl Eigen {
                 .unwrap_or(j);
             for _ in 0..4 {
                 lu.solve(&mut y);
-                for prev in &ys[first..j] {
-                    let s = dot(prev, &y);
-                    axpy(&mut y, -s, prev);
-                }
+                kernels::orthogonalise(&mut y, &ys[first * n..]);
                 if !normalize(&mut y) {
                     y = start_vector(n, j + 7919);
                     normalize(&mut y);
                 }
             }
-            ys.push(y);
+            ys.extend_from_slice(&y);
         }
         // Back to the Gram basis, vectors in parallel.
-        let mut flat: Vec<f64> = ys.concat();
         let workers = workers.clamp(1, count);
-        for_each_row_chunk(&mut flat, n, workers, |_, chunk| {
-            with_avx2(|| {
-                for y in chunk.chunks_exact_mut(n) {
-                    self.tri.apply_q(y);
-                }
-            })
+        for_each_row_chunk(&mut ys, n, workers, |_, chunk| {
+            kernels::reflect(&self.tri.h, &self.tri.beta, chunk);
         });
-        flat.chunks_exact(n).map(|v| v.to_vec()).collect()
+        ys.chunks_exact(n).map(|v| v.to_vec()).collect()
     }
 }
 
@@ -943,7 +935,8 @@ impl Svd {
             Some(d) => {
                 let lam = &self.eigen.lambda[start.min(n)..];
                 let vs = reduced_right_vectors(d, vecs, lam, self.workers);
-                project_right(&self.work, &vs, vecs.len(), self.workers)
+                let onto = Projector::new(vs, vecs.len(), self.work.cols);
+                project_right(&self.work, &onto, self.workers)
             }
         };
         if self.transposed {
@@ -1019,7 +1012,13 @@ pub struct ReducedBasis {
 
 impl ReducedBasis {
     pub fn new(d: Mat, workers: usize) -> Self {
-        let eigen = Eigen::new(gram(&d, workers), workers);
+        let g = gram(&d, workers);
+        Self::with_gram(d, g, workers)
+    }
+
+    /// [`ReducedBasis::new`] with `g`, the [`gram`] matrix of `d`.
+    pub fn with_gram(d: Mat, g: Mat, workers: usize) -> Self {
+        let eigen = Eigen::new(g, workers);
         Self { d, eigen, workers }
     }
 
@@ -1056,76 +1055,53 @@ impl ReducedBasis {
 }
 
 fn reduced_right_vectors(d: &Mat, vecs: &[Vec<f64>], lam: &[f64], workers: usize) -> Vec<f64> {
-    let c = d.cols;
-    let mut vs = vec![0.0f64; vecs.len() * c];
-    if !vs.is_empty() {
-        for_each_row_chunk(&mut vs, c, workers.clamp(1, vecs.len()), |j0, chunk| {
-            for (dj, v) in chunk.chunks_exact_mut(c).enumerate() {
-                let u = &vecs[j0 + dj];
-                for r in 0..d.rows {
-                    axpy(v, u[r], d.row(r));
-                }
-                let s = lam[j0 + dj].sqrt();
-                let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-                v.iter_mut().for_each(|x| *x *= inv);
-            }
-        });
-    }
-    vs
+    let inv = |l: &f64| {
+        let s = l.sqrt();
+        if s > 0.0 {
+            1.0 / s
+        } else {
+            0.0
+        }
+    };
+    let scale: Vec<f64> = lam[..vecs.len()].iter().map(inv).collect();
+    kernels::combine(&d.data, d.rows, |j, r| vecs[j][r], &scale, workers)
 }
 
-/// Σ_j (A v_j) v_jᵀ for `k` unit vectors v_j of length `a.cols`, stored
-/// back to back in `vs`.
-pub fn project_right(a: &Mat, vs: &[f64], k: usize, workers: usize) -> Mat {
+/// Σ_j (A v_j) v_jᵀ for the vectors v_j of `onto`.
+fn project_right(a: &Mat, onto: &Projector, workers: usize) -> Mat {
     let (r, c) = (a.rows, a.cols);
-    let mut out = Mat::zeros(r, c);
-    if k == 0 || r == 0 || c == 0 {
-        return out;
+    if r == 0 || c == 0 {
+        return Mat::zeros(r, c);
     }
-    for_each_row_chunk(&mut out.data, c, workers.clamp(1, r), |r0, chunk| {
-        with_avx2(|| {
-            for (dr, orow) in chunk.chunks_exact_mut(c).enumerate() {
-                let arow = a.row(r0 + dr);
-                for j in 0..k {
-                    let v = &vs[j * c..(j + 1) * c];
-                    axpy(orow, dot(arow, v), v);
-                }
-            }
+    let block = 8 * Projector::ROWS;
+    // SAFETY: `project` writes all the rows it is given.
+    let data = unsafe {
+        new_rows(r * c, c, block, workers, |r0, rows| {
+            onto.project(&a.data[r0 * c..][..rows.len()], rows, &mut Vec::new());
         })
-    });
-    out
+    };
+    Mat {
+        rows: r,
+        cols: c,
+        data,
+    }
 }
 
 /// Σ_j u_j (u_jᵀ A) for unit vectors u_j of length `a.rows`.
 pub fn project(a: &Mat, vecs: &[Vec<f64>], workers: usize) -> Mat {
     let (r, c, k) = (a.rows, a.cols, vecs.len());
-    let mut out = Mat::zeros(r, c);
     if k == 0 || r == 0 || c == 0 {
-        return out;
+        return Mat::zeros(r, c);
     }
     // C = Uᵀ A (k x c): row j = Σ_r u_j[r] A[r, :].
-    let mut cm = vec![0.0f64; k * c];
-    for_each_row_chunk(&mut cm, c, workers.clamp(1, k), |j0, chunk| {
-        with_avx2(|| {
-            for (dj, crow) in chunk.chunks_exact_mut(c).enumerate() {
-                let u = &vecs[j0 + dj];
-                for rr in 0..r {
-                    axpy(crow, u[rr], a.row(rr));
-                }
-            }
-        })
-    });
+    let cm = kernels::combine(&a.data, r, |j, r| vecs[j][r], &vec![1.0; k], workers);
     // A_k = U C: row r = Σ_j u_j[r] C[j, :].
-    for_each_row_chunk(&mut out.data, c, workers.clamp(1, r), |r0, chunk| {
-        with_avx2(|| {
-            for (dr, orow) in chunk.chunks_exact_mut(c).enumerate() {
-                for (j, u) in vecs.iter().enumerate() {
-                    axpy(orow, u[r0 + dr], &cm[j * c..(j + 1) * c]);
-                }
-            }
-        })
-    });
-    out
+    let data = kernels::combine(&cm, k, |r, j| vecs[j][r], &vec![1.0; r], workers);
+    Mat {
+        rows: r,
+        cols: c,
+        data,
+    }
 }
 
 #[cfg(test)]
@@ -1217,6 +1193,81 @@ mod tests {
                 .iter()
                 .zip(&y.data)
                 .all(|(p, q)| p.to_bits() == q.to_bits()));
+        }
+    }
+
+    /// `f` with and without AVX.
+    fn same_bits(f: impl Fn() -> Vec<f64>) {
+        let a = f();
+        kernels::NO_AVX.with(|n| n.set(true));
+        let b = f();
+        kernels::NO_AVX.with(|n| n.set(false));
+        assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()));
+        assert_eq!(a.len(), b.len());
+    }
+
+    #[test]
+    fn kernels_give_the_same_bits_without_avx() {
+        // One worker: the switch is per thread.
+        for (r, c) in [(1, 1), (5, 7), (9, 12), (31, 57), (30, 601)] {
+            let a = random(r, c, 5);
+            same_bits(|| {
+                let svd = Svd::new(a.clone(), 1);
+                let mut all = svd.reconstruct(0..r.min(6)).data;
+                all.extend(svd.vectors(r).concat());
+                all.extend(svd.sigma2());
+                all
+            });
+            same_bits(|| {
+                let basis = ReducedBasis::new(a.clone(), 1);
+                let (vs, k) = basis.right_vectors(0..r);
+                let mut out = vec![0.0; r * c];
+                Projector::new(vs, k, c).project(&a.data, &mut out, &mut Vec::new());
+                out
+            });
+        }
+    }
+
+    /// The kernels against their definitions, one value after the other.
+    #[test]
+    fn kernels_match_the_plain_loops_bit_for_bit() {
+        let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|v| v.to_bits()).collect() };
+        for (r, c, k) in [(1, 1, 1), (3, 5, 2), (9, 12, 4), (6, 50, 7), (13, 1100, 11)] {
+            let (a, m) = (random(r, c, 1), random(k, r, 2));
+            let scale: Vec<f64> = (0..k).map(|j| 0.7 + j as f64).collect();
+            let mut want = Vec::new();
+            for j in 0..k {
+                let mut row = vec![0.0; c];
+                for i in 0..r {
+                    axpy(&mut row, m.at(j, i), a.row(i));
+                }
+                want.extend(row.iter().map(|v| v * scale[j]));
+            }
+            for workers in [1, 3] {
+                let got = kernels::combine(&a.data, r, |j, i| m.at(j, i), &scale, workers);
+                assert!(bits(&got) == bits(&want), "combine {r} {c} {k}");
+            }
+
+            let vs = random(k, c, 3);
+            let mut want = vec![0.0; r * c];
+            for (i, out) in want.chunks_exact_mut(c).enumerate() {
+                let s: Vec<f64> = (0..k).map(|j| dot(a.row(i), vs.row(j))).collect();
+                for (j, s) in s.iter().enumerate() {
+                    axpy(out, *s, vs.row(j));
+                }
+            }
+            let mut got = vec![0.0; r * c];
+            Projector::new(vs.data.clone(), k, c).project(&a.data, &mut got, &mut Vec::new());
+            assert!(bits(&got) == bits(&want), "project {r} {c} {k}");
+
+            let mut want = a.row(0).to_vec();
+            for j in 0..k {
+                let s = dot(vs.row(j), &want);
+                axpy(&mut want, -s, vs.row(j));
+            }
+            let mut got = a.row(0).to_vec();
+            kernels::orthogonalise(&mut got, &vs.data);
+            assert!(bits(&got) == bits(&want), "orthogonalise {r} {c} {k}");
         }
     }
 

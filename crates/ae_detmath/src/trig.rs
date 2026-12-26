@@ -36,8 +36,8 @@ pub fn sin_cos(x: f64) -> (f64, f64) {
 
 /// `(-1)^n / (2n+1)!` and `(-1)^n / (2n)!`, n = 0..10: sin and cos up to
 /// r^19 and r^20 (the next terms are below 1e-19 for |r| <= pi/4).
-const SIN_C: [f64; 10] = factorial_series(1);
-const COS_C: [f64; 10] = factorial_series(0);
+pub(crate) const SIN_C: [f64; 10] = factorial_series(1);
+pub(crate) const COS_C: [f64; 10] = factorial_series(0);
 
 const fn factorial_series(offset: usize) -> [f64; 10] {
     let mut c = [0.0; 10];

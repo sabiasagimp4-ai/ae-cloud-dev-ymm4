@@ -1,0 +1,434 @@
+diff --git a/tracks/28_powerblur/crates/powerblur_plugin/src/effect.rs b/tracks/28_powerblur/crates/powerblur_plugin/src/effect.rs
+index 38995e7..27d15ff 100644
+--- a/tracks/28_powerblur/crates/powerblur_plugin/src/effect.rs
++++ b/tracks/28_powerblur/crates/powerblur_plugin/src/effect.rs
+@@ -551,23 +551,48 @@ fn run(
+     // Prepare + power stage: the prepared value raised to p,
+     // premultiplied by the coverage, so the disc sums are coverage
+     // weighted.
+-    let mut packed = vec![[0.0f32; 4]; w * h];
+-    for_each_row_chunk(&mut packed, w, workers(), |y0, chunk| {
+-        for (dst, src) in chunk.iter_mut().zip(&clean.pixels[y0 * w..]) {
+-            let a = src[3];
+-            for c in 0..3 {
+-                dst[c] = finite_guard(a * pow_det(prepared(src[c], negative), p));
++    // The same row by row and channel by channel, zeros around each row.
++    let spans = disc_spans(s.radius);
++    let ext = s.radius.ceil() as usize;
++    let direct = direct_sums(s.radius);
++    let pad = ext + 64;
++    let stride = (w + 2 * pad).next_multiple_of(8) + 8;
++    let mut planes = vec![0.0f32; 4 * stride * h];
++    for_each_row_chunk(&mut planes, 4 * stride, workers(), |y0, chunk| {
++        let mut line = vec![0.0f32; w.next_multiple_of(8)];
++        for (dy, planes) in chunk.chunks_exact_mut(4 * stride).enumerate() {
++            let src = &clean.pixels[(y0 + dy) * w..][..w];
++            for (c, plane) in planes.chunks_exact_mut(stride).enumerate() {
++                let plane = &mut plane[pad..pad + w];
++                if c == 3 {
++                    plane.iter_mut().zip(src).for_each(|(v, p)| *v = p[3]);
++                    continue;
++                }
++                line.iter_mut().zip(src).for_each(|(v, p)| *v = p[c]);
++                blood::linear(&mut line, if negative { NEGATIVE_FLOOR } else { 0.0 });
++                blood::raise(&mut line, p as f64);
++                for ((v, p), l) in plane.iter_mut().zip(src).zip(&line) {
++                    *v = finite_guard(p[3] * l);
++                }
+             }
+-            dst[3] = a;
+         }
+     });
++    let mut packed = vec![[0.0f32; 4]; if direct { 0 } else { w * h }];
++    if !direct {
++        for_each_row_chunk(&mut packed, w, workers(), |y0, chunk| {
++            for (dy, row) in chunk.chunks_exact_mut(w).enumerate() {
++                let planes = &planes[(y0 + dy) * 4 * stride..][..4 * stride];
++                for (x, px) in row.iter_mut().enumerate() {
++                    *px = std::array::from_fn(|c| planes[c * stride + pad + x]);
++                }
++            }
++        });
++    }
+     if cancel() {
+         return None;
+     }
+-    let spans = disc_spans(s.radius);
+-    let ext = s.radius.ceil() as usize;
+     let grid = Grid::new(s.radius, x_origin);
+-    let direct = direct_sums(s.radius);
++    let blocks = blood::Blocks::new(grid, ext, w, &spans);
+     let nb = grid.count(w);
+     let ts = if direct { 0 } else { 2 * w + nb };
+     let band = band_rows(h, ext);
+@@ -593,35 +618,67 @@ fn run(
+         }
+         let tables = &tables;
+         for_each_row_chunk(&mut pixels[y0 * w..y1 * w], w, n, |r0, chunk| {
+-            // One row of sums and its active mask, reused per row.
++            let sw = w.next_multiple_of(64);
++            let rows = chunk.len() / w;
++            let first = y0 + r0;
++            let source = blood::Source {
++                planes: &planes,
++                stride,
++                pad,
++                w,
++                h,
++            };
++            // Sums of a few rows, channel by channel.
++            const ROWS: usize = 32;
++            let mut sums = vec![0.0f32; 4 * ROWS * sw];
+             let mut acc = vec![[0.0f32; 4]; w];
+-            let mut active = vec![false; w];
++            let mut curve = vec![0.0f32; w.next_multiple_of(8)];
++            let mut lin = vec![[0.0f32; 3]; w];
++            // The pixels whose spans may reach beyond the row.
++            let active: Vec<bool> = (0..w).map(|x| !blocks.inside.contains(&x)).collect();
+             for (i, row) in chunk.chunks_mut(w).enumerate() {
+-                let y = y0 + r0 + i;
+-                let base = y * w;
+-                let src_row = &clean.pixels[base..base + w];
+-                acc.fill([0.0; 4]);
+-                // Transparent centers keep their colour; skip their sums.
+-                for (on, src) in active.iter_mut().zip(src_row) {
+-                    *on = src[3] > 0.0;
+-                }
+-                for &(dy, half) in &spans {
+-                    let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+-                    let src = &packed[sy * w..(sy + 1) * w];
++                let y = first + i;
++                let src_row = &clean.pixels[y * w..][..w];
++                let k = i % ROWS;
++                if k == 0 {
++                    let count = ROWS.min(rows - i);
+                     if direct {
+-                        add_span_direct(&mut acc, &active, src, half);
++                        source.sum_direct(&spans, y, count, sw, &mut sums);
+                     } else {
+-                        let tr = sy - t0;
+-                        add_span(
+-                            &mut acc,
+-                            &active,
+-                            src,
+-                            &tables[tr * ts..(tr + 1) * ts],
+-                            half,
+-                            grid,
+-                        );
++                        blocks.sum(&source, y, count, sw, &mut sums);
+                     }
+                 }
++                acc.fill([0.0; 4]);
++                if !direct && active.contains(&true) {
++                    for &(dy, half) in &spans {
++                        let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
++                        let src = &packed[sy * w..(sy + 1) * w];
++                        let table = &tables[(sy - t0) * ts..][..ts];
++                        add_span(&mut acc, &active, src, table, half, grid);
++                    }
++                }
++                for (x, acc) in acc.iter_mut().enumerate() {
++                    if direct || !active[x] {
++                        *acc = std::array::from_fn(|c| sums[(c * ROWS + k) * sw + x]);
++                    }
++                }
++                for c in 0..3 {
++                    for (v, acc) in curve.iter_mut().zip(&acc) {
++                        *v = if acc[3] > COVERAGE_EPSILON {
++                            (acc[c] / acc[3]).max(0.0)
++                        } else {
++                            0.0
++                        };
++                    }
++                    blood::raise(&mut curve, inv_p as f64);
++                    for ((v, acc), src) in curve.iter_mut().zip(&acc).zip(src_row) {
++                        if acc[3] <= COVERAGE_EPSILON {
++                            *v = prepared(src[c], negative);
++                        }
++                    }
++                    blood::encode(&mut curve);
++                    lin.iter_mut().zip(&curve).for_each(|(l, v)| l[c] = *v);
++                }
+                 for (x, dst) in row.iter_mut().enumerate() {
+                     let src = src_row[x];
+                     if src[3] <= 0.0 {
+@@ -632,12 +689,7 @@ fn run(
+                     }
+                     let mut out = [0.0f32; 4];
+                     for c in 0..3 {
+-                        let lin = if acc[x][3] > COVERAGE_EPSILON {
+-                            pow_det((acc[x][c] / acc[x][3]).max(0.0), inv_p)
+-                        } else {
+-                            prepared(src[c], negative)
+-                        };
+-                        out[c] = src[c] * (1.0 - m) + linear_to_srgb(lin) * m;
++                        out[c] = src[c] * (1.0 - m) + lin[x][c] * m;
+                     }
+                     out[3] = src[3];
+                     *dst = out;
+@@ -648,6 +700,265 @@ fn run(
+     Some(Image::new(w, h, pixels))
+ }
+ 
++/// The kernels of `blood/effects/28_powerblur`.
++mod blood {
++    use super::Grid;
++
++    extern "C" {
++        fn fx_linear(xs: *mut f32, len: usize, floor: f32) -> i32;
++        fn fx_raise(xs: *mut f32, len: usize, p: f64) -> i32;
++        fn fx_encode(xs: *mut f32, len: usize) -> i32;
++        fn fx_sum_direct(
++            values: *const f32,
++            values_len: usize,
++            spans: *const u64,
++            spans_len: usize,
++            pad: u64,
++            w: u64,
++            from: u64,
++            to: u64,
++            out: *mut f32,
++            out_len: usize,
++        ) -> i32;
++        fn fx_add_row(
++            values: *const f32,
++            values_len: usize,
++            tables: *mut f32,
++            tables_len: usize,
++            runs: *const u32,
++            runs_len: usize,
++            targets: *const u32,
++            targets_len: usize,
++            width: u64,
++            bs: u64,
++            acc: *mut f32,
++            acc_len: usize,
++        ) -> i32;
++    }
++
++    pub fn linear(xs: &mut [f32], floor: f32) {
++        // SAFETY: a slice; the kernel checks its indices.
++        unsafe { fx_linear(xs.as_mut_ptr(), xs.len(), floor) };
++    }
++
++    pub fn raise(xs: &mut [f32], p: f64) {
++        // SAFETY: as above.
++        unsafe { fx_raise(xs.as_mut_ptr(), xs.len(), p) };
++    }
++
++    pub fn encode(xs: &mut [f32]) {
++        // SAFETY: as above.
++        unsafe { fx_encode(xs.as_mut_ptr(), xs.len()) };
++    }
++
++    /// The padded planar rows.
++    pub struct Source<'a> {
++        pub planes: &'a [f32],
++        pub stride: usize,
++        pub pad: usize,
++        pub w: usize,
++        pub h: usize,
++    }
++
++    impl Source<'_> {
++        fn row(&self, y: i32, c: usize) -> usize {
++            (4 * y.clamp(0, self.h as i32 - 1) as usize + c) * self.stride
++        }
++
++        pub fn sum_direct(
++            &self,
++            spans: &[(i32, i32)],
++            y0: usize,
++            count: usize,
++            sw: usize,
++            sums: &mut [f32],
++        ) {
++            let rows = sums.len() / (4 * sw);
++            for i in 0..4 * count {
++                let (c, k) = (i / count, i % count);
++                let at = |&(dy, half): &(i32, i32)| {
++                    [half as u64, self.row((y0 + k) as i32 + dy, c) as u64]
++                };
++                let spans: Vec<u64> = spans.iter().flat_map(at).collect();
++                let out = &mut sums[(c * rows + k) * sw..][..sw];
++                // SAFETY: slices; the kernel checks its indices.
++                unsafe {
++                    fx_sum_direct(
++                        self.planes.as_ptr(),
++                        self.planes.len(),
++                        spans.as_ptr(),
++                        spans.len(),
++                        self.pad as u64,
++                        self.w as u64,
++                        0,
++                        sw as u64,
++                        out.as_mut_ptr(),
++                        out.len(),
++                    )
++                };
++            }
++        }
++    }
++
++    const TILE: usize = 16;
++
++    /// The sums by blocks of the pixels `inside`.
++    pub struct Blocks {
++        grid: Grid,
++        ext: usize,
++        /// Blocks around a tile, and all of them.
++        around: usize,
++        width: usize,
++        range: std::ops::Range<usize>,
++        pub inside: std::ops::Range<usize>,
++        runs: Vec<u32>,
++        halves: Vec<(usize, Vec<i32>)>,
++    }
++
++    impl Blocks {
++        pub fn new(grid: Grid, ext: usize, w: usize, spans: &[(i32, i32)]) -> Self {
++            let Grid { bs, off } = grid;
++            let around = ext.div_ceil(bs);
++            let width = (TILE + 2 * around).next_multiple_of(8);
++            let b0 = (ext + off).div_ceil(bs);
++            let b1 = ((w + off).saturating_sub(ext) / bs).max(b0);
++            let mut halves: Vec<(usize, Vec<i32>)> = Vec::new();
++            for &(dy, half) in spans {
++                match halves.iter_mut().find(|h| h.0 == half as usize) {
++                    Some(h) => h.1.push(dy),
++                    None => halves.push((half as usize, vec![dy])),
++                }
++            }
++            let mut program = Vec::new();
++            for (half, _) in &halves {
++                let runs = runs(bs as isize, width as isize, around as isize, *half as isize);
++                program.push(runs.len() as u32);
++                for run in runs {
++                    program.extend(run);
++                }
++            }
++            let inside = if b1 > b0 {
++                b0 * bs - off..b1 * bs - off
++            } else {
++                0..0
++            };
++            Blocks {
++                grid,
++                ext,
++                around,
++                width,
++                range: b0..b1,
++                inside,
++                runs: program,
++                halves,
++            }
++        }
++
++        pub fn sum(&self, s: &Source, y0: usize, count: usize, sw: usize, sums: &mut [f32]) {
++            let Grid { bs, off } = self.grid;
++            let ext = self.ext as i32;
++            let rows = sums.len() / (4 * sw);
++            let size = bs * self.width;
++            let mut values = vec![0.0f32; size];
++            let mut tables = vec![0.0f32; 3 * size];
++            let mut acc = vec![0.0f32; rows * bs * TILE];
++            let mut targets: Vec<u32> = Vec::new();
++            for c in 0..4 {
++                for b in self.range.clone().step_by(TILE) {
++                    acc.fill(0.0);
++                    let x0 = ((b - self.around) * bs) as isize - off as isize;
++                    for y in y0 as i32 - ext..(y0 + count) as i32 + ext {
++                        let row = &s.planes[s.row(y, c)..][s.pad..s.pad + s.w];
++                        for (k, v) in values.iter_mut().enumerate() {
++                            let x = x0 + (k % self.width * bs + k / self.width) as isize;
++                            *v = if x < 0 {
++                                0.0
++                            } else {
++                                row.get(x as usize).copied().unwrap_or(0.0)
++                            };
++                        }
++                        targets.clear();
++                        for (_, dys) in &self.halves {
++                            let at = targets.len();
++                            targets.push(0);
++                            for dy in dys {
++                                let i = y - dy - y0 as i32;
++                                if (0..count as i32).contains(&i) {
++                                    targets.push(i as u32 * (bs * TILE) as u32);
++                                    targets[at] += 1;
++                                }
++                            }
++                        }
++                        // SAFETY: slices; the kernel checks its indices.
++                        unsafe {
++                            fx_add_row(
++                                values.as_ptr(),
++                                values.len(),
++                                tables.as_mut_ptr(),
++                                tables.len(),
++                                self.runs.as_ptr(),
++                                self.runs.len(),
++                                targets.as_ptr(),
++                                targets.len(),
++                                self.width as u64,
++                                bs as u64,
++                                acc.as_mut_ptr(),
++                                acc.len(),
++                            )
++                        };
++                    }
++                    let blocks = TILE.min(self.range.end - b);
++                    for i in 0..count {
++                        let acc = &acc[i * bs * TILE..][..bs * TILE];
++                        let out = &mut sums[(c * rows + i) * sw + b * bs - off..][..blocks * bs];
++                        for (x, out) in out.iter_mut().enumerate() {
++                            *out = acc[x % bs * TILE + x / bs];
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /// The runs of a half width, as `fx_add_row` reads them.
++    fn runs(bs: isize, width: isize, around: isize, half: isize) -> Vec<Vec<u32>> {
++        let mut runs: Vec<Vec<u32>> = Vec::new();
++        for place in 0..bs {
++            let (a, b) = (place - half, place + half);
++            let (ka, kb) = (a.div_euclid(bs), b.div_euclid(bs));
++            let at = |table: isize, place: isize, block: isize| {
++                ((table * bs + place) * width + around + block) as u32
++            };
++            let pixels = ka == kb;
++            let terms: Vec<u32> = if pixels {
++                (a..=b).map(|i| at(0, i.rem_euclid(bs), ka)).collect()
++            } else {
++                let whole = (ka + 1..kb).map(|k| at(2, bs - 1, k));
++                std::iter::once(at(1, a.rem_euclid(bs), ka))
++                    .chain(whole)
++                    .chain([at(2, b.rem_euclid(bs), kb)])
++                    .collect()
++            };
++            let n = terms.len();
++            if let Some(run) = runs.last_mut() {
++                let step = run[1] * width as u32;
++                if run[2] == pixels as u32
++                    && run[3] == n as u32
++                    && run[4] + step == terms[0]
++                    && run[3 + n] + step == terms[n - 1]
++                {
++                    run[1] += 1;
++                    continue;
++                }
++            }
++            let mut run = vec![place as u32, 1, pixels as u32, n as u32];
++            run.extend(terms);
++            runs.push(run);
++        }
++        runs
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

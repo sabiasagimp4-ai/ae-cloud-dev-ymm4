@@ -1,0 +1,361 @@
+namespace channel_kuwahara
+
+// Round and elliptical windows, one tile of the picture at a time.
+//
+// A window is a list of taps for each of its eight sectors, without those of
+// weight 0 (more than half). The tile holds what the taps read, with zeros
+// and a plane that is 1 inside the picture around it, so that windows across
+// the border need no tests. Pixels with the same window are computed
+// together: neighbours if the whole tile has one window, else the tile's
+// pixels sorted by window.
+
+/// Two values from `a` on and two from `b` on.
+@inline(always) @overflow(wrap) pub fn pair4(v: [f64], a: u64, b: u64) -> simd<f64, 4> {
+    let x = std.simd.f64x2.to_array(std.simd.f64x2.load_slice(v, a))
+    let y = std.simd.f64x2.to_array(std.simd.f64x2.load_slice(v, b))
+    std.simd.f64x4.from_array([x[0], x[1], y[0], y[1]])
+}
+
+@derive(Copy) pub struct Finish { means: u64, alpha: bool, border: bool, sharpness: u32 }
+
+/// Four pixels from the sums of `K` planes in 8 sectors (sector * 8 + plane):
+/// the wanted means, then alpha.
+@inline(always) @overflow(wrap) pub fn finish(K: u64, f: Finish, totals: [f64], sums: [simd<f64, 4>; 64]) -> [simd<f64, 4>; 4] {
+    let zero = s4(0.0)
+    let used = if f.border { K - 1 } else { K }
+    let alpha = used - 1
+    let square = if f.alpha { used - 2 } else { used - 1 }
+    let value = square - 1
+    let m: [simd<f64, 4>; 64] = sums
+    let v: [simd<f64, 4>; 8] = [zero; 8]
+    for k in 0..8 {
+        let total = if f.border { sums[8 * k + K - 1] } else { s4(totals[k]) }
+        for p in 0..used { m[8 * k + p] = sums[8 * k + p] / total }
+        let a = if f.alpha { m[8 * k + alpha] } else { s4(1.0) }
+        v[k] = max4(m[8 * k + square] - m[8 * k + value] * m[8 * k + value] - a * a, zero)
+    }
+    let least = v[0]
+    for k in 1..8 { least = min4(least, v[k]) }
+    least = least + s4(EPS)
+    let acc: [simd<f64, 4>; 4] = [zero; 4]
+    let all = zero
+    for k in 0..8 {
+        let w = powi4(least / (v[k] + s4(EPS)), f.sharpness)
+        all = all + w
+        for c in 0..f.means { acc[c] = acc[c] + m[8 * k + c] * w }
+        if f.alpha { acc[f.means] = acc[f.means] + m[8 * k + alpha] * w }
+    }
+    for c in 0..4 { acc[c] = acc[c] / all }
+    acc
+}
+
+/// `at`: the first pixel, less the tile's lines before the first tap.
+/// `4 * M` neighbours with the same window, over `K` planes.
+@inline(always) @overflow(wrap) fn near(K: u64, M: u64, f: Finish, start: [u64], offset: [u32], weight: [f64], totals: [f64], data: [f64], planes: [u64; 8], at: u64, mut out: [f64], to: u64, stride: u64) {
+    let zero = s4(0.0)
+    let sums: [[simd<f64, 4>; 64]; 4] = [[zero; 64]; 4]
+    for k in 0..8 {
+        let o = offset[start[k]..start[k + 1]]
+        let w = weight[start[k]..start[k + 1]]
+        let acc: [simd<f64, 4>; 32] = [zero; 32]
+        for i in 0..o.len {
+            let ww = s4(w[i])
+            let d = o[i].to_u64() + at
+            for p in 0..K {
+                let r = data[planes[p] + d..planes[p] + d + 4 * M]
+                for m in 0..M { acc[8 * m + p] = acc[8 * m + p] + ww * at4(r, 4 * m) }
+            }
+        }
+        for m in 0..M { for p in 0..K { sums[m][8 * k + p] = acc[8 * m + p] } }
+    }
+    for m in 0..M {
+        let r = finish(K, f, totals, sums[m])
+        for c in 0..f.means + (if f.alpha { 1 } else { 0 }) { std.simd.f64x4.store_slice(r[c], mut out, to + c * stride + 4 * m) }
+    }
+}
+
+@overflow(wrap) fn near_any(count: u64, lanes: u64, f: Finish, start: [u64], offset: [u32], weight: [f64], totals: [f64], data: [f64], planes: [u64; 8], at: u64, mut out: [f64], to: u64, stride: u64) -> u64 {
+    if count == 2 {
+        if lanes >= 4 { near(2, 4, f, start, offset, weight, totals, data, planes, at, mut out, to, stride); return 4 }
+        near(2, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+        return 1
+    }
+    if count == 3 {
+        if lanes >= 3 { near(3, 3, f, start, offset, weight, totals, data, planes, at, mut out, to, stride); return 3 }
+        near(3, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+        return 1
+    }
+    if count == 4 {
+        if lanes >= 2 { near(4, 2, f, start, offset, weight, totals, data, planes, at, mut out, to, stride); return 2 }
+        near(4, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+        return 1
+    }
+    if count == 5 {
+        if lanes >= 2 { near(5, 2, f, start, offset, weight, totals, data, planes, at, mut out, to, stride); return 2 }
+        near(5, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+        return 1
+    }
+    if count == 6 {
+        if lanes >= 2 { near(6, 2, f, start, offset, weight, totals, data, planes, at, mut out, to, stride); return 2 }
+        near(6, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+        return 1
+    }
+    near(7, 1, f, start, offset, weight, totals, data, planes, at, mut out, to, stride)
+    1
+}
+
+/// `4 * G` pixels anywhere in the tile with the same window. A pixel's `K`
+/// planes lie together, `size` apart: fours, then if one or two are left a
+/// pair. `out`: 16 values for every four pixels.
+@inline(always) @overflow(wrap) fn apart(K: u64, G: u64, size: u64, f: Finish, start: [u64], offset: [u32], weight: [f64], totals: [f64], cells: [f64], at: [u64; 8], mut out: [f64; 32]) {
+    let zero = s4(0.0)
+    let whole = size / 4
+    let pair = size % 4 != 0
+    let sums: [[simd<f64, 4>; 64]; 2] = [[zero; 64]; 2]
+    for k in 0..8 {
+        let o = offset[start[k]..start[k + 1]]
+        let w = weight[start[k]..start[k + 1]]
+        let acc: [simd<f64, 4>; 16] = [zero; 16]
+        let two: [simd<f64, 4>; 4] = [zero; 4]
+        for i in 0..o.len {
+            let ww = s4(w[i])
+            let d = o[i].to_u64() * size
+            for n in 0..4 * G {
+                for q in 0..whole { acc[2 * n + q] = acc[2 * n + q] + ww * at4(cells, at[n] + d + 4 * q) }
+            }
+            if pair {
+                for n in 0..2 * G { two[n] = two[n] + ww * pair4(cells, at[2 * n] + d + 4 * whole, at[2 * n + 1] + d + 4 * whole) }
+            }
+        }
+        for g in 0..G {
+            for q in 0..whole {
+                let t = transpose(acc[8 * g + q], acc[8 * g + 2 + q], acc[8 * g + 4 + q], acc[8 * g + 6 + q])
+                for p in 0..4 { sums[g][8 * k + 4 * q + p] = t[p] }
+            }
+            if pair {
+                let a = two[2 * g].to_array()
+                let b = two[2 * g + 1].to_array()
+                sums[g][8 * k + 4 * whole] = std.simd.f64x4.from_array([a[0], a[2], b[0], b[2]])
+                sums[g][8 * k + 4 * whole + 1] = std.simd.f64x4.from_array([a[1], a[3], b[1], b[3]])
+            }
+        }
+    }
+    for g in 0..G {
+        let r = finish(K, f, totals, sums[g])
+        for c in 0..4 {
+            let v = r[c].to_array()
+            for n in 0..4 { out[16 * g + 4 * c + n] = v[n] }
+        }
+    }
+}
+
+@overflow(wrap) fn apart_any(count: u64, many: bool, f: Finish, start: [u64], offset: [u32], weight: [f64], totals: [f64], cells: [f64], at: [u64; 8], mut out: [f64; 32]) {
+    if count == 2 {
+        if many { apart(2, 2, 2, f, start, offset, weight, totals, cells, at, mut out) } else { apart(2, 1, 2, f, start, offset, weight, totals, cells, at, mut out) }
+        return
+    }
+    if count == 3 {
+        if many { apart(3, 2, 4, f, start, offset, weight, totals, cells, at, mut out) } else { apart(3, 1, 4, f, start, offset, weight, totals, cells, at, mut out) }
+        return
+    }
+    if count == 4 {
+        if many { apart(4, 2, 4, f, start, offset, weight, totals, cells, at, mut out) } else { apart(4, 1, 4, f, start, offset, weight, totals, cells, at, mut out) }
+        return
+    }
+    if count == 5 { apart(5, 1, 6, f, start, offset, weight, totals, cells, at, mut out); return }
+    if count == 6 { apart(6, 1, 6, f, start, offset, weight, totals, cells, at, mut out); return }
+    apart(7, 1, 8, f, start, offset, weight, totals, cells, at, mut out)
+}
+
+@inline(always) fn cell_size(count: u64) -> u64 { if count <= 2 { 2 } else if count <= 4 { 4 } else if count <= 6 { 6 } else { 8 } }
+
+@overflow(wrap) fn interleave(count: u64, data: [f64], planes: [u64; 8], area: u64, mut cells: [f64]) {
+    let size = cell_size(count)
+    if count == 2 {
+        let a = data[planes[0]..planes[0] + area]
+        let b = data[planes[1]..planes[1] + area]
+        let c = cells[0..2 * area]
+        for i in 0..area {
+            cells[2 * i] = a[i]
+            cells[2 * i + 1] = b[i]
+        }
+        return
+    }
+    for p in 0..count {
+        let a = data[planes[p]..planes[p] + area]
+        for i in 0..area { cells[size * i + p] = a[i] }
+    }
+}
+
+@derive(Copy) pub struct Tile { x: u64, y: u64, w: u64, h: u64, rx: u64, ry: u64, stride: u64 }
+
+@inline(always) fn first_inside(from: u64, n: u64, reach: u64) -> u64 { if reach <= from { 0 } else { std.num.min(reach - from, n) } }
+@inline(always) fn last_inside(from: u64, n: u64, reach: u64, size: u64, first: u64) -> u64 {
+    if reach + from >= size { first } else { std.num.max(std.num.min(size - reach - from, n), first) }
+}
+
+/// What a tile's taps read: the planes of [`planes_row`], then one that is 1
+/// inside the picture, in rows of `stride` values. Returns a plane's length.
+@overflow(wrap) pub fn read_tile(p: Picture, frame: [f64], t: Tile, mut data: [f64]) -> u64 {
+    let area = t.stride * (t.h + 2 * t.ry) + 24
+    let one = p.sums()
+    std.slice.fill(mut data[0..(one + 1) * area], 0.0)
+    let x0 = if t.x < t.rx { 0 } else { t.x - t.rx }
+    let x1 = std.num.min(t.x + t.w + t.rx, p.w)
+    let y0 = if t.y < t.ry { 0 } else { t.y - t.ry }
+    let y1 = std.num.min(t.y + t.h + t.ry, p.h)
+    for y in y0..y1 {
+        let at = (y + t.ry - t.y) * t.stride + x0 + t.rx - t.x
+        planes_row(p, frame, y, x0, x1 - x0, mut data, at, area)
+        std.slice.fill(mut data[one * area + at..one * area + at + x1 - x0], 1.0)
+    }
+    area
+}
+
+/// The windows of all jobs: window i's sector k has the taps
+/// `start[9 * i + k]..start[9 * i + k + 1]` with offsets from its first line
+/// on (in pixels of a tile of this stride) and weights, whose sums are
+/// `totals[8 * i + k]`. `info[5 * i..]`: 0 for no window (the pixel is kept),
+/// reach across and down, distance of the taps, lines before the centre
+/// times the stride plus columns.
+///
+/// Job j has the windows j * bins..; it averages `count` planes from j on,
+/// its variance is that of plane j + value. Bit j of `active`: do it.
+/// `bin`: the window of every pixel of the picture, or empty for number 0.
+///
+/// `out`: see [`strip`], with rows of `row` values; NaN: the pixel is kept.
+@overflow(wrap) pub fn tile(p: Picture, frame: [f64], t: Tile, jobs: u64, active: u32, count: u64, value: u64, bins: u64, bin: [u16], start: [u64], offset: [u32], weight: [f64], totals: [f64], info: [u64], sharpness: u32, row: u64, mut data: [f64], mut cells: [f64], mut order: [u32], mut ends: [u32], mut out: [f64]) {
+    let area = read_tile(p, frame, t, mut data)
+    let one = p.sums()
+    let pixels = t.w * t.h
+    let first: u64 = if bin.len == 0 { 0 } else { bin[t.y * p.w + t.x].to_u64() }
+    let same = true
+    if bin.len > 0 {
+        for y in 0..t.h {
+            for b in bin[(t.y + y) * p.w + t.x..(t.y + y) * p.w + t.x + t.w] { if b.to_u64() != first { same = false } }
+        }
+    }
+    if !same {
+        // The tile's pixels by bin, and in a bin by row; bin b's end at
+        // ends[b].
+        std.slice.fill(mut ends, 0)
+        for y in 0..t.h { for x in 0..t.w { ends[bin[(t.y + y) * p.w + t.x + x].to_u64() + 1] += 1 } }
+        for b in 0..bins { ends[b + 1] += ends[b] }
+        for y in 0..t.h {
+            for x in 0..t.w {
+                let b = bin[(t.y + y) * p.w + t.x + x].to_u64()
+                order[ends[b].to_u64()] = (y * 65536 + x).to_u32()
+                ends[b] += 1
+            }
+        }
+    }
+    let alpha = !p.opaque
+    let kinds = count + (if alpha { 1 } else { 0 })
+    let all = jobs * kinds
+    let centre = t.ry * t.stride + t.rx
+    for j in 0..jobs {
+        if (active >> j.to_u32()) & 1 == 0 { continue }
+        let planes: [u64; 8] = [0; 8]
+        let n: u64 = 0
+        for c in 0..count { planes[n] = j + c; n += 1 }
+        if value > 0 { planes[n] = j + value; n += 1 }
+        planes[n] = p.values + j + value - p.squared
+        n += 1
+        if alpha { planes[n] = p.alpha(); n += 1 }
+        planes[n] = one
+        for q in 0..8 { planes[q] = planes[q] * area }
+        if same {
+            let i = j * bins + first
+            if info[5 * i] == 0 {
+                for y in 0..t.h { std.slice.fill(mut out[(y * all + j * kinds) * row..(y * all + j * kinds) * row + t.w], std.f64.NAN) }
+                continue
+            }
+            let left = first_inside(t.x, t.w, info[5 * i + 1])
+            let right = last_inside(t.x, t.w, info[5 * i + 1], p.w, left)
+            let top = first_inside(t.y, t.h, info[5 * i + 2])
+            let low = last_inside(t.y, t.h, info[5 * i + 2], p.h, top)
+            let step = info[5 * i + 3]
+            // Rows a step apart read the same rows of the tile.
+            for phase in 0..step {
+                let y = phase
+                while y < t.h {
+                    let x: u64 = 0
+                    while x < t.w {
+                        let in_row = y >= top && y < low
+                        let border = !(in_row && x >= left && x < right)
+                        let end = if !in_row { t.w } else if x < left { left } else if x < right { right } else { t.w }
+                        let f = Finish { means: count, alpha: alpha, border: border, sharpness: sharpness }
+                        let k = n + (if border { 1 } else { 0 })
+                        let done = near_any(k, (end - x + 3) / 4, f, start[9 * i..9 * i + 9], offset, weight, totals[8 * i..8 * i + 8], data, planes, centre + y * t.stride + x - info[5 * i + 4], mut out, (y * all + j * kinds) * row + x, row)
+                        x = std.num.min(x + 4 * done, end)
+                    }
+                    y += step
+                }
+            }
+            continue
+        }
+        for side in 0..2 {
+            let border = side == 1
+            let f = Finish { means: count, alpha: alpha, border: border, sharpness: sharpness }
+            let k = n + side
+            let size = cell_size(k)
+            let ready = false
+            let begin: u64 = 0
+            for b in 0..bins {
+                let from = begin
+                begin = ends[b].to_u64()
+                if from == begin { continue }
+                let i = j * bins + b
+                if info[5 * i] == 0 {
+                    for q in from..begin {
+                        let o = order[q].to_u64()
+                        out[((o >> 16) * all + j * kinds) * row + (o & 65535)] = std.f64.NAN
+                    }
+                    continue
+                }
+                let left = first_inside(t.x, t.w, info[5 * i + 1])
+                let right = last_inside(t.x, t.w, info[5 * i + 1], p.w, left)
+                let top = first_inside(t.y, t.h, info[5 * i + 2])
+                let low = last_inside(t.y, t.h, info[5 * i + 2], p.h, top)
+                let q = from
+                while q < begin {
+                    let who: [u64; 8] = [0; 8]
+                    let c: u64 = 0
+                    let most: u64 = if k <= 4 { 8 } else { 4 }
+                    while q < begin && c < most {
+                        let o = order[q].to_u64()
+                        q += 1
+                        let x = o & 65535
+                        let y = o >> 16
+                        let inside = x >= left && x < right && y >= top && y < low
+                        if inside != border { who[c] = o; c += 1 }
+                    }
+                    if c == 0 { continue }
+                    if !ready {
+                        interleave(k, data, planes, area, mut cells)
+                        ready = true
+                    }
+                    // The last pixel again where there are none left.
+                    let at: [u64; 8] = [0; 8]
+                    for g in 0..8 {
+                        let o = who[std.num.min(g, c - 1)]
+                        at[g] = (centre + (o >> 16) * t.stride + (o & 65535) - info[5 * i + 4]) * size
+                    }
+                    let r: [f64; 32] = [0.0; 32]
+                    apart_any(k, c > 4, f, start[9 * i..9 * i + 9], offset, weight, totals[8 * i..8 * i + 8], cells[0..size * area], at, mut r)
+                    for g in 0..c {
+                        let o = who[g]
+                        for d in 0..kinds { out[((o >> 16) * all + j * kinds + d) * row + (o & 65535)] = r[16 * (g / 4) + 4 * d + g % 4] }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@export("fx_tile") pub fn fx_tile(w: u64, h: u64, values: u64, squared: u64, opaque: u32, frame: [f64], at: [u64], jobs: u64, active: u32, count: u64, value: u64, bins: u64, bin: [u16], start: [u64], offset: [u32], weight: [f64], totals: [f64], info: [u64], sharpness: u32, row: u64, mut data: [f64], mut cells: [f64], mut order: [u32], mut ends: [u32], mut out: [f64]) -> i32 {
+    let p = Picture { w: w, h: h, values: values, squared: squared, opaque: opaque != 0 }
+    let t = Tile { x: at[0], y: at[1], w: at[2], h: at[3], rx: at[4], ry: at[5], stride: at[6] }
+    tile(p, frame, t, jobs, active, count, value, bins, bin, start, offset, weight, totals, info, sharpness, row, mut data, mut cells, mut order, mut ends, mut out)
+    0
+}

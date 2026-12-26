@@ -1,0 +1,60 @@
+namespace paint
+
+// Eight pixels at a time, for all the other files.
+
+@inline(always) fn f8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn w8(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always) fn d4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+@inline(always) fn load(v: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, at) }
+
+/// Four of the f32 as f64.
+@inline(always) fn wide4(v: simd<f32, 4>) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+}
+
+@inline(always) fn narrow4(v: simd<f64, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()])
+}
+
+/// Eight (r g b) apart.
+@inline(always) fn apart(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    let (a, b, c) = (a.to_array(), b.to_array(), c.to_array())
+    [
+        std.simd.f32x8.from_array([a[0], a[3], a[6], b[1], b[4], b[7], c[2], c[5]]),
+        std.simd.f32x8.from_array([a[1], a[4], a[7], b[2], b[5], c[0], c[3], c[6]]),
+        std.simd.f32x8.from_array([a[2], a[5], b[0], b[3], b[6], c[1], c[4], c[7]]),
+    ]
+}
+
+/// The eight colours from number `at` on.
+@inline(always) fn colours(v: [f32], at: u64) -> [simd<f32, 8>; 3] {
+    apart(load(v, at), load(v, at + 8), load(v, at + 16))
+}
+
+/// Writes eight (r g b) side by side.
+@inline(always) fn together(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, mut out: [f32], at: u64) {
+    let (r, g, b) = (r.to_array(), g.to_array(), b.to_array())
+    std.simd.f32x8.from_array([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2]]).store_slice(mut out, at)
+    std.simd.f32x8.from_array([b[2], r[3], g[3], b[3], r[4], g[4], b[4], r[5]]).store_slice(mut out, at + 8)
+    std.simd.f32x8.from_array([g[5], b[5], r[6], g[6], b[6], r[7], g[7], b[7]]).store_slice(mut out, at + 16)
+}
+
+/// Clamped to 0..=1; what is not a number stays so.
+@inline(always) fn unit(v: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.select(v < f8(0.0), f8(0.0), v)
+    std.simd.f32x8.select(v > f8(1.0), f8(1.0), v)
+}
+
+/// The whole step of 1/255 below; 0 for what is not a number.
+@inline(always) fn steps8(v: simd<f32, 8>) -> simd<u32, 8> {
+    let v = std.simd.f32x8.select(v > f8(0.0), v, f8(0.0))
+    let v = std.simd.f32x8.select(v < f8(1.0), v, f8(1.0))
+    std.simd.f32x8.to_u32(v * f8(255.0))
+}
+
+/// Byte `k` of every number, over 255.
+@inline(always) fn part(v: simd<u32, 8>, k: u32) -> simd<f32, 8> {
+    std.simd.u32x8.to_f32((v >> w8(8 * k)) & w8(255)) / f8(255.0)
+}

@@ -290,6 +290,27 @@ unsafe fn process_inner(
     // SAFETY: lengths and strides validated above; the caller guarantees
     // the buffers are at least this large (see the ABI contract).
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+    // Bytes to bytes without float images, unless the filter works in place
+    // or a GPU takes over.
+    let apart = {
+        let (i, o) = (in_ptr as usize, out_ptr as usize);
+        i + in_len <= o || o + out_len <= i
+    };
+    let on_cpu = settings.window == Window::Square || !ae_gpu::available();
+    if format == ONMK_FORMAT_BGRA8_PREMULT && apart && on_cpu {
+        // SAFETY: the caller guarantees the output buffer, and the two do not
+        // overlap.
+        unsafe {
+            effect::render_bgra8(
+                settings,
+                (input, in_stride),
+                (w, h),
+                opaque,
+                (out_ptr, out_stride),
+            )
+        };
+        return ONMK_OK;
+    }
     let decoded = match format {
         ONMK_FORMAT_BGRA8_PREMULT => decode_bgra8(input, in_stride, w, h),
         _ => {
@@ -583,6 +604,52 @@ mod tests {
                 ],
                 "premultiplied FFI output must equal premult(core output) bit-for-bit"
             );
+        }
+    }
+
+    /// Rows with padding, of which the last one has none, give the bytes of
+    /// rows without; the padding of the output is left alone.
+    #[test]
+    fn padded_rows_match_tight_rows() {
+        let run = |input: &[u8], (i, o): (usize, usize), w: usize, h: usize, p: &[f64]| {
+            let mut out = vec![0xAB; o * (h - 1) + w * 4];
+            // SAFETY: the buffers end with the last row's pixels.
+            let code = unsafe {
+                onmk_channel_kuwahara_process(
+                    input.as_ptr(),
+                    i as i32,
+                    out.as_mut_ptr(),
+                    o as i32,
+                    w as i32,
+                    h as i32,
+                    ONMK_FORMAT_BGRA8_PREMULT,
+                    p.as_ptr(),
+                    p.len(),
+                )
+            };
+            assert_eq!(code, ONMK_OK);
+            out
+        };
+        for (w, h) in [(1, 1), (1, 7), (41, 4), (7, 90), (700, 301)] {
+            let row = w * 4;
+            let input: Vec<u8> = (0..row * h).map(|i| (i * 31 + i / 251) as u8).collect();
+            for params in [[1.0, 3.0], [2.0, 0.0], [3.0, 2.0]] {
+                let tight = run(&input, (row, row), w, h, &params);
+                for (i, o) in [(row, row + 4), (row + 12, row), (row + 1, 3 * row + 7)] {
+                    let mut padded = vec![0x5C; i * (h - 1) + row];
+                    for (d, s) in padded.chunks_mut(i).zip(input.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    let mut want = vec![0xAB; o * (h - 1) + row];
+                    for (d, s) in want.chunks_mut(o).zip(tight.chunks(row)) {
+                        d[..row].copy_from_slice(s);
+                    }
+                    assert!(
+                        run(&padded, (i, o), w, h, &params) == want,
+                        "{w}x{h} {i} {o}"
+                    );
+                }
+            }
         }
     }
 
