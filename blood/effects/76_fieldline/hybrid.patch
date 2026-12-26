@@ -1,8 +1,8 @@
 diff --git a/tracks/76_fieldline/crates/fieldline_plugin/src/effect.rs b/tracks/76_fieldline/crates/fieldline_plugin/src/effect.rs
-index fbe940e..3fa16cf 100644
+index fbe940e..369bd7c 100644
 --- a/tracks/76_fieldline/crates/fieldline_plugin/src/effect.rs
 +++ b/tracks/76_fieldline/crates/fieldline_plugin/src/effect.rs
-@@ -738,134 +738,321 @@ fn blur_plane(src: &[f64], w: usize, h: usize, sigma: f64, workers: usize) -> Ve
+@@ -738,133 +738,337 @@ fn blur_plane(src: &[f64], w: usize, h: usize, sigma: f64, workers: usize) -> Ve
      // block re-reads its whole window.
      let mut tmp = vec![0.0; src.len()];
      for_each_row_chunk(&mut tmp, w, workers, |y0, chunk| {
@@ -88,6 +88,8 @@ index fbe940e..3fa16cf 100644
 +        field_len: usize,
 +        phi: *const f32,
 +        phi_len: usize,
++        lattice: *const f32,
++        lattice_len: usize,
 +        xs: *const f64,
 +        xs_len: usize,
 +        y: f64,
@@ -106,22 +108,23 @@ index fbe940e..3fa16cf 100644
 +        lengths_len: usize,
 +    ) -> i32;
 +    fn fx_fieldline_pull(
-+        cur: *const f64,
-+        cur_len: usize,
-+        score: *const f64,
-+        score_len: usize,
 +        at: *const u32,
 +        at_len: usize,
 +        tx: *const f64,
 +        tx_len: usize,
 +        ty: *const f64,
 +        ty_len: usize,
-+        base: usize,
++        m: *const i64,
++        m_len: usize,
 +        tie: f64,
-+        out: *mut f64,
-+        out_len: usize,
-+        out_score: *mut f64,
-+        out_score_len: usize,
++        a: *mut f64,
++        a_len: usize,
++        b: *mut f64,
++        b_len: usize,
++        ra: *mut u64,
++        ra_len: usize,
++        rb: *mut u64,
++        rb_len: usize,
 +    ) -> i32;
 +}
  
@@ -304,8 +307,82 @@ index fbe940e..3fa16cf 100644
 -        return unsafe { avx2(tmp, chunk, y0, w, h, k, r) };
      }
 -    rows(tmp, chunk, y0, w, h, k, r)
--}
--
++    pub fn line(
++        field: &[f32],
++        phi: &[f32],
++        lattice: &[f32],
++        xs: &[f64],
++        y: f64,
++        dir: &[f32],
++        weights: &[f32],
++        hstep: f64,
++        curvature: f64,
++        cell: f64,
++        m: &[i64],
++        out: &mut [f32],
++        lengths: &mut [f64],
++    ) -> i32 {
++        // SAFETY: plain slices, checked again on the other side.
++        unsafe {
++            super::fx_fieldline_line(
++                field.as_ptr(),
++                field.len(),
++                phi.as_ptr(),
++                phi.len(),
++                lattice.as_ptr(),
++                lattice.len(),
++                xs.as_ptr(),
++                xs.len(),
++                y,
++                dir.as_ptr(),
++                dir.len(),
++                weights.as_ptr(),
++                weights.len(),
++                hstep,
++                curvature,
++                cell,
++                m.as_ptr(),
++                m.len(),
++                out.as_mut_ptr(),
++                out.len(),
++                lengths.as_mut_ptr(),
++                lengths.len(),
++            )
++        }
++    }
++    /// # Safety
++    /// Nobody else may use what this call works on of `px` and `raised`.
++    pub unsafe fn pull(
++        at: &[u32],
++        tx: &[f64],
++        ty: &[f64],
++        m: &[i64],
++        tie: f64,
++        px: [super::Part<f64>; 2],
++        raised: [super::Part<u64>; 2],
++    ) -> i32 {
++        super::fx_fieldline_pull(
++            at.as_ptr(),
++            at.len(),
++            tx.as_ptr(),
++            tx.len(),
++            ty.as_ptr(),
++            ty.len(),
++            m.as_ptr(),
++            m.len(),
++            tie,
++            px[0].0,
++            px[0].1,
++            px[1].0,
++            px[1].1,
++            raised[0].0,
++            raised[0].1,
++            raised[1].0,
++            raised[1].1,
++        )
++    }
+ }
+ 
 -/// One row of the horizontal blur pass, tap-major: for
 -/// each tap, the pixels it reaches read the source row
 -/// shifted by the tap offset; the border segments (where
@@ -338,81 +415,20 @@ index fbe940e..3fa16cf 100644
 -            for x in 0..w {
 -                out_row[x] += kv * src_row[x];
 -            }
-+    pub fn line(
-+        field: &[f32],
-+        phi: &[f32],
-+        xs: &[f64],
-+        y: f64,
-+        dir: &[f32],
-+        weights: &[f32],
-+        hstep: f64,
-+        curvature: f64,
-+        cell: f64,
-+        m: &[i64],
-+        out: &mut [f32],
-+        lengths: &mut [f64],
-+    ) -> i32 {
-+        // SAFETY: plain slices, checked again on the other side.
-+        unsafe {
-+            super::fx_fieldline_line(
-+                field.as_ptr(),
-+                field.len(),
-+                phi.as_ptr(),
-+                phi.len(),
-+                xs.as_ptr(),
-+                xs.len(),
-+                y,
-+                dir.as_ptr(),
-+                dir.len(),
-+                weights.as_ptr(),
-+                weights.len(),
-+                hstep,
-+                curvature,
-+                cell,
-+                m.as_ptr(),
-+                m.len(),
-+                out.as_mut_ptr(),
-+                out.len(),
-+                lengths.as_mut_ptr(),
-+                lengths.len(),
-+            )
-+        }
-+    }
-+    pub fn pull(
-+        cur: &[f64],
-+        score: &[f64],
-+        at: &[u32],
-+        tx: &[f64],
-+        ty: &[f64],
-+        base: usize,
-+        tie: f64,
-+        out: &mut [f64],
-+        out_score: &mut [f64],
-+    ) -> i32 {
-+        // SAFETY: plain slices, checked again on the other side.
-+        unsafe {
-+            super::fx_fieldline_pull(
-+                cur.as_ptr(),
-+                cur.len(),
-+                score.as_ptr(),
-+                score.len(),
-+                at.as_ptr(),
-+                at.len(),
-+                tx.as_ptr(),
-+                tx.len(),
-+                ty.as_ptr(),
-+                ty.len(),
-+                base,
-+                tie,
-+                out.as_mut_ptr(),
-+                out.len(),
-+                out_score.as_mut_ptr(),
-+                out_score.len(),
-+            )
-         }
+-        }
++/// A whole buffer, of which several threads each use a part.
++struct Part<T>(*mut T, usize);
++impl<T> Clone for Part<T> {
++    fn clone(&self) -> Self {
++        *self
      }
  }
- 
++impl<T> Copy for Part<T> {}
++// SAFETY: who uses which part is up to `stretch`.
++unsafe impl<T: Send> Sync for Part<T> {}
++// SAFETY: as above.
++unsafe impl<T: Send> Send for Part<T> {}
++
 +/// A picture with its last column and row stored twice.
 +fn padded(w: usize, h: usize, texel: impl Fn(usize) -> [f32; 4]) -> Vec<[f32; 4]> {
 +    (0..(w + 1) * (h + 1))
@@ -428,11 +444,10 @@ index fbe940e..3fa16cf 100644
 +fn gentle(hstep: f64, curvature: f64) -> bool {
 +    ALIGN * 1.58 + (hstep * curvature).abs() * 3.01 * 0.09 < 1.59
 +}
-+
+ 
  /// One cumulative-chain step: blur `planes` (all the same
  /// size) by the incremental sigma that takes the chain
- /// from `prev` to `target`, with the processor's
-@@ -1065,6 +1252,10 @@ pub struct FieldSet {
+@@ -1065,6 +1269,10 @@ pub struct FieldSet {
      /// trace's per-step noise seed comes out of the
      /// same four texel fetches as the step's direction.
      w32: Vec<WalkTexel>,
@@ -443,7 +458,7 @@ index fbe940e..3fa16cf 100644
      /// FieldB interleaved: [amp, phi_n, res].
      b: Vec<[f64; 3]>,
      /// Radial direction interleaved: [x, y].
-@@ -1572,6 +1763,17 @@ fn build_field(
+@@ -1572,6 +1780,17 @@ fn build_field(
      let b: Vec<[f64; 3]> = (0..fw * fh)
          .map(|i| [b_amp[i], b_phi[i], b_res[i]])
          .collect();
@@ -461,7 +476,7 @@ index fbe940e..3fa16cf 100644
      let r: Vec<[f64; 2]> = (0..fw * fh).map(|i| [r_x[i], r_y[i]]).collect();
      (
          FieldSet {
-@@ -1579,6 +1781,8 @@ fn build_field(
+@@ -1579,6 +1798,8 @@ fn build_field(
              fh,
              a,
              w32,
@@ -470,12 +485,12 @@ index fbe940e..3fa16cf 100644
              b,
              r,
          },
-@@ -1730,7 +1934,11 @@ fn turn_dir32(d: (f32, f32), f: (f32, f32), curl: f32, hstep: f32, curvature: f3
+@@ -1730,7 +1951,11 @@ fn turn_dir32(d: (f32, f32), f: (f32, f32), curl: f32, hstep: f32, curvature: f3
  }
  
  /// Pixels walked together by advect (one lane each).
 -const AD_LANES: usize = 16;
-+const AD_LANES: usize = 32;
++const AD_LANES: usize = 64;
 +
 +/// Rows walked column by column: a walk reads nearly the texels of the one
 +/// above it, which are then still in the first-level cache.
@@ -483,7 +498,7 @@ index fbe940e..3fa16cf 100644
  
  /// P6 Advect: walk backward along the field from each
  /// pixel, re-sample the picture at the walk's end scaled
-@@ -1783,8 +1991,12 @@ fn advect(
+@@ -1783,8 +2008,12 @@ fn advect(
          simd,
      };
      let mut out = vec![[0.0; 4]; w * h];
@@ -498,7 +513,7 @@ index fbe940e..3fa16cf 100644
      });
      out
  }
-@@ -1802,18 +2014,18 @@ struct AdvCtx<'a> {
+@@ -1802,18 +2031,18 @@ struct AdvCtx<'a> {
  }
  
  /// advect_row compiled for AVX2 when available (same
@@ -523,7 +538,7 @@ index fbe940e..3fa16cf 100644
  }
  
  /// The per-pixel finish: resample at the walk's end
-@@ -1850,75 +2062,101 @@ fn advect_finish(
+@@ -1850,75 +2079,101 @@ fn advect_finish(
      col
  }
  
@@ -575,7 +590,7 @@ index fbe940e..3fa16cf 100644
 +        dir[..AD_LANES].copy_from_slice(&dx);
 +        dir[AD_LANES..].copy_from_slice(&dy);
 +        let mut ends = [0.0; 6 * AD_LANES];
-+        let size = [fs.fw as i64, fs.fh as i64];
++        let size = [fs.fw as i64, fs.fh as i64, w as i64, ctx.h as i64];
 +        blood::walk(
 +            fs.field.as_flattened(),
 +            &px,
@@ -657,7 +672,8 @@ index fbe940e..3fa16cf 100644
 +            let sl = dv.adv_hstep * a[2][l] as f64;
 +            px[l] += dx[l] as f64 * sl;
 +            py[l] += dy[l] as f64 * sl;
-+        }
+         }
+-        x0 += AD_LANES;
 +        let n = i + 1;
 +        if n == dv.steps_b {
 +            (pbx, pby) = (px, py);
@@ -667,8 +683,7 @@ index fbe940e..3fa16cf 100644
 +        }
 +        if n == dv.steps_r {
 +            (prx, pry) = (px, py);
-         }
--        x0 += AD_LANES;
++        }
 +    }
 +    for l in 0..AD_LANES.min(w - x0) {
 +        out_row[x0 + l] = advect_finish(
@@ -683,50 +698,110 @@ index fbe940e..3fa16cf 100644
      }
  }
  
-@@ -2104,19 +2342,37 @@ fn stretch(
+@@ -2104,26 +2359,91 @@ fn stretch(
          });
          taps
      };
-+    let at: Vec<u32> = taps
-+        .iter()
-+        .flat_map(|t| [t.i00, t.i10, t.i01, t.i11])
-+        .collect();
+-    let mut nxt = vec![[0.0; 4]; w * h];
+-    for _pass in 0..dv.st_steps {
++    let far = |up: usize, down: usize, own: usize| own.abs_diff(up).max(down.abs_diff(own));
++    let (mut far_columns, mut far_rows) = (0, 0);
++    for (i, t) in taps.iter().enumerate() {
++        let (x, y) = (t.i00 as usize % w, t.i00 as usize / w);
++        far_columns = far(x, x + 1, i % w).max(far_columns);
++        far_rows = far(y, y + 1, i / w).max(far_rows);
++    }
++    let at: Vec<u32> = taps.iter().map(|t| t.i00 + t.i00 / w as u32).collect();
 +    let tx: Vec<f64> = taps.iter().map(|t| t.tx).collect();
 +    let ty: Vec<f64> = taps.iter().map(|t| t.ty).collect();
-+    let mut score: Vec<f64> = cur.iter().map(|p| p[3]).collect();
-     let mut nxt = vec![[0.0; 4]; w * h];
-+    let mut nxt_score = vec![f64::NAN; w * h];
-+    let rows = h.div_ceil(workers.max(1));
-     for _pass in 0..dv.st_steps {
++    // Two sides, the last column and row stored twice. All pixels count as
++    // raised before the first pass, which so writes all of the other side.
++    let mut px = [vec![0.0f64; 4 * (w + 1) * (h + 1)], Vec::new()];
++    for (y, row) in px[0].chunks_exact_mut(4 * (w + 1)).enumerate() {
++        let from = &cur[y.min(h - 1) * w..][..w];
++        row[..4 * w].copy_from_slice(from.as_flattened());
++        row[4 * w..].copy_from_slice(&from[w - 1]);
++    }
++    px[1] = vec![0.0; px[0].len()];
++    let words = w.div_ceil(4).div_ceil(64);
++    let mut raised = [vec![!0u64; words * h], vec![0; words * h]];
++    let sides = px.each_mut().map(|p| Part(p.as_mut_ptr(), p.len()));
++    let cells = raised.each_mut().map(|p| Part(p.as_mut_ptr(), p.len()));
++    // Several passes sweep over the frame together. Every strand of rows is
++    // one thread's; what the passes leave out around its ends comes after.
++    let strands = if workers > 1 { (2 * workers).min(h) } else { 1 };
++    let end = |n: usize| n * h / strands;
++    let fit = if strands == 1 {
++        16
++    } else {
++        (h / strands).div_ceil(2 * far_rows).min(16)
++    };
++    let mut done = 0;
++    while done < dv.st_steps as usize {
++        let passes = fit.min(dv.st_steps as usize - done);
          let changed = AtomicBool::new(false);
-         {
+-        {
 -            let changed_ref = &changed;
 -            let (cur_ref, taps_ref) = (&cur, &taps);
 -            for_each_row_chunk(&mut nxt, w, workers, |y0, chunk| {
 -                if stretch_rows_dispatch(cur_ref, taps_ref, dv.tie, y0 * w, chunk) {
 -                    changed_ref.store(true, Ordering::Relaxed);
-+            let changed = &changed;
-+            let (cur, score, at, tx, ty) = (&cur, &score, &at, &tx, &ty);
-+            let parts: Vec<_> = nxt
-+                .chunks_mut(rows * w)
-+                .zip(nxt_score.chunks_mut(rows * w))
-+                .enumerate()
-+                .collect();
-+            spawn_chunks(parts, |(i, (out, out_score)), _| {
-+                let base = i * rows * w;
-+                let cur = cur.as_flattened();
-+                let out = out.as_flattened_mut();
-+                if blood::pull(cur, score, at, tx, ty, base, dv.tie, out, out_score) != 0 {
-+                    changed.store(true, Ordering::Relaxed);
-                 }
-             });
+-                }
+-            });
++        let run = |first: usize, last: usize, gap: bool| {
++            let m = [
++                w,
++                h,
++                words,
++                far_columns.div_ceil(4),
++                far_rows,
++                first,
++                last,
++                passes,
++                done % 2,
++                gap as usize,
++            ]
++            .map(|v| v as i64);
++            // SAFETY: strands do not touch, and neither do the gaps.
++            if unsafe { blood::pull(&at, &tx, &ty, &m, dv.tie, sides, cells) } != 0 {
++                changed.store(true, Ordering::Relaxed);
++            }
++        };
++        for_each_index(strands, workers, |n| run(end(n), end(n + 1), false));
++        if passes > 1 {
++            for_each_index(strands - 1, workers, |n| run(end(n + 1), end(n + 1), true));
          }
-         std::mem::swap(&mut cur, &mut nxt);
-+        std::mem::swap(&mut score, &mut nxt_score);
+-        std::mem::swap(&mut cur, &mut nxt);
++        done += passes;
          if !changed.load(Ordering::Relaxed) {
              break;
          }
-@@ -2158,70 +2414,6 @@ impl StretchTap {
+     }
++    for (row, from) in cur
++        .chunks_exact_mut(w)
++        .zip(px[done % 2].chunks_exact(4 * (w + 1)))
++    {
++        row.as_flattened_mut().copy_from_slice(&from[..4 * w]);
++    }
+     cur
+ }
+ 
++/// `f` for 0..n, on up to `workers` threads.
++fn for_each_index(n: usize, workers: usize, f: impl Fn(usize) + Sync) {
++    let next = std::sync::atomic::AtomicUsize::new(0);
++    spawn_chunks(vec![(); workers.clamp(1, n.max(1))], |_, _| loop {
++        let i = next.fetch_add(1, Ordering::Relaxed);
++        if i >= n {
++            break;
++        }
++        f(i);
++    });
++}
++
+ /// One stretch pixel's upstream bilinear taps: the four
+ /// texel indices and the fractions, exactly as
+ /// sample_rgba derives them from the position.
+@@ -2158,70 +2478,6 @@ impl StretchTap {
      }
  }
  
@@ -797,26 +872,41 @@ index fbe940e..3fa16cf 100644
  /// P7d Composite: where the propagated score clears the
  /// gate, blend the (straight) stretch colour in and pull
  /// the alpha toward 1 — the original's blend, verbatim.
-@@ -2775,6 +2967,8 @@ struct TraceSpec {
+@@ -2293,7 +2549,7 @@ fn composite(
+ //   the exact f64 weight total.
+ 
+ /// Pixels traced together by the post pass.
+-const PT_PIX: usize = 16;
++const PT_PIX: usize = 32;
+ /// Lanes per post group: each pixel forward and backward.
+ const PT_LANES: usize = 2 * PT_PIX;
+ 
+@@ -2775,6 +3031,12 @@ struct TraceSpec {
      hstep: f64,
      /// The cosine falloff per step, rounded to f32.
      weights: Vec<f32>,
 +    /// The same after the weight 1 of the first sample.
 +    all_weights: Vec<f32>,
++    /// The hashes at the corners of every cell of the line noise on the
++    /// frame, or none; the frame's size and the cells per row.
++    lattice: Vec<[f32; 4]>,
++    frame: [i64; 3],
      /// 1 + the sum of the f64 weights, summed in
      /// post_trace_pair's order (the weighted average's
      /// exact denominator).
-@@ -2796,6 +2990,9 @@ impl TraceSpec {
+@@ -2796,6 +3058,11 @@ impl TraceSpec {
          Self {
              steps: steps.max(0) as usize,
              hstep,
 +            all_weights: std::iter::once(1.0)
 +                .chain(w64.iter().map(|&v| v as f32))
 +                .collect(),
++            lattice: Vec::new(),
++            frame: [0; 3],
              weights: w64.iter().map(|&v| v as f32).collect(),
              wsum,
          }
-@@ -2840,6 +3037,16 @@ fn trace_starts(
+@@ -2840,6 +3107,16 @@ fn trace_starts(
      (px, py, dx, dy, sign)
  }
  
@@ -833,7 +923,7 @@ index fbe940e..3fa16cf 100644
  /// One walk step for all lanes: fetch the field at the
  /// current positions, turn, advance (f64 positions).
  /// Returns the fetched channels (the line trace reads
-@@ -2879,14 +3086,33 @@ fn trace_step<const AVX: bool>(
+@@ -2879,14 +3156,33 @@ fn trace_step<const AVX: bool>(
  fn glow_group<const AVX: bool>(
      fs: &FieldSet,
      img: &[[f32; 4]],
@@ -868,7 +958,7 @@ index fbe940e..3fa16cf 100644
      let mut plen = [0.0; PT_LANES];
      let mut acc = glow_sample::<PT_LANES, AVX>(img, w, h, &px, &py);
      for i in 0..spec.steps {
-@@ -2927,12 +3153,32 @@ fn line_group<const AVX: bool>(
+@@ -2927,12 +3223,39 @@ fn line_group<const AVX: bool>(
      xs: &[f64; PT_PIX],
      y: f64,
      spec: &TraceSpec,
@@ -884,6 +974,7 @@ index fbe940e..3fa16cf 100644
 +        blood::line(
 +            fs.field.as_flattened(),
 +            fs.phi.as_flattened(),
++            spec.lattice.as_flattened(),
 +            &px,
 +            y,
 +            &joined(&dx, &dy),
@@ -891,7 +982,13 @@ index fbe940e..3fa16cf 100644
 +            spec.hstep,
 +            curvature,
 +            cell,
-+            &[fs.fw as i64, fs.fh as i64],
++            &[
++                fs.fw as i64,
++                fs.fh as i64,
++                spec.frame[0],
++                spec.frame[1],
++                spec.frame[2],
++            ],
 +            &mut acc,
 +            &mut plen,
 +        );
@@ -903,7 +1000,16 @@ index fbe940e..3fa16cf 100644
      let hstep32 = spec.hstep as f32;
      let mut i = 0;
      loop {
-@@ -3002,9 +3248,12 @@ fn post(
+@@ -2989,7 +3312,7 @@ fn post(
+     let glow = dv
+         .glow_on
+         .then(|| TraceSpec::new(dv.glow_steps, dv.glow_hstep));
+-    let line = dv
++    let mut line = dv
+         .line_on
+         .then(|| TraceSpec::new(dv.line_steps, dv.line_hstep));
+     // The glow traces sample the composite through an f32
+@@ -3002,9 +3325,31 @@ fn post(
      } else {
          Vec::new()
      };
@@ -915,10 +1021,29 @@ index fbe940e..3fa16cf 100644
 +    };
      let grain = s.line_grain;
 -    let cell32 = grain.max(0.6) as f32;
++    if let Some(spec) = &mut line {
++        let cell = grain.max(0.6) as f32;
++        let [stride, rows] = [w, h].map(|n| (n as f64 / cell as f64) as usize + 2);
++        spec.frame = [w as i64, h as i64, stride as i64];
++        if stride * rows <= 3 << 20 {
++            spec.lattice = vec![[0.0; 4]; stride * rows];
++            for_each_row_dynamic(&mut spec.lattice, stride, workers, |y, row| {
++                for (x, o) in row.iter_mut().enumerate() {
++                    let (x, y) = (x as f32, y as f32);
++                    *o = [
++                        hash21(x, y),
++                        hash21(x + 1.0, y),
++                        hash21(x, y + 1.0),
++                        hash21(x + 1.0, y + 1.0),
++                    ];
++                }
++            });
++        }
++    }
      let ctx = PostCtx {
          s,
          fs,
-@@ -3015,14 +3264,17 @@ fn post(
+@@ -3015,14 +3360,17 @@ fn post(
          glow: glow.as_ref(),
          line: line.as_ref(),
          img32: &img32,
@@ -940,7 +1065,7 @@ index fbe940e..3fa16cf 100644
      });
      out
  }
-@@ -3038,9 +3290,8 @@ struct PostCtx<'a> {
+@@ -3038,9 +3386,8 @@ struct PostCtx<'a> {
      glow: Option<&'a TraceSpec>,
      line: Option<&'a TraceSpec>,
      img32: &'a [[f32; 4]],
@@ -951,7 +1076,7 @@ index fbe940e..3fa16cf 100644
      /// Allow the AVX2 build (false forces the baseline
      /// build; a test pins that both give the same pixels).
      simd: bool,
-@@ -3051,24 +3302,24 @@ struct PostCtx<'a> {
+@@ -3051,24 +3398,24 @@ struct PostCtx<'a> {
  /// one instruction instead of a libm call), else the
  /// baseline build. Same IEEE operations either way
  /// (no FMA contraction in Rust), so the same pixels.
@@ -984,7 +1109,7 @@ index fbe940e..3fa16cf 100644
      let PostCtx {
          s,
          fs,
-@@ -3079,65 +3330,60 @@ fn post_row<const AVX: bool>(ctx: &PostCtx, y: usize, out_row: &mut [[f64; 4]])
+@@ -3079,65 +3426,60 @@ fn post_row<const AVX: bool>(ctx: &PostCtx, y: usize, out_row: &mut [[f64; 4]])
          glow,
          line,
          img32,
@@ -1094,7 +1219,7 @@ index fbe940e..3fa16cf 100644
      }
  }
  
-@@ -3594,15 +3840,15 @@ mod tests {
+@@ -3594,15 +3936,15 @@ mod tests {
                  .collect()
          };
          let (gw, lw) = (weights(dv.glow_steps), weights(dv.line_steps));
