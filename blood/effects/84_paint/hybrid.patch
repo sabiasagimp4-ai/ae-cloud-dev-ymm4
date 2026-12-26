@@ -363,10 +363,10 @@ index 0000000..6b64c26
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/blur.rs b/tracks/84_paint/crates/paint_plugin/src/blur.rs
 new file mode 100644
-index 0000000..e2cf03d
+index 0000000..648b95f
 --- /dev/null
 +++ b/tracks/84_paint/crates/paint_plugin/src/blur.rs
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,654 @@
 +//! Blurs with clamped edges, computed only as far as somebody looks.
 +//!
 +//! Every sample is `((0 + s0 k0) + s1 k1) + ...` in f32, first along x, then
@@ -408,6 +408,8 @@ index 0000000..e2cf03d
 +thread_local! {
 +    /// Working memory kept by every thread.
 +    static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
++    /// The end of a band and what lies beyond it.
++    static BAND: RefCell<Vec<Eight>> = const { RefCell::new(Vec::new()) };
 +}
 +
 +/// Runs `f` with `n` floats of any content.
@@ -521,10 +523,91 @@ index 0000000..e2cf03d
 +    }
 +}
 +
++/// Eight numbers below each other.
++#[derive(Clone, Copy)]
++#[repr(C, align(32))]
++struct Eight([f32; SIDE]);
++
++/// A picture in bands of eight rows: for every pixel along a band the eight
++/// first numbers below each other, then the second and the third ones. Along
++/// x that makes a filter's vectors aligned ones, whatever pixel they start at.
++pub struct Bands {
++    w: usize,
++    h: usize,
++    data: Vec<Eight>,
++}
++
++impl Bands {
++    pub fn new(src: &[Rgb], w: usize, h: usize, workers: usize) -> Self {
++        assert!(src.len() == w * h && w * h > 0);
++        let n = 3 * w * h.div_ceil(SIDE);
++        let mut data = Vec::with_capacity(n);
++        let to = Shared(data.as_mut_ptr());
++        each(h.div_ceil(SIDE), workers, |b| {
++            // SAFETY: a band is one thread's, and gets written.
++            let to = unsafe { to.part(b * 3 * w, 3 * w) };
++            kernels::to_band(src.as_flattened(), 3 * w, b * SIDE, numbers_mut(to));
++        });
++        // SAFETY: all bands were written.
++        unsafe { data.set_len(n) };
++        Self { w, h, data }
++    }
++
++    /// `kernel` along x for the pixels from `x` on of a band, as many as
++    /// there are in `out`; the ends of the rows are repeated.
++    #[inline(always)]
++    fn along_x(&self, band: usize, x: usize, kernel: &[f32], out: &mut [Eight]) {
++        let (r, n) = (kernel.len() / 2, out.len() / 3);
++        let len = n + 2 * r;
++        let shape = Shape {
++            across: ROW,
++            rows: n,
++            from: ROW,
++            to: ROW,
++        };
++        let band = &self.data[band * 3 * self.w..][..3 * self.w];
++        if x >= r && x - r + len <= self.w {
++            let src = numbers(&band[3 * (x - r)..]);
++            weigh(src, ROW, kernel, numbers_mut(out), shape);
++            return;
++        }
++        BAND.with_borrow_mut(|line| {
++            line.clear();
++            line.reserve(3 * len);
++            let from = (x.max(r) - r).min(self.w - 1);
++            for _ in 0..r.saturating_sub(x) {
++                line.extend_from_slice(&band[..3]);
++            }
++            let inner = (self.w - from).min(len - line.len() / 3);
++            line.extend_from_slice(&band[3 * from..][..3 * inner]);
++            while line.len() < 3 * len {
++                line.extend_from_slice(&band[3 * (self.w - 1)..]);
++            }
++            weigh(numbers(line), ROW, kernel, numbers_mut(out), shape);
++        });
++    }
++}
++
++/// A cell's rows of numbers from its columns of eight.
++#[inline(always)]
++fn from_band(v: &[Eight; ROW], out: &mut [f32]) {
++    kernels::from_band(numbers(v), out);
++}
++
++fn numbers(v: &[Eight]) -> &[f32] {
++    // SAFETY: eight numbers each, and nothing else.
++    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * SIDE) }
++}
++
++fn numbers_mut(v: &mut [Eight]) -> &mut [f32] {
++    // SAFETY: as above.
++    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * SIDE) }
++}
++
 +/// The blur of a picture, made cell by cell when needed. May be asked by
 +/// several threads.
 +pub struct Blur<'a> {
-+    src: &'a [Rgb],
++    src: &'a Bands,
 +    w: usize,
 +    h: usize,
 +    kernel: Vec<f32>,
@@ -535,8 +618,9 @@ index 0000000..e2cf03d
 +
 +impl<'a> Blur<'a> {
 +    /// `kernel` has an odd length.
-+    pub fn new(src: &'a [Rgb], w: usize, h: usize, kernel: Vec<f32>) -> Self {
-+        assert!(src.len() == w * h && w * h > 0 && kernel.len() % 2 == 1);
++    pub fn new(src: &'a Bands, kernel: Vec<f32>) -> Self {
++        assert!(kernel.len() % 2 == 1);
++        let (w, h) = (src.w, src.h);
 +        Self {
 +            src,
 +            w,
@@ -551,48 +635,13 @@ index 0000000..e2cf03d
 +        self.kernel.len() / 2
 +    }
 +
-+    /// Copies the pixels from `x` on (before the picture if negative) of a
-+    /// row, its ends repeated.
-+    fn padded(&self, y: usize, x: isize, out: &mut [f32]) {
-+        let row = &self.src[y * self.w..][..self.w];
-+        let n = out.len() / 3;
-+        let left = (-x).clamp(0, n as isize) as usize;
-+        let from = x.max(0) as usize;
-+        let inner = self.w.saturating_sub(from).min(n - left);
-+        let (a, rest) = out.split_at_mut(3 * left);
-+        let (b, c) = rest.split_at_mut(3 * inner);
-+        a.chunks_exact_mut(3)
-+            .for_each(|p| p.copy_from_slice(&row[0]));
-+        b.copy_from_slice(row[from.min(self.w - inner)..][..inner].as_flattened());
-+        c.chunks_exact_mut(3)
-+            .for_each(|p| p.copy_from_slice(&row[self.w - 1]));
-+    }
-+
 +    /// Makes sure of the pass along x for a cell.
 +    #[inline(always)]
 +    fn half_cell(&self, strip: usize, cell: usize) {
 +        self.half.want(strip, cell, |out| {
-+            let (r, y0) = (self.radius(), cell * SIDE);
-+            let rows = SIDE.min(self.h - y0);
-+            let x = (strip * SIDE) as isize - r as isize;
-+            let len = SIDE + 2 * r;
-+            let shape = |from| Shape {
-+                across: ROW,
-+                rows,
-+                from,
-+                to: ROW,
-+            };
-+            if x >= 0 && x as usize + len <= self.w {
-+                let src = &self.src.as_flattened()[3 * (y0 * self.w + x as usize)..];
-+                weigh(src, 3, &self.kernel, out, shape(3 * self.w));
-+            } else {
-+                with_scratch(3 * len * rows, |lines| {
-+                    for (k, line) in lines.chunks_exact_mut(3 * len).enumerate() {
-+                        self.padded(y0 + k, x, line);
-+                    }
-+                    weigh(lines, 3, &self.kernel, out, shape(3 * len));
-+                });
-+            }
++            let mut v = [Eight([0.0; SIDE]); ROW];
++            self.src.along_x(cell, strip * SIDE, &self.kernel, &mut v);
++            from_band(&v, out);
 +        });
 +    }
 +
@@ -730,12 +779,11 @@ index 0000000..e2cf03d
 +    pub fn point(&self, x: usize, y: usize) -> Rgb {
 +        assert!(x < self.w && y < self.h);
 +        let (r, len) = (self.radius(), self.kernel.len());
-+        with_scratch(4 * len + 4 * 3 * (len + 1), |all| {
-+            let (rows, lines) = all.split_at_mut(4 * len);
++        with_scratch(4 * len, |rows| {
 +            // The rows that are in the picture, along x.
 +            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.h));
 +            let first = y0 + r - y;
-+            self.along_x(x, y0..y1, &mut rows[4 * first..], 4, lines);
++            self.along_x(x, y0..y1, &mut rows[4 * first..], 4);
 +            for k in 0..first {
 +                rows.copy_within(4 * first..4 * first + 4, 4 * k);
 +            }
@@ -756,47 +804,19 @@ index 0000000..e2cf03d
 +    }
 +
 +    /// The pass along x at one column: three numbers and an idle one per
-+    /// row, `to` apart. `lines` is room for 4 x 3 (kernel + 1) numbers.
-+    fn along_x(
-+        &self,
-+        x: usize,
-+        ys: std::ops::Range<usize>,
-+        out: &mut [f32],
-+        to: usize,
-+        lines: &mut [f32],
-+    ) {
-+        let r = self.radius();
-+        let x0 = x as isize - r as isize;
-+        let shape = Shape {
-+            across: 4,
-+            rows: ys.len(),
-+            from: 3 * self.w,
-+            to,
-+        };
-+        // A number more than the pixel has is read, and not used.
-+        if x0 >= 0 && x + r + 1 < self.w {
-+            let src = &self.src.as_flattened()[3 * (ys.start * self.w + x0 as usize)..];
-+            weigh(src, 3, &self.kernel, out, shape);
-+            return;
-+        }
-+        let stride = 3 * (self.kernel.len() + 1);
-+        for y in ys.clone().step_by(4) {
-+            let rows = 4.min(ys.end - y);
-+            for (k, line) in lines.chunks_exact_mut(stride).take(rows).enumerate() {
-+                self.padded(y + k, x0, line);
++    /// row, `to` apart.
++    #[inline(always)]
++    fn along_x(&self, x: usize, ys: std::ops::Range<usize>, out: &mut [f32], to: usize) {
++        for band in ys.start / SIDE..ys.end.div_ceil(SIDE) {
++            let mut rows = [Eight([0.0; SIDE]); 3];
++            self.src.along_x(band, x, &self.kernel, &mut rows);
++            let [r, g, b] = &rows;
++            let first = (band * SIDE).max(ys.start);
++            for y in first..((band + 1) * SIDE).min(ys.end) {
++                let k = y % SIDE;
++                let at = (y - ys.start) * to;
++                out[at..at + 4].copy_from_slice(&[r.0[k], g.0[k], b.0[k], 0.0]);
 +            }
-+            let shape = Shape {
-+                from: stride,
-+                rows,
-+                ..shape
-+            };
-+            weigh(
-+                lines,
-+                3,
-+                &self.kernel,
-+                &mut out[(y - ys.start) * to..],
-+                shape,
-+            );
 +        }
 +    }
 +
@@ -820,11 +840,9 @@ index 0000000..e2cf03d
 +            }
 +            // SAFETY: these rows are this thread's.
 +            let out = unsafe { to.part(y0 * n, count * n) };
-+            with_scratch(4 * 3 * (self.kernel.len() + 1), |lines| {
-+                for (i, &x) in xs.iter().enumerate() {
-+                    self.along_x(x, y0..y0 + count, &mut out[4 * i..], n, lines);
-+                }
-+            });
++            for (i, &x) in xs.iter().enumerate() {
++                self.along_x(x, y0..y0 + count, &mut out[4 * i..], n);
++            }
 +        });
 +        let to = Shared(out.as_mut_ptr());
 +        each(ys.len(), workers, |j| {
@@ -856,53 +874,62 @@ index 0000000..e2cf03d
 +        out
 +    }
 +
-+    /// The whole blur, [`super::pack`]ed.
-+    pub fn packed(&self, workers: usize) -> Vec<u32> {
-+        let mut out: Vec<u32> = Vec::with_capacity(self.w * self.h);
-+        let to = Shared(out.as_mut_ptr());
-+        if let Some(plan) = Plan::new(&self.kernel) {
-+            each(self.w.div_ceil(SIDE), workers, |strip| {
-+                self.halves(strip, 0, self.h);
-+                let x = strip * SIDE;
-+                let n = SIDE.min(self.w - x);
-+                // SAFETY: the strip's rows are done.
-+                let rows =
-+                    unsafe { std::slice::from_raw_parts(self.half.at(strip, 0), self.h * ROW) };
-+                let mut px = vec![0u32; self.h * SIDE];
-+                kernels::steps(rows, &self.kernel, &plan, &mut px);
-+                for (y, row) in px.chunks_exact(SIDE).enumerate() {
-+                    // SAFETY: the strip's columns are this thread's.
-+                    unsafe { to.part(y * self.w + x, n) }.copy_from_slice(&row[..n]);
-+                }
-+            });
-+            // SAFETY: every strip was written.
-+            unsafe { out.set_len(self.w * self.h) };
-+            return out;
-+        }
-+        self.for_cells(
-+            workers,
-+            |_, _| true,
-+            |x, y, row| {
-+                // SAFETY: every pixel comes once.
-+                let to = unsafe { to.part(y * self.w + x, row.len()) };
-+                for (o, c) in to.iter_mut().zip(row) {
-+                    *o = super::pack(*c);
-+                }
-+            },
-+        );
-+        // SAFETY: every pixel was written.
-+        unsafe { out.set_len(self.w * self.h) };
-+        out
-+    }
-+
-+    /// Calls `put(x, y, colours)` for the rows of all cells (of up to
-+    /// [`SIDE`] pixels) for which `wanted(x, y)` (of the cell's first pixel).
-+    pub fn for_cells(
++    /// Calls `put(x, y, colours)` with the [`super::pack`]ed rows of all
++    /// cells (of up to [`SIDE`] pixels) for which `wanted(x, y)` (of the
++    /// cell's first pixel), and maybe of some between them.
++    pub fn packed(
 +        &self,
 +        workers: usize,
 +        wanted: impl Fn(usize, usize) -> bool + Sync,
-+        put: impl Fn(usize, usize, &[Rgb]) + Sync,
++        put: impl Fn(usize, usize, &[u32]) + Sync,
 +    ) {
++        if let Some(plan) = Plan::new(&self.kernel) {
++            let (r, margin) = (self.radius(), plan.margin());
++            each(self.w.div_ceil(SIDE), workers, |strip| {
++                let x = strip * SIDE;
++                let n = SIDE.min(self.w - x);
++                let mut some = (0..self.h).step_by(SIDE).filter(|&y| wanted(x, y));
++                let mut next = some.next();
++                while let Some(first) = next {
++                    // Rows that share most of what they look at are one piece.
++                    let (mut last, mut cells) = (first, 1);
++                    next = some.next();
++                    while let Some(y) = next.filter(|&y| y < last + r) {
++                        last = y;
++                        cells += 1;
++                        next = some.next();
++                    }
++                    let end = (last + SIDE).min(self.h);
++                    // Few cells far apart are cheaper as the kernel says:
++                    // the sums look further and cost about `STEP` weights a
++                    // row.
++                    const STEP: usize = 24;
++                    let taps = self.kernel.len();
++                    let more = 2 * (margin - r) * taps;
++                    if more + (end - first + 2 * margin) * STEP > cells * SIDE * taps {
++                        for y in (first..end).step_by(SIDE).filter(|&y| wanted(x, y)) {
++                            self.exact(strip, y / SIDE, &put);
++                        }
++                        continue;
++                    }
++                    self.halves(
++                        strip,
++                        first.saturating_sub(margin - r),
++                        (end + margin - r).min(self.h),
++                    );
++                    // SAFETY: the strip; what is looked at around these rows is
++                    // done.
++                    let rows =
++                        unsafe { std::slice::from_raw_parts(self.half.at(strip, 0), self.h * ROW) };
++                    let mut px = vec![0u32; (end - first) * SIDE];
++                    kernels::steps(rows, first, &self.kernel, &plan, &mut px);
++                    for (y, row) in px.chunks_exact(SIDE).enumerate() {
++                        put(x, first + y, &row[..n]);
++                    }
++                }
++            });
++            return;
++        }
 +        // Strips of cells: what is made along x is used soon.
 +        const DOWN: usize = 16;
 +        let (across, down) = (self.half.state.len() / self.half.down, self.half.down);
@@ -910,19 +937,24 @@ index 0000000..e2cf03d
 +        each(across * blocks, workers, |i| {
 +            let (strip, block) = (i / blocks, i % blocks);
 +            for cell in block * DOWN..((block + 1) * DOWN).min(down) {
-+                let (x, y) = (strip * SIDE, cell * SIDE);
-+                if !wanted(x, y) {
-+                    continue;
-+                }
-+                let mut out = [0.0f32; SIDE * ROW];
-+                self.along_y(strip, cell, &mut out, ROW);
-+                let n = SIDE.min(self.w - x);
-+                for (k, row) in out.chunks_exact(ROW).enumerate().take(self.h - y) {
-+                    let (row, _) = row.as_chunks::<3>();
-+                    put(x, y + k, &row[..n]);
++                if wanted(strip * SIDE, cell * SIDE) {
++                    self.exact(strip, cell, &put);
 +                }
 +            }
 +        });
++    }
++
++    /// [`Blur::packed`] of one cell, by the kernel alone.
++    fn exact(&self, strip: usize, cell: usize, put: &impl Fn(usize, usize, &[u32])) {
++        let (x, y) = (strip * SIDE, cell * SIDE);
++        let mut out = [0.0f32; SIDE * ROW];
++        self.along_y(strip, cell, &mut out, ROW);
++        let n = SIDE.min(self.w - x);
++        for (k, row) in out.chunks_exact(ROW).enumerate().take(self.h - y) {
++            let mut px = [0; SIDE];
++            super::frame::packs(row, &mut px);
++            put(x, y + k, &px[..n]);
++        }
 +    }
 +}
 +
@@ -990,7 +1022,7 @@ index 0000000..e2cf03d
 +    out
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/effect.rs b/tracks/84_paint/crates/paint_plugin/src/effect.rs
-index 9b7fb39..3d396d8 100644
+index 9b7fb39..c23c7ed 100644
 --- a/tracks/84_paint/crates/paint_plugin/src/effect.rs
 +++ b/tracks/84_paint/crates/paint_plugin/src/effect.rs
 @@ -95,24 +95,42 @@
@@ -1034,7 +1066,7 @@ index 9b7fb39..3d396d8 100644
 +mod windows;
 +
 +use axes::Framed;
-+use blur::{blurred, Blur, SIDE};
++use blur::{blurred, Bands, Blur, SIDE};
 +use flow::{Flow, Swirl};
 +use raster::Strokes;
  #[cfg(test)]
@@ -1252,7 +1284,7 @@ index 9b7fb39..3d396d8 100644
  #[inline(always)]
  fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2] {
      let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
-@@ -640,71 +694,46 @@ fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2
+@@ -640,71 +694,57 @@ fn gradient_at(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2
      ]
  }
  
@@ -1332,21 +1364,32 @@ index 9b7fb39..3d396d8 100644
          strokes.draw(&mut self.px, self.w, None, workers);
      }
 +
++    /// For every strip of the ground's cells: whether something of them shows.
++    fn shows(&self, workers: usize) -> Vec<Vec<bool>> {
++        let h = self.px.len() / self.w;
++        par_map(self.w.div_ceil(SIDE), workers, |strip| {
++            let x = strip * SIDE;
++            let row = |y: usize| &self.px[y * self.w + x..][..SIDE.min(self.w - x)];
++            let bare = |y: usize| row(y).iter().fold(false, |any, &p| any | (p == BARE));
++            (0..h)
++                .step_by(SIDE)
++                .map(|y| (y..(y + SIDE).min(h)).any(bare))
++                .collect()
++        })
++    }
++
 +    /// Puts the ground, a blurred picture, where nothing has been painted.
 +    fn ground(&mut self, blurred: &Blur, workers: usize) {
-+        let (w, h) = (self.w, self.px.len() / self.w);
++        let w = self.w;
++        let shows = self.shows(workers);
++        let wanted = |x: usize, y: usize| shows[x / SIDE][y / SIDE];
 +        let px = blur::Shared(self.px.as_mut_ptr());
-+        // SAFETY (all three): every pixel belongs to one cell, and a cell to
-+        // one thread.
++        // SAFETY: every row of a cell comes once.
 +        let row = |x: usize, y: usize| unsafe { px.part(y * w + x, SIDE.min(w - x)) };
-+        let wanted = |x: usize, y: usize| {
-+            (y..(y + SIDE).min(h))
-+                .any(|y| row(x, y).iter().fold(false, |any, &p| any | (p == BARE)))
-+        };
-+        blurred.for_cells(workers, wanted, |x, y, colours| {
++        blurred.packed(workers, wanted, |x, y, colours| {
 +            for (p, c) in row(x, y).iter_mut().zip(colours) {
 +                if *p == BARE {
-+                    *p = pack(*c);
++                    *p = *c;
 +                }
 +            }
 +        });
@@ -1354,7 +1397,7 @@ index 9b7fb39..3d396d8 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -726,7 +755,7 @@ struct Stroke {
+@@ -726,7 +766,7 @@ struct Stroke {
  /// leaves the frame. Positions are f64, as in Python.
  #[allow(clippy::too_many_arguments)]
  fn trace_stroke(
@@ -1363,7 +1406,7 @@ index 9b7fb39..3d396d8 100644
      grad: impl Fn(usize, usize) -> [f32; 2],
      w: usize,
      h: usize,
-@@ -748,7 +777,7 @@ fn trace_stroke(
+@@ -748,7 +788,7 @@ fn trace_stroke(
              break;
          }
          let (ix, iy) = (ix as usize, iy as usize);
@@ -1372,7 +1415,7 @@ index 9b7fb39..3d396d8 100644
          let drift = (rp[0] - colour[0])
              .abs()
              .max((rp[1] - colour[1]).abs())
-@@ -788,6 +817,49 @@ fn trace_stroke(
+@@ -788,6 +828,49 @@ fn trace_stroke(
      pts
  }
  
@@ -1422,15 +1465,15 @@ index 9b7fb39..3d396d8 100644
  /// The shared engine of `fx_painterly` / `paint98`: layers
  /// of decreasing radius over a quantised ground; each layer
  /// seeds a jittered-free grid where |canvas − ref| exceeds
-@@ -807,26 +879,31 @@ fn paint98(
+@@ -807,26 +890,32 @@ fn paint98(
      workers: usize,
  ) -> (Canvas, Vec<Stroke>) {
      let scale = image_scale(w, h);
 -    let mut canvas = Canvas::blurred(w, h, src, (radii[0] * scale) as f32, workers);
-+    let mut canvas = Canvas {
-+        w,
-+        px: Blur::new(src, w, h, gaussian_kernel((radii[0] * scale) as f32)).packed(workers),
-+    };
++    let mut canvas = Canvas::bare(w, h, workers);
++    let ground = gaussian_kernel((radii[0] * scale) as f32);
++    let src = Bands::new(src, w, h, workers);
++    canvas.ground(&Blur::new(&src, ground), workers);
      let mut rng = Rng::new(seed);
      let mut strokes: Vec<Stroke> = Vec::new();
 +    let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
@@ -1440,7 +1483,7 @@ index 9b7fb39..3d396d8 100644
 -        let gray = blurred_luma(&ref_img, w, h, 1.0, workers);
 -        let grad = |x: usize, y: usize| gradient_at(&gray, w, h, x, y);
 +        // Only looked at where a stroke might start and along the strokes.
-+        let ref_img = Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32));
++        let ref_img = Blur::new(&src, gaussian_kernel((rs * 0.6) as f32));
 +        let grad = |x: usize, y: usize| gray_gradient(&ref_img, &gray_kernel, w, h, x, y);
          let step = ((rs * 0.9) as i64).max(3) as usize;
          let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
@@ -1453,7 +1496,8 @@ index 9b7fb39..3d396d8 100644
 -                let c = canvas.px[y * w + x];
 -                let rp = ref_img[y * w + x];
 +            let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();
-+            for (&x, &rp) in columns.iter().zip(&refs[k * columns.len()..]) {
++            let refs = &refs[k * columns.len()..];
++            for (&x, &rp) in columns.iter().zip(refs) {
 +                let c = unpack(canvas.px[y * w + x]);
                  let err =
                      ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
@@ -1463,7 +1507,7 @@ index 9b7fb39..3d396d8 100644
                  }
              }
              seeds
-@@ -843,10 +920,10 @@ fn paint98(
+@@ -843,10 +932,10 @@ fn paint98(
              cell(lo)..cell(hi).max(cell(lo))
          };
          let mut drawn = Strokes::default();
@@ -1478,7 +1522,7 @@ index 9b7fb39..3d396d8 100644
              if pts.len() < 2 {
                  vec![(x as f64, y as f64), (x as f64 + rs, y as f64)]
              } else {
-@@ -858,7 +935,7 @@ fn paint98(
+@@ -858,7 +947,7 @@ fn paint98(
          // few that an earlier one of them covers are dropped in order.
          let mut order = order.into_iter().map(|i| seeds[i]).peekable();
          while order.peek().is_some() {
@@ -1487,7 +1531,7 @@ index 9b7fb39..3d396d8 100644
                  .by_ref()
                  .filter(|&s| !painted[cell(s)])
                  .take(1024)
-@@ -872,12 +949,12 @@ fn paint98(
+@@ -872,12 +961,12 @@ fn paint98(
              })
              .into_iter()
              .flatten();
@@ -1503,7 +1547,7 @@ index 9b7fb39..3d396d8 100644
                  // Mark the stroke's footprint so later seeds skip it.
                  for &(px, py) in &pts {
                      let across = cells(px - rs, px + rs, w, gw);
-@@ -895,7 +972,7 @@ fn paint98(
+@@ -895,7 +984,7 @@ fn paint98(
  
  /// Mode::Painterly — Hertzmann 1998 at the settings the
  /// user approved (Detail divides the seed threshold).
@@ -1512,7 +1556,7 @@ index 9b7fb39..3d396d8 100644
      let ss = s.stroke_scale as f64;
      let radii: Vec<f64> = PAINTERLY_RADII.iter().map(|r| r * ss).collect();
      let (canvas, _) = paint98(
-@@ -915,173 +992,6 @@ fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> V
+@@ -915,173 +1004,6 @@ fn painterly(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> V
  // ---------------------------------------------------------------------------
  // Paint Texture (Hertzmann 2002)
  
@@ -1686,7 +1730,7 @@ index 9b7fb39..3d396d8 100644
  /// Mode::PaintTexture — the 1998 painting re-struck as an
  /// impasto relief. The Relief parameter interpolates the
  /// prototype's two documented lightings: at 1 the default
-@@ -1111,27 +1021,22 @@ fn paint_texture(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize)
+@@ -1111,27 +1033,22 @@ fn paint_texture(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize)
          1.1,
          workers,
      );
@@ -1727,7 +1771,7 @@ index 9b7fb39..3d396d8 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -1147,21 +1052,6 @@ struct MomentStroke {
+@@ -1147,21 +1064,6 @@ struct MomentStroke {
      colour: Rgb,
  }
  
@@ -1749,7 +1793,7 @@ index 9b7fb39..3d396d8 100644
  /// Fit one pass of moment strokes (the prototype's
  /// `_moment_strokes`): at each jittered grid point, form the
  /// colour-difference image of the window against the sampled
-@@ -1178,7 +1068,7 @@ fn moment_strokes(
+@@ -1178,7 +1080,7 @@ fn moment_strokes(
      seed: u64,
      workers: usize,
  ) -> Vec<MomentStroke> {
@@ -1758,7 +1802,7 @@ index 9b7fb39..3d396d8 100644
      let d0f = d0 as f32;
      let mut rng = Rng::new(seed);
      let mut spots = Vec::new();
-@@ -1196,50 +1086,11 @@ fn moment_strokes(
+@@ -1196,50 +1098,11 @@ fn moment_strokes(
          }
          cy += spacing;
      }
@@ -1811,7 +1855,7 @@ index 9b7fb39..3d396d8 100644
          if s0 < 1e-3 {
              return None;
          }
-@@ -1266,15 +1117,22 @@ fn moment_strokes(
+@@ -1266,15 +1129,22 @@ fn moment_strokes(
              colour: c,
          })
      };
@@ -1839,7 +1883,7 @@ index 9b7fb39..3d396d8 100644
      let scale = image_scale(w, h);
      let ss = s.stroke_scale as f64;
      let src_blur = gauss_rgb(src, w, h, 1.2, workers);
-@@ -1299,7 +1157,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
+@@ -1299,7 +1169,7 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
              .partial_cmp(&(a.len * a.wid))
              .unwrap_or(std::cmp::Ordering::Equal)
      });
@@ -1848,7 +1892,7 @@ index 9b7fb39..3d396d8 100644
      let mut drawn = Strokes::default();
      for st in &strokes {
          let (sin, cos) = ae_detmath::sin_cos(st.theta);
-@@ -1315,100 +1173,69 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
+@@ -1315,100 +1185,70 @@ fn moments(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) -> Vec
                  st.cy + a * hl * u.1 + b * hw * v.1,
              );
          }
@@ -1856,7 +1900,8 @@ index 9b7fb39..3d396d8 100644
 +        drawn.quad(corners, pack(st.colour));
      }
      canvas.draw(drawn, workers);
-+    let ground = Blur::new(src, w, h, gaussian_kernel((16.0 * scale) as f32));
++    let bands = Bands::new(src, w, h, workers);
++    let ground = Blur::new(&bands, gaussian_kernel((16.0 * scale) as f32));
 +    canvas.ground(&ground, workers);
      canvas.px
  }
@@ -1982,7 +2027,7 @@ index 9b7fb39..3d396d8 100644
              for i in (0..path.len()).step_by(AV_CHUNK) {
                  let tok = &path[i..(i + AV_CHUNK + 1).min(path.len())];
                  if tok.len() < 2 {
-@@ -1416,9 +1243,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1416,9 +1256,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
                  }
                  let mean_dt: f64 = tok
                      .iter()
@@ -1993,7 +2038,7 @@ index 9b7fb39..3d396d8 100644
                      .sum::<f64>()
                      / tok.len() as f64;
                  let width = (2.0 * mean_dt * AV_WIDTH_FACTOR * ss).clamp(2.5, 14.0);
-@@ -1436,7 +1261,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1436,7 +1274,7 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
      };
      // Large regions one after the other on every core, then the many
      // small ones side by side.
@@ -2002,7 +2047,7 @@ index 9b7fb39..3d396d8 100644
      let mut preps = par_map(seg.n, workers, |r| if large(r) { None } else { prep(r, 1) });
      for r in (0..seg.n).filter(|&r| large(r)) {
          preps[r] = prep(r, workers);
-@@ -1452,114 +1277,11 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
+@@ -1452,114 +1290,11 @@ fn artistic_vision(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize
  // ---------------------------------------------------------------------------
  // Hays & Essa 2004: tensor orientation field + field tracing
  
@@ -2118,7 +2163,7 @@ index 9b7fb39..3d396d8 100644
  /// Jittered anchor grid (the prototype's `_anchors`): two
  /// RNG draws per anchor, x then y, in row-major order.
  fn anchors(w: usize, h: usize, spacing: i32, rng: &mut Rng, jitter: f64) -> Vec<(f64, f64)> {
-@@ -1593,24 +1315,12 @@ fn jitter_colour(c: Rgb, rng: &mut Rng, amt: f64) -> Rgb {
+@@ -1593,24 +1328,12 @@ fn jitter_colour(c: Rgb, rng: &mut Rng, amt: f64) -> Rgb {
  /// The frame's mean colour (the Hays & Essa colour
  /// equalisation target).
  fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
@@ -2144,7 +2189,7 @@ index 9b7fb39..3d396d8 100644
      });
      let mut sum = [0.0f64; 3];
      if src.len() < 1 << 21 && sums.iter().all(|s| s.1) {
-@@ -1632,11 +1342,11 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
+@@ -1632,11 +1355,11 @@ fn mean_colour(src: &[Rgb], workers: usize) -> [f64; 3] {
  
  /// Mode::Pointillism — two jittered dot layers over a
  /// blurred ground, with the preset's saturation lift.
@@ -2158,7 +2203,7 @@ index 9b7fb39..3d396d8 100644
      let mut drawn = Strokes::default();
      let mean = mean_colour(src, workers);
      for (spacing, rad) in POINTILLISM_LAYERS {
-@@ -1659,10 +1369,12 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1659,10 +1382,13 @@ fn pointillism(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  0.045,
              );
              let rr = rad * eff * rng.uniform(0.8, 1.25);
@@ -2167,12 +2212,13 @@ index 9b7fb39..3d396d8 100644
          }
      }
      canvas.draw(drawn, workers);
-+    let ground = Blur::new(src, w, h, gaussian_kernel((7.0 * scale) as f32));
++    let bands = Bands::new(src, w, h, workers);
++    let ground = Blur::new(&bands, gaussian_kernel((7.0 * scale) as f32));
 +    canvas.ground(&ground, workers);
      canvas.px
  }
  
-@@ -1675,19 +1387,27 @@ fn hays_essa_strokes(
+@@ -1675,19 +1401,28 @@ fn hays_essa_strokes(
      s: &Settings,
      vangogh: bool,
      workers: usize,
@@ -2203,12 +2249,13 @@ index 9b7fb39..3d396d8 100644
      let sigma = if vangogh { 16.0 } else { 5.0 };
 -    let tensor = smooth_tensor(&grad, w, h, (sigma * scale) as f32, workers);
 +    let kernel = gaussian_kernel((sigma * scale) as f32);
-+    let some = Blur::new(&grads, w, h, kernel);
 +    let all = vangogh.then(|| gauss_rgb(&grads, w, h, (sigma * scale) as f32, workers));
++    let some = (!vangogh).then(|| Bands::new(&grads, w, h, workers));
++    let some = some.as_ref().map(|bands| Blur::new(bands, kernel));
      // Swirl: rotate the field by a smoothed-noise angle
      // field (amplitude 0.85 rad at Swirl = 1).
      let noise = vangogh.then(|| {
-@@ -1699,22 +1419,22 @@ fn hays_essa_strokes(
+@@ -1699,22 +1434,24 @@ fn hays_essa_strokes(
              workers,
          )
      });
@@ -2226,9 +2273,10 @@ index 9b7fb39..3d396d8 100644
 +    let flow = Flow {
 +        w,
 +        h,
-+        tensor: |x: usize, y: usize| match &all {
-+            Some(all) => all[y * w + x],
-+            None => some.point(x, y),
++        tensor: |x: usize, y: usize| match (&all, &some) {
++            (_, Some(some)) => some.point(x, y),
++            (Some(all), _) => all[y * w + x],
++            _ => unreachable!(),
 +        },
 +        swirl: noise.as_ref().map(|n| Swirl {
 +            field: &n.field,
@@ -2241,11 +2289,12 @@ index 9b7fb39..3d396d8 100644
 +    let mut canvas = Canvas::bare(w, h, workers);
      let mut drawn = Strokes::default();
 -    let ref_img = gauss_sampled(w, h, (4.0 * scale) as f32, workers, |i| src[i]);
-+    let ref_img = Blur::new(src, w, h, gaussian_kernel((4.0 * scale) as f32));
++    let bands = Bands::new(src, w, h, workers);
++    let ref_img = Blur::new(&bands, gaussian_kernel((4.0 * scale) as f32));
      let mean = mean_colour(src, workers);
      let layers = if vangogh {
          &VANGOGH_LAYERS
-@@ -1723,53 +1443,57 @@ fn hays_essa_strokes(
+@@ -1723,53 +1460,57 @@ fn hays_essa_strokes(
      };
      for &(spacing, len, wid, edge_only) in layers {
          let sp = ((spacing * eff) as i32).max(3);
@@ -2339,12 +2388,12 @@ index 9b7fb39..3d396d8 100644
      }
      canvas.draw(drawn, workers);
 +    let ground_sigma = if vangogh { 13.0 } else { 11.0 };
-+    let ground = Blur::new(src, w, h, gaussian_kernel((ground_sigma * scale) as f32));
++    let ground = Blur::new(&bands, gaussian_kernel((ground_sigma * scale) as f32));
 +    canvas.ground(&ground, workers);
      canvas.px
  }
  
-@@ -1779,7 +1503,7 @@ fn hays_essa_strokes(
+@@ -1779,7 +1520,7 @@ fn hays_essa_strokes(
  /// Mode::Composition — hierarchical regions painted
  /// back-to-front with per-class brushes, strokes clipped to
  /// their region.
@@ -2353,7 +2402,7 @@ index 9b7fb39..3d396d8 100644
      let scale = image_scale(w, h);
      let ss = s.stroke_scale as f64;
      let fine = segment::segment(
-@@ -1792,12 +1516,26 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1792,12 +1533,26 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
          workers,
      );
      let seg = segment::agglomerative(fine, src, COMP_MERGE_DIST, COMP_MAX_REGIONS, workers);
@@ -2384,7 +2433,7 @@ index 9b7fb39..3d396d8 100644
              for px in &src[run.start as usize..run.end as usize] {
                  for c in 0..3 {
                      let d = px[c] as f64 - m[c] as f64;
-@@ -1805,26 +1543,15 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1805,26 +1560,15 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  }
              }
          }
@@ -2416,7 +2465,7 @@ index 9b7fb39..3d396d8 100644
      // Paint order: class, then largest first (stable).
      let mut order: Vec<usize> = (0..seg.n).collect();
      order.sort_by(|&a, &b| {
-@@ -1834,13 +1561,22 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1834,13 +1578,23 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  .unwrap_or(std::cmp::Ordering::Equal)
          })
      });
@@ -2427,7 +2476,8 @@ index 9b7fb39..3d396d8 100644
      // Directions and colours are only read along the strokes.
 -    let tensor = gauss_sampled(w, h, (6.0 * scale) as f32, workers, |i| products(grad[i]));
 -    let uv = |i: usize| tensor_direction(tensor.at(i));
-+    let tensor = Blur::new(&grads, w, h, gaussian_kernel((6.0 * scale) as f32));
++    let tensor = Bands::new(&grads, w, h, workers);
++    let tensor = Blur::new(&tensor, gaussian_kernel((6.0 * scale) as f32));
 +    let flow = Flow {
 +        w,
 +        h,
@@ -2444,19 +2494,20 @@ index 9b7fb39..3d396d8 100644
      let labels = seg.labels(workers);
      let thresh = COMP_ERR_THRESH / s.detail as f64;
      // Strokes only overwrite, so drawing through the region mask equals
-@@ -1854,9 +1590,9 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1854,9 +1608,10 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
          .collect();
      sizes.sort_unstable_by(f64::total_cmp);
      sizes.dedup();
 -    let refs: Vec<Sampled<3>> = sizes
++    let bands = Bands::new(src, w, h, workers);
 +    let refs: Vec<Blur> = sizes
          .iter()
 -        .map(|rs| gauss_sampled(w, h, (rs * 0.6) as f32, workers, |i| src[i]))
-+        .map(|rs| Blur::new(src, w, h, gaussian_kernel((rs * 0.6) as f32)))
++        .map(|rs| Blur::new(&bands, gaussian_kernel((rs * 0.6) as f32)))
          .collect();
      for level in 0..2 {
          let brush = |r: usize| COMP_BRUSH[cls[r] as usize][level] * scale * ss;
-@@ -1866,7 +1602,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1866,7 +1621,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
              .iter()
              .filter(|&&r| seg.sizes[r] >= 8.0)
              .flat_map(|&r| {
@@ -2465,7 +2516,7 @@ index 9b7fb39..3d396d8 100644
                  (y0 + grid(r) / 2..=y1)
                      .step_by(grid(r))
                      .map(move |y| (r, y))
-@@ -1874,7 +1610,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1874,7 +1629,7 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
              .collect();
          let strokes = par_map(rows.len(), workers, |k| {
              let (r, y) = rows[k];
@@ -2474,7 +2525,7 @@ index 9b7fb39..3d396d8 100644
              let rs = brush(r);
              let ref_img = &refs[sizes.partition_point(|&v| v < rs)];
              let mut out = Vec::new();
-@@ -1882,8 +1618,8 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1882,8 +1637,8 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  if labels[y * w + x] != r as i32 {
                      continue;
                  }
@@ -2485,7 +2536,7 @@ index 9b7fb39..3d396d8 100644
                  let err =
                      ((c[0] - rp[0]).abs() + (c[1] - rp[1]).abs() + (c[2] - rp[2]).abs()) / 3.0;
                  if err as f64 <= thresh {
-@@ -1891,11 +1627,11 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
+@@ -1891,11 +1646,11 @@ fn composition(src: &[Rgb], w: usize, h: usize, s: &Settings, workers: usize) ->
                  }
                  let steps = ((2.2 * rs) / (rs * 0.55)) as i32;
                  let steps = steps.max(2) as usize;
@@ -2499,7 +2550,7 @@ index 9b7fb39..3d396d8 100644
              }
              out
          });
-@@ -1940,12 +1676,21 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
+@@ -1940,12 +1695,21 @@ pub fn render_with_workers(settings: Settings, input: &Image, workers: usize) ->
  
  /// A finished painting next to its (premultiplied) source.
  pub struct Painting {
@@ -2522,7 +2573,7 @@ index 9b7fb39..3d396d8 100644
  impl Painting {
      /// Paints the straight image `get(pixel index)`.
      pub fn new(
-@@ -1955,7 +1700,6 @@ impl Painting {
+@@ -1955,7 +1719,6 @@ impl Painting {
          workers: usize,
          get: impl Fn(usize) -> [f32; 4] + Sync,
      ) -> Self {
@@ -2530,7 +2581,7 @@ index 9b7fb39..3d396d8 100644
          // Clean and premultiply.
          let alpha = per_pixel(w * h, w, workers, |i| sanitize(get(i)[3], 0.0, 1.0, 0.0));
          let src: Vec<Rgb> = per_pixel(w * h, w, workers, |i| {
-@@ -1966,18 +1710,65 @@ impl Painting {
+@@ -1966,18 +1729,65 @@ impl Painting {
                  finite_or_zero(p[2]) * a,
              ]
          });
@@ -2605,7 +2656,7 @@ index 9b7fb39..3d396d8 100644
              src,
              alpha,
              painted,
-@@ -1987,13 +1778,37 @@ impl Painting {
+@@ -1987,13 +1797,37 @@ impl Painting {
  
      /// One straight pixel: the mix blends in premultiplied space.
      pub fn pixel(&self, i: usize) -> [f32; 4] {
@@ -2650,7 +2701,7 @@ index 9b7fb39..3d396d8 100644
      }
  }
  
-@@ -2094,14 +1909,20 @@ mod tests {
+@@ -2094,14 +1928,20 @@ mod tests {
          assert_eq!(s.seed, SEED_MAX);
      }
  
@@ -2676,7 +2727,7 @@ index 9b7fb39..3d396d8 100644
      }
  
      #[test]
-@@ -2125,7 +1946,9 @@ mod tests {
+@@ -2125,7 +1965,9 @@ mod tests {
          let plane: Vec<f32> = (0..w * h)
              .map(|i| (i % w) as f32 + 10.0 * (i / w) as f32)
              .collect();
@@ -2687,7 +2738,7 @@ index 9b7fb39..3d396d8 100644
          for y in 0..h {
              for x in 0..w {
                  assert_eq!(grad[y * w + x][0], 1.0, "gx at ({x},{y})");
-@@ -2140,79 +1963,9 @@ mod tests {
+@@ -2140,79 +1982,9 @@ mod tests {
          // to c b | a b c | b a.
          let want = [2, 1, 0, 1, 2, 1, 0];
          for (k, i) in (-2..=4).enumerate() {
@@ -2769,7 +2820,7 @@ index 9b7fb39..3d396d8 100644
      }
  
      #[test]
-@@ -2372,7 +2125,18 @@ mod tests {
+@@ -2372,7 +2144,18 @@ mod tests {
              })
              .collect();
          let grad = |_: usize, _: usize| [1.0f32, 0.0];
@@ -2791,10 +2842,10 @@ index 9b7fb39..3d396d8 100644
              assert!((px - 20.0).abs() < 0.01, "x stays: {px}");
 diff --git a/tracks/84_paint/crates/paint_plugin/src/flow.rs b/tracks/84_paint/crates/paint_plugin/src/flow.rs
 new file mode 100644
-index 0000000..b566a2d
+index 0000000..7a34d08
 --- /dev/null
 +++ b/tracks/84_paint/crates/paint_plugin/src/flow.rs
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,205 @@
 +//! Stroke directions: the smoothed structure tensor of a picture, and the
 +//! paths along it.
 +
@@ -2848,6 +2899,13 @@ index 0000000..b566a2d
 +    pub amp: f64,
 +}
 +
++impl Swirl<'_> {
++    #[inline(always)]
++    fn angle(&self, i: usize) -> f64 {
++        (self.field[i] / self.most) as f64 * self.amp
++    }
++}
++
 +/// A field of directions: the smoothed tensor (xx, xy, yy) at (x, y).
 +pub struct Flow<'a, T> {
 +    pub w: usize,
@@ -2868,11 +2926,29 @@ index 0000000..b566a2d
 +    [cos as f32, sin as f32]
 +}
 +
++/// [`tensor_direction`] of four tensors, turned by `phi`.
++#[inline(always)]
++fn directions(tensors: [[f32; 3]; 4], phi: Option<[f64; 4]>) -> [[f32; 2]; 4] {
++    if let Some(out) = kernels::directions(&tensors, phi) {
++        return out;
++    }
++    let mut out = tensors.map(tensor_direction);
++    if let Some(phi) = phi {
++        for (d, phi) in out.iter_mut().zip(phi) {
++            let (sin, cos) = ae_detmath::sin_cos(phi);
++            let [x, y] = d.map(|v| v as f64);
++            *d = [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32];
++        }
++    }
++    out
++}
++
 +impl<T: Fn(usize, usize) -> [f32; 3]> Flow<'_, T> {
 +    /// The direction at a pixel.
 +    #[inline(always)]
 +    pub fn at(&self, x: usize, y: usize) -> [f32; 2] {
-+        self.four([x; 2], [y; 2])[0]
++        let phi = self.swirl.as_ref().map(|s| [s.angle(y * self.w + x); 4]);
++        directions([(self.tensor)(x, y); 4], phi)[0]
 +    }
 +
 +    /// The directions at (x0, y0), (x1, y0), (x0, y1), (x1, y1).
@@ -2881,21 +2957,10 @@ index 0000000..b566a2d
 +        let t = &self.tensor;
 +        let tensors = [t(x0, y0), t(x1, y0), t(x0, y1), t(x1, y1)];
 +        let phi = self.swirl.as_ref().map(|s| {
-+            let phi = |x: usize, y: usize| (s.field[y * self.w + x] / s.most) as f64 * s.amp;
++            let phi = |x: usize, y: usize| s.angle(y * self.w + x);
 +            [phi(x0, y0), phi(x1, y0), phi(x0, y1), phi(x1, y1)]
 +        });
-+        if let Some(out) = kernels::directions(&tensors, phi) {
-+            return out;
-+        }
-+        let mut out = tensors.map(tensor_direction);
-+        if let Some(phi) = phi {
-+            for (d, phi) in out.iter_mut().zip(phi) {
-+                let (sin, cos) = ae_detmath::sin_cos(phi);
-+                let [x, y] = d.map(|v| v as f64);
-+                *d = [(x * cos - y * sin) as f32, (x * sin + y * cos) as f32];
-+            }
-+        }
-+        out
++        directions(tensors, phi)
 +    }
 +
 +    /// Bilinear sample at a continuous position, coordinates clamped to the
@@ -3116,10 +3181,10 @@ index 0000000..d446ffb
 +}
 diff --git a/tracks/84_paint/crates/paint_plugin/src/kernels.rs b/tracks/84_paint/crates/paint_plugin/src/kernels.rs
 new file mode 100644
-index 0000000..ec193a3
+index 0000000..95aa4b6
 --- /dev/null
 +++ b/tracks/84_paint/crates/paint_plugin/src/kernels.rs
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,445 @@
 +//! The kernels in `blood/effects/84_paint/`.
 +
 +use super::frame::Paint;
@@ -3135,6 +3200,8 @@ index 0000000..ec193a3
 +unsafe extern "C" {
 +    fn fx_weigh(src: *const f32, n: usize, step: u64, kernel: *const f32, nk: usize, out: *mut f32, no: usize, shape: *const usize, ns: usize) -> i32;
 +    fn fx_steps(rows: *const f32, n: usize, kernel: *const f32, nk: usize, plan: *const u64, np: usize, bounds: *const f32, nb: usize, near: *const f32, nn: usize, far: *const f32, nf: usize, spline: *const f32, ns: usize, lines: *mut f32, nl: usize, a: *mut f32, na: usize, b: *mut f32, nb: usize, px: *mut u32, npx: usize) -> i32;
++    fn fx_to_band(src: *const f32, n: usize, w: u64, y: u64, to: *mut f32, nt: usize) -> i32;
++    fn fx_from_band(band: *const f32, n: usize, out: *mut f32, no: usize) -> i32;
 +    fn fx_row_in(px: *const u8, n: usize, out: *mut f32, no: usize, alpha: *mut f32, na: usize) -> i32;
 +    fn fx_lumas(px: *const f32, n: usize, out: *mut f32, no: usize) -> i32;
 +    fn fx_packs(px: *const f32, n: usize, out: *mut u32, no: usize) -> i32;
@@ -3174,11 +3241,30 @@ index 0000000..ec193a3
 +    }
 +}
 +
-+pub fn steps(rows: &[f32], kernel: &[f32], plan: &Plan, px: &mut [u32]) {
++pub fn to_band(src: &[f32], w: usize, y: usize, to: &mut [f32]) {
++    unsafe {
++        fx_to_band(
++            src.as_ptr(),
++            src.len(),
++            w as u64,
++            y as u64,
++            to.as_mut_ptr(),
++            to.len(),
++        );
++    }
++}
++
++pub fn from_band(band: &[f32], out: &mut [f32]) {
++    unsafe {
++        fx_from_band(band.as_ptr(), band.len(), out.as_mut_ptr(), out.len());
++    }
++}
++
++pub fn steps(rows: &[f32], first: usize, kernel: &[f32], plan: &Plan, px: &mut [u32]) {
 +    const ROW: usize = 24;
-+    let (h, margin, reach) = (rows.len() / ROW, plan.margin(), plan.reach());
++    let (h, margin, reach) = (px.len() / 8, plan.margin(), plan.reach());
 +    let knots = (h - 1) / plan.every + 4;
-+    let nums = [plan.every as u64, margin as u64, reach as u64];
++    let nums = [plan.every as u64, margin as u64, reach as u64, first as u64];
 +    let bounds = [plan.end, plan.bound, plan.drift];
 +    let spline = plan.spline.as_flattened();
 +    let mut lines = vec![0.0f32; (h + 2 * margin) * ROW];
@@ -3191,7 +3277,7 @@ index 0000000..ec193a3
 +            kernel.as_ptr(),
 +            kernel.len(),
 +            nums.as_ptr(),
-+            3,
++            4,
 +            bounds.as_ptr(),
 +            3,
 +            plan.near.as_ptr(),
