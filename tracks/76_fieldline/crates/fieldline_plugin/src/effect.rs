@@ -2009,6 +2009,11 @@ fn advect_frame(ctx: &AdvCtx, workers: usize) -> Vec<[f64; 4]> {
 
 /// The advected rows that `from` belongs to.
 fn advect_rows(ctx: &AdvCtx, from: &Starts, out: &mut [[f64; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.simd && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was checked above.
+        return unsafe { avx2::advect_rows(ctx, from, out) };
+    }
     let w = ctx.w;
     for x0 in (0..w).step_by(AD_LANES) {
         let columns = x0..(x0 + AD_LANES).min(w);
@@ -2017,12 +2022,6 @@ fn advect_rows(ctx: &AdvCtx, from: &Starts, out: &mut [[f64; 4]]) {
             let out = &mut row[columns.clone()];
             if ctx.stays(from, columns.clone(), y) {
                 out.copy_from_slice(&ctx.src[y * w..][columns.clone()]);
-                continue;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if ctx.simd && std::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 availability was checked above.
-                unsafe { avx2::advect_group(ctx, from, y, x0, out) };
                 continue;
             }
             advect_group(ctx, from, y, x0, out);
@@ -3398,22 +3397,25 @@ impl<'a> Post<'a> {
             line: vec![[(0.0, 0.0); 2]; if self.line.is_some() { n } else { 0 }],
         };
         let src = &self.src[from.y0 * w..][..n];
+        // Without alpha the final clamp leaves nothing of any
+        // colour.
+        let clear = |group: std::ops::Range<usize>| {
+            let clear = |p: &[[f64; 4]]| p[group.clone()].iter().all(|p| p[3] <= 0.0);
+            clear(input) && clear(src)
+        };
+        #[cfg(target_arch = "x86_64")]
+        if self.simd && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was checked above.
+            unsafe { avx2::traces(self, from, n / w, clear, &mut out) };
+            return out;
+        }
         for x0 in (0..w).step_by(PT_PIX) {
             for i0 in (x0..n).step_by(w) {
                 let group = i0..i0 + PT_PIX.min(w - x0);
-                // Without alpha the final clamp leaves
-                // nothing of any colour.
-                let clear = |p: &[[f64; 4]]| p[group.clone()].iter().all(|p| p[3] <= 0.0);
-                if clear(input) && clear(src) {
+                if clear(group.clone()) {
                     continue;
                 }
                 let y = from.y0 + i0 / w;
-                #[cfg(target_arch = "x86_64")]
-                if self.simd && std::is_x86_feature_detected!("avx2") {
-                    // SAFETY: AVX2 availability was checked above.
-                    unsafe { avx2::traces(self, from, y, x0, i0, &mut out) };
-                    continue;
-                }
                 // The row's last group is padded by repeating
                 // the last pixel (its lanes are computed and
                 // discarded; lanes never interact).
@@ -3682,8 +3684,13 @@ mod avx2 {
         quarter_d: AllD,
         half_d: AllD,
         one_d: AllD,
-        index_d: AllD,
+        /// For rounding down, see `Herd::locate`.
+        to_integer_d: AllD,
+        to_middle_d: AllD,
     }
+
+    /// Where a f64 has no more bits for fractions.
+    const TWO_52: f64 = 4_503_599_627_370_496.0;
 
     static CONSTANTS: Constants = {
         const fn all(v: f32) -> All {
@@ -3726,7 +3733,8 @@ mod avx2 {
             quarter_d: AllD([0.25; 4]),
             half_d: AllD([0.5; 4]),
             one_d: AllD([1.0; 4]),
-            index_d: AllD([INDEX_BASE; 4]),
+            to_integer_d: AllD([TWO_52 - 1.0; 4]),
+            to_middle_d: AllD([TWO_52 - 0.5; 4]),
         }
     };
 
@@ -3784,6 +3792,7 @@ mod avx2 {
     type Wide = [__m256d; 2];
 
     /// The upper left texel per lane, and the four weights.
+    #[derive(Clone, Copy)]
     struct Taps8 {
         /// Bytes from the first texel plus `INDEX_BITS`.
         at: [u64; 8],
@@ -3792,14 +3801,32 @@ mod avx2 {
 
     impl Taps8 {
         /// The upper left texel of a lane, given `rebased`
-        /// texels. The offset is read back from memory:
-        /// taking it out of the vector registers costs
-        /// shuffles, which `fetch` is short of.
+        /// texels.
         #[inline(always)]
         fn texel(&self, texels: *const f32, lane: usize) -> *const f32 {
-            // SAFETY: a plain read of an array element.
-            let offset = unsafe { std::ptr::read_volatile(&self.at[lane]) };
-            texels.wrapping_byte_add(offset as usize)
+            texels.wrapping_byte_add(self.at[lane] as usize)
+        }
+
+        /// Four lanes from lane `4 * half` on: the fractions,
+        /// one minus them, and the bits of 2^48 + index.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn set(&mut self, half: usize, t: [__m256d; 2], u: [__m256d; 2], index: __m256d) {
+            let weight = |a, b| _mm256_cvtpd_ps(_mm256_mul_pd(a, b));
+            let w = [
+                weight(u[0], u[1]),
+                weight(t[0], u[1]),
+                weight(u[0], t[1]),
+                weight(t[0], t[1]),
+            ];
+            // SAFETY: four values each from 4 `half` on.
+            unsafe {
+                let at = self.at.as_mut_ptr().add(4 * half);
+                _mm256_storeu_si256(at.cast(), _mm256_castpd_si256(index));
+                for (to, w) in self.w.iter_mut().zip(w) {
+                    _mm_storeu_ps((to as *mut __m256).cast::<f32>().add(4 * half), w);
+                }
+            }
         }
     }
 
@@ -3826,6 +3853,9 @@ mod avx2 {
         stride_d: __m256d,
         right: __m256d,
         bottom: __m256d,
+        /// `INDEX_BASE`, less the index of half a texel to
+        /// the right and below.
+        from_middle: __m256d,
     }
 
     impl Texture {
@@ -3838,50 +3868,34 @@ mod avx2 {
                 stride_d: pd((w + 1) as f64),
                 right: pd((w - 1) as f64),
                 bottom: pd((h - 1) as f64),
+                from_middle: pd(INDEX_BASE - 0.5 * (w + 2) as f64),
             }
         }
 
-        /// `taps_at` for eight positions in texels. `INSIDE`
-        /// promises that none is off the texture.
+        /// Half of `taps_at` for eight positions in texels.
+        /// `INSIDE` promises that none is off the texture.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn taps<const INSIDE: bool>(&self, c: &'static Constants, x: &Wide, y: &Wide) -> Taps8 {
-            let mut at = [0; 8];
-            let mut halves = [[_mm_setzero_ps(); 4]; 2];
-            for i in 0..2 {
-                // The first operand's NaN gives the second one.
-                let clamp = |v, hi| {
-                    if INSIDE {
-                        v
-                    } else {
-                        _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), hi)
-                    }
-                };
-                let (cx, cy) = (clamp(x[i], self.right), clamp(y[i], self.bottom));
-                let (fx, fy) = (_mm256_floor_pd(cx), _mm256_floor_pd(cy));
-                let (tx, ty) = (_mm256_sub_pd(cx, fx), _mm256_sub_pd(cy, fy));
-                let one = kd(&c.one_d);
-                let (ux, uy) = (_mm256_sub_pd(one, tx), _mm256_sub_pd(one, ty));
-                let weight = |a, b| _mm256_cvtpd_ps(_mm256_mul_pd(a, b));
-                halves[i] = [
-                    weight(ux, uy),
-                    weight(tx, uy),
-                    weight(ux, ty),
-                    weight(tx, ty),
-                ];
-                let index = _mm256_add_pd(_mm256_mul_pd(fy, self.stride_d), fx);
-                let bits = _mm256_castpd_si256(_mm256_add_pd(index, kd(&c.index_d)));
-                // SAFETY: four offsets from 4 i on.
-                unsafe {
-                    let to = at.as_mut_ptr().add(4 * i);
-                    _mm256_storeu_si256(to.cast::<__m256i>(), bits);
+        fn taps<const INSIDE: bool>(&self, half: usize, x: __m256d, y: __m256d, out: &mut Taps8) {
+            // The first operand's NaN gives the second one.
+            let clamp = |v, hi| {
+                if INSIDE {
+                    v
+                } else {
+                    _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), hi)
                 }
-            }
-            let [lo, hi] = halves;
-            Taps8 {
-                at,
-                w: std::array::from_fn(|c| _mm256_set_m128(hi[c], lo[c])),
-            }
+            };
+            let (cx, cy) = (clamp(x, self.right), clamp(y, self.bottom));
+            let (fx, fy) = (_mm256_floor_pd(cx), _mm256_floor_pd(cy));
+            let (tx, ty) = (_mm256_sub_pd(cx, fx), _mm256_sub_pd(cy, fy));
+            let (ux, uy) = (_mm256_sub_pd(pd(1.0), tx), _mm256_sub_pd(pd(1.0), ty));
+            let index = _mm256_add_pd(_mm256_mul_pd(fy, self.stride_d), fx);
+            out.set(
+                half,
+                [tx, ty],
+                [ux, uy],
+                _mm256_add_pd(index, pd(INDEX_BASE)),
+            );
         }
 
         /// The four channels at eight taps, summed in the
@@ -3970,13 +3984,14 @@ mod avx2 {
     }
 
     impl Walk {
-        /// From columns `xs` of a row; `back` walks against
+        /// From the pixels of a block; `back` walks against
         /// the field.
         #[target_feature(enable = "avx2")]
-        fn new(from: &Starts, xs: [usize; 8], y: usize, back: bool) -> Self {
+        fn new(from: &Starts, block: Block, back: bool) -> Self {
+            let xs = block.columns(from.w);
             let x = xs.map(|x| 0.5 * x as f64);
             let sign = if back { -2.0f32 } else { 2.0 };
-            let first = from.at(0, y);
+            let first = from.at(0, block.y);
             let d = from
                 .dir
                 .each_ref()
@@ -3988,23 +4003,11 @@ mod avx2 {
                         _mm256_loadu_pd(x.as_ptr()),
                         _mm256_loadu_pd(x.as_ptr().add(4)),
                     ],
-                    y: [pd(0.5 * y as f64); 2],
+                    y: [pd(0.5 * block.y as f64); 2],
                     dx: _mm256_loadu_ps(d[0].as_ptr()),
                     dy: _mm256_loadu_ps(d[1].as_ptr()),
                 }
             }
-        }
-
-        /// The taps into the field textures.
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn field_taps<const INSIDE: bool>(&self, c: &'static Constants, field: &Texture) -> Taps8 {
-            // (p + 0.5) / 2 - 0.5
-            const { assert!(FIELD_DIV == 2.0) };
-            let texel =
-                |v: __m256d| _mm256_sub_pd(_mm256_add_pd(v, kd(&c.quarter_d)), kd(&c.half_d));
-            let texels = |p: &Wide| [texel(p[0]), texel(p[1])];
-            field.taps::<INSIDE>(c, &texels(&self.x), &texels(&self.y))
         }
 
         /// The positions in pixels.
@@ -4015,87 +4018,359 @@ mod avx2 {
             let double = |p: &Wide| [_mm256_add_pd(p[0], p[0]), _mm256_add_pd(p[1], p[1])];
             [double(&self.x), double(&self.y)]
         }
+    }
 
-        /// `turn_lanes` and the step: `f` is the field at
-        /// the walk's position. Returns quarters of the step
-        /// lengths.
+    /// Eight pixels of a row whose walks share a vector.
+    #[derive(Clone, Copy, Default)]
+    struct Block {
+        x: usize,
+        y: usize,
+    }
+
+    impl Block {
+        /// Past the end of the row the last pixel repeats.
+        fn columns(self, w: usize) -> [usize; 8] {
+            std::array::from_fn(|l| (self.x + l).min(w - 1))
+        }
+    }
+
+    /// Hands blocks to `run` as many at a time as fit; the
+    /// last ones are made up with repetitions.
+    struct Queue<const N: usize> {
+        blocks: [Block; N],
+        n: usize,
+    }
+
+    impl<const N: usize> Queue<N> {
+        fn new() -> Self {
+            Self {
+                blocks: [Block::default(); N],
+                n: 0,
+            }
+        }
+
+        fn push(&mut self, block: Block, run: impl FnOnce(&[Block; N])) {
+            self.blocks[self.n] = block;
+            self.n += 1;
+            if self.n == N {
+                self.n = 0;
+                run(&self.blocks);
+            }
+        }
+
+        fn finish(mut self, run: impl FnOnce(&[Block; N])) {
+            if self.n > 0 {
+                let last = self.blocks[self.n - 1];
+                self.blocks[self.n..].fill(last);
+                run(&self.blocks);
+            }
+        }
+    }
+
+    /// Vectors walking together.
+    const GROUPS: usize = 8;
+    /// Steps between two looks at where the walks are.
+    const LEG: usize = 16;
+
+    /// The walks that go together, and what the parts of a
+    /// step hand on.
+    ///
+    /// A step is one chain of some fifty dependent
+    /// operations, much longer than what a CPU looks ahead.
+    /// So each part of it is done for all walks before the
+    /// next one: the others fill the waits of each.
+    #[repr(C, align(64))]
+    struct Herd {
+        walks: [Walk; GROUPS],
+        taps: [Taps8; GROUPS],
+        /// The field at the walks' positions.
+        f: [[__m256; 4]; GROUPS],
+        /// Field and direction: the products along and
+        /// across, and their quotient.
+        along: [__m256; GROUPS],
+        tan: [__m256; GROUPS],
+        reduced: [__m256; GROUPS],
+        bend: [__m256; GROUPS],
+        turn: [__m256; GROUPS],
+        sin: [__m256; GROUPS],
+        cos: [__m256; GROUPS],
+        /// The next directions.
+        new: [[__m256; 2]; GROUPS],
+        /// Which walks go against the field.
+        back: [bool; GROUPS],
+    }
+
+    impl Herd {
+        #[target_feature(enable = "avx2")]
+        fn new(walks: [Walk; GROUPS], back: [bool; GROUPS]) -> Self {
+            let zero = [_mm256_setzero_ps(); GROUPS];
+            let taps = Taps8 {
+                at: [0; 8],
+                w: [_mm256_setzero_ps(); 4],
+            };
+            Self {
+                walks,
+                taps: [taps; GROUPS],
+                f: [[_mm256_setzero_ps(); 4]; GROUPS],
+                along: zero,
+                tan: zero,
+                reduced: zero,
+                bend: zero,
+                turn: zero,
+                sin: zero,
+                cos: zero,
+                new: [[_mm256_setzero_ps(); 2]; GROUPS],
+                back,
+            }
+        }
+
+        /// The lowest and the highest x and y of the walks,
+        /// in pixels.
+        #[target_feature(enable = "avx2")]
+        fn extent(&self) -> [[f64; 2]; 2] {
+            let walks = &self.walks;
+            let range = |of: fn(&Walk) -> &Wide| {
+                let mut low = of(&walks[0])[0];
+                let mut high = low;
+                for v in walks.iter().flat_map(of) {
+                    low = _mm256_min_pd(low, *v);
+                    high = _mm256_max_pd(high, *v);
+                }
+                let (low, high) = (doubles(&[low; 2]), doubles(&[high; 2]));
+                [
+                    2.0 * low.into_iter().fold(f64::MAX, f64::min),
+                    2.0 * high.into_iter().fold(f64::MIN, f64::max),
+                ]
+            };
+            [range(|w| &w.x), range(|w| &w.y)]
+        }
+
+        /// Whether `steps` more steps stay on a frame of this
+        /// size and its field without clamping.
+        #[target_feature(enable = "avx2")]
+        fn inside(&self, size: (usize, usize), steps: usize, hstep: f64) -> bool {
+            let r = reach(steps, hstep) + 2.0;
+            let [x, y] = self.extent();
+            // Two pixels are one texel.
+            let on = |v: [f64; 2], n: usize| v[0] >= r && v[1] + r <= (n - n % 2) as f64;
+            on(x, size.0) && on(y, size.1)
+        }
+
+        /// The taps into the field textures.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn step(&mut self, f: &[__m256; 4], p: &Pace) -> Wide {
+        fn locate<const INSIDE: bool>(&mut self, c: &'static Constants, field: &Texture) {
+            // The texel is (p + 0.5) / 2 - 0.5.
+            const { assert!(FIELD_DIV == 2.0) };
+            for (walk, taps) in self.walks.iter().zip(&mut self.taps) {
+                for i in 0..2 {
+                    let [x, y] = [walk.x[i], walk.y[i]];
+                    let (x, y) = (
+                        _mm256_add_pd(x, kd(&c.quarter_d)),
+                        _mm256_add_pd(y, kd(&c.quarter_d)),
+                    );
+                    if !INSIDE {
+                        let half = kd(&c.half_d);
+                        let (x, y) = (_mm256_sub_pd(x, half), _mm256_sub_pd(y, half));
+                        field.taps::<INSIDE>(i, x, y, taps);
+                        continue;
+                    }
+                    // `v` is half a texel more than the texel,
+                    // from 1 on. One less, and then rounded to
+                    // an integer, is the texel's floor; on a
+                    // texel it may be the one before with all
+                    // weight on its neighbour, the same value.
+                    let split = |v: __m256d| {
+                        let floor = _mm256_add_pd(v, kd(&c.to_integer_d));
+                        let middle = _mm256_sub_pd(floor, kd(&c.to_middle_d));
+                        let t = _mm256_sub_pd(v, middle);
+                        (middle, t, _mm256_sub_pd(kd(&c.one_d), t))
+                    };
+                    let (mx, tx, ux) = split(x);
+                    let (my, ty, uy) = split(y);
+                    let index = _mm256_add_pd(_mm256_mul_pd(my, field.stride_d), mx);
+                    let index = _mm256_add_pd(index, field.from_middle);
+                    taps.set(i, [tx, ty], [ux, uy], index);
+                }
+            }
+        }
+
+        /// The field at the taps, and how the directions lie
+        /// to it.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn read(&mut self, field: &Texture) {
+            for g in 0..GROUPS {
+                // SAFETY: the taps are the field's.
+                self.f[g] = unsafe { field.fetch(&self.taps[g]) };
+                let (f, walk) = (&self.f[g], &self.walks[g]);
+                let along = add(mul(f[0], walk.dx), mul(f[1], walk.dy));
+                let across = sub(mul(walk.dx, f[1]), mul(walk.dy, f[0]));
+                self.along[g] = along;
+                self.tan[g] = _mm256_div_ps(across, along);
+            }
+        }
+
+        /// `turn_lanes`. The field is turned to agree with
+        /// the travel direction, whichever way it (or the
+        /// walk) points: only the sign of the quotient.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn turn(&mut self, p: &Pace) {
+            /// Vectors a polynomial is evaluated for at once.
+            const N: usize = 4;
             let c = p.constants;
-            let (d0, d1) = (self.dx, self.dy);
-            let sign = k(&c.sign);
-            // The field turned to agree with the travel
-            // direction, whichever way it (or the walk)
-            // points: only the sign of the quotient.
-            let along = add(mul(f[0], d0), mul(f[1], d1));
-            let across = sub(mul(d0, f[1]), mul(d1, f[0]));
-            let tan = _mm256_div_ps(across, along);
+            let sign = ps(-0.0);
             // atan_walk32_lane of |tan|, whose two cases are
             // a minimum and a maximum here
-            let one = k(&c.one);
-            let t = _mm256_andnot_ps(sign, tan);
-            let s = _mm256_sqrt_ps(add(one, mul(t, t)));
-            let z = _mm256_div_ps(_mm256_min_ps(t, one), add(_mm256_max_ps(t, one), s));
-            let u = mul(z, z);
-            let mut q = k(&c.atan[0]);
-            for i in 1..7 {
-                q = add(mul(q, u), k(&c.atan[i]));
+            for g in 0..GROUPS {
+                let one = k(&c.one);
+                let t = _mm256_andnot_ps(sign, self.tan[g]);
+                let s = _mm256_sqrt_ps(add(one, mul(t, t)));
+                self.reduced[g] =
+                    _mm256_div_ps(_mm256_min_ps(t, one), add(_mm256_max_ps(t, one), s));
+                let curl = self.f[g][3];
+                self.bend[g] = mul(mul(mul(p.curvature, curl), p.length32), k(&c.bend));
             }
-            let r = mul(z, q);
-            // Half the angle: r, or beyond 1 pi / 4 - r, then
-            // the sign.
-            let big = _mm256_cmp_ps::<_CMP_GT_OQ>(t, one);
-            let a = _mm256_andnot_ps(sign, sub(r, _mm256_and_ps(big, k(&c.quarter_pi))));
-            let angle = _mm256_or_ps(a, _mm256_and_ps(tan, sign));
-            let bend = mul(mul(mul(p.curvature, f[3]), p.length32), k(&c.bend));
-            let turn = add(mul(angle, k(&c.align)), bend);
-            // Half of sin_cos_walk32, for d0 and d1 are twice
-            // what they should be.
-            let u = mul(turn, turn);
-            let mut s = sub(k(&c.sin[1]), mul(u, k(&c.sin[0])));
-            for i in 2..6 {
-                s = add(mul(s, u), k(&c.sin[i]));
+            for g in (0..GROUPS).step_by(N) {
+                let z: [__m256; N] = std::array::from_fn(|i| self.reduced[g + i]);
+                let mut u = z;
+                for u in &mut u {
+                    *u = mul(*u, *u);
+                }
+                let mut q = [k(&c.atan[0]); N];
+                for c in &c.atan[1..] {
+                    for i in 0..N {
+                        q[i] = add(mul(q[i], u[i]), k(c));
+                    }
+                }
+                for i in 0..N {
+                    let tan = self.tan[g + i];
+                    let r = mul(z[i], q[i]);
+                    // Half the angle: r, or beyond 1
+                    // pi / 4 - r, then the sign.
+                    let big = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_andnot_ps(sign, tan), k(&c.one));
+                    let a = sub(r, _mm256_and_ps(big, k(&c.quarter_pi)));
+                    let angle = _mm256_or_ps(_mm256_andnot_ps(sign, a), _mm256_and_ps(tan, sign));
+                    self.turn[g + i] = add(mul(angle, k(&c.align)), self.bend[g + i]);
+                }
             }
-            let s = mul(turn, s);
-            let mut cos = k(&c.cos[0]);
-            for i in 1..7 {
-                cos = add(mul(cos, u), k(&c.cos[i]));
+            // Half of sin_cos_walk32, for the directions are
+            // twice what they should be.
+            for g in (0..GROUPS).step_by(N) {
+                let t: [__m256; N] = std::array::from_fn(|i| self.turn[g + i]);
+                let mut u = t;
+                for u in &mut u {
+                    *u = mul(*u, *u);
+                }
+                let mut s = u;
+                for s in &mut s {
+                    *s = sub(k(&c.sin[1]), mul(*s, k(&c.sin[0])));
+                }
+                let mut cos = [k(&c.cos[0]); N];
+                for i in 0..N {
+                    cos[i] = add(mul(cos[i], u[i]), k(&c.cos[1]));
+                }
+                for n in 2..6 {
+                    for i in 0..N {
+                        s[i] = add(mul(s[i], u[i]), k(&c.sin[n]));
+                    }
+                    for i in 0..N {
+                        cos[i] = add(mul(cos[i], u[i]), k(&c.cos[n]));
+                    }
+                }
+                for i in 0..N {
+                    self.sin[g + i] = mul(t[i], s[i]);
+                    self.cos[g + i] = add(mul(cos[i], u[i]), k(&c.cos[6]));
+                }
             }
-            let n0 = sub(mul(d0, cos), mul(d1, s));
-            let n1 = add(mul(d0, s), mul(d1, cos));
-            let dev = sub(add(mul(n0, n0), mul(n1, n1)), one);
-            let r = sub(k(&c.two), dev);
-            self.dx = mul(n0, r);
-            self.dy = mul(n1, r);
-            // Lanes for turn_dir32's other branches (NaN
-            // fails every comparison).
-            let dot = _mm256_andnot_ps(sign, along);
-            let mut good = _mm256_cmp_ps::<_CMP_GT_OQ>(dot, k(&c.min_dot));
-            if p.careful {
-                let le = |v, k: f32| _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_andnot_ps(sign, v), ps(k));
-                good = _mm256_and_ps(good, _mm256_and_ps(le(turn, 1.6), le(dev, 1e-2)));
+            let mut good = [_mm256_setzero_ps(); GROUPS];
+            let mut all = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+            for g in 0..GROUPS {
+                let (d0, d1) = (self.walks[g].dx, self.walks[g].dy);
+                let (s, cos) = (self.sin[g], self.cos[g]);
+                let n0 = sub(mul(d0, cos), mul(d1, s));
+                let n1 = add(mul(d0, s), mul(d1, cos));
+                let dev = sub(add(mul(n0, n0), mul(n1, n1)), k(&c.one));
+                let r = sub(k(&c.two), dev);
+                self.new[g] = [mul(n0, r), mul(n1, r)];
+                // Lanes for turn_dir32's other branches (NaN
+                // fails every comparison).
+                let dot = _mm256_andnot_ps(sign, self.along[g]);
+                good[g] = _mm256_cmp_ps::<_CMP_GT_OQ>(dot, k(&c.min_dot));
+                if p.careful {
+                    let le =
+                        |v, k: f32| _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_andnot_ps(sign, v), ps(k));
+                    let short = _mm256_and_ps(le(self.turn[g], 1.6), le(dev, 1e-2));
+                    good[g] = _mm256_and_ps(good[g], short);
+                }
+                all = _mm256_and_ps(all, good[g]);
             }
-            let good = _mm256_movemask_ps(good);
-            if good != 0xff {
-                (self.dx, self.dy) = repair(good, [self.dx, self.dy], [d0, d1], f, p);
+            if _mm256_movemask_ps(all) != 0xff {
+                self.repair(&good, p);
             }
+        }
 
-            let mut length = [_mm256_setzero_pd(); 2];
-            for i in 0..2 {
-                // Widened from memory, where they are now
-                // anyway: the shuffles would cost more.
-                let half = |v: &__m256| {
-                    let v: *const __m256 = v;
-                    // SAFETY: half i of the vector.
-                    unsafe { _mm256_cvtps_pd(std::ptr::read_volatile(v.cast::<__m128>().add(i))) }
-                };
-                let l = _mm256_mul_pd(half(&f[2]), p.length);
-                self.x[i] = _mm256_add_pd(self.x[i], _mm256_mul_pd(half(&self.dx), l));
-                self.y[i] = _mm256_add_pd(self.y[i], _mm256_mul_pd(half(&self.dy), l));
-                length[i] = l;
+        /// The new directions with the lanes not in `good`
+        /// recomputed by `turn_dir32`.
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        fn repair(&mut self, good: &[__m256; GROUPS], p: &Pace) {
+            let [hstep, curvature] = [p.length32, p.curvature].map(|v| floats(v)[0]);
+            for g in 0..GROUPS {
+                let good = _mm256_movemask_ps(good[g]);
+                let mut new = self.new[g].map(|v| floats(v));
+                let old = [self.walks[g].dx, self.walks[g].dy].map(|v| floats(v));
+                let sign = if self.back[g] { -1.0 } else { 1.0 };
+                let [fx, fy, _, curl] = self.f[g].map(|v| floats(v));
+                for l in (0..8).filter(|l| good >> l & 1 == 0) {
+                    let (x, y) = turn_dir32(
+                        (0.5 * old[0][l], 0.5 * old[1][l]),
+                        (sign * fx[l], sign * fy[l]),
+                        curl[l],
+                        hstep,
+                        curvature,
+                    );
+                    (new[0][l], new[1][l]) = (2.0 * x, 2.0 * y);
+                }
+                // SAFETY: eight values each.
+                self.new[g] = new.map(|v| unsafe { _mm256_loadu_ps(v.as_ptr()) });
             }
-            length
+        }
+
+        /// The step along the new directions. `lengths` gets
+        /// quarters of the step lengths.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn advance(&mut self, p: &Pace, mut lengths: impl FnMut(usize, usize, __m256d)) {
+            for (g, walk) in self.walks.iter_mut().enumerate() {
+                let new = &self.new[g];
+                for i in 0..2 {
+                    // Widened from memory: from a register it
+                    // takes a shuffle more.
+                    let half = |v: &__m256| {
+                        // SAFETY: half i of the vector.
+                        unsafe {
+                            let v = (v as *const __m256).cast::<f32>().add(4 * i);
+                            _mm256_cvtps_pd(_mm_loadu_ps(v))
+                        }
+                    };
+                    let l = _mm256_mul_pd(half(&self.f[g][2]), p.length);
+                    walk.x[i] = _mm256_add_pd(walk.x[i], _mm256_mul_pd(half(&new[0]), l));
+                    walk.y[i] = _mm256_add_pd(walk.y[i], _mm256_mul_pd(half(&new[1]), l));
+                    lengths(g, i, l);
+                }
+                [walk.dx, walk.dy] = *new;
+            }
+        }
+
+        /// A step from the taps on.
+        #[target_feature(enable = "avx2")]
+        fn step(&mut self, field: &Texture, p: &Pace) {
+            self.read(field);
+            self.turn(p);
+            self.advance(p, |_, _, _| {});
         }
     }
 
@@ -4107,7 +4382,6 @@ mod avx2 {
         length: __m256d,
         length32: __m256,
         curvature: __m256,
-        back: bool,
         /// Look for turns too sharp for the polynomials, and
         /// directions too far from unit length for the short
         /// normalisation.
@@ -4116,13 +4390,12 @@ mod avx2 {
 
     impl Pace {
         #[target_feature(enable = "avx2")]
-        fn new(hstep: f64, curvature: f32, back: bool) -> Self {
+        fn new(hstep: f64, curvature: f32) -> Self {
             Self {
                 constants: walk_constants(),
                 length: pd(0.25 * hstep),
                 length32: ps(hstep as f32),
                 curvature: ps(curvature),
-                back,
                 careful: true,
             }
         }
@@ -4132,51 +4405,11 @@ mod avx2 {
         /// below the bound: the square of the last one and
         /// the polynomials' few 1e-7. The turn is limited by
         /// the angle's pi / 2 and the curl's 3.
-        #[inline]
         #[target_feature(enable = "avx2")]
         fn settle(&mut self) {
             let [curvature, length] = [self.curvature, self.length32].map(|v| floats(v)[0]);
             let turn = ALIGN * 1.58 + (curvature * length).abs() as f64 * 3.01 * 0.09;
             self.careful = turn > 1.59;
-        }
-    }
-
-    /// The new directions with the lanes not in `good`
-    /// recomputed by `turn_dir32`.
-    #[cold]
-    #[inline(never)]
-    #[target_feature(enable = "avx2")]
-    fn repair(
-        good: i32,
-        new: [__m256; 2],
-        old: [__m256; 2],
-        f: &[__m256; 4],
-        p: &Pace,
-    ) -> (__m256, __m256) {
-        let mut new = new.map(|v| floats(v));
-        let old = old.map(|v| floats(v).map(|d| 0.5 * d));
-        let sign = if p.back { -1.0 } else { 1.0 };
-        let [hstep, curvature] = [p.length32, p.curvature].map(|v| floats(v)[0]);
-        let (fx, fy, curl) = (floats(f[0]), floats(f[1]), floats(f[3]));
-        for l in (0..8).filter(|l| good >> l & 1 == 0) {
-            (new[0][l], new[1][l]) = turn_dir32(
-                (old[0][l], old[1][l]),
-                (sign * fx[l], sign * fy[l]),
-                curl[l],
-                hstep,
-                curvature,
-            );
-        }
-        for l in (0..8).filter(|l| good >> l & 1 == 0) {
-            new[0][l] *= 2.0;
-            new[1][l] *= 2.0;
-        }
-        // SAFETY: eight values each.
-        unsafe {
-            (
-                _mm256_loadu_ps(new[0].as_ptr()),
-                _mm256_loadu_ps(new[1].as_ptr()),
-            )
         }
     }
 
@@ -4201,50 +4434,47 @@ mod avx2 {
         a
     }
 
-    /// Vectors walking together: a step is one long
-    /// dependency chain, the others fill its waits.
-    const GROUPS: usize = 4;
-
-    /// The columns of a group's lanes; past the end of the
-    /// row the last one repeats.
-    fn columns(x0: usize, group: usize, w: usize) -> [usize; 8] {
-        std::array::from_fn(|l| (x0 + 8 * group + l).min(w - 1))
-    }
-
-    /// Whether walks of `steps` from these columns stay on
-    /// the field without clamping.
-    fn inside(size: (usize, usize), x: [usize; 2], y: usize, steps: usize, hstep: f64) -> bool {
-        // Two pixels are one texel.
-        let r = reach(steps, hstep) + 2.0;
-        let on =
-            |lo: usize, hi: usize, n: usize| lo as f64 >= r && hi as f64 + r <= (n - n % 2) as f64;
-        on(x[0], x[1], size.0) && on(y, y, size.1)
+    /// See [`super::advect_rows`].
+    #[target_feature(enable = "avx2")]
+    pub fn advect_rows(ctx: &AdvCtx, from: &Starts, out: &mut [[f64; 4]]) {
+        let w = ctx.w;
+        let mut queue = Queue::<GROUPS>::new();
+        for x0 in (0..w).step_by(8 * GROUPS) {
+            for (y, row) in (from.y0..).zip(0..out.len() / w) {
+                for x in (x0..(x0 + 8 * GROUPS).min(w)).step_by(8) {
+                    let columns = x..(x + 8).min(w);
+                    if ctx.stays(from, columns.clone(), y) {
+                        out[row * w..][columns.clone()].copy_from_slice(&ctx.src[y * w..][columns]);
+                    } else {
+                        queue.push(Block { x, y }, |b| advect_blocks(ctx, from, b, out));
+                    }
+                }
+            }
+        }
+        queue.finish(|b| advect_blocks(ctx, from, b, out));
     }
 
     /// See [`super::advect_group`].
     #[target_feature(enable = "avx2")]
-    pub fn advect_group(ctx: &AdvCtx, from: &Starts, y: usize, x0: usize, out: &mut [[f64; 4]]) {
-        let AdvCtx {
-            s, dv, fs, w, h, ..
-        } = *ctx;
-        let mut walks: [Walk; GROUPS] =
-            std::array::from_fn(|g| Walk::new(from, columns(x0, g, w), y, true));
+    fn advect_blocks(ctx: &AdvCtx, from: &Starts, blocks: &[Block; GROUPS], out: &mut [[f64; 4]]) {
+        let AdvCtx { s, dv, fs, w, .. } = *ctx;
+        let mut walks = [Walk::new(from, blocks[0], true); GROUPS];
+        for (walk, block) in walks.iter_mut().zip(blocks) {
+            *walk = Walk::new(from, *block, true);
+        }
         let (mut green, mut red, mut blue) = (walks, walks, walks);
         // Steps of length 0 end where they start.
         if dv.adv_hstep > 0.0 {
-            let steps = dv.adv_steps.max(dv.steps_r) as usize;
-            let ends = [&mut blue, &mut green, &mut red];
-            if inside((w, h), [x0, x0 + out.len()], y, steps, dv.adv_hstep) {
-                advect_walk::<true>(ctx, &mut walks, ends);
-            } else {
-                advect_walk::<false>(ctx, &mut walks, ends);
-            }
+            let mut herd = Herd::new(walks, [true; GROUPS]);
+            advect_walk(ctx, &mut herd, [&mut blue, &mut green, &mut red]);
         }
-        for (g, out) in out.chunks_mut(8).enumerate() {
-            let i = from.at(x0 + 8 * g, y);
-            let pull: [f64; 8] =
-                std::array::from_fn(|l| from.pull(s, (i + l).min(from.amp.len() - 1)));
-            let start = (columns(x0, g, usize::MAX).map(|x| x as f64), [y as f64; 8]);
+        for (g, block) in blocks.iter().enumerate() {
+            let i = from.at(block.x, block.y);
+            let xs = block.columns(w);
+            let n = 8.min(w - block.x);
+            let out = &mut out[i..i + n];
+            let pull: [f64; 8] = std::array::from_fn(|l| from.pull(s, i + l.min(n - 1)));
+            let start = (xs.map(|x| x as f64), [block.y as f64; 8]);
             let ends = |walks: &[Walk; GROUPS]| {
                 let toward = |a: &[f64; 8], b: [f64; 8]| -> [f64; 8] {
                     std::array::from_fn(|l| a[l] + (b[l] - a[l]) * pull[l])
@@ -4273,33 +4503,34 @@ mod avx2 {
 
     /// The walks to their ends for blue, green and red.
     #[target_feature(enable = "avx2")]
-    fn advect_walk<const INSIDE: bool>(
-        ctx: &AdvCtx,
-        walks: &mut [Walk; GROUPS],
-        ends: [&mut [Walk; GROUPS]; 3],
-    ) {
-        let AdvCtx { s, dv, fs, .. } = *ctx;
+    fn advect_walk(ctx: &AdvCtx, herd: &mut Herd, ends: [&mut [Walk; GROUPS]; 3]) {
+        let AdvCtx {
+            s, dv, fs, w, h, ..
+        } = *ctx;
         let field = Texture::new(&fs.w32, fs.fw, fs.fh);
-        let mut pace = Pace::new(dv.adv_hstep, s.curvature as f32, true);
+        let mut pace = Pace::new(dv.adv_hstep, s.curvature as f32);
         let c = pace.constants;
-        let mut f = [[_mm256_setzero_ps(); 4]; GROUPS];
-        let mut done = 0;
+        let mut n = 0;
+        // In ascending order.
         for (steps, end) in [dv.steps_b, dv.adv_steps, dv.steps_r].into_iter().zip(ends) {
-            // In ascending order.
-            for n in done..steps {
-                for (f, walk) in f.iter_mut().zip(walks.iter()) {
-                    // SAFETY: its own taps.
-                    *f = unsafe { field.fetch(&walk.field_taps::<INSIDE>(c, &field)) };
-                }
-                for (f, walk) in f.iter().zip(walks.iter_mut()) {
-                    walk.step(f, &pace);
-                }
-                if n == 0 {
-                    pace.settle();
+            let steps = steps as usize;
+            while n < steps {
+                let leg = LEG.min(steps - n);
+                let inside = herd.inside((w, h), leg, dv.adv_hstep);
+                for _ in 0..leg {
+                    if inside {
+                        herd.locate::<true>(c, &field);
+                    } else {
+                        herd.locate::<false>(c, &field);
+                    }
+                    herd.step(&field, &pace);
+                    if pace.careful && n == 0 {
+                        pace.settle();
+                    }
+                    n += 1;
                 }
             }
-            done = steps;
-            *end = *walks;
+            *end = herd.walks;
         }
     }
 
@@ -4409,6 +4640,60 @@ mod avx2 {
         _mm256_and_ps(mul(p, _mm256_castsi256_ps(scale)), some)
     }
 
+    /// `line_noise32` for a herd, in parts for the same
+    /// reason as the steps.
+    struct Noise {
+        /// Half a cell: the positions are halved already.
+        cell: f32,
+        /// phi_n^0.7
+        seed: [__m256; GROUPS],
+        value: [__m256; GROUPS],
+    }
+
+    impl Noise {
+        #[target_feature(enable = "avx2")]
+        fn new(cell: f32) -> Self {
+            let zero = [_mm256_setzero_ps(); GROUPS];
+            Self {
+                cell: 0.5 * cell,
+                seed: zero,
+                value: zero,
+            }
+        }
+
+        /// Adds the weighted noise at the herd to `acc`.
+        ///
+        /// # Safety
+        /// As for `fetch_phi`.
+        #[target_feature(enable = "avx2")]
+        unsafe fn sample(
+            &mut self,
+            herd: &Herd,
+            phi: *const f32,
+            weight: f32,
+            acc: &mut [__m256; GROUPS],
+        ) {
+            for (seed, taps) in self.seed.iter_mut().zip(&herd.taps) {
+                *seed = pow07(unit(fetch_phi(phi, taps)));
+            }
+            let cell = ps(self.cell);
+            for (value, walk) in self.value.iter_mut().zip(&herd.walks) {
+                let at = |v: &Wide| _mm256_div_ps(narrow(v), cell);
+                *value = value_noise(at(&walk.x), at(&walk.y));
+            }
+            const EDGE: f32 = SEED_EDGE as f32;
+            for g in 0..GROUPS {
+                let z = _mm256_div_ps(sub(self.value[g], ps(0.5)), ps(0.19));
+                let k = add(
+                    ps(1.0 - EDGE),
+                    mul(ps(EDGE), add(ps(0.25), mul(ps(0.75), self.seed[g]))),
+                );
+                let n = add(mul(mul(z, k), ps(0.5)), ps(0.5));
+                acc[g] = add(acc[g], mul(n, ps(weight)));
+            }
+        }
+    }
+
     /// `v` clamped to 0..1; `v` is not NaN, and the sign of
     /// a zero does not matter.
     #[inline]
@@ -4423,61 +4708,63 @@ mod avx2 {
         _mm256_set_m128(_mm256_cvtpd_ps(v[1]), _mm256_cvtpd_ps(v[0]))
     }
 
-    /// `line_noise32`
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn line_noise(walk: &Walk, phi: __m256, cell: f32) -> __m256 {
-        // The positions are halved already.
-        let at = |v: &Wide| _mm256_div_ps(narrow(v), ps(0.5 * cell));
-        let n = value_noise(at(&walk.x), at(&walk.y));
-        let z = _mm256_div_ps(sub(n, ps(0.5)), ps(0.19));
-        let seed = pow07(unit(phi));
-        const EDGE: f32 = SEED_EDGE as f32;
-        let k = add(
-            ps(1.0 - EDGE),
-            mul(ps(EDGE), add(ps(0.25), mul(ps(0.75), seed))),
-        );
-        add(mul(mul(z, k), ps(0.5)), ps(0.5))
-    }
-
-    /// Groups 0 and 1 walk forward from 16 pixels, 2 and 3
-    /// backward from the same.
-    #[target_feature(enable = "avx2")]
-    fn both_ways(from: &Starts, x0: usize, w: usize, y: usize) -> [Walk; GROUPS] {
-        std::array::from_fn(|g| Walk::new(from, columns(x0, g % 2, w), y, g >= 2))
-    }
+    /// Blocks that are traced together: the first half of a
+    /// herd walks forward from them, the second backward.
+    const PAIRS: usize = GROUPS / 2;
 
     #[target_feature(enable = "avx2")]
-    fn both_paces(spec: &TraceSpec, curvature: f32) -> [Pace; 2] {
-        [
-            Pace::new(spec.hstep, curvature, false),
-            Pace::new(spec.hstep, curvature, true),
-        ]
+    fn both_ways(from: &Starts, blocks: &[Block; PAIRS]) -> Herd {
+        let mut walks = [Walk::new(from, blocks[0], false); GROUPS];
+        for (g, walk) in walks.iter_mut().enumerate() {
+            *walk = Walk::new(from, blocks[g % PAIRS], g >= PAIRS);
+        }
+        Herd::new(walks, std::array::from_fn(|g| g >= PAIRS))
     }
 
-    /// The group of `Post::traces` at column `x0` of row y,
-    /// for `out[i0..]`.
+    /// See [`Post::traces`].
     #[target_feature(enable = "avx2")]
-    pub fn traces(post: &Post, from: &Starts, y: usize, x0: usize, i0: usize, out: &mut Traces) {
-        let n = PT_PIX.min(post.w - x0);
-        let stays =
-            |spec: &TraceSpec| inside((post.w, post.h), [x0, x0 + n], y, spec.steps, spec.hstep);
-        if let Some(spec) = &post.glow {
-            let walks = both_ways(from, x0, post.w, y);
-            let out = &mut out.glow[i0..i0 + n];
-            if stays(spec) {
-                glow::<true>(post, spec, walks, out);
-            } else {
-                glow::<false>(post, spec, walks, out);
+    pub fn traces(
+        post: &Post,
+        from: &Starts,
+        rows: usize,
+        clear: impl Fn(std::ops::Range<usize>) -> bool,
+        out: &mut Traces,
+    ) {
+        let w = post.w;
+        let mut queue = Queue::<PAIRS>::new();
+        let mut run = |blocks: &[Block; PAIRS]| {
+            if let Some(spec) = &post.glow {
+                glow(post, spec, from, blocks, &mut out.glow);
+            }
+            if let Some(spec) = &post.line {
+                line(post, spec, from, blocks, &mut out.line);
+            }
+        };
+        for x0 in (0..w).step_by(8 * PAIRS) {
+            for y in from.y0..from.y0 + rows {
+                for x in (x0..(x0 + 8 * PAIRS).min(w)).step_by(8) {
+                    let i = from.at(x, y);
+                    if !clear(i..i + 8.min(w - x)) {
+                        queue.push(Block { x, y }, &mut run);
+                    }
+                }
             }
         }
-        if let Some(spec) = &post.line {
-            let walks = both_ways(from, x0, post.w, y);
-            let out = &mut out.line[i0..i0 + n];
-            if stays(spec) {
-                line::<true>(post, spec, walks, out);
-            } else {
-                line::<false>(post, spec, walks, out);
+        queue.finish(&mut run);
+    }
+
+    /// Writes the results of the lanes of a pair's forward
+    /// and backward walks to their pixels.
+    fn scatter<T>(
+        from: &Starts,
+        blocks: &[Block; PAIRS],
+        out: &mut [[T; 2]],
+        lane: impl Fn(usize, usize) -> T,
+    ) {
+        for (g, block) in blocks.iter().enumerate() {
+            let i = from.at(block.x, block.y);
+            for (l, o) in out[i..i + 8.min(from.w - block.x)].iter_mut().enumerate() {
+                *o = [lane(g, l), lane(g + PAIRS, l)];
             }
         }
     }
@@ -4485,29 +4772,22 @@ mod avx2 {
     /// Whether everything within `steps` more steps of the
     /// walks is too dark to glow.
     #[target_feature(enable = "avx2")]
-    fn dark(post: &Post, walks: &[Walk], steps: usize, hstep: f64) -> bool {
+    fn dark(post: &Post, herd: &Herd, steps: usize, hstep: f64) -> bool {
         let Some(map) = &post.dark else {
             return false;
         };
         let r = reach(steps, hstep);
-        walks.iter().all(|walk| {
-            let [x, y] = walk.pixels().map(|v| {
-                let v = doubles(&v);
-                let low = v.iter().fold(f64::MAX, |a, b| a.min(*b));
-                let high = v.iter().fold(f64::MIN, |a, b| a.max(*b));
-                [low - r, high + r]
-            });
-            map.holds(x, y)
-        })
+        let [x, y] = herd.extent().map(|[low, high]| [low - r, high + r]);
+        map.holds(x, y)
     }
 
     /// See [`glow_group`].
-    #[inline]
     #[target_feature(enable = "avx2")]
-    fn glow<const INSIDE: bool>(
+    fn glow(
         post: &Post,
         spec: &TraceSpec,
-        mut walks: [Walk; GROUPS],
+        from: &Starts,
+        blocks: &[Block; PAIRS],
         out: &mut [[[f64; 3]; 2]],
     ) {
         /// Steps between two looks at the tile map.
@@ -4515,106 +4795,125 @@ mod avx2 {
         let fs = post.fs;
         let field = Texture::new(&fs.w32, fs.fw, fs.fh);
         let img = Texture::new(&post.img32, post.w, post.h);
-        let mut paces = both_paces(spec, post.curvature32);
-        let c = paces[0].constants;
+        let mut herd = both_ways(from, blocks);
+        let mut pace = Pace::new(spec.hstep, post.curvature32);
+        let c = pace.constants;
         let mut acc = [[_mm256_setzero_ps(); 3]; GROUPS];
-        let mut f = [[_mm256_setzero_ps(); 4]; GROUPS];
         let mut unlit = false;
+        let mut inside = false;
         for i in 0..=spec.steps {
             if i % LOOK == 0 {
                 // A dark sample adds a zero.
-                if dark(post, &walks, spec.steps - i, spec.hstep) {
+                if dark(post, &herd, spec.steps - i, spec.hstep) {
                     break;
                 }
-                unlit = dark(post, &walks, LOOK, spec.hstep);
+                unlit = dark(post, &herd, LOOK, spec.hstep);
+                inside = herd.inside((post.w, post.h), LOOK, spec.hstep);
             }
             if !unlit {
                 // The first sample has weight 1.
-                let weight = ps(if i == 0 { 1.0 } else { spec.weights[i - 1] });
-                for (acc, walk) in acc.iter_mut().zip(&walks) {
-                    // SAFETY: its own taps.
-                    let [x, y] = walk.pixels();
-                    let col = unsafe { img.fetch(&img.taps::<INSIDE>(c, &x, &y)) };
-                    let lum = add(
-                        add(mul(ps(0.2126), col[0]), mul(ps(0.7152), col[1])),
-                        mul(ps(0.0722), col[2]),
-                    );
-                    let light = unit(_mm256_div_ps(sub(lum, ps(0.55)), ps(0.45)));
-                    for (acc, col) in acc.iter_mut().zip(col) {
-                        *acc = add(*acc, mul(mul(light, col), weight));
-                    }
+                let weight = if i == 0 { 1.0 } else { spec.weights[i - 1] };
+                if inside {
+                    highlights::<true>(&mut herd, &img, weight, &mut acc);
+                } else {
+                    highlights::<false>(&mut herd, &img, weight, &mut acc);
                 }
             }
             if i < spec.steps {
-                for (f, walk) in f.iter_mut().zip(&walks) {
-                    // SAFETY: its own taps.
-                    *f = unsafe { field.fetch(&walk.field_taps::<INSIDE>(c, &field)) };
+                if inside {
+                    herd.locate::<true>(c, &field);
+                } else {
+                    herd.locate::<false>(c, &field);
                 }
-                for (g, (f, walk)) in f.iter().zip(&mut walks).enumerate() {
-                    walk.step(f, &paces[g / 2]);
-                }
+                herd.step(&field, &pace);
                 if i == 0 {
-                    paces.iter_mut().for_each(|p| p.settle());
+                    pace.settle();
                 }
             }
         }
         let acc = acc.map(|a| a.map(|v| floats(v)));
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = std::array::from_fn(|way| {
-                acc[2 * way + k / 8].map(|ch| ch[k % 8] as f64 / spec.wsum)
-            });
+        scatter(from, blocks, out, |g, l| {
+            acc[g].each_ref().map(|ch| ch[l] as f64 / spec.wsum)
+        });
+    }
+
+    /// `glow_sample` at the walks, weighted, added to `acc`.
+    #[target_feature(enable = "avx2")]
+    fn highlights<const INSIDE: bool>(
+        herd: &mut Herd,
+        img: &Texture,
+        weight: f32,
+        acc: &mut [[__m256; 3]; GROUPS],
+    ) {
+        for (walk, taps) in herd.walks.iter().zip(&mut herd.taps) {
+            let [x, y] = walk.pixels();
+            for i in 0..2 {
+                img.taps::<INSIDE>(i, x[i], y[i], taps);
+            }
+        }
+        let weight = ps(weight);
+        for (acc, taps) in acc.iter_mut().zip(&herd.taps) {
+            // SAFETY: the taps are the picture's.
+            let col = unsafe { img.fetch(taps) };
+            let lum = add(
+                add(mul(ps(0.2126), col[0]), mul(ps(0.7152), col[1])),
+                mul(ps(0.0722), col[2]),
+            );
+            let light = unit(_mm256_div_ps(sub(lum, ps(0.55)), ps(0.45)));
+            for (acc, col) in acc.iter_mut().zip(col) {
+                *acc = add(*acc, mul(mul(light, col), weight));
+            }
         }
     }
 
     /// See [`line_group`].
-    #[inline]
     #[target_feature(enable = "avx2")]
-    fn line<const INSIDE: bool>(
+    fn line(
         post: &Post,
         spec: &TraceSpec,
-        mut walks: [Walk; GROUPS],
+        from: &Starts,
+        blocks: &[Block; PAIRS],
         out: &mut [[(f64, f64); 2]],
     ) {
         let fs = post.fs;
         let field = Texture::new(&fs.w32, fs.fw, fs.fh);
-        let mut paces = both_paces(spec, post.curvature32);
-        let c = paces[0].constants;
         assert!(fs.phi32.len() == fs.w32.len());
+        let mut herd = both_ways(from, blocks);
+        let mut noise = Noise::new(post.cell32);
+        let mut pace = Pace::new(spec.hstep, post.curvature32);
+        let c = pace.constants;
         let mut acc = [_mm256_setzero_ps(); GROUPS];
         let mut lengths = [[_mm256_setzero_pd(); 2]; GROUPS];
-        let mut f = [[_mm256_setzero_ps(); 4]; GROUPS];
+        let mut inside = false;
         for i in 0..=spec.steps {
-            let weight = ps(if i == 0 { 1.0 } else { spec.weights[i - 1] });
-            for ((acc, f), walk) in acc.iter_mut().zip(&mut f).zip(&walks) {
-                let t = walk.field_taps::<INSIDE>(c, &field);
-                // SAFETY: the field's taps, and the two
-                // textures are the same size.
-                let phi = unsafe {
-                    *f = field.fetch(&t);
-                    fetch_phi(rebased(&fs.phi32), &t)
-                };
-                *acc = add(*acc, mul(line_noise(walk, phi, post.cell32), weight));
+            if i % LEG == 0 {
+                inside = herd.inside((post.w, post.h), LEG, spec.hstep);
             }
+            if inside {
+                herd.locate::<true>(c, &field);
+            } else {
+                herd.locate::<false>(c, &field);
+            }
+            let weight = if i == 0 { 1.0 } else { spec.weights[i - 1] };
+            // SAFETY: the taps are the field's, and the two
+            // textures are the same size.
+            unsafe { noise.sample(&herd, rebased(&fs.phi32), weight, &mut acc) };
             if i < spec.steps {
-                for (g, (f, walk)) in f.iter().zip(&mut walks).enumerate() {
-                    let l = walk.step(f, &paces[g / 2]);
-                    for (sum, l) in lengths[g].iter_mut().zip(l) {
-                        *sum = _mm256_add_pd(*sum, l);
-                    }
-                }
+                herd.read(&field);
+                herd.turn(&pace);
+                herd.advance(&pace, |g, half, l| {
+                    lengths[g][half] = _mm256_add_pd(lengths[g][half], l);
+                });
                 if i == 0 {
-                    paces.iter_mut().for_each(|p| p.settle());
+                    pace.settle();
                 }
             }
         }
         let acc = acc.map(|a| floats(a));
         let lengths = lengths.each_ref().map(|l| doubles(l).map(|l| 4.0 * l));
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = std::array::from_fn(|way| {
-                let g = 2 * way + k / 8;
-                (acc[g][k % 8] as f64 / spec.wsum, lengths[g][k % 8])
-            });
-        }
+        scatter(from, blocks, out, |g, l| {
+            (acc[g][l] as f64 / spec.wsum, lengths[g][l])
+        });
     }
 }
 
