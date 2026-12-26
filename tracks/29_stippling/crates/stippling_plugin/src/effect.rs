@@ -1328,6 +1328,7 @@ mod kernels {
     /// The ranks of the nearest dots of the pixel rows from `y0` on, a
     /// multiple of [`BLOCK`]; there are at most [`STRIP`]. `stride` is a
     /// multiple of [`BLOCK_W`].
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     pub fn assign(dots: &Dots, y0: usize, stride: usize, scratch: &mut Scratch, owner: &mut [u32]) {
         assert!(stride % BLOCK_W == 0 && owner.len() % stride == 0);
         assert!(y0 % BLOCK == 0 && owner.len() <= STRIP * stride && !dots.points.is_empty());
