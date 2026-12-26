@@ -126,6 +126,9 @@ mod segment;
 #[cfg(target_arch = "x86_64")]
 #[path = "smooth.rs"]
 mod smooth;
+#[cfg(target_arch = "x86_64")]
+#[path = "steps.rs"]
+mod steps;
 #[path = "windows.rs"]
 mod windows;
 
@@ -858,7 +861,12 @@ fn paint98(
     let mut rng = Rng::new(seed);
     let mut strokes: Vec<Stroke> = Vec::new();
     let gray_kernel: [f32; 9] = gaussian_kernel(1.0).try_into().expect("radius 4");
-    for &radius in radii {
+    for (layer, &radius) in radii.iter().enumerate() {
+        // The first layer tells how much of the ground will show at the end.
+        // If that is most of it, it is made now and as a whole.
+        if layer == 1 && Ground::bare(&canvas.px, workers) > 0.9 {
+            canvas.ground(&ground, workers);
+        }
         let rs = (radius * scale).max(2.0);
         // Only looked at where a stroke might start and along the strokes.
         let ref_img = Blur::new(&bands, gaussian_kernel((rs * 0.6) as f32));
@@ -867,7 +875,7 @@ fn paint98(
         let rows: Vec<usize> = (step / 2..h).step_by(step).collect();
         let columns: Vec<usize> = (step / 2..w).step_by(step).collect();
         let refs = ref_img.grid(&columns, &rows, workers);
-        let painted = ground.grid(&canvas.px, &columns, &rows, workers);
+        let painted = ground.grid(&canvas.px, (&columns, &rows), layer > 0, workers);
         let seeds = par_map(rows.len(), workers, |k| {
             let y = rows[k];
             let mut seeds: Vec<(usize, usize, Rgb)> = Vec::new();

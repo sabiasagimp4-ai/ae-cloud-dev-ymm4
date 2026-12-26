@@ -44,8 +44,15 @@ impl<'a> Ground<'a> {
             .as_ref()
     }
 
-    /// The painted colours at `xs` by `ys`, row by row, or the ground's.
-    pub fn grid(&self, px: &[u32], xs: &[usize], ys: &[usize], workers: usize) -> Vec<u32> {
+    /// The painted colours at `xs` by `ys`, row by row, or the ground's: by
+    /// the surface if it is worth to make it.
+    pub fn grid(
+        &self,
+        px: &[u32],
+        (xs, ys): (&[usize], &[usize]),
+        surface: bool,
+        workers: usize,
+    ) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::with_capacity(xs.len() * ys.len());
         for &y in ys {
             out.extend(xs.iter().map(|&x| px[y * self.w + x]));
@@ -53,8 +60,10 @@ impl<'a> Ground<'a> {
         if !out.contains(&BARE) {
             return out;
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = surface;
         #[cfg(target_arch = "x86_64")]
-        if let Some(smooth) = self.smooth(workers) {
+        if let Some(smooth) = surface.then(|| self.smooth(workers)).flatten() {
             let n = xs.len();
             let to = Shared(out.as_mut_ptr());
             let open = par_map(ys.len(), workers, |j| {
@@ -89,6 +98,17 @@ impl<'a> Ground<'a> {
         out
     }
 
+    /// Which part of the picture nothing has been painted on.
+    pub fn bare(px: &[u32], workers: usize) -> f64 {
+        const PIECE: usize = 1 << 16;
+        let count = |k: usize| {
+            let some = px[k * PIECE..].iter().take(PIECE);
+            some.fold(0u32, |n, &p| n + (p == BARE) as u32) as f64
+        };
+        let parts = par_map(px.len().div_ceil(PIECE), workers, count);
+        parts.iter().sum::<f64>() / px.len() as f64
+    }
+
     /// Puts the ground where nothing has been painted.
     pub fn fill(&self, px: &mut [u32], workers: usize) {
         let (w, h) = (self.w, self.h);
@@ -102,13 +122,13 @@ impl<'a> Ground<'a> {
                 .map(|y| (y..(y + SIDE).min(h)).any(bare))
                 .collect::<Vec<bool>>()
         });
-        // Cells on their own cost their sums along y and those along x for the
-        // rows around them; the surface costs about `SURFACE` weights in
-        // vectors a pixel at first, and little afterwards.
+        // The surface costs about `SURFACE` weights in vectors a pixel at
+        // first and then something for every bare one; a few cells on their
+        // own cost less, and so do most of the picture's.
         #[cfg(target_arch = "x86_64")]
         const SURFACE: usize = 15;
         #[cfg(target_arch = "x86_64")]
-        let few = {
+        let surface = Self::bare(px, workers) < 0.5 && {
             let reach = self.blur.radius().div_ceil(SIDE);
             let cells: usize = shows
                 .iter()
@@ -122,10 +142,10 @@ impl<'a> Ground<'a> {
                     sum
                 })
                 .sum();
-            cells * 3 * SIDE * self.blur.kernel.len() < w * h * SURFACE
+            cells * 3 * SIDE * self.blur.kernel.len() > w * h * SURFACE
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(smooth) = (!few).then(|| self.smooth(workers)).flatten() {
+        if let Some(smooth) = surface.then(|| self.smooth(workers)).flatten() {
             const ROWS: usize = 16;
             let to = Shared(px.as_mut_ptr());
             let open = par_map(h.div_ceil(ROWS), workers, |b| {
