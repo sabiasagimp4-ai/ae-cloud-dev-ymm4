@@ -1,20 +1,696 @@
 namespace stippling
 
-@export("fx_filter") pub fn filter(src: [f64], weights: [f64], mut dst: [f64]) -> i32 {
+// The hot loops of the stippling effect: the luminance and its filters, the
+// rejection sampling, the nearest dot of every pixel with the moments of the
+// cells, and the discs.
+
+@inline(always) fn s4(v: f64) -> simd<f64, 4> { std.simd.f64x4.splat(v) }
+@inline(always) fn s8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) fn i8x(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+@inline(always) fn u8x(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+@inline(always) fn ld(v: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, at) }
+
+// ---------------------------------------------------------------------------
+// Luminance and filters
+
+/// `v` less than 2^31.
+@inline(always) fn float(v: simd<u32, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(signed(v)) }
+
+struct Colors { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8> }
+
+/// Eight straight colours of premultiplied BGRA8.
+@inline(always) fn decode(bytes: [u8], at: u64) -> Colors {
+    let px = std.simd.u32x8.load(bytes, at)
+    let low = u8x(255)
+    let full = s8(255.0)
+    let b = float(px & low) / full
+    let g = float((px >> u8x(8)) & low) / full
+    let r = float((px >> u8x(16)) & low) / full
+    let alpha = px >> u8x(24)
+    if (alpha == low).all() { return Colors { r: r, g: g, b: b, a: s8(1.0) } }
+    let a = float(alpha) / full
+    let zero = s8(0.0)
+    let some = a > zero
+    Colors {
+        r: std.simd.f32x8.select(some, r / a, zero),
+        g: std.simd.f32x8.select(some, g / a, zero),
+        b: std.simd.f32x8.select(some, b / a, zero),
+        a: a,
+    }
+}
+
+@inline(always) fn wide(v: simd<f32, 8>, at: u64) -> simd<f64, 4> {
+    let a = v.to_array()
+    std.simd.f64x4.from_array([a[at].to_f64(), a[at + 1].to_f64(), a[at + 2].to_f64(), a[at + 3].to_f64()])
+}
+
+/// Rec. 601 luminance of a row. Returns how many pixels are done.
+@export("fx_luminance") pub fn luminance_row(bytes: [u8], mut row: [f64]) -> i32 {
     let x: u64 = 0
-    while x + 4 <= dst.len() {
-        let sum = std.simd.f64x4.splat(0.0)
-        for i in 0..weights.len() {
-            sum += std.simd.f64x4.splat(weights[i]) * std.simd.f64x4.load_slice(src, x+i)
+    while x + 8 <= row.len() {
+        let c = decode(bytes, 4 * x)
+        for half in 0..2 {
+            let at = 4 * half
+            let v = s4(0.299) * wide(c.r, at) + s4(0.587) * wide(c.g, at) + s4(0.114) * wide(c.b, at)
+            v.store_slice(mut row, x + at)
         }
-        sum.store_slice(mut dst, x)
+        x += 8
+    }
+    x.to_i32()
+}
+
+/// Four rows, one after the other in `lines`, filtered along x. `outputs` has
+/// for every output the first input, where its weights start, and how many
+/// there are. `across` is room for the rows side by side.
+@export("fx_narrow") pub fn narrow(lines: [f64], outputs: [u64], weights: [f64], mut across: [f64], mut out: [f64]) -> i32 {
+    let n = lines.len() / 4
+    let row0 = lines[0..n]
+    let row1 = lines[n..2 * n]
+    let row2 = lines[2 * n..3 * n]
+    let row3 = lines[3 * n..4 * n]
+    for x in 0..n {
+        std.simd.f64x4.from_array([row0[x], row1[x], row2[x], row3[x]]).store_slice(mut across, 4 * x)
+    }
+    let m = outputs.len() / 3
+    for x in 0..m {
+        let from = across[4 * outputs[3 * x]..4 * (outputs[3 * x] + outputs[3 * x + 2])]
+        let w = weights[outputs[3 * x + 1]..outputs[3 * x + 1] + outputs[3 * x + 2]]
+        let acc = s4(0.0)
+        for i in 0..w.len() { acc = acc + s4(w[i]) * ld(from, 4 * i) }
+        let a = acc.to_array()
+        for i in 0..4 { out[i * m + x] = a[i] }
+    }
+    0
+}
+
+/// `row[x] += line[x] * weight`.
+@export("fx_add_scaled") pub fn add_scaled(mut row: [f64], line: [f64], weight: f64) -> i32 {
+    let n = std.num.min(row.len(), line.len())
+    let x: u64 = 0
+    while x + 4 <= n {
+        (ld(row, x) + s4(weight) * ld(line, x)).store_slice(mut row, x)
         x += 4
     }
-    while x < dst.len() {
-        let v: f64 = 0.0
-        for i in 0..weights.len() { v += weights[i] * src[x+i] }
-        dst[x] = v
+    while x < n {
+        row[x] = row[x] + weight * line[x]
         x += 1
     }
     0
+}
+
+/// Sobel magnitude of the row `b` between `a` and `c`, which have a value
+/// more on both sides. Returns how many pixels are done.
+@export("fx_sobel") pub fn sobel(a: [f64], b: [f64], c: [f64], mut row: [f64]) -> i32 {
+    let two = s4(2.0)
+    let x: u64 = 0
+    while x + 4 <= row.len() {
+        let a0 = ld(a, x)
+        let a2 = ld(a, x + 2)
+        let c0 = ld(c, x)
+        let c2 = ld(c, x + 2)
+        let gx = -a0 + a2 - two * ld(b, x) + two * ld(b, x + 2) - c0 + c2
+        let gy = -a0 - two * ld(a, x + 1) - a2 + c0 + two * ld(c, x + 1) + c2
+        std.simd.f64x4.sqrt(gx * gx + gy * gy).store_slice(mut row, x)
+        x += 4
+    }
+    x.to_i32()
+}
+
+/// The largest magnitude, at least 0.
+@export("fx_largest") pub fn largest(v: [f64]) -> f64 {
+    let a = s4(0.0)
+    let b = a
+    let x: u64 = 0
+    while x + 8 <= v.len() {
+        a = std.simd.f64x4.max(std.simd.f64x4.abs(ld(v, x)), a)
+        b = std.simd.f64x4.max(std.simd.f64x4.abs(ld(v, x + 4)), b)
+        x += 8
+    }
+    let m = std.simd.f64x4.max(a, b).to_array()
+    let most: f64 = 0.0
+    for i in 0..4 { if m[i] > most { most = m[i] } }
+    while x < v.len() {
+        let d = if v[x] < 0.0 { -v[x] } else { v[x] }
+        if d > most { most = d }
+        x += 1
+    }
+    most
+}
+
+// ---------------------------------------------------------------------------
+// Rejection sampling
+
+/// Number `n` of a SplitMix64 stream, in 0..1.
+@inline(always) @overflow(wrap) fn uniform(seed: u64, n: u64) -> f64 {
+    let z = seed + (n + 1) * 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() * 1.1102230246251565e-16
+}
+
+/// Tests `count` samples, each of three numbers of the stream: x, y, and what
+/// has to be below the probability at the pixel. `limits` has the least and
+/// the largest probability of values in each of its equal steps up to
+/// `scale`. Writes `(sample, x, y, unsure)`: 0 for the accepted ones, the
+/// third number for those between their limits. Returns their number.
+@export("fx_accept") pub fn accept(values: [f64], limits: [f64], mut found: [f64], seed: u64, count: u64, iw: u64, scale: f64) -> i32 {
+    let ih = values.len() / iw
+    let steps = (limits.len() / 2 - 1).to_f64()
+    let n: u64 = 0
+    for i in 0..count {
+        let x = uniform(seed, 3 * i) * iw.to_f64()
+        let y = uniform(seed, 3 * i + 1) * ih.to_f64()
+        let a = uniform(seed, 3 * i + 2)
+        let px = std.num.min(x.to_i32().to_u64(), iw - 1)
+        let py = std.num.min(y.to_i32().to_u64(), ih - 1)
+        let v = values[py * iw + px] / scale
+        let step = (std.num.max(std.num.min(v, 1.0), 0.0) * steps).to_i32().to_u64()
+        // Written in any case and kept if accepted: no branch to mispredict.
+        let to = found[4 * n..4 * n + 4]
+        found[4 * n] = i.to_f64()
+        found[4 * n + 1] = x
+        found[4 * n + 2] = y
+        found[4 * n + 3] = if a < limits[2 * step] { 0.0 } else { a }
+        n += if a < limits[2 * step + 1] { 1u64 } else { 0u64 }
+    }
+    n.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// The nearest dot of every pixel
+
+/// Columns and rows of a tile, the unit that is searched again.
+const TILE_W: u64 = 8
+const TILE_H: u64 = 4
+/// The same of a block, whose tiles share a list of candidates.
+const BLOCK_W: u64 = 16
+const BLOCK_H: u64 = 8
+/// Room left and right of a strip's rows.
+const MARGIN: u64 = 32
+/// Rows of a strip, and of the cells for which there is a radius.
+const STRIP: u64 = 24
+const CELL: u64 = 16
+
+/// The dots by rank, sorted into square buckets of `cell` pixels row by row;
+/// `start` has the first rank of each. The positions `fx`, `fy` are in units
+/// of 2^-20. `order[rank]` is the place in `points` (x, y) and `ids`.
+struct Dots {
+    fx: [i32], fy: [i32], order: [u32], points: [f64], ids: [u32], start: [u32],
+    n: u64, bw: u64, bh: u64, cell: f64,
+}
+
+@inline(always) fn bucket(v: f64, cell: f64, n: u64) -> u64 {
+    std.num.min((std.num.max(v, 0.0) / cell).to_i32().to_u64(), n - 1)
+}
+
+/// Bits of the ranks in the keys, and the unit of the distances above them.
+struct Keys { bits: u32, scale: f32, first: u64 }
+
+/// The square of the distances `v` (2^-20 pixels) as the part of a key.
+@inline(always) @overflow(wrap) fn part(v: simd<i32, 8>, scale: simd<f32, 8>, cap: simd<f32, 8>, bits: simd<u32, 8>) -> simd<u32, 8> {
+    let d = std.simd.i32x8.to_f32(v) * s8(9.5367431640625e-07)
+    // Below 2^23, the lowest bits of the sum are the rounded number.
+    let a = (std.simd.f32x8.min(d * d, cap) * scale + s8(8388608.0)).to_array()
+    let whole = to_bits(a)
+    (whole & u8x(8388607)) << bits
+}
+
+/// For the rows from `y0` on, the least two keys of distance and rank of the
+/// dots that have the pixel within the radius of their cell. `best` has a row
+/// of the least ones, a row of the second ones, and so on.
+@inline(always) @overflow(wrap) fn compare_near(d: Dots, y0: u64, rows: u64, wide_row: u64, radius: [f32], count: [u32], cw: u64, mut best: [u32]) -> Keys {
+    let ch = radius.len() / cw
+    let most: f32 = 1.0
+    let low_cell = (if y0 > CELL { y0 - CELL } else { 0u64 }) / CELL
+    for i in low_cell * cw..std.num.min((y0 + rows) / CELL + 2, ch) * cw {
+        if count[i] > 0 && radius[i] > most { most = radius[i] }
+    }
+    let first = bucket(y0.to_f64() - most.to_f64() - 1.0, d.cell, d.bh)
+    let last = bucket((y0 + rows).to_f64() + most.to_f64() + 1.0, d.cell, d.bh)
+    let from = d.start[first * d.bw].to_u64()
+    let end = d.start[(last + 1) * d.bw].to_u64()
+    let bits: u32 = 1
+    while (end - from) >> bits.to_u64() != 0 { bits += 1 }
+    let cap = (most + 1.0) * (most + 1.0)
+    let units = std.num.min((1u32 << (31 - bits)).to_f32(), 8388607.0)
+    let scale = units / cap * 0.99
+    let caps = s8(cap)
+    let scales = s8(scale)
+    let shift = u8x(bits)
+    let lanes = std.simd.i32x8.from_array([0, 1048576, 2097152, 3145728, 4194304, 5242880, 6291456, 7340032])
+    let half: i32 = 524288
+    let one: i32 = 1048576
+    let down: [u32; 40] = [0; 40]
+    for rank in from..end {
+        let x = d.fx[rank]
+        let y = d.fy[rank]
+        let cx = std.num.min(x.to_u64() / 16777216, cw - 1)
+        let cy = std.num.min(y.to_u64() / 16777216, ch - 1)
+        let r = radius[cy * cw + cx]
+        let reach = (r * 1048576.0).to_i32() + 16
+        let size = (2.0 * r).to_i32() + 1
+        let top = ((y - reach - half + one - 1) >> 20) - y0.to_i32()
+        let stop = std.num.min(top + size, rows.to_i32())
+        top = std.num.max(top, 0)
+        if r == 0.0 || top >= stop { continue }
+        let left = (x - reach - half + one - 1) >> 20
+        let high = (stop - top).to_u64()
+        let begin = i8x(((y0.to_i32() + top) << 20) + half - y) + lanes
+        let i: u64 = 0
+        while i < high {
+            part(begin + i8x(i.to_i32() << 20), scales, caps, shift).store_slice(mut down, i)
+            i += 8
+        }
+        let me = u8x((rank - from).to_u32())
+        let column = top.to_u64() * 2 * wide_row + (left + MARGIN.to_i32()).to_u64()
+        for k in 0..(size.to_u64() + 7) / 8 {
+            let across = i8x(((left + 8 * k.to_i32()) << 20) + half - x) + lanes
+            let key = part(across, scales, caps, shift) | me
+            let at = column + 8 * k
+            for j in 0..high {
+                let new = key + u8x(down[j])
+                let old = std.simd.u32x8.load_slice(best, at)
+                let more = std.simd.u32x8.max(new, old)
+                std.simd.u32x8.min(new, old).store_slice(mut best, at)
+                std.simd.u32x8.min(more, std.simd.u32x8.load_slice(best, at + wide_row)).store_slice(mut best, at + wide_row)
+                at += 2 * wide_row
+            }
+        }
+    }
+    Keys { bits: bits, scale: scale, first: from }
+}
+
+/// The ranks of the nearest dots of `rows` rows of `stride` pixels from `y0`
+/// on. Every dot compares its distance to the pixels within its radius with
+/// the least one so far. The tiles that have a pixel without a dot within
+/// `limit`, or where the first two distances are nearly the same, are
+/// searched with a list of candidates. `pool` is room for eight times the
+/// number of dots with padding, `best` for two values per pixel of a strip
+/// with margins.
+@export("fx_assign") @overflow(wrap) pub fn assign(fx: [i32], fy: [i32], order: [u32], points: [f64], ids: [u32], start: [u32], radius: [f32], limit: [f32], count: [u32], mut pool: [f32], mut best: [u32], mut owner: [u32], bw: u64, bh: u64, cw: u64, y0: u64, stride: u64, cell: f64) -> i32 {
+    let d = Dots { fx: fx, fy: fy, order: order, points: points, ids: ids, start: start, n: ids.len(), bw: bw, bh: bh, cell: cell }
+    let rows = owner.len() / stride
+    let whole = (rows + TILE_H - 1) / TILE_H * TILE_H
+    let wide_row = stride + 2 * MARGIN
+    let blank = u8x(4294967295)
+    let i: u64 = 0
+    while i < 2 * wide_row * whole {
+        blank.store_slice(mut best, i)
+        i += 8
+    }
+    let keys = compare_near(d, y0, whole, wide_row, radius, count, cw, mut best)
+    let shift = u8x(keys.bits)
+    let low = (1u32 << keys.bits) - 1
+    let first = u8x(keys.first.to_u32())
+    // The distances are known to one unit from rounding them, and to 2.5e-4
+    // for the radii of up to 16.
+    let slack = i8x(3 + (5.0e-4 * keys.scale).to_i32())
+    let row: u64 = 0
+    while row < rows {
+        let cells = limit[(y0 + row) / CELL * cw..((y0 + row) / CELL + 1) * cw]
+        for c in 0..cw {
+            let x0 = c * BLOCK_W
+            let far = i8x(((cells[c] * cells[c] - 1.0e-2) * keys.scale - 2.0).to_i32())
+            let open: u64 = 0
+            for t in 0..4 {
+                let ty = row + t / 2 * TILE_H
+                if ty >= rows { continue }
+                let tx = x0 + t % 2 * TILE_W
+                let bad = far < far
+                for y in ty..ty + TILE_H {
+                    let at = 2 * y * wide_row + MARGIN + tx
+                    let a = std.simd.u32x8.load_slice(best, at)
+                    let near = signed(a >> shift)
+                    let gap = signed(std.simd.u32x8.load_slice(best, at + wide_row) >> shift) - near
+                    bad = bad | (near > far) | (gap < slack)
+                    if y < rows { ((a & u8x(low)) + first).store_slice(mut owner, y * stride + tx) }
+                }
+                if bad.any() { open = open | (1u64 << t) }
+            }
+            if open != 0 {
+                let key = best[2 * (row + 4) * wide_row + MARGIN + x0 + 8 - 0]
+                let rival = if row + 4 < whole && key != 4294967295 { keys.first + (key & low).to_u64() } else { d.n }
+                assign_tiles(d, x0, y0 + row, open, rival, stride, row * stride, mut pool, mut owner)
+            }
+        }
+        row += BLOCK_H
+    }
+    0
+}
+
+@inline(always) fn signed(v: simd<u32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+        a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()])
+}
+
+/// A dot of the nearest ring of buckets that has any.
+@inline(never) fn some_near(d: Dots, cx: f64, cy: f64) -> u64 {
+    let bx = bucket(cx, d.cell, d.bw)
+    let by = bucket(cy, d.cell, d.bh)
+    let ring: u64 = 0
+    while true {
+        let from = if bx > ring { bx - ring } else { 0u64 }
+        let end = std.num.min(bx + ring + 1, d.bw)
+        for j in (if by > ring { by - ring } else { 0u64 })..std.num.min(by + ring + 1, d.bh) {
+            let a = d.start[j * d.bw + from]
+            if a < d.start[j * d.bw + end] { return a.to_u64() }
+        }
+        ring += 1
+    }
+    0
+}
+
+/// A dot at `(rx, ry)` from the centre of pixel centres within `(hx, hy)`:
+/// another one can be the nearest of one of them only if it is not farther
+/// away than this one at all of them. The difference of the two squared
+/// distances is linear, so its least value is the one at the centre minus
+/// `2 hx |dx| + 2 hy |dy|`, `dx` and `dy` between the dots.
+@inline(always) fn may_win(x: simd<f32, 8>, y: simd<f32, 8>, rx: f32, ry: f32, hx: f32, hy: f32) -> u64 {
+    let d0 = rx * rx + ry * ry
+    let gain = s8(2.0 * hx) * std.simd.f32x8.abs(x - s8(rx)) + s8(2.0 * hy) * std.simd.f32x8.abs(y - s8(ry))
+    (x * x + y * y <= gain + s8(d0 + 1.0e-2 + 1.0e-5 * d0)).bitmask().to_u64()
+}
+
+@inline(always) fn front(n: u64) -> u64 { if n >= 8 { 255u64 } else { (1u64 << n) - 1 } }
+
+@inline(always) fn pf(pool: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(pool, at) }
+
+/// The nearest dots of those tiles of the block at `(x0, y0)` whose bits are
+/// set in `open`; `at` is where it starts in `owner`. The block gets the list
+/// of the dots that can be nearest to one of its pixels, and each tile the
+/// ones of this list that can be so there. Those are compared at every pixel
+/// in f32, and in f64 where two are too close to call. Any dot can be the
+/// `rival`, best a near one, or `n` for none.
+@inline(never) @overflow(wrap) fn assign_tiles(d: Dots, x0: u64, y0: u64, open: u64, some: u64, stride: u64, at: u64, mut pool: [f32], mut owner: [u32]) {
+    let room = pool.len() / 8
+    let half = 4 * room
+    let cx = x0.to_f64() + 8.0
+    let cy = y0.to_f64() + 4.0
+    let rival = if some < d.n { some } else { some_near(d, cx, cy) }
+    let place = 2 * d.order[rival].to_u64()
+    let rx = d.points[place] - cx
+    let ry = d.points[place + 1] - cy
+    // From a pixel to the centre and back.
+    let reach = std.f64.sqrt(rx * rx + ry * ry) * 1.00001 + 2.0 * std.f64.sqrt(7.5 * 7.5 + 3.5 * 3.5) + 1.0e-2
+    let bx0 = bucket(cx - reach, d.cell, d.bw)
+    let bx1 = bucket(cx + reach, d.cell, d.bw)
+    let fcx = i8x((x0.to_i32() + 8) << 20)
+    let fcy = i8x((y0.to_i32() + 4) << 20)
+    let unit = s8(9.5367431640625e-07)
+    let n: u64 = 0
+    for by in bucket(cy - reach, d.cell, d.bh)..bucket(cy + reach, d.cell, d.bh) + 1 {
+        let i = d.start[by * d.bw + bx0].to_u64()
+        let end = d.start[by * d.bw + bx1 + 1].to_u64()
+        while i < end {
+            let x = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(d.fx, i) - fcx) * unit
+            let y = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(d.fy, i) - fcy) * unit
+            let bits = may_win(x, y, rx.to_f32(), ry.to_f32(), 7.5, 3.5) & front(end - i)
+            let xs = x.to_array()
+            let ys = y.to_array()
+            while bits != 0 {
+                let k = bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                pool[n] = xs[k]
+                pool[n + room] = ys[k]
+                pool[n + 2 * room] = f32.from_bits((i + k).to_u32())
+                n += 1
+            }
+            i += 8
+        }
+    }
+    for t in 0..4 {
+        if open >> t & 1 == 0 { continue }
+        let tx = t % 2 * TILE_W
+        let ty = t / 2 * TILE_H
+        let ox = tx.to_f32() + 4.0 - 8.0
+        let oy = ty.to_f32() + 2.0 - 4.0
+        // The dot nearest to the centre, about.
+        let least: f32 = 1.0e30
+        let qx: f32 = 0.0
+        let qy: f32 = 0.0
+        for i in 0..n {
+            let x = pool[i] - ox
+            let y = pool[i + room] - oy
+            let dist = x * x + y * y
+            if dist < least {
+                least = dist
+                qx = x
+                qy = y
+            }
+        }
+        let m: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let x = pf(pool, i) - s8(ox)
+            let y = pf(pool, i + room) - s8(oy)
+            let bits = may_win(x, y, qx, qy, 3.5, 1.5) & front(n - i)
+            let xs = x.to_array()
+            let ys = y.to_array()
+            while bits != 0 {
+                let k = bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                pool[half + m] = xs[k]
+                pool[half + m + room] = ys[k]
+                pool[half + m + 2 * room] = pool[i + k + 2 * room]
+                m += 1
+            }
+            i += 8
+        }
+        let to = at + ty * stride + x0 + tx
+        if !tile(pool[half..8 * room], room, m, stride, to, mut owner) {
+            exact(d, pool[half..8 * room], room, m, x0 + tx, y0 + ty, stride, to, mut owner)
+        }
+    }
+}
+
+/// The nearest of `n` dots for the pixels of a tile, unless the distances of
+/// the first two are nearly the same somewhere. The dot `p` is compared by
+/// its squared distance from the pixel `q` less that of the tile's centre,
+/// `p^2 - 2 q p`, known to 1e-5 + 5e-6 |p| + 7e-7 p^2.
+@inline(always) fn tile(list: [f32], room: u64, n: u64, stride: u64, at: u64, mut owner: [u32]) -> bool {
+    let qx = std.simd.f32x8.from_array([7.0, 5.0, 3.0, 1.0, -1.0, -3.0, -5.0, -7.0])
+    let far = s8(1.0e30)
+    let b0 = far
+    let b1 = far
+    let b2 = far
+    let b3 = far
+    let n0 = far
+    let n1 = far
+    let n2 = far
+    let n3 = far
+    let own = u8x(list[2 * room].to_bits())
+    let o0 = own
+    let o1 = own
+    let o2 = own
+    let o3 = own
+    let most: f32 = 0.0
+    for i in 0..n {
+        let x = list[i]
+        let y = list[i + room]
+        let p2 = x * x + y * y
+        if p2 > most { most = p2 }
+        let me = u8x(list[i + 2 * room].to_bits())
+        let base = s8(p2) + s8(x) * qx
+        let y1 = s8(y)
+        let y3 = s8(3.0 * y)
+        let d0 = base + y3
+        let d1 = base + y1
+        let d2 = base - y1
+        let d3 = base - y3
+        o0 = std.simd.u32x8.select(d0 < b0, me, o0)
+        o1 = std.simd.u32x8.select(d1 < b1, me, o1)
+        o2 = std.simd.u32x8.select(d2 < b2, me, o2)
+        o3 = std.simd.u32x8.select(d3 < b3, me, o3)
+        n0 = std.simd.f32x8.min(n0, std.simd.f32x8.max(d0, b0))
+        n1 = std.simd.f32x8.min(n1, std.simd.f32x8.max(d1, b1))
+        n2 = std.simd.f32x8.min(n2, std.simd.f32x8.max(d2, b2))
+        n3 = std.simd.f32x8.min(n3, std.simd.f32x8.max(d3, b3))
+        b0 = std.simd.f32x8.min(b0, d0)
+        b1 = std.simd.f32x8.min(b1, d1)
+        b2 = std.simd.f32x8.min(b2, d2)
+        b3 = std.simd.f32x8.min(b3, d3)
+    }
+    let slack = s8(1.0e-4 + 4.0e-6 * most)
+    let close = (n0 - b0 <= slack) | (n1 - b1 <= slack) | (n2 - b2 <= slack) | (n3 - b3 <= slack)
+    if close.any() { return false }
+    o0.store_slice(mut owner, at)
+    if at + stride < owner.len() { o1.store_slice(mut owner, at + stride) }
+    if at + 2 * stride < owner.len() { o2.store_slice(mut owner, at + 2 * stride) }
+    if at + 3 * stride < owner.len() { o3.store_slice(mut owner, at + 3 * stride) }
+    true
+}
+
+/// `tile` with the real distances; of equal ones the lowest id wins.
+@inline(never) fn exact(d: Dots, list: [f32], room: u64, n: u64, x0: u64, y0: u64, stride: u64, at: u64, mut owner: [u32]) {
+    for v in 0..TILE_H {
+        if at + v * stride >= owner.len() { return }
+        for u in 0..TILE_W {
+            let qx = (x0 + u).to_f64() + 0.5
+            let qy = (y0 + v).to_f64() + 0.5
+            let least: f64 = 1.0e300
+            let id: u32 = 0
+            for i in 0..n {
+                let rank = list[i + 2 * room].to_bits()
+                let place = d.order[rank.to_u64()].to_u64()
+                let dx = d.points[2 * place] - qx
+                let dy = d.points[2 * place + 1] - qy
+                let dist = dx * dx + dy * dy
+                if dist < least || (dist == least && d.ids[place] < id) {
+                    least = dist
+                    id = d.ids[place]
+                    owner[at + v * stride + u] = rank
+                }
+            }
+        }
+    }
+}
+
+/// Adds the pixels of a row to the sums `(weight, weight x, weight y, 0)` of
+/// their owners, whose ranks start at `first`. `at` has `(1, x, 0, 0)` for
+/// every column, `y` is that of the pixels' centres.
+@export("fx_moments") pub fn moments(owner: [u32], weights: [f64], at: [f64], mut sums: [f64], y: f64, first: u64) -> i32 {
+    let below = std.simd.f64x4.from_array([0.0, 0.0, y, 0.0])
+    let w = weights[0..owner.len()]
+    let columns = at[0..4 * owner.len()]
+    for x in 0..owner.len() {
+        let to = 4 * (owner[x].to_u64() - first)
+        (ld(sums, to) + s4(w[x]) * (ld(columns, 4 * x) + below)).store_slice(mut sums, to)
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+/// Widest disc that is tested 16 pixels at a time.
+const WIDEST: u64 = 64
+
+/// Sets the pixels of `ink`, rows of the `w` x `h` frame from `first` on,
+/// whose centres are in one of the discs `(x, y, r)`.
+@export("fx_discs") pub fn draw_discs(discs: [f64], mut ink: [u8], first: u64, w: u64, h: u64) -> i32 {
+    let end = (first + ink.len() / w).to_i64()
+    let lanes = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+    for i in 0..discs.len() / 3 {
+        let cx = discs[3 * i]
+        let cy = discs[3 * i + 1]
+        let r = discs[3 * i + 2]
+        let y0 = std.num.max(std.f64.ceil(cy - r - 0.5).to_i64(), first.to_i64())
+        let y1 = std.num.min(std.f64.floor(cy + r - 0.5).to_i64(), end - 1)
+        let x0 = std.num.max(std.f64.ceil(cx - r - 0.5).to_i64(), 0)
+        let x1 = std.num.min(std.f64.floor(cx + r - 0.5).to_i64(), w.to_i64() - 1)
+        if x0 > x1 || y0 > y1 { continue }
+        let r2 = s4(r * r)
+        let width = ((x1 - x0).to_u64() + 16) / 16 * 16
+        if width > WIDEST || width > w {
+            // The run of pixels in every row, from the outside.
+            for y in y0..y1 + 1 {
+                let dy = y.to_f64() + 0.5 - cy
+                let row = (y.to_u64() - first) * w
+                let a = x0
+                let b = x1
+                let half = std.f64.sqrt(std.num.max(r * r - dy * dy, 0.0))
+                a = std.num.max(a, std.num.min((cx - half).to_i64() - 2, x1 + 1))
+                b = std.num.min(b, std.num.max((cx + half).to_i64() + 2, x0 - 1))
+                while a <= b && !inside(a, cx, dy, r) { a += 1 }
+                while b >= a && !inside(b, cx, dy, r) { b -= 1 }
+                for x in a..b + 1 { ink[row + x.to_u64()] = 1 }
+            }
+            continue
+        }
+        let start = std.num.min(x0.to_u64(), w - width)
+        // The columns outside of the disc's never have a pixel in it.
+        let dx2: [f64; 64] = [0.0; 64]
+        let x: u64 = 0
+        while x < width {
+            let px = s4((start + x).to_f64()) + lanes
+            let dx = px + s4(0.5) - s4(cx)
+            let out = (px < s4(x0.to_f64())) | (px > s4(x1.to_f64()))
+            std.simd.f64x4.select(out, s4(1.0e300), dx * dx).store_slice(mut dx2, x)
+            x += 4
+        }
+        for y in y0..y1 + 1 {
+            let dy = y.to_f64() + 0.5 - cy
+            let dy2 = s4(dy * dy)
+            let row = (y.to_u64() - first) * w + start
+            let x: u64 = 0
+            while x < width {
+                let m0 = (ld(dx2, x) + dy2 <= r2).bitmask()
+                let m1 = (ld(dx2, x + 4) + dy2 <= r2).bitmask()
+                let bits = (m0 | m1 << 4).to_u64()
+                // Every bit of a byte to a byte of its own.
+                if bits != 0 { spread(bits, mut ink, row + x) }
+                x += 8
+            }
+        }
+    }
+    0
+}
+
+@inline(always) fn inside(x: i64, cx: f64, dy: f64, r: f64) -> bool {
+    let dx = x.to_f64() + 0.5 - cx
+    dx * dx + dy * dy <= r * r
+}
+
+@inline(always) @overflow(wrap) fn spread(bits: u64, mut ink: [u8], at: u64) {
+    let low = (bits & 127) * 0x0002040810204081 & 0x0101010101010101
+    let all = low | (bits >> 7) << 56
+    for k in 0..8 { ink[at + k] = ink[at + k] | (all >> (8 * k) & 1).to_u8() }
+}
+
+@inline(always) fn to_bits(a: [f32; 8]) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits()])
+}
+
+/// `v` clipped to 0..1 as a byte: `(v * 255 + 0.5)` without its fraction.
+@inline(always) fn byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    let q = std.simd.f32x8.min(std.simd.f32x8.max(v, s8(0.0)), s8(1.0)) * s8(255.0) + s8(0.5)
+    // Beside 2^23 the lowest bits are the rounded number, one too much where
+    // that is above `q`.
+    let m = q + s8(8388608.0)
+    let up = (m - s8(8388608.0)) > q
+    let whole = to_bits(m.to_array())
+    std.simd.u32x8.select(up, whole - u8x(1), whole) & u8x(255)
+}
+
+/// `inked` where eight values of `ink` are not 0, else `paper`.
+@inline(always) fn greys(ink: [u8], x: u64, paper: f32, inked: f32) -> simd<f32, 8> {
+    let k = ink[x..x + 8]
+    let some = std.simd.u32x8.from_array([
+        k[0].to_u32(), k[1].to_u32(), k[2].to_u32(), k[3].to_u32(),
+        k[4].to_u32(), k[5].to_u32(), k[6].to_u32(), k[7].to_u32()]) != u8x(0)
+    std.simd.f32x8.select(some, s8(inked), s8(paper))
+}
+
+/// The stippled row over the frame's premultiplied BGRA8: `paper`, or `inked`
+/// where `ink` is 1, mixed with the colours by `mix`. Without `ink` only a
+/// round trip through straight colours. Returns how many pixels are done.
+@export("fx_paint") pub fn paint(ink: [u8], mix: f32, paper: f32, inked: f32, mut row: [u8]) -> i32 {
+    let plain = ink.len() == 0
+    let x: u64 = 0
+    while 4 * x + 32 <= row.len() {
+        if !plain && mix == 1.0 {
+            // Nothing of the colours is left.
+            let alpha = std.simd.u32x8.load(row, 4 * x) >> u8x(24)
+            let a = float(alpha) / s8(255.0)
+            let v = byte(greys(ink, x, paper, inked) * a)
+            std.simd.u32x8.store(v | v << u8x(8) | v << u8x(16) | byte(a) << u8x(24), mut row, 4 * x)
+            x += 8
+            continue
+        }
+        let c = decode(row, 4 * x)
+        if !plain {
+            let grey = greys(ink, x, paper, inked) * s8(mix)
+            let rest = s8(1.0 - mix)
+            c = Colors { r: grey + c.r * rest, g: grey + c.g * rest, b: grey + c.b * rest, a: c.a }
+        }
+        let v = byte(c.b * c.a) | byte(c.g * c.a) << u8x(8) | byte(c.r * c.a) << u8x(16) | byte(c.a) << u8x(24)
+        std.simd.u32x8.store(v, mut row, 4 * x)
+        x += 8
+    }
+    x.to_i32()
 }
